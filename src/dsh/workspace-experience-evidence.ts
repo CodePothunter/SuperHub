@@ -28,3 +28,32 @@ export function verifyCommandExperience(evidence: ExperienceEvidence, commands: 
   if (verified.kind !== evidence.kind || verified.quote !== evidence.quote.trim()) return
   return {origin: workspaceFingerprint(['command', evidence.workspaceId, evidence.sessionId, command.turnId, command.id])}
 }
+
+/** Where the host keeps the original behind each kind of reference. Each reader returns undefined when it is gone. */
+export interface ExperienceOriginalSources {
+  /** The same archive, deletion and integrity checks the organizer applies before it cites a reference. */
+  verify(evidence: ExperienceEvidence): boolean
+  groupLine?(evidence: ExperienceEvidence): string | undefined
+  delivery?(evidence: ExperienceEvidence): string | undefined
+  ownerSource?(evidence: ExperienceEvidence): string | undefined
+}
+
+/**
+ * The original text behind a reference, for a dream to compare an entry with. Attachments, tool output and tests are
+ * stored as verified quotations; group lines, deliveries and owner words are read from where the host keeps them.
+ */
+export function readExperienceEvidence(evidence: ExperienceEvidence, audience: {staffId?: string},
+  sources: ExperienceOriginalSources): {excerpt?: string} | undefined {
+  if (evidence.staffId && evidence.staffId !== audience.staffId) return
+  if (!sources.verify(evidence)) return
+  const read = (): string | undefined => {
+    switch (evidence.kind) {
+      case 'group': return sources.groupLine?.(evidence)
+      case 'owner': return evidence.id.startsWith('group:') ? sources.groupLine?.(evidence) : sources.ownerSource?.(evidence)
+      case 'delivery': return sources.delivery?.(evidence)
+      default: return evidence.quote
+    }
+  }
+  const excerpt = read()?.trim()
+  return excerpt ? {excerpt} : undefined
+}

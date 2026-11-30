@@ -52,6 +52,12 @@ function dateExpired(memory: ExperienceMemory) {
     && memory.expiresAt === memory.maintenance.at
 }
 
+/** Retired by the organizer (not paused, expired or reset): the owner can bring back the version before it in one step. */
+function systemRetired(memory: ExperienceMemory) {
+  return memory.status === 'retired' && memory.maintenance?.actor === 'system' && memory.maintenance.action === 'retire'
+    && !memory.conflict?.length && !!memory.previousVersions?.length
+}
+
 function experienceState(memory: ExperienceMemory) {
   if (memory.conflict?.length) return memory.status === 'proposed' ? '待采纳 · 待裁决' : '暂停使用 · 待裁决'
   if (memory.replacementPending) return '来源已更新 · 暂停使用'
@@ -134,6 +140,9 @@ export function StaffBoard(props:Props) {
         : memory.orderId && memory.workspaceId && <button className="v2-link" onClick={()=>openOrder(memory.workspaceId!,memory.orderId!)}>查看来源工单</button>}
         {memory.lastUsed?.orderDeletedAt ? <span className="v2-quiet">最近提供给工单 · 已删除</span>
           : memory.lastUsed && <button className="v2-link" onClick={()=>openOrder(memory.lastUsed!.workspaceId,memory.lastUsed!.orderId)}>最近提供给工单 · {readableTime(memory.lastUsed.at)}</button>}</div>
+      {editable && systemRetired(memory) && <div className="v2-actions">
+        <button className="v2-link" disabled={write.busy} onClick={()=>command('restore','已恢复这条经验。',{restoreVersion:memory.previousVersions!.at(-1)})}>
+          恢复停用前的版本</button></div>}
       {editable && (memory.status !== 'retired' || needsDecision || dateExpired(memory)) && <div className="v2-actions">
         {memory.status === 'proposed' && !memory.replacementPending && <button className="v2-button" disabled={write.busy} onClick={()=>command('accept','已采纳经验。')}>
           {needsDecision ? '采纳当前版本' : '采纳'}</button>}
@@ -291,8 +300,7 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
   memory:ExperienceMemory; openEvidence?:Props['openEvidence']; timeZone?:string
 }) {
   const reason = memory.maintenance?.reason ?? memory.reason
-  const count = memory.supportCount ?? 0
-  const note = count ? `已有 ${count} 个独立工单支持` : '尚缺可核对的独立工单'
+  const pending = memory.pendingReason ? '还缺：' + memory.pendingReason : '下次整理时再判断'
   return <>
     <small>{memory.source === 'suggestion' ? '幕僚建议' : memory.source === 'observation' ? '结果观察' : memory.source === 'owner' ? '本人指示' : '来源未注明'} · 版本 {memory.version}
       {memory.recordedAt ? ' · 登记于 '+readableTime(memory.recordedAt) : ''}
@@ -304,8 +312,9 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
     {memory.expiresAt && <p>有效期至 <time dateTime={memory.expiresAt}>{expiryDay(memory.expiresAt,timeZone)}</time> 当天结束</p>}
     {memory.replacementPending && <p className="v2-quiet">正在核对替代材料及适用范围。</p>}
     {memory.status === 'proposed' && !memory.conflict?.length && !memory.replacementPending
-      && <p className="v2-quiet">{note}。待采纳期间不会提供给后续任务。</p>}
-    {memory.reviewSuggested && !memory.replacementPending && <p className="v2-quiet">建议复核 · 长期未提供给任务，仍可使用。</p>}
+      && <p className="v2-quiet">{pending}。待采纳期间不会提供给后续任务。</p>}
+    {memory.reviewNote ? <p className="v2-quiet">建议复核：{memory.reviewNote.reason}</p>
+      : memory.reviewSuggested && !memory.replacementPending && <p className="v2-quiet">建议复核 · 长期未提供给任务，仍可使用。</p>}
     {reason && <p>{reason}</p>}
     {!!memory.conflict?.length && <details>
       <summary>查看冲突依据</summary>

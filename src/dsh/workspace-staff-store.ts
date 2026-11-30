@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
 import { isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
-import { EXPERIENCE_EVIDENCE_LIMIT, matchesExperiencePurpose, relevantExperience, type ExperienceDelivery, type ExperienceDeliveryTarget,
-  type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback, type ExperienceMemory, type ExperienceQuery,
-  type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection, type ExperienceSupport } from '../core/workspace-experience.ts'
+import { EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerConfirmedExperience, relevantExperience,
+  type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
+  type ExperienceMemory, type ExperienceQuery, type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection,
+} from '../core/workspace-experience.ts'
 import { defaultStaffPortrait, isSpeakerPortrait, isStaffAvatarShape, recommendStaffPortrait, type SpeakerPortrait, type SpeakerPortraits } from '../core/workspace-avatars.ts'
 import { WORKSPACE_ARCHIVED } from '../core/workspace-v2.ts'
 import { workspaceSpeakerId } from './workspace-speaker-id.ts'
@@ -30,10 +31,13 @@ interface StaffState {
   versions: Record<string, ExperienceVersion[]>
   supersededPremises: Record<string, string>
   pendingPremises: Record<string, string>
+  /** Per audience, the content keys of wording the owner retired. The organizer cannot write them back. */
+  rejections: Record<string, string[]>
 }
 interface ExperienceVersion { memory: ExperienceMemory; dependencies: ExperienceRef[] }
 const empty = (): StaffState => ({schema:2, members:[], native:{}, dependencies:{}, memories:[], shares:[], generations:{},
-  receipts:{}, authority:{}, deliveries:{}, feedback:{}, versions:{}, supersededPremises:{},pendingPremises:{}})
+  receipts:{}, authority:{}, deliveries:{}, feedback:{}, versions:{}, supersededPremises:{},pendingPremises:{},rejections:{}})
+const REJECTION_LIMIT = 200
 const unattendedReviewMs = 90 * 24 * 60 * 60 * 1000
 function field(value: unknown, label: string, max: number) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) return workspaceError(400, '请填写有效的' + label)
@@ -81,6 +85,28 @@ function tags(value: unknown, label: string) {
 }
 const evidenceKinds = new Set(['owner','group','delivery','artifact','tool','test','model-review','owner-acceptance','order'])
 const directKinds = new Set(['artifact','tool','test'])
+const rejectionAudience = (workspaceId?: string, staffId?: string) => workspaceFingerprint([workspaceId ?? null,staffId ?? null])
+const rejectionKey = (text: string) => workspaceFingerprint(experienceContentKey(text))
+function isRejected(db: StaffState, workspaceId: string | undefined, staffId: string | undefined, text: string) {
+  return db.rejections[rejectionAudience(workspaceId,staffId)]?.includes(rejectionKey(text)) ?? false
+}
+/** The owner retired this wording: remember it for the audience, so that no automatic change writes it back. */
+function reject(db: StaffState, memory: ExperienceMemory) {
+  if (!memory.text) return
+  const audience = rejectionAudience(memory.workspaceId,memory.staffId)
+  const key = rejectionKey(memory.text)
+  const list = (db.rejections[audience] ?? []).filter(item=>item!==key)
+  db.rejections[audience] = [...list,key].slice(-REJECTION_LIMIT)
+}
+/** The owner chose this wording again. */
+function unreject(db: StaffState, memory: ExperienceMemory) {
+  const audience = rejectionAudience(memory.workspaceId,memory.staffId)
+  const list = db.rejections[audience]
+  if (!list || !memory.text) return
+  const key = rejectionKey(memory.text)
+  db.rejections[audience] = list.filter(item=>item!==key)
+  if (!db.rejections[audience].length) delete db.rejections[audience]
+}
 function experienceEvidence(value: unknown, workspaceId?: string): ExperienceEvidence[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.length > EXPERIENCE_EVIDENCE_LIMIT) return workspaceError(400, '请选择有效的经验依据')
@@ -99,29 +125,6 @@ function experienceEvidence(value: unknown, workspaceId?: string): ExperienceEvi
 }
 function scopedProof(evidence: ExperienceEvidence, memory: ExperienceMemory) {
   return evidence.workspaceId === memory.workspaceId && (!evidence.staffId || evidence.staffId === memory.staffId)
-}
-function supportsFor(memory: ExperienceMemory, value: unknown, replace: boolean): ExperienceSupport[] {
-  if (!Array.isArray(value) || value.length > EXPERIENCE_EVIDENCE_LIMIT) return workspaceError(400,'请选择有效的工单支持依据')
-  const incoming = value.map(item => {
-    const record = object(item)
-    if (!record || !memory.workspaceId) return workspaceError(400,'归纳经验需要原工作区的工单依据')
-    const orderId = field(record.orderId,'依据工单',160)
-    const origin = field(record.origin,'原始结果标识',240)
-    const evidence = experienceEvidence(record.evidence,memory.workspaceId)
-    if (!evidence?.length || !evidence.every(item=>scopedProof(item,memory) && item.orderId === orderId && directKinds.has(item.kind))) {
-      return workspaceError(400,'工单支持需要本范围的可核实原件')
-    }
-    return {orderId,origin,evidence}
-  })
-  return [...new Map([...(replace ? [] : memory.supports ?? []),...incoming].map(item=>
-    [workspaceFingerprint([item.orderId,item.origin]),item])).values()].slice(-EXPERIENCE_EVIDENCE_LIMIT)
-}
-function independentSupports(supports: readonly ExperienceSupport[] = []) {
-  for (const [index,first] of supports.entries()) {
-    const other = supports.slice(index + 1).find(second=>first.orderId!==second.orderId && first.origin!==second.origin)
-    if (other) return [first,other]
-  }
-  return supports.slice(0,1)
 }
 function uniqueEvidence(evidence: ExperienceEvidence[]) {
   const key = (item: ExperienceEvidence) => workspaceFingerprint([item.kind,item.id,item.version,item.quote])
@@ -204,6 +207,8 @@ function bump(memory: ExperienceMemory, now: string) {
   memory.at = now
   delete memory.lastUsed
   delete memory.lastDeliveredAt
+  // A review suggestion is about the version the organizer read.
+  delete memory.reviewNote
 }
 function retire(db: StaffState, memory: ExperienceMemory, now: string, change: ExperienceMaintenance) {
   if (memory.status === 'retired') return false
@@ -268,6 +273,7 @@ export class WorkspaceStaffStore {
     db.versions ??= {}
     db.supersededPremises ??= {}
     db.pendingPremises ??= {}
+    db.rejections ??= {}
     let retired = false
     for (const member of db.members) {
       const native = db.native['role-' + member.id]
@@ -319,7 +325,7 @@ export class WorkspaceStaffStore {
       if (memory.status!=='active' || memory.version!==ref.version || this.invalidity(db,memory) || this.replacementPending(db,memory) ||
         checkArchive && memory.workspaceId && this.archived(memory.workspaceId)) return false
       const next = new Set(visited).add(ref.id)
-      return db.dependencies[memory.id]?.every(item=>this.live(db,item,next,checkArchive)) ?? true
+      return db.dependencies[memory.id]?.every(item=>this.authorized(db,item,next,checkArchive)) ?? true
     }
     const share = db.shares.find(item=>item.id===ref.id)
     return !!share && share.sourceVersion===ref.version && isLive(share,this.now().toISOString())
@@ -377,11 +383,30 @@ export class WorkspaceStaffStore {
     return changed
   }
 
+  /**
+   * Whether a recorded dependency still holds. Shares carry permission and must stay live. A same-scope experience
+   * version records provenance: when the owner later corrected or retired the source, what was learned from it goes
+   * too; when curation changed it, curation judges the dependents against the originals instead of a cascade.
+   * A wiped source always ends it.
+   */
+  private authorized(db: StaffState, ref: ExperienceRef, visited = new Set<string>(), checkArchive = true): boolean {
+    if (visited.has(ref.id)) return false
+    const memory = db.memories.find(item=>item.id===ref.id)
+    if (memory) {
+      if (checkArchive && memory.workspaceId && this.archived(memory.workspaceId)) return false
+      const changes = [...(db.versions[memory.id] ?? []).map(row=>row.memory), memory].filter(row=>row.version > ref.version)
+      if (changes.some(row=>row.maintenance?.actor !== 'system')) return false
+      const next = new Set(visited).add(ref.id)
+      return db.dependencies[memory.id]?.every(item=>this.authorized(db,item,next,checkArchive)) ?? true
+    }
+    return db.shares.some(item=>item.id===ref.id) && this.live(db,ref,visited,checkArchive)
+  }
+
   private invalidateDependencies(db: StaffState) {
     const now = this.now().toISOString()
     let changed = false
     for (const memory of db.memories) {
-      if (memory.status!=='retired' && db.dependencies[memory.id]?.some(ref=>!this.live(db,ref,new Set<string>(),false))) {
+      if (memory.status!=='retired' && db.dependencies[memory.id]?.some(ref=>!this.authorized(db,ref,new Set<string>(),false))) {
         changed = retire(db,memory,now,{action:'expire',actor:'system',at:now,reason:'来源经验或共享授权已失效'}) || changed
       }
     }
@@ -392,12 +417,13 @@ export class WorkspaceStaffStore {
     const {supports,lastDeliveredAt,...publicMemory} = memory
     const reviewAt = Date.parse(lastDeliveredAt ?? memory.lastUsed?.at ?? memory.at)
     const replacementPending = current && memory.status!=='retired' && this.replacementPending(db,memory)
-    const reviewSuggested = current && !replacementPending && memory.status === 'active' && this.now().getTime() - reviewAt >= unattendedReviewMs
+    const reviewSuggested = current && !replacementPending && memory.status === 'active'
+      && (this.now().getTime() - reviewAt >= unattendedReviewMs || !!memory.reviewNote)
+    // Legacy proof records stay readable as evidence; they no longer count toward adoption.
     const supporting = memory.status === 'proposed' ? supports?.flatMap(item=>item.evidence) : undefined
     return {...publicMemory, lastUsed: !workspaceId || memory.lastUsed?.workspaceId === workspaceId ? memory.lastUsed : undefined,
       ...(supporting?.length && {evidence:uniqueEvidence([...supporting,...memory.evidence ?? []])}),
-      ...(replacementPending && {replacementPending}),
-      ...(supports?.length && {supportCount:independentSupports(supports).length}), ...(reviewSuggested && {reviewSuggested})} as T
+      ...(replacementPending && {replacementPending}), ...(reviewSuggested && {reviewSuggested})} as T
   }
 
   private present(db: StaffState, workspaceId?: string, sharedOnly = false): StaffView {
@@ -483,8 +509,9 @@ export class WorkspaceStaffStore {
   }
 
   apply(workspaceId: string | undefined, body: Body, sharedOnly = false) {
-    if (['actor','supports','supportsComplete','premise','supersedes'].some(key=>body[key]!==undefined)
-      || ['expire','pause','support'].includes(String(body.action))) return workspaceError(400,'这里只接受主人操作')
+    if (['actor','supports','supportsComplete','premise','supersedes','pendingReason','reviewNote','duplicateId','duplicateVersion']
+      .some(key=>body[key]!==undefined)
+      || ['expire','pause','support','review','keep','merge'].includes(String(body.action))) return workspaceError(400,'这里只接受主人操作')
     if (workspaceId) this.workspace(workspaceId)
     const db = this.read()
     const mutation = mutationKey(['v2','staff',workspaceId ?? ''],body)
@@ -530,7 +557,9 @@ export class WorkspaceStaffStore {
     for (const change of batch.changes) {
       if (change.action === 'feedback') this.addFeedback(db,workspaceId,change.feedback)
       else {
-        if (!['learn','revise','retire','accept','restore','support','expire','pause'].includes(String(change.action))) return workspaceError(400,'整理只处理经验与反馈')
+        if (!['learn','revise','retire','accept','restore','support','expire','pause','review','keep','merge'].includes(String(change.action))) {
+          return workspaceError(400,'整理只处理经验与反馈')
+        }
         if (change.action !== 'learn' && !Number.isSafeInteger(change.version)) return workspaceError(400,'请核对整理所依据的经验版本')
         this.change(db,workspaceId,change,change.actor==='owner' ? 'owner' : 'system')
       }
@@ -623,9 +652,10 @@ export class WorkspaceStaffStore {
     return this.changeExperience(db,workspaceId,staff.id,body,actor)
   }
 
-  private sameScopeDependencies(db: StaffState, memory: Pick<ExperienceMemory,'workspaceId' | 'staffId'>, refs: ExperienceRef[]) {
+  /** New dependencies must be current; a restored version keeps its recorded ones while authorization still holds. */
+  private sameScopeDependencies(db: StaffState, memory: Pick<ExperienceMemory,'workspaceId' | 'staffId'>, refs: ExperienceRef[], current = true) {
     for (const ref of refs) {
-      if (!this.live(db,ref)) return workspaceError(409,'经验依据已变化，请重新核对')
+      if (!(current ? this.live(db,ref) : this.authorized(db,ref))) return workspaceError(409,'经验依据已变化，请重新核对')
       const source = db.memories.find(row=>row.id===ref.id)
       const share = db.shares.find(row=>row.id===ref.id)
       const workspaceId = share?.targetWorkspaceId ?? source?.workspaceId
@@ -667,17 +697,6 @@ export class WorkspaceStaffStore {
     memory.premise = premise
   }
 
-  private adoptSupported(memory: ExperienceMemory, now: string) {
-    const independent = independentSupports(memory.supports)
-    if (independent.length < 2) return false
-    memory.status = 'active'
-    memory.adoptedAt = now
-    memory.evidence = uniqueEvidence([...independent.flatMap(item=>item.evidence.slice(0,1)),
-      ...(memory.evidence ?? []),...independent.flatMap(item=>item.evidence.slice(1))])
-    memory.maintenance = {action:'accept',actor:'system',at:now,reason:'两个独立工单的原始结果支持这条做法'}
-    return true
-  }
-
   private changeExperience(db: StaffState, workspaceId: string | undefined, staffId: string | undefined, body: Body,
     actor: ExperienceMaintenance['actor']) {
     const action = body.action
@@ -689,20 +708,25 @@ export class WorkspaceStaffStore {
       if (orderId && !workspaceId) return workspaceError(400,'工单经验需要来源工作区')
       const id = randomUUID()
       const audience = staffId ? 'staff' : 'shared'
+      // The organizer's own entries are suggestions, also when it adopts them directly; only the owner's words are 'owner'.
       const memory: ExperienceMemory = {id,audience,staffId,workspaceId,text,status:body.proposed ? 'proposed' : 'active',
-        source:body.proposed ? 'suggestion' : 'owner',recordedAt:now,adoptedAt:body.proposed ? undefined : now,version:1,at:now,orderId,
+        source:body.proposed || actor === 'system' ? 'suggestion' : 'owner',recordedAt:now,adoptedAt:body.proposed ? undefined : now,version:1,at:now,orderId,
         discoveredBy:optional(body.discoveredBy,'经验发现者',160)}
       this.updateContent(memory,body)
       if (body.experienceExpiresAt !== undefined) memory.expiresAt = expiresAt(body.experienceExpiresAt,now)
       if (body.premise !== undefined) this.updatePremise(memory,body.premise)
       this.updateSource(memory,body)
+      const reason = optional(body.reason,'操作原因',500)
+      if (actor === 'system') {
+        // Adoption is the organizing model's judgment, and its reason is what the owner reads.
+        if (!body.proposed && !reason) return workspaceError(400,'自动采纳需要整理模型给出的理由')
+        if (isRejected(db,workspaceId,staffId,text)) return workspaceError(409,'主人停用过这条经验，不能自动记回')
+        const pending = body.proposed ? optional(body.pendingReason,'尚缺的依据',500) : undefined
+        if (pending) memory.pendingReason = pending
+      // A member's proposal (the runtime's `propose` takes the manual path) is not the owner choosing the wording again.
+      } else if (!body.proposed) unreject(db,memory)
       if (actor !== 'manual' || !body.proposed) {
-        memory.maintenance = {action:actor === 'system' && !body.proposed ? 'accept' : 'learn',actor,at:now,
-          reason:optional(body.reason,'操作原因',500) ?? (actor === 'system' && !body.proposed ? '原始结果支持适用情境内的观察' : undefined)}
-      }
-      if (body.supports !== undefined) {
-        memory.supports = supportsFor(memory,body.supports,true)
-        if (memory.status==='proposed') this.adoptSupported(memory,now)
+        memory.maintenance = {action:actor === 'system' && !body.proposed ? 'accept' : 'learn',actor,at:now,reason}
       }
       if (body.dependencies !== undefined) {
         db.dependencies[id] = this.sameScopeDependencies(db,memory,experienceRefs(body.dependencies))
@@ -726,6 +750,15 @@ export class WorkspaceStaffStore {
     const memory = db.memories.find(m=>m.id===body.memoryId && m.staffId===staffId && m.workspaceId===workspaceId && m.text)
     if (!memory) return workspaceError(404,'此处没有这条经验')
     if (body.version !== undefined && body.version !== memory.version) return workspaceError(409,'经验已变化，请重新核对')
+    if (actor === 'system') {
+      // Owner wording and owner adoption are read-only to the organizer: it may only suggest a review.
+      if (!['review','merge','expire'].includes(String(action)) && ownerConfirmedExperience(memory)) {
+        return workspaceError(409,'主人确认的经验只能由主人修改，整理只能提示复核')
+      }
+      if (['accept','revise','retire','pause','review','merge'].includes(String(action)) && !optional(body.reason,'整理理由',500)) {
+        return workspaceError(400,'整理需要模型给出的理由')
+      }
+    }
     if (action === 'share') {
       if (body.sourceVersion !== memory.version) return workspaceError(409,'来源经验已变化，请重新打开并预览共享内容')
       if (!workspaceId || !this.live(db,memory)) return workspaceError(409,'请从经验已生效的来源工作区共享')
@@ -753,19 +786,48 @@ export class WorkspaceStaffStore {
     }
     switch (action) {
       case 'support': {
-        if (memory.status !== 'proposed' || memory.conflict || this.replacementPending(db,memory)) {
-          return workspaceError(409,'请先核对待采纳经验的状态')
+        // Further evidence for the same wording: the version stays, and adoption remains a separate judgment.
+        if (memory.status === 'retired' || memory.conflict || this.replacementPending(db,memory)) {
+          return workspaceError(409,'请先核对这条经验的状态')
         }
-        const supports = supportsFor(memory,body.supports,body.supportsComplete===true)
-        if (independentSupports(supports).length < 2) {
-          memory.supports = supports
-          return
+        const evidence = experienceEvidence(body.evidence,workspaceId)
+        if (!evidence?.length || evidence.some(item=>!scopedProof(item,memory))) return workspaceError(400,'补充依据需要本范围的原始记录')
+        memory.evidence = uniqueEvidence([...memory.evidence ?? [],...evidence])
+        const pending = memory.status === 'proposed' ? optional(body.pendingReason,'尚缺的依据',500) : undefined
+        if (pending) memory.pendingReason = pending
+        return
+      }
+      case 'keep': {
+        if (memory.status !== 'proposed' || memory.conflict) return workspaceError(409,'请先核对待采纳经验的状态')
+        memory.pendingReason = field(body.pendingReason,'尚缺的依据',500)
+        return
+      }
+      case 'review': {
+        if (memory.status === 'retired') return workspaceError(409,'已停用的经验无需复核')
+        memory.reviewNote = {at:now,reason:field(body.reason,'复核理由',500)}
+        return
+      }
+      case 'merge': {
+        const duplicate = db.memories.find(m=>m.id===body.duplicateId && m.workspaceId===workspaceId && m.text)
+        if (!duplicate || duplicate.id===memory.id || body.duplicateVersion!==duplicate.version
+          || duplicate.status==='retired' || duplicate.conflict || memory.conflict || memory.status==='retired'
+          || memory.status==='proposed' && duplicate.status!=='proposed') return workspaceError(409,'经验已变化，请重新核对')
+        if (ownerConfirmedExperience(duplicate)) return workspaceError(409,'主人确认的经验只能由主人修改，整理只能提示复核')
+        if (duplicate.staffId!==memory.staffId) {
+          // Only a shared entry absorbs a member's own copy, in its workspace, and only while that member receives it.
+          if (memory.audience!=='shared' || duplicate.audience!=='staff' || !workspaceId || !duplicate.staffId
+            || !activeMembers(db,workspaceId).some(member=>member.id===duplicate.staffId) || !this.live(db,memory)
+            || !this.permitsDependencyUse(db,memory,{workspaceId,staffId:duplicate.staffId,task:''})) {
+            return workspaceError(403,'合并不能改变或扩大经验的受众')
+          }
         }
-        recordVersion(db,memory)
-        memory.supports = supports
-        this.adoptSupported(memory,now)
-        bump(memory,now)
-        break
+        if (!ownerConfirmedExperience(memory)) {
+          // A member's material stays with the member: the shared entry only takes evidence its audience may read.
+          const carried = (duplicate.evidence ?? []).filter(item=>scopedProof(item,memory))
+          if (carried.length) memory.evidence = uniqueEvidence([...memory.evidence ?? [],...carried])
+        }
+        retire(db,duplicate,now,{action:'retire',actor,at:now,reason:field(body.reason,'整理理由',500)})
+        return
       }
       case 'expire': {
         const reason = optional(body.reason,'过期原因',500) ?? '适用的材料版本已被明确替代'
@@ -794,6 +856,7 @@ export class WorkspaceStaffStore {
         const evidence = experienceEvidence(body.evidence,workspaceId)
         const reason = optional(body.reason,'停用原因',500) ?? '已停用'
         const maintenance = {action:'retire',actor,at:now,reason} as const
+        if (actor !== 'system') reject(db,memory)
         if (memory.status==='retired' && memory.conflict && actor!=='system') {
           recordVersion(db,memory)
           bump(memory,now)
@@ -830,6 +893,10 @@ export class WorkspaceStaffStore {
         }
         if (memory.status==='retired' && resume) memory.status = resume
         this.updateSource(memory,body)
+        if (actor === 'system' && changedMeaning && isRejected(db,workspaceId,staffId,memory.text)) {
+          return workspaceError(409,'主人停用过这条经验，不能自动记回')
+        }
+        if (actor !== 'system') unreject(db,memory)
         memory.reason = optional(body.reason,'修订原因',500)
         memory.maintenance = {action:'revise',actor,at:now,reason:memory.reason}
         delete memory.conflict
@@ -839,7 +906,7 @@ export class WorkspaceStaffStore {
           db.dependencies[memory.id] = this.sameScopeDependencies(db,memory,refs)
         }
         if (this.invalidity(db,memory) || this.replacementPending(db,memory)
-          || memory.status==='active' && db.dependencies[memory.id]?.some(ref=>!this.live(db,ref))) {
+          || memory.status==='active' && db.dependencies[memory.id]?.some(ref=>!this.authorized(db,ref))) {
           return workspaceError(409,'经验依据或有效期已变化，请使用当前材料')
         }
         bump(memory,now)
@@ -849,7 +916,9 @@ export class WorkspaceStaffStore {
         if (memory.status==='active') return
         if (memory.status==='retired') return workspaceError(409,'已停用的经验需要从历史版本恢复')
         if (this.invalidity(db,memory) || this.replacementPending(db,memory)
-          || db.dependencies[memory.id]?.some(ref=>!this.live(db,ref))) return workspaceError(409,'经验依据已变化，请重新核对')
+          || db.dependencies[memory.id]?.some(ref=>!this.authorized(db,ref))) return workspaceError(409,'经验依据已变化，请重新核对')
+        if (actor === 'system' && isRejected(db,workspaceId,staffId,memory.text)) return workspaceError(409,'主人停用过这条经验，不能自动记回')
+        if (actor !== 'system') unreject(db,memory)
         recordVersion(db,memory)
         if (body.evidence !== undefined) memory.evidence = experienceEvidence(body.evidence,workspaceId)
         if (body.premise !== undefined) {
@@ -862,6 +931,7 @@ export class WorkspaceStaffStore {
         memory.adoptedAt = now
         memory.maintenance = {action:'accept',actor,at:now,reason:optional(body.reason,'采纳原因',500)}
         delete memory.conflict
+        delete memory.pendingReason
         break
       case 'restore': {
         if (body.version===undefined) return workspaceError(400,'请从当前版本恢复')
@@ -870,13 +940,14 @@ export class WorkspaceStaffStore {
         if (this.invalidity(db,prior.memory) || this.replacementPending(db,prior.memory)) {
           return workspaceError(409,'历史版本的有效期或材料已失效，请用当前资料更正')
         }
-        const refs = this.sameScopeDependencies(db,prior.memory,prior.dependencies)
+        const refs = this.sameScopeDependencies(db,prior.memory,prior.dependencies,false)
         recordVersion(db,memory)
         const restored = {...prior.memory,version:memory.version}
         restored.maintenance = {action:'restore',actor,at:now,reason:'恢复版本 ' + prior.memory.version}
         restored.reason = restored.maintenance.reason
         delete restored.conflict
         bump(restored,now)
+        if (actor !== 'system') unreject(db,restored)
         db.memories[db.memories.indexOf(memory)] = restored
         db.dependencies[memory.id] = refs
         break
@@ -1045,6 +1116,12 @@ export class WorkspaceStaffStore {
     if (filter.workspaceId) this.workspace(filter.workspaceId)
     return Object.values(this.read().deliveries).filter(row=>row.workspaceId===filter.workspaceId
       && (!filter.sessionId || row.sessionId===filter.sessionId) && (!filter.turnId || row.turnId===filter.turnId))
+  }
+
+  /** Whether the owner retired this wording for the audience, so that the organizer may not write it back. */
+  rejectedExperience(workspaceId: string | undefined, staffId: string | undefined, text: string) {
+    if (workspaceId) this.workspace(workspaceId)
+    return isRejected(this.read(),workspaceId,staffId,text)
   }
 
   experienceMemories(workspaceId?: string) {

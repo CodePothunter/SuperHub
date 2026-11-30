@@ -46,7 +46,7 @@ import { llmCommandJudge } from './workspace-order-command.ts'
 import { liaisonSurfaceContext } from '../core/workspace-product.ts'
 import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
-import { commandExperienceEvidence } from './workspace-experience-evidence.ts'
+import { commandExperienceEvidence, readExperienceEvidence } from './workspace-experience-evidence.ts'
 import { NativeExperience } from './workspace-native-experience.ts'
 import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-store.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -149,61 +149,86 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const liaisonModel = () => {
       try { return liaisonSelection(settings.get(), ctx.get('agentDefaultModel')?.currentSelection()) } catch { return undefined }
     }
+    const groupLineText = (evidence: ExperienceEvidence) => {
+      const {workspaceId, sessionId, traceId, messageId} = evidence
+      if (!workspaceId || !sessionId || !/^g-[1-9]\d*$/.test(messageId ?? '')) return
+      const session = workspaceStore.session(workspaceId, sessionId)
+      if (!isRosterGroup(session)) return
+      const seq = Number(messageId!.slice(2)), trace = traceId ?? INITIAL_WORKSPACE_TRACE
+      return groupHost.lines(session, trace).find(row => row.seq === seq && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === trace)?.text
+    }
+    const ownerSourceText = (evidence: ExperienceEvidence) => {
+      const receipt = superhub.receipts().find(({source}) => source.requestId === evidence.id
+        && (!evidence.workspaceId || workspaceStore.focus(source.context, true)?.workspace.id === evidence.workspaceId))
+      if (receipt) return receipt.source.text
+      const sessionId = evidence.sessionId
+      if (!sessionId || !isLiaison(sessionId) || !ctx.agents.get(sessionId)) return
+      for (const event of (ctx.agents.get(sessionId) as unknown as Agent).session?.snapshotEvents() ?? []) {
+        const source = nativeIntakeSource([event])
+        if (source?.requestId === evidence.id) return source.text
+      }
+    }
+    const verifyExperienceEvidence = (evidence: ExperienceEvidence): boolean => {
+      const {workspaceId, sessionId, orderId, traceId} = evidence
+      if (workspaceId && workspaceArchived(workspaceStore.workspace(workspaceId))) return false
+      if (orderId && !workspaceId) return false
+      if (workspaceId && (sessionId && workspaceStore.deletedReason(workspaceId,sessionId,orderId) ||
+        orderId && workspaceStore.reference(workspaceId,'order',orderId)?.deletedAt)) return false
+      const order = workspaceId && orderId ? workspaceStore.delegation(workspaceId,orderId) : undefined
+      if (evidence.kind === 'owner' && !evidence.id.startsWith('group:')) {
+        return superhub.receipts().some(({source}) => source.requestId === evidence.id && source.text.includes(evidence.quote ?? '')
+          && (!workspaceId || workspaceStore.focus(source.context, true)?.workspace.id === workspaceId))
+          || !!(sessionId && isLiaison(sessionId) && ctx.agents.get(sessionId)) && (ctx.agents.get(sessionId) as unknown as Agent).session
+            ?.snapshotEvents().some(event => {
+              const source = nativeIntakeSource([event])
+              return source?.requestId === evidence.id && source.text.includes(evidence.quote ?? '')
+            }) === true
+      }
+      if (!workspaceId || !sessionId || order && order.sessionId !== sessionId) return false
+      const session = workspaceStore.session(workspaceId,sessionId)
+      if (evidence.kind === 'artifact' || evidence.kind === 'tool' || evidence.kind === 'test') {
+        return !!v2Routes.verifyLearningOriginal(evidence, {staffId: evidence.staffId})
+      }
+      if (evidence.kind === 'owner' && evidence.id.startsWith('group:')) {
+        if (!isRosterGroup(session)) return false
+        const seq = Number(evidence.messageId?.slice(2))
+        const rows = groupHost.lines(session, traceId ?? INITIAL_WORKSPACE_TRACE)
+        return evidence.id === 'group:' + sessionId + ':' + seq &&
+          rows.some(row=>row.seq === seq && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE) &&
+            row.speakerId === 'owner' && row.workOrderId === orderId && row.text.includes(evidence.quote ?? ''))
+      }
+      if (evidence.kind === 'group' && evidence.id.startsWith('group-member:')) {
+        if (!isRosterGroup(session) || !/^g-[1-9]\d*$/.test(evidence.messageId ?? '')) return false
+        const seq = Number(evidence.messageId!.slice(2))
+        const rows = groupHost.lines(session, traceId ?? INITIAL_WORKSPACE_TRACE)
+        const line = rows.find(row => row.seq === seq && row.workOrderId === orderId &&
+          (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
+        if (!line || [LIAISON_MEMBER_ID, 'owner', 'host'].includes(line.speakerId) || !line.text.includes(evidence.quote ?? '')
+          || !staffStore.view(workspaceId).members.some(member => member.id === line.speakerId)) return false
+        if (memberCompletionEvidenceId(sessionId, line) === evidence.id) return true
+        const formal = orderId && [...workspaceStore.groupEvidence(orderId), ...workspaceStore.resultNotices()].some(result =>
+          result.workspaceId === workspaceId && result.sessionId === sessionId && result.orderId === orderId && result.messageId === evidence.messageId &&
+          (result.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
+        return !!formal && memberCompletionEvidenceId(sessionId, line, true) === evidence.id
+      }
+      if (evidence.kind === 'delivery' && evidence.version) {
+        return workspaceStore.resultNotices().some(row=>row.id === evidence.id && row.workspaceId === workspaceId
+          && row.sessionId === sessionId && row.orderId === orderId && row.messageId === evidence.messageId && row.version === evidence.version
+          && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
+      }
+      return true
+    }
     const learning = createExperienceLearning({ root, scope: brainScope, staff: staffStore, llm: () => ctx.get('llm'),
       model: liaisonModel, timeZone, writable: id => { workspaceStore.writable(id) },
       workspaces: () => workspaceStore.list().filter(row => !workspaceArchived(row)).map(row => row.id),
       verifyOriginal: (evidence, audience) => v2Routes.verifyLearningOriginal(evidence, audience),
       resolveOriginals: (evidence, audience) => v2Routes.resolveLearningOriginals(evidence, audience),
-      verifyEvidence(evidence) {
-        const {workspaceId, sessionId, orderId, traceId} = evidence
-        if (workspaceId && workspaceArchived(workspaceStore.workspace(workspaceId))) return false
-        if (orderId && !workspaceId) return false
-        if (workspaceId && (sessionId && workspaceStore.deletedReason(workspaceId,sessionId,orderId) ||
-          orderId && workspaceStore.reference(workspaceId,'order',orderId)?.deletedAt)) return false
-        const order = workspaceId && orderId ? workspaceStore.delegation(workspaceId,orderId) : undefined
-        if (evidence.kind === 'owner' && !evidence.id.startsWith('group:')) {
-          return superhub.receipts().some(({source}) => source.requestId === evidence.id && source.text.includes(evidence.quote ?? '')
-            && (!workspaceId || workspaceStore.focus(source.context, true)?.workspace.id === workspaceId))
-            || !!(sessionId && isLiaison(sessionId) && ctx.agents.get(sessionId)) && (ctx.agents.get(sessionId) as unknown as Agent).session
-              ?.snapshotEvents().some(event => {
-                const source = nativeIntakeSource([event])
-                return source?.requestId === evidence.id && source.text.includes(evidence.quote ?? '')
-              }) === true
-        }
-        if (!workspaceId || !sessionId || order && order.sessionId !== sessionId) return false
-        const session = workspaceStore.session(workspaceId,sessionId)
-        if (evidence.kind === 'artifact' || evidence.kind === 'tool' || evidence.kind === 'test') {
-          return !!v2Routes.verifyLearningOriginal(evidence, {staffId: evidence.staffId})
-        }
-        if (evidence.kind === 'owner' && evidence.id.startsWith('group:')) {
-          if (!isRosterGroup(session)) return false
-          const seq = Number(evidence.messageId?.slice(2))
-          const rows = groupHost.lines(session, traceId ?? INITIAL_WORKSPACE_TRACE)
-          return evidence.id === 'group:' + sessionId + ':' + seq &&
-            rows.some(row=>row.seq === seq && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE) &&
-              row.speakerId === 'owner' && row.workOrderId === orderId && row.text.includes(evidence.quote ?? ''))
-        }
-        if (evidence.kind === 'group' && evidence.id.startsWith('group-member:')) {
-          if (!isRosterGroup(session) || !/^g-[1-9]\d*$/.test(evidence.messageId ?? '')) return false
-          const seq = Number(evidence.messageId!.slice(2))
-          const rows = groupHost.lines(session, traceId ?? INITIAL_WORKSPACE_TRACE)
-          const line = rows.find(row => row.seq === seq && row.workOrderId === orderId &&
-            (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
-          if (!line || [LIAISON_MEMBER_ID, 'owner', 'host'].includes(line.speakerId) || !line.text.includes(evidence.quote ?? '')
-            || !staffStore.view(workspaceId).members.some(member => member.id === line.speakerId)) return false
-          if (memberCompletionEvidenceId(sessionId, line) === evidence.id) return true
-          const formal = orderId && [...workspaceStore.groupEvidence(orderId), ...workspaceStore.resultNotices()].some(result =>
-            result.workspaceId === workspaceId && result.sessionId === sessionId && result.orderId === orderId && result.messageId === evidence.messageId &&
-            (result.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
-          return !!formal && memberCompletionEvidenceId(sessionId, line, true) === evidence.id
-        }
-        if (evidence.kind === 'delivery' && evidence.version) {
-          return workspaceStore.resultNotices().some(row=>row.id === evidence.id && row.workspaceId === workspaceId
-            && row.sessionId === sessionId && row.orderId === orderId && row.messageId === evidence.messageId && row.version === evidence.version
-            && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
-        }
-        return true
-      } })
+      verifyEvidence: verifyExperienceEvidence,
+      readEvidence: (evidence, audience) => readExperienceEvidence(evidence, audience, {
+        verify: verifyExperienceEvidence, groupLine: groupLineText, ownerSource: ownerSourceText,
+        delivery: item => workspaceStore.resultNotices().find(row => row.id === item.id && row.workspaceId === item.workspaceId
+          && row.sessionId === item.sessionId && row.version === item.version)?.text,
+      }) })
     releases.push(() => learning.dispose())
     const brainDocument = (name: string) => { try { return readFileSync(join(root, name), 'utf8') } catch { return undefined } }
     const experience: WorkspaceExperiencePort = {

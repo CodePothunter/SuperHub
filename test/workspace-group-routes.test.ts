@@ -152,10 +152,11 @@ function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | '
 
 describe('群成员的成长记录', () => {
   const model = (lesson: string, texts: string[], groupLesson?: string) => ({async *stream(request) {
-    const input = JSON.parse(request.messages[0]!.content[0]!.text) as {summary?: string; evidence?: ExperienceEvidence[]}
+    const input = JSON.parse(request.messages[0]!.content[0]!.text) as {summary?: string; evidence?: ExperienceEvidence[]; entries?: unknown[]}
     const proof = input.evidence?.[0]
     const text = proof?.kind === 'group' ? lesson : proof?.kind === 'delivery' ? groupLesson : undefined
-    const answer = input.evidence ? {changes: text && proof ? [{action: 'learn', text, basis: [proof.id]}] : []} : {action: 'none'}
+    const answer = input.entries ? {changes: []} : input.evidence ? {changes: text && proof
+      ? [{action: 'learn', text, basis: [proof.id], reason: '成员成果写明了这样做'}] : []} : {action: 'none'}
     if (input.summary) texts.push(input.summary)
     yield {type: 'text-delta', text: JSON.stringify(answer)}
   }} satisfies Pick<Llm, 'stream'>)
@@ -1258,20 +1259,26 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     return { ws, job, dir: f.host().workDir(job.session) }
   }
 
-  it('用原版访谈附件采纳同区做法，复制的文件不能补足第二张工单', async () => {
+  it('交付附件经整理模型判断后采纳同区做法，下一张工单收到采纳的版本；Dream 读得到附件原文', async () => {
     const method = '访谈逐字稿保留时间戳，方便复核引文'
     const condition = '适用于受访者已同意录音的访谈'
     const result = '每条抽查引文可按时间戳定位到录音'
     const proofText = '给引文逐条标上时间戳'
+    const dreams: Array<{entries: Array<{text: string; evidence: Array<{kind: string; readable: boolean; excerpt?: string}>}>}> = []
     const f = fixture({llm: { async *stream(request) {
       const input = JSON.parse(request.messages[0]!.content[0]!.text) as {
         evidence?: Array<ExperienceEvidence & {original: boolean}>; existing?: Array<{id: string; text: string}>
+        entries?: (typeof dreams)[number]['entries']
       }
+      if (input.entries) dreams.push(input as (typeof dreams)[number])
       const proof = input.evidence?.find(item => item.kind === 'artifact' && item.original && !item.staffId)
       const known = input.existing?.find(item => item.text === method)
-      const answer = !input.evidence ? {action: 'none'} : {changes: !proof ? [] : [{
+      // The model's judgment: one interview is a candidate; a second, different interview proves the method.
+      const answer = input.entries ? {changes: []} : !input.evidence ? {action: 'none'} : {changes: !proof ? [] : [{
         ...(known ? {action: 'support', id: known.id} : {action: 'learn', text: method, situation: condition, boundary: '仅用于核对引文来源'}),
-        basis: [proof.id], proofs: [{basis: proof.id, method: proofText, condition, result}],
+        basis: [proof.id], verdict: known && proof.quote?.includes('乙') ? 'accept' : 'candidate',
+        reason: known ? '第二场访谈的逐字稿同样按时间戳定位到了录音' : '一场访谈的逐字稿按时间戳核对了引文',
+        missing: '另一场访谈的同类结果', citations: [{basis: proof.id, quote: result}],
       }]}
       yield {type: 'text-delta', text: JSON.stringify(answer)}
     } }})
@@ -1290,17 +1297,18 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     }
     const first = await deliver('interview-first', body('甲'), 1)
     const memories = async () => (await f.call<StaffView>(path)).data.sharedExperiences
-    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'proposed', supportCount:1})])
+    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'proposed', pendingReason:'另一场访谈的同类结果',
+      maintenance:expect.objectContaining({actor:'system', action:'learn', reason:'一场访谈的逐字稿按时间戳核对了引文'})})])
     expect(f.staff().selectExperience({workspaceId:ws.id, task:'访谈出稿保留时间戳'}).entries).toEqual([])
-    await deliver('interview-copy', body('甲').replace(/\n/g, '\r\n'), 2, '逐字稿.txt')
-    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'proposed', supportCount:1})])
-    const second = await deliver('interview-second', body('乙'), 3)
-    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'active', supportCount:2,
-      maintenance:expect.objectContaining({actor:'system', action:'accept'})})])
+    expect(dreams.at(-1)?.entries[0]?.evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({kind:'artifact', readable:true, excerpt:expect.stringContaining(result)})]))
+    const second = await deliver('interview-second', body('乙'), 2)
+    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'active',
+      maintenance:expect.objectContaining({actor:'system', action:'accept', reason:'第二场访谈的逐字稿同样按时间戳定位到了录音'})})])
     const [adopted] = (await memories())!
     const third = f.route().assign('interview-next', '让研究员复核访谈引文的时间戳', undefined, ws.id, undefined,
       {title:'访谈出稿核对', promise: '访谈逐字稿保留时间戳，核对引文'}, 'researcher')
-    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(4))
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(3))
     expect(f.dsh.last('researcher').call).toMatchObject({workOrderId:third.delegation.id,
       experience:{entries:[expect.objectContaining({id:adopted!.id, version:adopted!.version})]}})
     const sources = adopted!.evidence?.filter(item => item.kind === 'artifact').map(item => item.orderId)
@@ -1319,11 +1327,11 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       const artifact = input.evidence?.find(item => item.kind === 'artifact' && item.original && !item.staffId)
       const previous = input.existing?.find(row => row.replacement === artifact?.id)
       let answer: Record<string, unknown> = input.evidence ? {changes: []} : {action: 'none'}
-      if (artifact?.quote === oldText) answer = {changes:[{action:'learn', text:oldText, claim:'observation', exactEvidenceQuote:oldText,
+      if (artifact?.quote === oldText) answer = {changes:[{action:'learn', text:oldText, verdict:'accept', reason:'正式交付的引用模板写明了行号',
         situation:'访谈引文核对', boundary:'只用于当前发布的引用模板', basis:[artifact.id], premise:artifact.id}]}
       if (artifact?.quote === newText && previous) {
         await gate
-        answer = {changes:[{action:'revise', id:previous.id, oldQuote:oldText, exactEvidenceQuote:newText, basis:[artifact.id]}]}
+        answer = {changes:[{action:'revise', id:previous.id, text:newText, basis:[artifact.id], reason:'更新版模板改用段号'}]}
       }
       yield {type:'text-delta', text:JSON.stringify(answer)}
     } }})

@@ -62,11 +62,19 @@ export interface ExperienceMemory extends ExperienceRef {
   maintenance?: ExperienceMaintenance
   conflict?: ExperienceEvidence[]
   premise?: ExperienceEvidence
-  /** Internal source records. Owner-facing projections show the count and the evidence of decisions. */
+  /** Legacy source records, kept readable. They no longer take part in adoption; projections only show their evidence. */
   supports?: ExperienceSupport[]
-  supportCount?: number
+  /** What the organizing model says a candidate still lacks. */
+  pendingReason?: string
+  /** The organizing model suggests the owner look at this entry again. Metadata only: the version stays. */
+  reviewNote?: ExperienceReviewNote
   reviewSuggested?: boolean
   replacementPending?: boolean
+}
+
+export interface ExperienceReviewNote {
+  at: string
+  reason: string
 }
 
 export interface ExperienceQuery {
@@ -138,6 +146,22 @@ export interface WorkspaceExperiencePort {
 }
 
 export const EXPERIENCE_EVIDENCE_LIMIT = 8
+
+/**
+ * Entries the owner wrote or confirmed. The organizing model may only suggest that the owner review them.
+ * Before maintenance was recorded, an active suggestion could only have been adopted by hand.
+ */
+export function ownerConfirmedExperience(memory: Pick<ExperienceMemory, 'source' | 'status' | 'maintenance'>): boolean {
+  if (memory.source === 'owner') return true
+  const actor = memory.maintenance?.actor
+  if (actor === 'owner' || actor === 'manual') return true
+  return !memory.maintenance && memory.status === 'active' && memory.source === 'suggestion'
+}
+
+/** Content identity of an entry's wording: width, case, spacing and punctuation do not make it different. */
+export function experienceContentKey(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+}
 
 const words = new Intl.Segmenter('zh', { granularity: 'word' })
 const generic = new Set(['任务','工作','相关','项目','进行','检查','使用','内容','当前','以后','需要',
