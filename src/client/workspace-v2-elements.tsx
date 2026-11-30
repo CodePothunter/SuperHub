@@ -15,6 +15,7 @@ const glyphs = {
   plus: <path d="M12 5v14M5 12h14"/>, send: <path d="M12 19V5m-6 6 6-6 6 6"/>,
   book: <path d="M3 5c4-1 6 0 9 2 3-2 5-3 9-2v13c-4-1-6 0-9 2-3-2-5-3-9-2zm9 2v13"/>,
   list: <path d="M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1"/>, box: <path d="m3 7 9-4 9 4-9 5zm0 0v10l9 4 9-4V7m-9 5v9"/>,
+  grip: <path d="M9 5v1m6-1v1m-6 5v1m6-1v1m-6 5v1m6-1v1"/>,
 }
 export function V2Icon({ name }: { name: keyof typeof glyphs }) {
   return <svg className="v2-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{glyphs[name]}</svg>
@@ -41,20 +42,29 @@ export function Issue({ text, retry }: { text?: string; retry?: () => void }) {
 
 /**
  * The native dialog handles Tab and Escape. Its body is also focusable for keyboard scrolling.
- * `size="wide"` is the working window of the liaison only: wide, fixed height, full screen on phones.
+ * The liaison can keep its conversation mounted while a document is open, then show it in a comparison pane.
  */
-export function V2Dialog({ title, meta, close, fallbackFocus, size, children }: {
-  title: string; meta?: string; close: () => void; fallbackFocus?: RefObject<HTMLElement | null>; size?: 'wide'; children: ReactNode
+export function V2Dialog({ title, meta, close, fallbackFocus, size, presentation = 'modal', children }: {
+  title: string; meta?: string; close: () => void; fallbackFocus?: RefObject<HTMLElement | null>
+  size?: 'wide' | 'image'; presentation?: 'modal' | 'inline' | 'hidden'; children: ReactNode
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
+  const opener = useRef<Element | null>(null)
   useLayoutEffect(() => {
     const node = dialog.current!
-    const previous = document.activeElement
-    node.showModal()
-    titleRef.current?.focus({ preventScroll: true })
+    if (presentation === 'hidden') return
+    opener.current ??= document.activeElement
+    if (presentation === 'inline') node.show()
+    else {
+      node.showModal()
+      titleRef.current?.focus({ preventScroll: true })
+    }
+    return () => node.close()
+  }, [presentation])
+  useLayoutEffect(() => {
     return () => {
-      node.close()
+      const previous = opener.current
       if (previous instanceof HTMLElement && previous !== document.body && previous.isConnected) {
         previous.focus({ preventScroll: true })
         if (document.activeElement === previous) return
@@ -62,9 +72,10 @@ export function V2Dialog({ title, meta, close, fallbackFocus, size, children }: 
       if (fallbackFocus?.current?.isConnected) fallbackFocus.current.focus({ preventScroll: true })
     }
   }, [])
-  return <dialog ref={dialog} className={size ? 'v2-dialog ' + size : 'v2-dialog'} aria-label={title} onCancel={event => { event.preventDefault(); close() }}>
+  return <dialog ref={dialog} className={size ? 'v2-dialog ' + size : 'v2-dialog'} data-presentation={presentation}
+    aria-label={title} onCancel={event => { event.preventDefault(); if (presentation === 'modal') close() }}>
     <header><div>{meta && <div className="v2-eyebrow">{meta}</div>}<h2 ref={titleRef} tabIndex={-1}>{title}</h2></div>
-      <button className="v2-icon-btn" type="button" aria-label="关闭详情" onClick={close}><V2Icon name="close"/></button></header>
+      {presentation !== 'inline' && <button className="v2-icon-btn" type="button" aria-label={size === 'image' ? '关闭大图' : '关闭详情'} onClick={close}><V2Icon name="close"/></button>}</header>
     <div className="v2-dialog-body" role="group" aria-label="详情内容" tabIndex={0}>{children}</div>
   </dialog>
 }

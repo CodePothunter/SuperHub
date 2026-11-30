@@ -94,8 +94,19 @@ export function useChatAttachments(scope: string | undefined, target?: ChatAttac
     update([...current.current, ...added])
     for (const row of added) void upload(row)
   }
+  function addReferences(attachments: ChatInputAttachment[]) {
+    if (!query) return
+    const ids = new Set(current.current.flatMap(row => row.attachment ? [row.attachment.id] : []))
+    const added = attachments.flatMap(attachment => {
+      if (ids.has(attachment.id)) return []
+      ids.add(attachment.id)
+      const file = new File([],attachment.name,{type:attachment.mediaType})
+      return [{key:++nextKey.current,file,attachment}]
+    })
+    if (added.length) update([...current.current,...added])
+  }
   const ready = items.flatMap(row => row.attachment ? [row.attachment] : [])
-  return { items, ready, enabled: !!query, add, remove, retry: upload,
+  return { items, ready, enabled: !!query, add, addReferences, remove, retry: upload,
     canSend: (text: string) => ready.length === items.length && (!!text.trim() || ready.length > 0),
     // The caller holds this render's snapshot while a send is in flight.
     sent: () => remove(items.map(row => row.key)) }
@@ -133,7 +144,7 @@ function SelectedChatAttachments({ draft, sending }: { draft: AttachmentDraft; s
         </> : <>
           <span className="chat-file-icon"><V2Icon name="file"/></span>
           <span className="chat-file-detail"><strong title={row.file.name}>{row.file.name}</strong>
-            <small>{row.error ? '上传失败 · ' + row.error : row.attachment ? fileSize(row.file.size) : '正在上传…'}</small></span>
+            <small>{row.error ? '上传失败 · ' + row.error : row.attachment ? fileSize(row.attachment.bytes) : '正在上传…'}</small></span>
         </>}
         {row.error && <button type="button" className="chat-file-retry" aria-label={'重新上传 ' + row.file.name} onClick={() => void draft.retry(row)}>重试</button>}
         <button type="button" className="chat-file-remove" aria-label={'移除 ' + row.file.name} disabled={sending} onClick={() => draft.remove([row.key])}><V2Icon name="close"/></button>

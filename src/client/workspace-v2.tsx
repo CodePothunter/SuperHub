@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { orderEnded, workspaceArchived, type V2Acceptance, type V2Delegation, type V2Session, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
-import { recommendWorkspaceIcon, type WorkspaceIcon as WorkspaceIconId } from '../core/workspace-icons.ts'
+import { orderEnded, workspaceArchived, type V2Acceptance, type V2Attachment, type V2Delegation, type V2Session, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
+import { recommendWorkspaceIcon } from '../core/workspace-icons.ts'
 import { historyItemId } from '../core/workspace-history.ts'
 import { SUPERHUB_SURFACES, type SuperhubSurface } from '../core/workspace-product.ts'
 import type { Scoped } from './superhub-api.ts'
 import { WorkspaceMark } from './workspace-brand.tsx'
-import { WorkspaceIcon, WorkspaceIconPicker } from './workspace-icon.tsx'
+import { WorkspaceIcon } from './workspace-icon.tsx'
+import { CreateSpace, EditSpace, ManageWorkspaces } from './workspace-management.tsx'
 import hubEmblem from './artwork/hub-fold.webp'
 import { clearV2PrivateCache, resourceQuery, segment, useV2Read, useV2Write, V2Client, V2_ROOT } from './workspace-v2-api.ts'
 import { ArchivedWorkspace, delegationState, Issue, readableTime, sessionKind, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
@@ -22,7 +23,7 @@ import { OutputsBoard, RecentOutputs } from './workspace-outputs.tsx'
 import { OrderFollowup } from './workspace-followup.tsx'
 import { OrderExecution, OrderPermission, PendingCommandApprovals, usePendingApprovals } from './workspace-execution.tsx'
 import { DirectoryDialog, directoryText, ProjectDirectory } from './workspace-directory.tsx'
-import { OrderResultInbox } from './workspace-notices.tsx'
+import { NoticeDocumentBody, OrderResultInbox } from './workspace-notices.tsx'
 import { OwnerActions, useOwnerActions } from './workspace-owner-actions.tsx'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { unreadBadge } from '../core/liaison-unread.ts'
@@ -34,10 +35,15 @@ import { WORKSPACE_V2_STYLE } from './workspace-v2-style.ts'
 import { DeleteWorkspaceTarget } from './workspace-conversation-actions.tsx'
 import type { CommitmentSource } from '../core/workspace-followup.ts'
 import type { ExperienceEvidence } from '../core/workspace-experience.ts'
+import { DocumentBody, DocumentReader, requestSource, SourceComparison, useDocumentNavigation, WorkspaceDocumentNavigation,
+  type DocumentRequest } from './workspace-document.tsx'
+import { WORKSPACE_DOCUMENT_STYLE } from './workspace-document-style.ts'
+import { materialSource, type MaterialItem } from '../core/workspace-materials.ts'
+import { MaterialNavigation, SaveMaterialButton } from './workspace-materials.tsx'
 
 interface Props { scope: string; native?: () => void; configure: boolean; reloadBrain: () => Promise<void> }
 type Place = { view: SuperhubSurface | 'profile'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'; delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string }
-type Popup = 'new-space' | 'switch-space' | 'delegate' | 'new-session' | 'narrow' | 'cancel' | 'liaison' | 'import' | 'export'
+type Popup = 'new-space' | 'switch-space' | 'manage-spaces' | 'edit-space' | 'delegate' | 'new-session' | 'narrow' | 'cancel' | 'liaison' | 'import' | 'export'
 
 export function readPlace(scope: string): Place {
   if (!location.hash.startsWith('#v2?')) return { view: 'today' }
@@ -65,7 +71,7 @@ function BrainWorkspace(props: Props) {
     clearV2PrivateCache(props.scope)
     setDenied(message)
   } }), [props.scope])
-  return <div className="wv2"><style>{WORKSPACE_V2_STYLE}</style><V2Client.Provider value={client}>
+  return <div className="wv2"><style>{WORKSPACE_V2_STYLE + WORKSPACE_DOCUMENT_STYLE}</style><V2Client.Provider value={client}>
     {denied ? <main className="v2-bound v2-offline"><h1>工作区暂不可读</h1><p role="alert">{denied}</p>
       <button className="v2-button primary" onClick={() => setDenied('')}>重新连接</button>
       {props.native && <button className="v2-button" onClick={props.native}>返回 DSH</button>}</main> : <Home {...props}/>}
@@ -76,6 +82,11 @@ interface LiaisonSource extends Scoped {sessionId: string; traceId: string; mess
 function isLiaisonSource(value: Scoped): value is LiaisonSource {
   const row = value as Partial<LiaisonSource>
   return [row.sessionId, row.traceId, row.messageId].every(field => typeof field === 'string' && field.length > 0)
+}
+
+function saveDocument(item: V2Attachment, provenance: {workspaceId: string; sessionId: string; messageId?: string; traceId?: string; orderId?: string}) {
+  const source = materialSource({...provenance,kind:'document',attachmentId:item.id,version:item.version})
+  return source && <div className="v2-document-actions"><SaveMaterialButton key={item.id + '/' + item.version} source={source}/></div>
 }
 
 function Home({ scope, native, configure, reloadBrain }: Props) {
@@ -91,7 +102,10 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
   const [orderSession, setOrderSession] = useState<string>()
   const [visibleSession, setVisibleSession] = useState<string>()
   const [notice, setNotice] = useState('')
+  const [noticeRevision, setNoticeRevision] = useState(0)
   const page = useRef<HTMLElement>(null)
+  const documents = useDocumentNavigation(scope, page)
+  const {abandon:abandonDocument,follow:followDocument} = documents
   const settingsButton = useRef<HTMLButtonElement>(null)
   const liaisonButton = useRef<HTMLButtonElement>(null)
   const currentView = useRef(place.view)
@@ -106,6 +120,15 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
   // An archived workspace opens only when asked for by id (「切换工作区 → 已归档」, a link); the default skips it.
   const activeSpaces = spaces.filter(space => !workspaceArchived(space))
   const chosenId = place.workspace || activeSpaces[0]?.id
+  useLayoutEffect(() => {
+    if (place.view !== 'workspace' || place.workspace || !chosenId || !location.hash.startsWith('#v2?')) return
+    const params = new URLSearchParams(location.hash.slice(4))
+    if (params.get('scope') !== scope || params.get('view') !== 'workspace' || params.get('workspace')) return
+    // Resolve a workspace-less entry once, before another device can change the displayed order.
+    params.set('workspace', chosenId)
+    history.replaceState(history.state, '', '#v2?' + params)
+    setPlace(previous => previous === place ? {...place, workspace:chosenId} : previous)
+  }, [place, scope, chosenId])
   const workspace = spaces.find(row => row.id === chosenId)
   const base = workspace && V2_ROOT + '/' + segment(workspace.id)
   const current = useV2Read(place.view === 'workspace' ? base : undefined, isWorkspaceView, 8000)
@@ -128,18 +151,20 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
     if (next.item) search.set('item', next.item)
     if (next.date) search.set('date', next.date)
     const hash = '#v2?' + search
-    if (location.hash !== hash) history.pushState({...history.state, chiefSettingsParent:next.view === 'settings' ? scope : undefined}, '', hash)
+    if (location.hash !== hash) history.pushState({...history.state, chiefDocumentParent:undefined, chiefSettingsParent:next.view === 'settings' ? scope : undefined}, '', hash)
+    abandonDocument()
     setPlace(next); setPopup(undefined); setLiaisonSource(undefined); setNotice('')
-  }, [scope])
+  }, [scope,abandonDocument])
   useEffect(() => {
     const follow = () => {
+      if (followDocument()) return
       const next = readPlace(scope)
       if (currentView.current === 'settings' && next.view !== 'settings') returnFocus.current = 'settings-button'
       setPlace(next); setPopup(undefined); setLiaisonSource(undefined); setNotice('')
     }
     window.addEventListener('popstate', follow); window.addEventListener('hashchange', follow)
     return () => { window.removeEventListener('popstate', follow); window.removeEventListener('hashchange', follow) }
-  }, [scope])
+  }, [scope,followDocument])
   useLayoutEffect(() => {
     if (page.current) page.current.scrollTop = returnScroll.current ?? 0
     returnScroll.current = undefined
@@ -174,12 +199,10 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
       await Promise.all([index.refresh(), workspace === chosenId && current.refresh()])
     })
   }
-  const openWorkspace = (id?: string) => go({ view: 'workspace', workspace: id })
+  const openWorkspace = (id = activeSpaces[0]?.id) => go({ view: 'workspace', workspace: id })
   const openDelegation = (id: string) => go({ view: 'workspace', workspace: chosenId, delegation: id })
   const openSession = (id: string, from?: string, message?: string, trace?: string) =>
     go({ view: 'workspace', workspace: chosenId, panel: 'execution', session: id, delegation: from, message, trace })
-  const openOutputSource = (row: {sessionId: string; orderId?: string; messageId: string; traceId?: string}) =>
-    openSession(row.sessionId, row.orderId, row.messageId, row.traceId)
   const openLiaisonSource = (source: CommitmentSource) => { setLiaisonSource(source); setPopup('liaison') }
   function openEvidence(source: ExperienceEvidence) {
     if (!source.workspaceId) return
@@ -190,6 +213,40 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
     } else if (!source.orderDeletedAt && source.orderId) go({view:'workspace',workspace:source.workspaceId,delegation:source.orderId})
   }
   const openHistory = (item?: string) => go({ view: 'history', item })
+  function openMaterialSource({source,author,at}: MaterialItem) {
+    if (source.kind === 'liaison') return openLiaisonSource({...source,author,at})
+    const workspace = source.workspaceId, delegation = source.orderId
+    if (source.kind !== 'decision' && source.messageId) {
+      go({view:'workspace',workspace,delegation,panel:'execution',session:source.sessionId,message:source.messageId,trace:source.traceId})
+    } else if (delegation) go({view:'workspace',workspace,delegation})
+  }
+  const documentRequest = documents.request
+  const documentSource = documentRequest && requestSource(documentRequest)
+  const documentProvenance = documentRequest?.target.kind === 'workspace' ? documentRequest.target
+    : documentRequest?.target.kind === 'evidence' && documentSource?.kind === 'workspace' ? documentSource : undefined
+  const comparingConversation = documents.comparing && documents.originKind === 'conversation'
+  const comparingLiaison = documents.comparing && documents.originKind === 'liaison'
+  function openDocument(request: DocumentRequest, trigger?: HTMLElement) {
+    const origin = popup === 'liaison' ? 'liaison' : trigger?.closest('.v2-reader') ? 'conversation' : undefined
+    documents.open(request, origin, trigger)
+  }
+  const openDocumentSource = documentSource?.kind === 'workspace' ? () => go({view:'workspace',
+    workspace:documentSource.workspaceId, panel:'execution', session:documentSource.sessionId, message:documentSource.messageId,
+    trace:documentSource.traceId, delegation:documentSource.orderId}) : documentSource?.kind === 'liaison' ? () => {
+      go({view:'today'})
+      openLiaisonSource({...documentSource,author:'接口人',at:''})
+    } : undefined
+  function backFromDocument() {
+    documents.back(() => {
+      if (openDocumentSource) return openDocumentSource()
+      const target = documentRequest?.target
+      if (target?.kind === 'workspace') go({view:'workspace',workspace:target.workspaceId,
+        ...(target.orderId ? {delegation:target.orderId} : {panel:'outputs'})})
+      else if (target?.kind === 'history' || target?.kind === 'saved') openHistory(target.itemId)
+      else if (target?.kind === 'person') go({view:'people',item:target.itemId})
+      else go({view:'today'})
+    })
+  }
   /** 「设置 → 定时安排」：从接口人的定时提醒或「经验」面板进入，落在这一节。 */
   const openSchedules = () => go({ view: 'settings', item: 'schedules' })
   const openProfile = (item?: string) => {
@@ -217,13 +274,15 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
   const outputsFeed = {live: !archived && !!view?.orders.some(order => !orderEnded(order) && !order.paused && !order.sessionDeletedAt),
     revision: view && [view.sessions.length, ...view.orders.map(order => [order.id, order.remainingTurns, order.sessionDeletedAt])].flat().join('/')}
   const selecting = place.view === 'workspace' && !!workspace
+  const workspaceHeading = selecting && !panel && !place.delegation && shown
   const reading = selecting && panel && !!place.session
   const liaisonSession = selecting && view?.sessions.find(s => s.id === (panel ? visibleSession : delegation?.sessionId))
   const liaisonOrder = liaisonSession && (delegation?.sessionId === liaisonSession.id ? delegation.id
     : !place.delegation && liaisonSession.delegationIds.length === 1 ? liaisonSession.delegationIds[0] : undefined)
   const lostWorkspace = place.workspace && index.data && !workspace
-  // Re-read the count as the conversation opens and closes (closing it marked its newest message as seen).
-  const unread = useLiaisonUnread(popup === 'liaison', popup === 'liaison' ? 1 : 0)
+  // Preserve the count while a document covers the conversation and refresh it on visibility changes.
+  const liaisonVisible = popup === 'liaison' && (!documentRequest || comparingLiaison)
+  const unread = useLiaisonUnread(liaisonVisible, liaisonVisible ? 1 : 0)
   const ownerActions = useOwnerActions()
   const pending = ownerActions.data?.items ?? []
   const approvals = usePendingApprovals()
@@ -243,7 +302,9 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
   const lostOrder = !panel && place.delegation && (index.data && !workspace || view && !delegation)
   const reread = useCallback(async () => { await Promise.all([index.refresh(), current.refresh()]) }, [index.refresh, current.refresh])
   return <ArchivedWorkspace.Provider value={archived}><OwnerActions.Provider value={{ items:pending, refresh:ownerActions.refresh }}>
-    <header className="v2-mast"><div className="v2-bound">
+    <MaterialNavigation openItem={openHistory} openSource={openMaterialSource}>
+    <WorkspaceDocumentNavigation.Provider value={openDocument}>
+    <header className="v2-mast" hidden={!!documentRequest}><div className="v2-bound">
       <V2Brand home={() => go({ view: 'today' })}/>
       <nav aria-label="日常入口" className="v2-primary-nav">
         <button aria-current={place.view === 'today' || place.view === 'history' || place.view === 'profile' ? 'page' : undefined} onClick={() => go({ view: 'today', workspace: place.workspace })}><V2Icon name="today"/>{SUPERHUB_SURFACES.today.label}</button>
@@ -261,7 +322,10 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
           <UnreadBadge count={unread}/></button>
       </div>
     </div></header>
-    <main ref={page} className={'v2-page' + (reading ? ' reading' : '')} tabIndex={-1}><div className={'v2-bound' + (place.view === 'today' ? ' v2-home' : '')}>
+    <div className="v2-document-stage" ref={documents.frame} data-compare={documents.comparing}>
+    <div className="v2-document-origin" hidden={!!documentRequest && !comparingConversation && !comparingLiaison}
+      data-comparing={comparingConversation || comparingLiaison || undefined}>
+    <main ref={page} hidden={comparingLiaison} className={'v2-page' + (reading ? ' reading' : '')} tabIndex={-1}><div className={'v2-bound' + (place.view === 'today' ? ' v2-home' : '')}>
       <div className={'v2-hero' + (place.view === 'workspace' ? ' v2-work-hero' : '')}><div>{place.view === 'today' && <div className="v2-eyebrow">
         {new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>}
         {place.view === 'history' && <button className="v2-link" onClick={() => go({ view: 'today' })}><V2Icon name="back"/>返回今天</button>}
@@ -271,12 +335,18 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
           else if (staffPanel) go({view:'settings'})
           else go({view:'today'},'settings-button')
         }}><V2Icon name="back"/>返回</button>}
-        {selecting && (panel || delegation) && <div className="v2-eyebrow">{workspace.name}</div>}
-        <h1 data-page-title tabIndex={-1}>{place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? workspace?.name ?? '工作区')
-          : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料'
-          : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label}</h1>
-        {selecting && !panel && !place.delegation && workspace.goal && <p>{workspace.goal}</p>}
-      </div>{place.view === 'workspace' && spaces.length > 0 && <button className="v2-button" onClick={() => setPopup('switch-space')}>切换工作区<V2Icon name="down"/></button>}
+        {selecting && (panel || delegation) && <div className="v2-eyebrow">{shown?.name}</div>}
+        <div className={workspaceHeading ? 'v2-workspace-title' : undefined}>
+          {workspaceHeading && <WorkspaceIcon icon={workspaceHeading.icon ?? recommendWorkspaceIcon(workspaceHeading.name, workspaceHeading.goal)}/>}
+          <h1 data-page-title tabIndex={-1}>{place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
+            : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料'
+            : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label}</h1>
+        </div>
+        {workspaceHeading && workspaceHeading.goal && <p>{workspaceHeading.goal}</p>}
+      </div>{place.view === 'workspace' && spaces.length > 0 && <div className="v2-actions v2-workspace-actions">
+        {selecting && !archived && <button className="v2-button" onClick={() => setPopup('edit-space')}><V2Icon name="pencil"/>编辑工作区</button>}
+        <button className="v2-button" onClick={() => setPopup('switch-space')}>切换工作区<V2Icon name="down"/></button>
+      </div>}
         {(place.view === 'today' || place.view === 'history') && <div className="v2-actions v2-transfer" aria-label="资料交换">
           <button className="v2-link" data-focus="transfer-import" onClick={() => setPopup('import')}>导入</button>
           <button className="v2-link" onClick={() => setPopup('export')}>导出</button>
@@ -284,9 +354,7 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
         {place.view === 'profile' && <button className="v2-link" onClick={() => setPopup('export')}>导出</button>}
       </div>
       {pendingList(place.view === 'today')}
-      <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})}
-        openOrder={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId})}
-        openSource={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId,panel:'execution',session:row.sessionId,message:row.messageId,trace:row.traceId})}/>
+      <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})} revision={noticeRevision}/>
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">
         <button aria-current={!place.panel ? 'page' : undefined} onClick={() => openWorkspace(chosenId)}><V2Icon name="work"/>概览</button>
         <button aria-current={panel ? 'page' : undefined} onClick={() => go({ view: 'workspace', workspace: chosenId, panel: 'execution' })}><V2Icon name="chat"/>执行</button>
@@ -315,7 +383,10 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
           <button className="v2-button primary" onClick={() => setPopup('liaison')}>打开对话<V2Icon name="next"/></button></section>
         <HistoryHome openLibrary={() => openHistory()} openItem={openHistory}/>
         <section className="v2-today" aria-label="我的工作区"><div className="v2-section-head"><h2>我的工作区</h2>
-          <button className="v2-link" onClick={() => setPopup('new-space')}><V2Icon name="plus"/>创建工作区</button></div>
+          <div className="v2-actions v2-workspace-list-actions">
+            {activeSpaces.length > 0 && <button className="v2-link" aria-label="管理工作区" onClick={() => setPopup('manage-spaces')}>管理</button>}
+            <button className="v2-link" onClick={() => setPopup('new-space')}><V2Icon name="plus"/>创建工作区</button>
+          </div></div>
           <Issue text={index.error} retry={index.refresh}/>
           {index.data ? <TodaySpaces spaces={spaces} open={openWorkspace} showArchived={() => setPopup('switch-space')}/>
             : !index.error && <p role="status" className="v2-quiet">正在读取工作区…</p>}
@@ -337,7 +408,7 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
             target={(id,orderId) => openSession(id,orderId)} newOrder={newOrder}
             back={() => go({ view: 'workspace', workspace: chosenId, panel: 'execution' }, 'session-' + place.session)}
             openDelegation={openDelegation} create={() => setPopup('new-session')} changed={current.refresh}/>
-            : outputsPanel ? <OutputsBoard key={view.workspace.id} base={base} feed={outputsFeed} openSource={openOutputSource}/>
+            : outputsPanel ? <OutputsBoard key={view.workspace.id} base={base} feed={outputsFeed}/>
             : staffPanel || experiencePanel ? <StaffBoard key={view.workspace.id+'/'+place.panel+'/'+(place.item ?? 'list')}
               workspace={view} spaces={spaces} selected={place.item} experience={experiencePanel}
               select={item => go({view:'workspace',workspace:chosenId,panel:'staff',item})}
@@ -354,7 +425,7 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
               popup={setPopup} changed={current.refresh}/>
               : null
             : <><ProjectDirectory key={view.workspace.id} workspace={view.workspace} changed={current.refresh}/>
-              <RecentOutputs key={'outputs-' + view.workspace.id} base={base} feed={outputsFeed} showAll={openOutputs} openOrder={openDelegation} openSource={openOutputSource}/>
+              <RecentOutputs key={'outputs-' + view.workspace.id} base={base} feed={outputsFeed} showAll={openOutputs} openOrder={openDelegation}/>
               <Overview view={view} openJob={openDelegation} openSession={openSession} delegate={() => newOrder()} create={() => setPopup('new-session')}/>
               <ArchiveWorkspace key={view.workspace.id} workspace={view.workspace} personalId={personalId} done={async () => {
                 const name = view.workspace.name
@@ -369,6 +440,7 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
       {sourceLookup.error ? <Issue text={sourceLookup.error} retry={sourceLookup.refresh}/> : <p role="status">正在查找原话…</p>}
     </V2Dialog>}
     {popup === 'liaison' && (!oldLiaisonSource || shownLiaisonSource) && <WorkspaceLiaison key={JSON.stringify([shownLiaisonSource?.sessionId, shownLiaisonSource?.traceId, shownLiaisonSource?.messageId])} scope={scope}
+      presentation={documentRequest ? comparingLiaison ? 'inline' : 'hidden' : 'modal'}
       surface={place.view === 'profile' ? 'history' : place.view} workspace={selecting ? workspace : undefined}
       trace={shownLiaisonSource?.traceId} sourceMessage={shownLiaisonSource?.messageId} sourceSession={shownLiaisonSource?.sessionId}
       currentTrace={() => setLiaisonSource(undefined)}
@@ -385,6 +457,9 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
     {popup === 'switch-space' && <V2Dialog title="切换工作区" close={() => setPopup(undefined)}>
       <WorkspaceSwitcher spaces={spaces} current={selecting ? workspace.id : undefined} open={openWorkspace} create={() => setPopup('new-space')}/></V2Dialog>}
     {popup === 'new-space' && <CreateSpace close={() => setPopup(undefined)} done={id => enterCreated({ view: 'workspace', workspace: id }, index.refresh)}/>}
+    {popup === 'manage-spaces' && <ManageWorkspaces spaces={spaces} close={() => setPopup(undefined)} refresh={index.refresh}/>}
+    {popup === 'edit-space' && selecting && shown && <EditSpace key={shown.id} workspace={shown} close={() => setPopup(undefined)} refresh={reread}
+      saved={space => { setPopup(undefined); setNotice('已更新「' + space.name + '」。') }}/>}
     {popup === 'delegate' && view && !archived && <CreateWorkOrder view={view} inSession={orderSession} staff={orderStaff} close={() => setPopup(undefined)}
       done={job => enterCreated(orderSession ? {view:'workspace',workspace:view.workspace.id,panel:'execution',session:orderSession,delegation:job.id}
         : {view:'workspace',workspace:view.workspace.id,delegation:job.id}, current.refresh)}/>}
@@ -392,7 +467,29 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
       done={id => enterCreated({ view: 'workspace', workspace: chosenId, panel: 'execution', session: id }, current.refresh)}/>}
     {(popup === 'narrow' || popup === 'cancel') && delegation && base && !archived && <ChangeDelegation action={popup} job={delegation} base={base} close={() => setPopup(undefined)}
       done={async () => { setPopup(undefined); setNotice(popup === 'narrow' ? '已记录新的执行范围。' : '工单已取消。'); await current.refresh() }}/>}
-  </OwnerActions.Provider></ArchivedWorkspace.Provider>
+    </div>
+    {documentRequest && <DocumentReader request={documentRequest} close={backFromDocument}
+      choose={openDocument} canCompare={documents.canCompare} comparing={documents.comparing}
+      toggleComparison={documents.toggleComparison} openSource={openDocumentSource}>
+      {documentRequest.target.kind === 'notice' ? <NoticeDocumentBody request={documentRequest}
+        changed={() => setNoticeRevision(revision => revision + 1)}
+        openOrder={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId})}
+        openSource={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId,panel:'execution',
+          session:row.sessionId,message:row.messageId,trace:row.traceId})}>
+        {(item,row) => {
+          if (item) return saveDocument(item,row)
+          const source = materialSource({...row,kind:'report',reportId:row.id})
+          return source && <div className="v2-document-actions"><SaveMaterialButton key={row.id + '/' + row.version} source={source}/></div>
+        }}
+      </NoticeDocumentBody> : <DocumentBody request={documentRequest}>
+        {item => documentProvenance && saveDocument(item,documentProvenance)}
+      </DocumentBody>}
+    </DocumentReader>}
+    {documents.comparing && !comparingConversation && !comparingLiaison && documentSource?.kind === 'workspace' && openDocumentSource &&
+      <SourceComparison source={documentSource} open={openDocumentSource}/>}
+    </div>
+    </WorkspaceDocumentNavigation.Provider>
+  </MaterialNavigation></OwnerActions.Provider></ArchivedWorkspace.Provider>
 }
 
 function MissingOrder({base, id, back}: {base?: string; id: string; back: () => void}) {
@@ -606,9 +703,12 @@ function OrderInfo({ job, view, base, open, openLiaisonSource, popup, changed, d
       <Issue text={action.error}/>
     </section>
     {gated && <OrderPermission key={job.id} base={base} job={job} changed={changed} archived={archived}/>}
-    <OrderOutputs job={job} base={base} sessions={session ? [session,...history] : history} openSource={open}/>
+    <OrderOutputs job={job} base={base} sessions={session ? [session,...history] : history}/>
     {job.hasOriginal && <OrderOriginal key={job.id} path={base + '/orders/' + segment(job.id) + '/original'}/>}
-    {decisions.length > 0 && <section className="v2-decisions"><h3>决定记录</h3>{decisions.map(d => <div className="v2-decision" key={d.id + '/' + d.version}><small>{readableTime(d.at)}</small><p>{d.text}</p></div>)}</section>}
+    {decisions.length > 0 && <section className="v2-decisions"><h3>决定记录</h3>{decisions.map(d => <div className="v2-decision" key={d.id + '/' + d.version}>
+      <small>{readableTime(d.at)}</small><p>{d.text}</p>
+      <SaveMaterialButton source={{kind:'decision',workspaceId:d.workspaceId,orderId:d.delegationId,decisionId:d.id,version:d.version}}/>
+    </div>)}</section>}
     <OrderFollowup base={base} job={job} session={session} openSource={open} openLiaisonSource={openLiaisonSource}/>
     {history.length + (job.deletedHistorySessions?.length ?? 0) > 0 && <details className="v2-delivery-log"><summary>历史会话（{history.length + (job.deletedHistorySessions?.length ?? 0)}）</summary>
       {history.map(s => <button className="v2-row" key={s.id} onClick={() => open(s.id)}>{s.title}</button>)}
@@ -627,25 +727,6 @@ function OrderOriginal({path}:{path:string}) {
 
 function values(event: FormEvent<HTMLFormElement>) { event.preventDefault(); return new FormData(event.currentTarget) }
 const field = (data: FormData, key: string) => String(data.get(key) ?? '').trim()
-
-function CreateSpace({ close, done }: { close: () => void; done: (id: string) => Promise<void> }) {
-  const write = useV2Write()
-  const [name,setName] = useState('')
-  const [goal,setGoal] = useState('')
-  const [icon,setIcon] = useState<WorkspaceIconId>()
-  return <V2Dialog title="创建工作区" close={close}><form onSubmit={async event => {
-    const data = values(event)
-    const result = await write.post<Scoped & { workspace: V2Workspace }>(V2_ROOT, {
-      name: field(data,'name'), goal: field(data,'goal'), owner: field(data,'owner'), ...(icon && {icon}),
-    })
-    if (result) await done(result.workspace.id)
-  }}><label>工作区名称<input name="name" required maxLength={160} placeholder="例如，产品研发" value={name} onChange={event=>setName(event.target.value)}/></label>
-    <label>当前目标（选填）<textarea name="goal" maxLength={4000} placeholder="你希望团队达成什么结果？"
-      value={goal} onChange={event=>setGoal(event.target.value)}/></label>
-    <WorkspaceIconPicker recommendation={recommendWorkspaceIcon(name,goal)} selected={icon} choose={setIcon} disabled={write.busy}/>
-    <label>负责人<input name="owner" required maxLength={160} defaultValue="我"/></label><Issue text={write.error}/>
-    <button className="v2-button primary" disabled={write.busy}>{write.busy ? '正在创建…' : '创建并进入'}</button></form></V2Dialog>
-}
 
 function CreateWorkOrder({ view, inSession, staff, close, done }: {
   view: V2WorkspaceView; inSession?: string; staff?: StaffMember; close: () => void; done: (order: V2Delegation) => Promise<void>

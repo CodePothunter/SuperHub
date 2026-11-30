@@ -1,12 +1,12 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { messageWorkOrder, orderEnded, type V2Attachment, type V2AttachmentRef, type V2Delegation, type V2Delivery, type V2Held, type V2Message, type V2Session, type V2WorkspaceView } from '../core/workspace-v2.ts'
+import { messageWorkOrder, orderEnded, type V2Delegation, type V2Delivery, type V2Held, type V2Message, type V2Session, type V2WorkspaceView } from '../core/workspace-v2.ts'
 import { Markdown } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { resourceQuery, segment, useV2PagedRead, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { NewerEdge, OlderEdge, historyEdgeStyle } from './history-edge.tsx'
 import { MESSAGE_ROW, scrollParent, useEdgeSentinel, usePrependAnchor } from './scroll-anchor.ts'
 import { ARCHIVED_NOTE, executorName, Issue, readableTime, sessionKind, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
-import { isAttachmentView, isSessionView, type SessionLine, type SessionView } from './workspace-v2-response.ts'
+import { isSessionView, type SessionLine, type SessionView } from './workspace-v2-response.ts'
 import { ChatAvatar, chatAvatarStyle, usePortraitArrivals } from './workspace-chat-avatar.tsx'
 import { SessionExecution } from './workspace-execution.tsx'
 import { GroupDeliveries, GroupRoster, GroupStatus, MemberBadges, MentionMenu, mentionDecorator, useMentionMenu } from './workspace-group.tsx'
@@ -14,7 +14,8 @@ import { ChatComposer, MessageInputAttachments, useChatAttachments } from './cha
 import { OwnerActionReply, OwnerActions } from './workspace-owner-actions.tsx'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { DeleteWorkspaceTarget, MessageByline, MessageEditor } from './workspace-conversation-actions.tsx'
-import { attachmentResource } from './workspace-output-source.ts'
+import { MaterialPicker, SaveMaterialButton } from './workspace-materials.tsx'
+import { useOpenDocument, workspaceDocument } from './workspace-document.tsx'
 
 interface BoardProps {
   base: string; view: V2WorkspaceView; selected?: string; origin?: string; sourceMessage?: string; trace?: string
@@ -120,6 +121,7 @@ export interface TranscriptProps {
 
 export function Transcript({ base, session, view, origin, sourceMessage, trace, compact, back, currentTrace, openDelegation, target, newOrder, changed, embedded }: TranscriptProps) {
   const { scope, revoke } = useContext(V2Client)
+  const openDocument = useOpenDocument()
   const ownerActions = useContext(OwnerActions)
   const path = base + '/sessions/' + segment(session.id)
   // Paged: the newest page first (or the page around a linked message), older pages as the top comes near.
@@ -141,7 +143,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const job = origin ? jobs.find(j => j.id === origin) : jobs.length === 1 ? jobs[0] : undefined
   const readOnlySource = historical || !!origin && !job
   const inputTarget = {workspaceId:session.workspaceId, sessionId:session.id}
-  const files = useChatAttachments(scope, session.engine === 'roster' ? {...inputTarget, workOrderId:job?.id} : undefined, undefined, revoke)
+  const composerTarget = session.engine === 'roster' ? {...inputTarget, workOrderId:job?.id} : undefined
+  const files = useChatAttachments(scope, composerTarget, undefined, revoke)
   const sessionDraft = 'superhub-v2:draft:' + scope + ':' + session.workspaceId + ':' + session.id
   const draftKey = sessionDraft + ':' + (job?.id ?? 'discussion')
   const usesPreviousDraft = job?.id === session.legacyMessageOrder?.id
@@ -151,7 +154,6 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   })
   const latestDraft = useRef(draft)
   latestDraft.current = draft
-  const [attachment, setAttachment] = useState<{ message: string; traceId?: string; ref: V2AttachmentRef }>()
   const [revision, setRevision] = useState<{message: SessionLine; traceId: string}>()
   const [savedMessage, setSavedMessage] = useState<{id: string; traceId: string}>()
   const [confirmClose, setConfirmClose] = useState(false)
@@ -270,10 +272,6 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const canReopen = closed && !readOnlySource && !archived && (job ? [job] : jobs).some(row =>
     !orderEnded(row) && !row.paused && row.remainingTurns > 0)
   const dayTime = (at: string) => new Date(at).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
-  const attachmentMessage = attachment && byId.get(attachment.message)
-  const anchored = attachmentMessage && (attachmentMessage.traceId ?? result?.traceId) === attachment?.traceId
-    && attachmentMessage.attachments?.some(a => a.id === attachment.ref.id && a.version === attachment.ref.version)
-  useEffect(() => { if (attachment && !anchored && result) setAttachment(undefined) }, [attachment, anchored, result])
   function focusMessage(id: string) {
     const node = document.getElementById(prefix + id)
     node?.focus({ preventScroll: true }); node?.scrollIntoView({ block: 'center' })
@@ -299,8 +297,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   return <section className="v2-card v2-reader" aria-label={session.title}>
     <style>{chatAvatarStyle + historyEdgeStyle}</style>
     <header><div className="v2-chat-context">
-      {compact && !embedded && <button className="v2-link" onClick={back}><V2Icon name="back"/>返回会话列表</button>}
-      {hadOrigin && !embedded && <button className="v2-link" onClick={() => openDelegation(hadOrigin.id)}>返回工单</button>}
+      {compact && !embedded && <button className="v2-link v2-conversation-back" onClick={back}><V2Icon name="back"/>返回会话列表</button>}
+      {hadOrigin && !embedded && <button className="v2-link v2-conversation-back" onClick={() => openDelegation(hadOrigin.id)}>返回工单</button>}
       {historical && currentTrace && <button type="button" className="v2-link" onClick={currentTrace}>返回当前对话</button>}
     </div><h2 data-conversation-title tabIndex={-1}>{session.title}</h2>
       <div className="v2-chat-meta">{sessionKind(session)}{group ? ' · 你和 ' + group.members.length + ' 位成员'
@@ -343,7 +341,6 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
                 edit={{id:editing.message.id, text:editing.message.text, traceId:editing.traceId, attachments:editing.message.inputAttachments}}
                 close={() => setRevision(undefined)} saved={receipt => {
                   setRevision(undefined)
-                  setAttachment(undefined)
                   if ((sourceMessage || trace) && currentTrace) currentTrace()
                   else {
                     following.current = true
@@ -360,7 +357,13 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
                 <MessageInputAttachments scope={scope} target={{...inputTarget, workOrderId:orderId}} attachments={m.inputAttachments}/>
                 {m.quote && <details className="v2-relay-quote" open={m.id === anchoredId || undefined}>
                   <summary>{m.quote.label}</summary><div className="v2-relay-text">{m.quote.text}</div></details>}
-                {m.attachments?.map(ref => <button key={ref.id} className="v2-link v2-attachment" onClick={() => setAttachment({message:m.id,traceId:m.traceId ?? result?.traceId,ref})}><V2Icon name="box"/>{ref.label}</button>)}
+                {m.attachments?.map(ref => <button type="button" key={ref.id} className="v2-link v2-attachment"
+                  onClick={event => openDocument(workspaceDocument(session.workspaceId, {sessionId:session.id, messageId:m.id,
+                    traceId:m.traceId ?? result?.traceId, orderId:orderId || undefined, attachment:ref}, session.title), event.currentTarget)}>
+                  <V2Icon name="file"/>{ref.label}</button>)}
+                {m.deliveryIssues?.map(issue => <p key={issue} className="v2-source-status" role="status">{issue}</p>)}
+                {!progress && m.text.trim() && !m.workOrderDeletedAt && <SaveMaterialButton source={{kind:'message',...inputTarget,
+                  orderId:orderId || undefined,traceId:m.traceId ?? result?.traceId,messageId:m.id}}/>}
               </div>}
               {m.delivery && <small className="v2-delivery-note" data-delivery={m.delivery}>{deliveryNote[m.delivery]}</small>}
               {group && <GroupDeliveries deliveries={m.deliveries} members={group.members}/>}
@@ -402,6 +405,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
       <div className="v2-mention-field">
         {mention.open && <MentionMenu id={mention.listId} options={mention.options} active={mention.active} portraits={result?.portraits} pick={mention.pick}/>}
         <ChatComposer draft={files} text={draft} sending={write.busy} disabled={!result || !!blocked || !!activeEdit}
+          accessory={composerTarget && <MaterialPicker key={[session.id,job?.id,result?.traceId].join('/')} target={composerTarget}
+            add={files.addReferences} disabled={!result || !!blocked || !!activeEdit || write.busy}/>}
           status={blocked ? job.title + ' · ' + (job.status === 'done' ? '工单已完成，重新打开后可继续' : job.status === 'closed' ? '工单已关闭' : job.paused ? '工单已暂停' : '本次额度已用完') : undefined}>
           <textarea ref={mention.field} rows={1} aria-label="发言" placeholder={group ? '在群里说点什么，输入 @ 叫人…' : session.kind === 'group' ? '在群里说点什么…' : '对 ' + executorName[session.executor] + ' 说…'}
             value={draft} disabled={!result || !!blocked || !!activeEdit} maxLength={64000}
@@ -436,36 +441,5 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
         if (receipt) setConfirmClose(false)
         await Promise.all([transcript.refresh(),changed()])
       }}>确认关闭</button></V2Dialog>}
-    {attachment && anchored && <V2AttachmentDialog path={attachmentResource(base, {sessionId:session.id, messageId:attachment.message, traceId:attachment.traceId, attachment:attachment.ref})}
-      reference={attachment.ref} context={session.title} close={() => setAttachment(undefined)}/>}
   </section>
-}
-
-/** Render static HTML without giving the attachment a host origin, scripts, navigation or external resources. */
-function staticPreview(content: string) {
-  const template = document.createElement('template')
-  template.innerHTML = content
-  template.content.querySelectorAll('meta,base,script,noscript,template,iframe,frame,object,embed,link,svg,math').forEach(node => node.remove())
-  template.content.querySelectorAll('[href],[action],[formaction]').forEach(node => {
-    node.removeAttribute('href'); node.removeAttribute('action'); node.removeAttribute('formaction')
-  })
-  return '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' + template.innerHTML
-}
-
-export function V2AttachmentDialog({ path, reference, context, close, actions }: {
-  path: string; reference: V2AttachmentRef; context: string; close: () => void; actions?: ReactNode
-}) {
-  const query = useV2Read(path, isAttachmentView)
-  const item = query.data?.attachment.id === reference.id ? query.data.attachment : undefined
-  return <V2Dialog title={reference.label} meta={context} close={close}>{actions}<Issue text={query.error} retry={query.refresh}/>
-    {!item && !query.error && <p role="status">正在打开附件…</p>}
-    {item && <V2AttachmentContent item={item}/>}
-  </V2Dialog>
-}
-
-
-export function V2AttachmentContent({item}: {item: V2Attachment}) {
-  if (item.format === 'markdown') return <Markdown className="v2-markdown" text={item.content}/>
-  if (item.format === 'text') return <pre className="v2-file">{item.content}</pre>
-  return <iframe sandbox="" referrerPolicy="no-referrer" title={item.label} srcDoc={staticPreview(item.content)}/>
 }

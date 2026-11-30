@@ -84,6 +84,23 @@ it('resolves saved and live conversation receipts against the original scoped ta
   expect(archived[0]?.workspaces).toEqual([receipt])
 })
 
+it('keeps versioned documents in private order receipts after their conversation is deleted', async () => {
+  const file = {sessionId:randomUUID(), traceId:'initial', messageId:'g-9',
+    attachment:{id:'g-9-0',label:'现场报告',version:'a'.repeat(64)}}
+  const receipt = {id:randomUUID(), name:'研发', delegationId:randomUUID(), delegationTitle:'现场检查', documents:[file]}
+  const archived: ChatMessage[] = [{seq:1, role:'liaison', text:'', time:1, workspaces:[receipt]}]
+  const parts: LiaisonParts = {current:() => 'hq-2',base:() => 'hq',offset:() => 100,archived:() => archived,ready:async () => {}}
+  const deletedAt = '2026-11-27T01:00:00.000Z'
+  const label = vi.fn<(workspaceId:string, sessionId:string) => {title:string;deletedAt?:string} | undefined>()
+  label.mockReturnValue({title:'现场对话',deletedAt})
+  const chat = new LiaisonChat({} as SessionController,parts,async () => ({id:'hq-2',status:'idle',session:{snapshotEvents:() => []}} as Agent),
+    undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,label)
+  const history = (await chat.view()).messages
+  expect(history[0]?.workspaces).toEqual([{...receipt,documents:[{...file,sessionDeletedAt:deletedAt}]}])
+  expect(label).toHaveBeenCalledWith(receipt.id,file.sessionId)
+  expect(archived[0]?.workspaces).toEqual([receipt])
+})
+
 it('opens a profile import only from a real native import receipt, including a reply with no prose', () => {
   const receipt = { importId: 'profile-' + 'a'.repeat(64) }
   const call = event(2, 'tool/call', {name:'chief_import',callId:'paste'})

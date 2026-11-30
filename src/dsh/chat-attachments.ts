@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -9,6 +9,7 @@ import { readAttachmentDocument, type ChatDocumentArgs, type ChatDocumentRead } 
 import { json, type Route } from './http.ts'
 import type { HostContext, NativeFileRef, NativeImageRef } from './ports.ts'
 import { writeProfileFile } from './profile-import-files.ts'
+import { DOCUMENT_IMAGE_MAX, readVerifiedFile, type DocumentImage } from './workspace-document-media.ts'
 
 export { renderChatDocument, type ChatDocumentRead } from './chat-attachment-document.ts'
 
@@ -19,8 +20,21 @@ interface StoredInput {
   object: StoredObject
   targets: ChatAttachmentTarget[]
   readers: string[]
+  /** A library reference was chosen for one workspace or the private liaison only. */
+  libraryReference?: true
   staged?: {sessionId: string; receiptId: string}
 }
+export interface MaterialAttachmentSource {
+  identity: string
+  name: string
+  text: string
+  images?: {name:string;hrefs:string[];image?:DocumentImage}[]
+}
+export interface MaterialAttachmentBundle {
+  attachments: ChatInputAttachment[]
+  omittedImages: number
+}
+
 interface Options {
   root: string
   scope: string
@@ -141,12 +155,89 @@ export class ChatAttachments {
 
   /** Called only with refs from a verified owner message when Chief grants a derived order/group access. */
   grant(target: ChatAttachmentTarget, refs: readonly ChatInputAttachment[]): void {
+    this.assertReferenceScope(target.workspaceId,refs,true)
     for (const ref of refs) {
       const row = this.row(ref.id)
       if (row.targets.some(t => sameTarget(t, target))) continue
       row.targets.push(target)
       this.save(row)
     }
+  }
+
+  assertReferenceScope(workspaceId: string | undefined, refs: readonly ChatInputAttachment[], allowPrivate = false): void {
+    for (const ref of refs) {
+      const row = this.row(ref.id)
+      if (row.libraryReference && (row.targets[0]?.workspaceId !== workspaceId || !workspaceId && !allowPrivate)) {
+        fail(409,'资料引用只在所选范围可用，请在目标工作区的对话中选择该工作区的资料')
+      }
+    }
+  }
+
+  private async storeMaterialObject(target: ChatAttachmentTarget, identity: string, name: string, material: DocumentImage | Buffer, signal: AbortSignal) {
+    const key = createHash('sha256').update(JSON.stringify([this.options.scope,target.sessionId,target.workspaceId,target.workOrderId,identity])).digest('hex')
+    // Keep the existing UUID-shaped lookup contract for the native attachment pipeline.
+    const id = [key.slice(0,8),key.slice(8,12),'4'+key.slice(13,16),'8'+key.slice(17,20),key.slice(20,32)].join('-')
+    const previous = () => {
+      try {
+        const row = this.row(id)
+        if (!row.libraryReference || !row.targets[0] || !sameTarget(row.targets[0],target)) return fail(503,'资料引用的附件身份不匹配')
+        return row.attachment
+      } catch (error) {
+        if ((error as {status?: number})?.status !== 404) throw error
+      }
+    }
+    signal.throwIfAborted()
+    const saved = previous()
+    if (saved) return saved
+    const image = Buffer.isBuffer(material) ? undefined : material
+    const bytes = Buffer.isBuffer(material) ? material : material.bytes
+    const store = this.store()
+    const object: StoredObject = image ? {image:await store.saveImage({name,data:bytes,mediaType:image.type})}
+      : {file:await store.saveFileStream({name,data:oneChunk(bytes),signal})}
+    await this.options.validateTarget(target,'upload')
+    signal.throwIfAborted()
+    const raced = previous()
+    if (raced) return raced
+    const ref = 'image' in object ? object.image : object.file
+    const attachment: ChatInputAttachment = {id,name:ref.name || name,kind:image ? 'image' : 'file',bytes:bytes.byteLength,
+      mediaType:'image' in object ? object.image.mediaType : 'text/markdown'}
+    this.save({scope:this.options.scope,attachment,object,targets:[target],readers:[],libraryReference:true})
+    return attachment
+  }
+
+  async attachMaterial(target: ChatAttachmentTarget, file: MaterialAttachmentSource, signal: AbortSignal): Promise<MaterialAttachmentBundle> {
+    await this.options.validateTarget(target,'upload')
+    signal.throwIfAborted()
+    const images: ChatInputAttachment[] = []
+    const sent: {文件:string;原引用:string[]}[] = [], skipped: string[][] = []
+    let total = 0
+    if (file.images?.length) {
+      const limits = this.store().imageLimits
+      for (const figure of file.images) {
+        const {image,name,hrefs} = figure
+        if (!image || !limits.mediaTypes.includes(image.type) || image.bytes.length > limits.maxImageBytes ||
+            images.length >= limits.maxImagesPerMessage || total + image.bytes.length > limits.maxMessageImageBytes) {
+          skipped.push(hrefs)
+          continue
+        }
+        try {
+          const attached = await this.storeMaterialObject(target,file.identity + ':image:' + name,name,image,signal)
+          images.push(attached)
+          sent.push({文件:attached.name,原引用:hrefs})
+          total += image.bytes.length
+        } catch (error) {
+          const e = error as {code?:string;details?:{reason?:string}}
+          if (!['IMAGE_TOO_MANY_PIXELS','IMAGE_DIMENSION_TOO_LARGE','INVALID_IMAGE','IMAGE_TYPE_MISMATCH'].includes(e?.details?.reason ?? e?.code ?? '')) throw error
+          skipped.push(hrefs)
+        }
+      }
+    }
+    const prefix = (sent.length ? '本次引用的配图文件名和正文位置如下，请以实际收到的附件为准。\n' + JSON.stringify(sent) + '\n\n' : '')
+      + (skipped.length ? '以下原图未随此次引用送达，请在保存的资料中核对：' + JSON.stringify(skipped) + '\n\n' : '')
+    const content = Buffer.from(prefix + file.text)
+    const identity = file.identity + ':body:' + createHash('sha256').update(content).digest('hex')
+    const body = await this.storeMaterialObject(target,identity,file.name,content,signal)
+    return {attachments:this.admitted([body,...images]),omittedImages:skipped.length}
   }
 
   private readerIndex(): Map<string, Set<string>> {
@@ -237,6 +328,18 @@ export class ChatAttachments {
       inputs.push({...attachment, path})
     }
     return inputs
+  }
+
+  /** Called during final file registration only for an image in the actual group member's scoped materials. */
+  deliveryImage(target: ChatAttachmentTarget, id: string): DocumentImage | undefined {
+    const {object, targets} = this.row(id)
+    if (!('image' in object) || !targets.some(saved => sameTarget(saved, target))) return
+    const {image} = object
+    const path = this.store().imageHostPath(image)
+    if (!path || resolve(path) !== path) return
+    const bytes = readVerifiedFile(path, DOCUMENT_IMAGE_MAX)
+    if (!bytes || bytes.length !== image.bytes || 'sha256:' + createHash('sha256').update(bytes).digest('hex') !== image.attachmentId) return
+    return {type: image.mediaType, bytes}
   }
 
   async readDocument(nativeSessionId: string, args: ChatDocumentArgs, signal: AbortSignal): Promise<ChatDocumentRead> {

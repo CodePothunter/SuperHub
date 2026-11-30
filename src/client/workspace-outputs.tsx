@@ -1,10 +1,9 @@
 import { useState } from 'react'
-import type { WorkOrderOutput, WorkspaceOutput } from '../core/workspace-v2.ts'
+import type { WorkspaceOutput } from '../core/workspace-v2.ts'
 import { useV2Read } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 import { isWorkspaceOutputs } from './workspace-v2-response.ts'
-import { V2AttachmentDialog } from './workspace-v2-talk.tsx'
-import { attachmentResource, outputSourceKey } from './workspace-output-source.ts'
+import { outputDocument, useOpenDocument } from './workspace-document.tsx'
 
 /** How many of the latest outputs the overview shows. */
 export const RECENT_OUTPUTS = 5
@@ -50,9 +49,9 @@ function useWorkspaceOutputs(base: string, {live, revision}: OutputsFeed) {
 interface TagAction { label: (title: string) => string; pick: (orderId: string) => void }
 
 /** A delivered file: its name, who delivered it and when, and the orders it came from (a tag each). */
-function OutputRow({ row, open, tag }: { row: WorkspaceOutput; open: () => void; tag: TagAction }) {
+function OutputRow({ row, open, tag }: { row: WorkspaceOutput; open: (trigger:HTMLElement) => void; tag: TagAction }) {
   return <li className="v2-output-row">
-    <button type="button" className="v2-output-open" onClick={open}>
+    <button type="button" className="v2-output-open" onClick={event => open(event.currentTarget)}>
       <span className="v2-row-title"><strong><V2Icon name="file"/>{row.label}</strong><V2Icon name="next"/></span>
       <small>{row.deliveredBy.map(person => person.name).join('、')} · {readableTime(row.at)}</small>
     </button>
@@ -63,61 +62,43 @@ function OutputRow({ row, open, tag }: { row: WorkspaceOutput; open: () => void;
   </li>
 }
 
-/** Opens a file in the same reader as an order's 「交付成果」. */
-export function OutputSourceAction({row, open}: {row:WorkOrderOutput; open?: (row:WorkOrderOutput) => void}) {
-  return row.sessionDeletedAt ? <span className="v2-quiet">来源会话已删除</span> : open &&
-    <button type="button" className="v2-link" onClick={() => open(row)}>查看来源</button>
-}
-
-function OutputReader({ base, row, close, openSource, selectedOrder }: {
-  base: string; row: WorkspaceOutput; close: () => void; openSource?: (row: WorkOrderOutput) => void; selectedOrder?: string
-}) {
+function selectedOutput(workspaceId:string, row:WorkspaceOutput, selectedOrder?: string) {
   const versions = row.versions ?? [row]
-  const [chosen, choose] = useState(() => outputSourceKey(versions.find(version => version.orderId === selectedOrder) ?? versions[0] ?? row))
-  const version = versions.find(item => outputSourceKey(item) === chosen) ?? row
-  return <V2AttachmentDialog path={attachmentResource(base, version)} reference={version.attachment}
-    context={row.orders.map(order => order.title).join('、')} close={close}
-    actions={<div className="v2-actions">
-      {versions.length > 1 && <label>交付版本<select value={outputSourceKey(version)} onChange={event => choose(event.target.value)}>
-        {versions.map((item, index) => <option key={outputSourceKey(item)} value={outputSourceKey(item)}>
-          {index === 0 ? '最近交付' : '较早交付 ' + (versions.length - index)} · {readableTime(item.at)}
-          {item.orderId && ' · ' + (row.orders.find(order => order.id === item.orderId)?.title ?? '工单')}
-        </option>)}</select></label>}
-      <OutputSourceAction row={version} open={openSource && (source => {close();openSource(source)})}/>
-    </div>}/>
+  const selected = versions.find(version => version.orderId === selectedOrder) ?? versions[0] ?? row
+  return outputDocument(workspaceId,selected,versions,row.orders.map(order => order.title).join('、'),
+    id => row.orders.find(order => order.id === id)?.title)
 }
 
 /** The overview's 「最近产物」: the latest few, and the way to the full board. Nothing when nothing was delivered. */
-export function RecentOutputs({ base, feed, showAll, openOrder, openSource }: {
-  base: string; feed: OutputsFeed; showAll: () => void; openOrder: (id: string) => void; openSource?: (row: WorkOrderOutput) => void
+export function RecentOutputs({ base, feed, showAll, openOrder }: {
+  base: string; feed: OutputsFeed; showAll: () => void; openOrder: (id: string) => void
 }) {
+  const openDocument = useOpenDocument()
   const query = useWorkspaceOutputs(base, feed)
-  const [file, setFile] = useState<string>()
-  const rows = query.data?.outputs ?? []
-  const selected = rows.find(row => row.key === file)
-  if (!rows.length) return <Issue text={query.error} retry={query.refresh}/>
+  const data = query.data
+  if (!data?.outputs.length) return <Issue text={query.error} retry={query.refresh}/>
+  const rows = data.outputs
   return <section className="v2-outputs v2-recent-outputs" aria-label="最近产物">
     <div className="v2-section-head"><h2><V2Icon name="box"/>最近产物</h2>
       <button type="button" className="v2-link" onClick={showAll}>查看全部（{rows.length}）<V2Icon name="next"/></button></div>
     <Issue text={query.error || query.data?.issue} retry={query.refresh}/>
-    <ul className="v2-card v2-output-list">{rows.slice(0, RECENT_OUTPUTS).map(row => <OutputRow key={row.key} row={row} open={() => setFile(row.key)}
+    <ul className="v2-card v2-output-list">{rows.slice(0, RECENT_OUTPUTS).map(row => <OutputRow key={row.key} row={row}
+      open={trigger => openDocument(selectedOutput(data.workspaceId,row), trigger)}
       tag={{label: title => '打开工单「' + title + '」', pick: openOrder}}/>)}</ul>
-    {selected && <OutputReader key={selected.key} base={base} row={selected} openSource={openSource} close={() => setFile(undefined)}/>}
   </section>
 }
 
 /** The 「产物」 board: every file the workspace's orders delivered, sorted and filtered here (not in the address). */
-export function OutputsBoard({ base, feed, openSource }: { base: string; feed: OutputsFeed; openSource?: (row: WorkOrderOutput) => void }) {
+export function OutputsBoard({ base, feed }: { base: string; feed: OutputsFeed }) {
+  const openDocument = useOpenDocument()
   const query = useWorkspaceOutputs(base, feed)
   const [sort, setSort] = useState<OutputSort>('recent')
   const [chosen, setFilter] = useState<OutputFilter>({})
-  const [file, setFile] = useState<string>()
   const data = query.data
   const rows = data?.outputs ?? []
   const choices = outputChoices(rows)
   const filter = availableFilter(chosen, choices)
   const shown = arrangeOutputs(rows, sort, filter)
-  const selected = rows.find(row => row.key === file)
   return <section className="v2-outputs" aria-label="产物">
     <Issue text={query.error || data?.issue} retry={query.refresh}/>
     {!data && !query.error && <p className="v2-quiet" role="status">正在读取产物…</p>}
@@ -133,11 +114,11 @@ export function OutputsBoard({ base, feed, openSource }: { base: string; feed: O
           {choices.deliveredBy.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}</select></label>
       </div>
       <div className="v2-people-count" role="status">{shown.length === rows.length ? rows.length + ' 个产物' : '找到 ' + shown.length + ' 个，共 ' + rows.length + ' 个'}</div>
-      {shown.length ? <ul className="v2-card v2-output-list">{shown.map(row => <OutputRow key={row.key} row={row} open={() => setFile(row.key)}
+      {shown.length ? <ul className="v2-card v2-output-list">{shown.map(row => <OutputRow key={row.key} row={row}
+        open={trigger => openDocument(selectedOutput(data.workspaceId,row,filter.order),trigger)}
         tag={{label: title => '只看工单「' + title + '」的产物', pick: order => setFilter({...filter, order})}}/>)}</ul>
         : <div className="v2-empty"><p>没有符合这些条件的产物。</p>
           <button type="button" className="v2-link" onClick={() => setFilter({})}>清除筛选</button></div>}
     </> : !data.issue && <div className="v2-empty"><strong>还没有产物</strong><p>工单交出的文件会集中列在这里，并标明来自哪张工单。</p></div>)}
-    {selected && <OutputReader key={selected.key} base={base} row={selected} openSource={openSource} selectedOrder={filter.order} close={() => setFile(undefined)}/>}
   </section>
 }

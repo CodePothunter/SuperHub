@@ -167,6 +167,10 @@ function response({ messages, sessionId, tools, system }) {
     const agenda = !result?.isError && JSON.parse(result.content.find(block => block.type === 'text').text)
     return text(agenda?.entries ? '今天的安排包括' + agenda.entries.map(entry => entry.title).join('、') + '。' : '没有读到日历。')
   }
+  if (sessionId?.startsWith('chief-liaison-') && words === '把当前工单的现场检查文档打开给我看看。') {
+    if (!done('field-report')) return call('field-report','chief_workspace',{action:'read_order'})
+    return text('可以直接打开这份现场检查报告。')
+  }
   if (sessionId?.startsWith('chief-liaison-') && words === '建一个工作区 叫做 字节 Landing') {
     if (!tools?.some(tool => tool.name === 'chief_workspace')) return text('本回合没有工作区工具。')
     if (!done('named-workspace')) return call('named-workspace','chief_workspace',{action:'create',name:'字节 Landing'})

@@ -5,7 +5,8 @@ import type { WorkspaceOutput } from '../src/core/workspace-v2.ts'
 import type { Scoped } from '../src/client/superhub-api.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
 import { arrangeOutputs, availableFilter, outputChoices, OutputsBoard, RecentOutputs } from '../src/client/workspace-outputs.tsx'
-import { isWorkspaceOutputs } from '../src/client/workspace-v2-response.ts'
+import { isAttachmentView, isWorkspaceOutputs } from '../src/client/workspace-v2-response.ts'
+import { documentHash, documentResource, readDocumentHash, workspaceDocument } from '../src/client/workspace-document.tsx'
 import { readPlace } from '../src/client/workspace-v2.tsx'
 
 const base = '/v2/workspaces/w'
@@ -114,6 +115,34 @@ describe('工作区产物：「产物」版面', () => {
 })
 
 describe('工作区产物：地址与响应', () => {
+  it('地址固定到本脑、原会话、消息及交付版本，归档会话可以由原工单取回', () => {
+    const version = 'a'.repeat(64)
+    const original = {...seven[0]!, traceId:'trace-x', sessionDeletedAt:seven[0]!.at, orderId:'d1',
+      attachment:{id:'g-7-0',label:'报告',version}}
+    const {target} = workspaceDocument('w',original)
+    const hash = documentHash('brain',target)
+    expect(readDocumentHash('brain',hash)).toMatchObject({workspaceId:'w', sessionId:'s', messageId:original.messageId,
+      attachmentId:'g-7-0', traceId:'trace-x', orderId:'d1',version})
+    expect(documentResource(target)).toBe(base + '/orders/d1/outputs/g-7-0?message=' + original.messageId + '&trace=trace-x&version=' + version)
+    expect(readDocumentHash('other',hash)).toBeUndefined()
+    expect(readDocumentHash('brain',hash.replace('workspaceId=w','workspaceId=..'))).toBeUndefined()
+    expect(readDocumentHash('brain',hash.replace('&version=' + version,''))).toBeUndefined()
+  })
+
+  it('only accepts media on a verified Markdown version and recognizes a saved document read', () => {
+    const version = 'b'.repeat(64)
+    const value = {scope:'brain',attachment:{id:'g-7-0',label:'原件',version,format:'markdown',content:'![照片](assets/photo.png)',
+      media:[{href:'assets/photo.png',id:'a'.repeat(64),type:'image/png'}]}}
+    const exact = base + '/sessions/s/attachments/g-7-0?version=' + version
+    const invalidFormat = {...value,attachment:{...value.attachment,format:'html'}}
+    const invalidMedia = {...value,attachment:{...value.attachment,media:[{...value.attachment.media[0],type:'image/svg+xml'}]}}
+    expect(isAttachmentView(value,exact)).toBe(true)
+    expect(isAttachmentView(value,exact.replace(version,'c'.repeat(64)))).toBe(false)
+    expect(isAttachmentView(invalidFormat,exact)).toBe(false)
+    expect(isAttachmentView(invalidMedia,exact)).toBe(false)
+    expect(isAttachmentView(value,'/v2/library/material%3A' + 'd'.repeat(64) + '/document?version=' + version)).toBe(true)
+  })
+
   it('「产物」版面有自己的地址，刷新后仍在', () => {
     vi.stubGlobal('location', {hash: '#v2?scope=brain&view=workspace&workspace=w&panel=outputs'})
     expect(readPlace('brain')).toMatchObject({view: 'workspace', workspace: 'w', panel: 'outputs'})

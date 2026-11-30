@@ -5,6 +5,9 @@ ops/.chief.lock
 ops/profile-imports/
 # 聊天附件的本地访问记录
 ops/chat-input-attachments/
+# 交付文档的配图原件通过工作区授权读取
+ops/superhub-v2-document-media/
+ops/superhub-library/
 ops/legacy-order-cleanup/
 ops/legacy-order-cleanup.pending
 *.tmp

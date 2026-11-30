@@ -52,6 +52,8 @@ import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { workspaceCalendarRoutes } from './workspace-calendar.ts'
 import { workspaceHistoryRoutes } from './workspace-history.ts'
+import { llmMaterialProposals, materialTitle, WorkspaceMaterials } from './workspace-materials.ts'
+import { readDocumentMedia } from './workspace-document-media.ts'
 import { createV2DialogueSource } from './workspace-v2-dialogue.ts'
 import { executable } from './workspace-v2-coding.ts'
 import { DshMemberRunner } from './workspace-group-dsh-member.ts'
@@ -957,7 +959,26 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     }
     const calendarRoutes = workspaceCalendarRoutes({root,scope:brainScope,timeZone,roster,workspaces:workspaceStore,tools:ctx.tools})
     releases.push(() => calendarRoutes.dispose())
-    const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope})
+    const materials = new WorkspaceMaterials({
+      root,scope:brainScope,
+      async resolve(source) {
+        if (source.kind !== 'liaison') return v2Routes.materialOriginal(source)
+        const {message,traceId} = await chat.materialMessage(source.sessionId,source.traceId,source.messageId)
+        return {source:{...source,traceId},body:message.text,title:materialTitle(message.text,'接口人对话'),
+          author:message.role === 'you' ? '你' : LIAISON_AUTHOR,at:new Date(message.time).toISOString(),sourceLabel:'私人接口人对话'}
+      },
+      state: source => source.kind === 'liaison' ? (source.sessionId === baseId() ? 'available' : 'unavailable') : v2Routes.materialSourceState(source),
+      async scan() {
+        const privateSources = hqAgent?.id === hqSession() ? await chat.recentMaterialMessages().catch(() => []) : []
+        return [...v2Routes.recentMaterialSources(),...privateSources.map(source => ({source}))]
+      },
+      propose:llmMaterialProposals(() => ctx.get('llm'),liaisonModel),
+      readMedia:(document,id) => readDocumentMedia(root,document,id),
+      attach:(target,file,signal) => inputAttachments.attachMaterial(target,file,signal),
+      problem:() => ctx.logger.warn('资料推荐暂未完成，下次检查会重新核对原记录。'),
+    })
+    releases.push(() => materials.dispose())
+    const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope}, () => materials.historyItems())
     releases.push(() => historyRoutes.dispose())
     const dialogue = createV2DialogueSource({ ctx, root, scope: brainScope, codex: opts.codex, gate, internalDirectories: [chiefHome], experience,
       onCodingResult(result) {
@@ -1008,12 +1029,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       executable: () => executable(tool === 'codex' ? opts.codex?.executable || 'codex' : 'claude'), ...tool === 'codex' && opts.codex?.model && { model: opts.codex.model } })
     const codexMembers = codingMembers('codex'), claudeMembers = codingMembers('claude-code')
     releases.push(() => codexMembers.dispose(), () => claudeMembers.dispose())
-    const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience,
+    const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
       runners: { dsh: dshMembers, codex: codexMembers, 'claude-code': claudeMembers },
       roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: brain.staff(), defaults: modelDefaults(),
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())
     const v2Routes = workspaceV2Routes({ staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+      observeMaterials: sources => materials.observe(sources),
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
@@ -1023,10 +1045,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       remind: (key, text, order, options) => { outbox.enqueue(key, text, new Date(), undefined, { ...order && { order }, ...options?.localOnly && { localOnly: true } }) } })
     releases.push(() => v2Routes.dispose())
     v2Routes.recover()
+    materials.refresh()
     releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
       activeLiaison: id => liaisonActive && id === hqSession(),
       workspaceHistory,
       workspaceDialogue: v2Routes.liaisonDialogue, workspaceDialogueStatus: v2Routes.liaisonDialogueStatus, workspaceDialogueCancel: v2Routes.liaisonDialogueCancel,
+      liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
       liaisonSource: chat.source.bind(chat),
       groupTurn: agentId => {
         if (!dshMembers.isMemberSession(agentId)) return undefined
@@ -1053,6 +1077,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (call.seg[0] === 'v2' && call.seg[1] === 'schedules') return schedulesRoute(call, res)
       if (call.seg[0] === 'v2' && (call.seg[1] === 'calendar' || call.seg[1] === 'connections')) return calendarRoutes(call,res)
       if (call.seg[0] === 'v2' && (call.seg[1] === 'history' || call.seg[1] === 'people')) return historyRoutes(call, res)
+      if (call.seg[0] === 'v2' && call.seg[1] === 'library') return materials.route(call,res)
       if (call.seg[0] === 'v2' && call.seg[1] === 'profile') return profileImports.route(call, res)
       if (call.seg[0] === 'v2') return v2Routes(call, res)
       return await workspaceRoutes(call, res) || legacyRoutes(call, res)

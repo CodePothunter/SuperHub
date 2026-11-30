@@ -110,7 +110,7 @@ export async function checkConversationEdits({host, desktop, mobile, scope, work
   await desktop.bringToFront()
   await desktop.goto(host.base + hash({panel:'outputs'}))
   await desktop.getByRole('button',{name:/^复写稿(?:\s|$)/}).click()
-  const file = desktop.getByRole('dialog',{name:'复写稿',exact:true})
+  const file = desktop.getByRole('main',{name:'文档阅读页'})
   await file.getByText('三天复写稿',{exact:true}).waitFor()
   await file.getByLabel('交付版本').selectOption({index:1})
   await file.getByText('七天复写稿',{exact:true}).waitFor()

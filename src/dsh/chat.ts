@@ -21,6 +21,9 @@ import { liaisonRoomRequest, type DiscussionReceipt, type DiscussionResult } fro
 import { profileImportId } from '../core/profile-import.ts'
 import { pageWindow, speechCursor, type PageInfo, type PageQuery } from '../core/paging.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
+import type { V2DocumentReceipt } from '../core/workspace-v2.ts'
+import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
+import { LIAISON_DOCUMENT_GUIDE } from './workspace-document-prompt.ts'
 import { INITIAL_LIAISON_TRACE, liaisonAccepted, liaisonEditError, liaisonForkPrefix, liaisonTraceConflict,
   type LiaisonEdit, type LiaisonEditRequest, type LiaisonTraceBinding, type LiaisonTraces } from './liaison-traces.ts'
 
@@ -40,6 +43,8 @@ export interface ChatMessage {
   firstSeq?: number
   /** The edit receipt supplies an anchor before the native user event is visible. */
   messageId?: string
+  /** The original published trace when a visible prefix has been inherited after an edit. */
+  materialTraceId?: string
   canEdit?: boolean
   role: 'you' | 'liaison'
   text: string
@@ -71,6 +76,8 @@ export interface ChatWorkspaceReceipt {
   sourceMessageId?: string
   sessionDeletedAt?: string
   sessionUnavailable?: true
+  /** Exact host-registered deliveries explicitly inspected in this reply. */
+  documents?: V2DocumentReceipt[]
 }
 
 export interface ChatDispatch {
@@ -201,19 +208,37 @@ function dispatchReceipt(meta: unknown): string | undefined {
   return typeof id === 'string' && eventIdPattern.test(id) ? id : undefined
 }
 
+const isWorkspaceTrace = (value: unknown): value is string => typeof value === 'string' &&
+  (value === INITIAL_WORKSPACE_TRACE || value.startsWith('trace-') && eventIdPattern.test(value.slice(6)))
+
+function nativeDocumentReceipts(value: unknown): V2DocumentReceipt[] {
+  if (!Array.isArray(value)) return []
+  return value.slice(0, 12).flatMap(row => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return []
+    const {sessionId, messageId, traceId, attachment, sessionDeletedAt} = row as Record<string, unknown>
+    if (typeof sessionId !== 'string' || !eventIdPattern.test(sessionId) || !isWorkspaceTrace(traceId)
+      || typeof messageId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(messageId) || !attachment || typeof attachment !== 'object') return []
+    const {id, label, version} = attachment as Record<string, unknown>
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(id) || typeof label !== 'string' || label.length > 160 || !label.trim()
+      || typeof version !== 'string' || !DOCUMENT_ASSET_ID.test(version)) return []
+    return [{sessionId, messageId, traceId, attachment:{id, label, version},
+      ...typeof sessionDeletedAt === 'string' && Number.isFinite(Date.parse(sessionDeletedAt)) && {sessionDeletedAt}}]
+  })
+}
+
 function nativeWorkspaceReceipt(meta: unknown): ChatWorkspaceReceipt | undefined {
   const value = (meta as Record<string, unknown> | undefined)?.['dsh-chief/workspace']
   if (!value || typeof value !== 'object' || Array.isArray(value)) return
-  const { id, name, delegationId, delegationTitle, sessionId, sessionTitle, sessionTraceId, sourceMessageId } = value as Record<string, unknown>
+  const { id, name, delegationId, delegationTitle, sessionId, sessionTitle, sessionTraceId, sourceMessageId, documents: saved } = value as Record<string, unknown>
   if (typeof id !== 'string' || !eventIdPattern.test(id) || typeof name !== 'string' || name.length > 160 || !name.trim()) return
   if (typeof delegationId === 'string' && eventIdPattern.test(delegationId) && typeof delegationTitle === 'string') {
-    return { id, name, delegationId, delegationTitle: delegationTitle.slice(0, 500) }
+    const documents = nativeDocumentReceipts(saved)
+    return { id, name, delegationId, delegationTitle: delegationTitle.slice(0, 500), ...documents.length && {documents} }
   }
   if (sessionId === undefined && sessionTitle === undefined) return { id, name }
   if (typeof sessionId !== 'string' || !eventIdPattern.test(sessionId) || typeof sessionTitle !== 'string' ||
     sessionTitle.length > 300 || !sessionTitle.trim()) return
-  const validTrace = typeof sessionTraceId === 'string' &&
-    (sessionTraceId === INITIAL_WORKSPACE_TRACE || sessionTraceId.startsWith('trace-') && eventIdPattern.test(sessionTraceId.slice(6)))
+  const validTrace = isWorkspaceTrace(sessionTraceId)
   const anchor = typeof sourceMessageId === 'string' && /^g-[1-9]\d{0,15}$/.test(sourceMessageId) && (sessionTraceId === undefined || validTrace)
     ? sourceMessageId : undefined
   return { id, name, sessionId, sessionTitle, ...(anchor && { sourceMessageId: anchor, ...(validTrace && { sessionTraceId }) }) }
@@ -222,7 +247,13 @@ function nativeWorkspaceReceipt(meta: unknown): ChatWorkspaceReceipt | undefined
 function addWorkspaceReceipt(receipts: ChatWorkspaceReceipt[], receipt: ChatWorkspaceReceipt) {
   const sameTarget = (saved: ChatWorkspaceReceipt) => saved.id === receipt.id && saved.delegationId === receipt.delegationId && saved.sessionId === receipt.sessionId
   if (!receipt.sourceMessageId) {
-    if (!receipts.some(sameTarget)) receipts.push(receipt)
+    const prior = receipts.findIndex(sameTarget)
+    if (prior === -1) receipts.push(receipt)
+    else if (receipt.documents?.length) {
+      const documents = new Map([...receipt.documents, ...receipts[prior]!.documents ?? []]
+        .map(doc => [[doc.sessionId, doc.traceId, doc.messageId, doc.attachment.id, doc.attachment.version].join('/'), doc] as const))
+      receipts[prior] = {...receipts[prior]!, documents: [...documents.values()].slice(0, 12)}
+    }
     return
   }
   // Upgrade a link without an anchor when delivery lands. Separate source lines or versions remain independently readable.
@@ -419,6 +450,31 @@ export class LiaisonChat {
 
   activeTrace(): string { return this.editing?.traces.activeTraceId ?? INITIAL_LIAISON_TRACE }
 
+  private materialTrace(message: ChatMessage, traceId: string) {
+    const messageId = chatCursor(message)
+    const origin = this.editing?.traces.snapshots().find(([, snapshot]) => snapshot.messages.some(row =>
+      chatCursor(row) === messageId && row.seq === message.seq && row.time === message.time && row.text === message.text && row.role === message.role))
+    return origin?.[0] ?? traceId
+  }
+
+  /** Stable owner-facing identifiers, resolved from published history without accepting supplied text. */
+  async materialMessage(sessionId: string, traceId: string, messageId: string): Promise<{message: ChatMessage; traceId: string}> {
+    this.assertSession(sessionId)
+    const frozen = this.editing?.traces.snapshot(traceId)
+    const live = traceId === this.activeTrace() ? await this.history() : undefined
+    if (live && live.traceId !== traceId) return this.materialMessage(sessionId,traceId,messageId)
+    const messages = live?.history ?? frozen?.messages
+    const message = messages?.find(row => chatCursor(row) === messageId && row.text.trim())
+    if (!message) throw liaisonEditError(404, '找不到这条已发布的接口人消息')
+    return {message, traceId:this.materialTrace(message,traceId)}
+  }
+
+  async recentMaterialMessages() {
+    const {history,traceId} = await this.history()
+    return history.slice(-10).flatMap(row => row.role === 'liaison' && row.text.trim().length >= 40
+      ? [{kind:'liaison' as const, sessionId:this.parts.base(), traceId:this.materialTrace(row,traceId), messageId:chatCursor(row)}] : [])
+  }
+
   /** Old commitments stored raw DSH occurrence IDs. Resolve them once the owner follows that source. */
   async source(sessionId: string, nativeMessageId: string, requestId?: string) {
     const editing = this.editing
@@ -500,7 +556,16 @@ export class LiaisonChat {
       const state = this.dispatchState?.(source.eventId) ?? { state: this.dispatchState ? 'missing' as const : 'pending' as const }
       return [{ eventId: source.eventId, ...state }]
     })
-    const labels = (links: ChatWorkspaceReceipt[]): ChatWorkspaceReceipt[] => links.map(link => {
+    const labels = (links: ChatWorkspaceReceipt[]): ChatWorkspaceReceipt[] => links.map(saved => {
+      const {documents, ...receipt} = saved
+      const sessionLabel = this.sessionLabel
+      const files = sessionLabel ? documents?.flatMap(file => {
+        const label = sessionLabel(saved.id,file.sessionId)
+        if (!label) return []
+        const {sessionDeletedAt: _deletedAt, ...reference} = file
+        return [{...reference,...label.deletedAt && {sessionDeletedAt:label.deletedAt}}]
+      }) : documents
+      const link: ChatWorkspaceReceipt = {...receipt,...files?.length && {documents:files}}
       if (link.sessionId && this.sessionLabel) {
         const { sessionDeletedAt: _deletedAt, sessionUnavailable: _unavailable, ...receipt } = link
         const label = this.sessionLabel(link.id, link.sessionId)
@@ -512,9 +577,14 @@ export class LiaisonChat {
       if (typeof label === 'string') return {...link,delegationTitle:label}
       return {...link,delegationTitle:label.title, ...label.deletedAt && {workOrderDeletedAt:label.deletedAt}}
     })
-    const resolved = ({ canEdit: _canEdit, ...message }: ChatMessage): ChatMessage => ({ ...message, ...(message.dispatches && {dispatches:resolve(message.dispatches)}),
-      ...(message.workspaces && {workspaces:labels(message.workspaces)}),
-      ...!frozen && this.editing && this.controller.fork && message.role === 'you' && message.requestId && { canEdit: true } })
+    const resolved = ({ canEdit: _canEdit, ...message }: ChatMessage): ChatMessage => {
+      const shownTrace = traceId ?? INITIAL_LIAISON_TRACE
+      const materialTraceId = message.text.trim() ? this.materialTrace(message,shownTrace) : shownTrace
+      return {...message, ...(message.dispatches && {dispatches:resolve(message.dispatches)}),
+        ...materialTraceId !== shownTrace && {materialTraceId},
+        ...(message.workspaces && {workspaces:labels(message.workspaces)}),
+        ...!frozen && this.editing && this.controller.fork && message.role === 'you' && message.requestId && {canEdit:true}}
+    }
     const discussionResults = await this.discussionResults?.(receipts)
     return {
       sessionId: this.parts.base(), observedAt, traceId, activeTraceId: this.activeTrace(),
@@ -790,6 +860,7 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 ## 交给谁、用哪个工具（由你理解主人的意思来选）
 - 问配置事实（「你和所有幕僚用的是什么模型」「现在的设置是什么」）：先用 chief_staff list（每位幕僚的执行器、生效模型和来源）和 chief_settings show 直接回答，不建单、不开讨论。读不到的（远程、Codex 自己的配置）如实说读不到。
 - 从 SuperHub 2.0 明确交办一份成果，用 chief_workspace assign 接单，回执进入该单的负责会话。从「今天」可直接交给工作区团队，无需先找已有工作区或查询幕僚。只有在已选项目里明确点名幕僚时，才用 list_staff 核实后填写 staff_name。原生幕僚流程的一位执行者由 chief_inbox 接手。
+- ${LIAISON_DOCUMENT_GUIDE}
 - 要多位或每一位幕僚各自回答、各自汇报，或要大家一起讨论（「让每个人汇报一下…」「你让他们自述一下」「问问大家怎么看」）：chief_room discuss，在 text 里写清要哪些幕僚（幕僚 id）各自回答什么。不要为此建单交给某一位幕僚代答。讨论里每位 DSH 幕僚由按其幕僚卡模型运行的成员回答；Codex、远程幕僚只能经工单运行，讨论里会如实说明。
 - 普通备忘（例如周五找张三对一下安排）用 chief_record 或 chief_inbox 的 intent=memo，避免派工。主人明确交给你跟进具体约定或定期交周报时，按工单办理；明确说先别做时保留为备忘。询问如何记录、如何写周报或要求只解释时直接回答。
 - 交办时由你判断并填写结构化参数：operation（read 只读的查询调研汇总，直接派工；write 要改文件、执行命令或对外写入，等主人批准）；restrictions 只原样摘录主人原话里明确说出的限制（如「先别改」），你自己的理解写进任务说明 text。系统不再从文字里猜意图，安全由执行层兜底：只读工单只能写本工单目录，写入工单批准前零执行，越出沙箱的命令逐条等主人批准。

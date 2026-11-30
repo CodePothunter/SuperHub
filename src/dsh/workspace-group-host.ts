@@ -18,6 +18,9 @@ import { directoryKey } from './project-directory.ts'
 import type { Logger } from './ports.ts'
 import { GroupEngine, GROUP_SCHEDULER_FILE, type GroupEngineOptions } from './workspace-group-engine.ts'
 import { keepGroupFile, readGroupFile } from './workspace-group-files.ts'
+import type { ChatAttachments } from './chat-attachments.ts'
+import { snapshotDocumentMedia } from './workspace-document-media.ts'
+import { redactSecrets } from '../core/redact.ts'
 import { GROUP_LEDGER_FILE, readGroupLedger, type GroupLine } from './workspace-group-ledger.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { GROUP_MEMBERS_FILE, GroupMemberSessions, type GroupContext, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from './workspace-group-members.ts'
@@ -25,7 +28,6 @@ import type { GroupEffect, GroupLimits } from './workspace-group-scheduler.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { scopedDirectory } from './workspace-v2-dialogue.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
-import { fileVersion } from './workspace-notices.ts'
 
 export interface GroupHostOptions {
   /** The brain root (resolved). */
@@ -37,6 +39,7 @@ export interface GroupHostOptions {
   runners: Partial<Record<GroupMemberKind, MemberRunner>>
   experience?: GroupEngineOptions['experience']
   approvals?: GroupEngineOptions['approvals']
+  inputAttachments?: Pick<ChatAttachments, 'deliveryImage'>
   locks?: DirectoryLocks
   logger?: Logger
   now?: () => number
@@ -186,14 +189,28 @@ export class WorkspaceGroupHost {
       ...traceId !== INITIAL_WORKSPACE_TRACE && {idPrefix: dialogueKey(groupId, traceId).slice(0, 12) + '-'},
       canStart,
       recoveryRefusal: orderId => this.options.store.deletedReason(workspaceId, groupId, orderId),
-      archiveFiles: (files, workDir) => files.map(file => {
-        const content = readGroupFile(workDir, file)
-        if (!content) return file
-        const version = fileVersion(content)
-        try { keepGroupFile(this.paths(stored).dir, content) }
-        catch (error) { this.options.logger?.warn('群交付版本未存下：%s', String(error)) }
-        return {...file, version}
-      }),
+      archiveFiles: (files, workDir, source, inputImages) => {
+        const deliveryIssues: string[] = []
+        const attachments = files.flatMap(file => {
+          try {
+            const text = readGroupFile(workDir, file)
+            if (!text) throw new Error('正文文件不可读，请修正后重新交付。')
+            const content = snapshotDocumentMedia(this.options.root, workDir, file.path, text, id => {
+              if (!inputImages.has(id)) return
+              try { return this.options.inputAttachments?.deliveryImage({workspaceId, sessionId: groupId, workOrderId: source.workOrderId}, id) }
+              catch { /* Unreadable or ungranted input has no bytes to publish. */ }
+            })
+            const version = keepGroupFile(this.paths(stored).dir, content)
+            return [{...file, version}]
+          } catch (error) {
+            this.options.logger?.warn('群交付版本未存下：%s', String(error))
+            const message = error instanceof Error && !('code' in error) ? error.message : '无法保存交付，请稍后重新交付。'
+            deliveryIssues.push(redactSecrets(`「${file.name}」${message}`).slice(0, 500))
+            return []
+          }
+        })
+        return {attachments, ...(deliveryIssues.length && {deliveryIssues})}
+      },
       workDir: () => this.workDir(stored),
       info: () => {
         const space = this.options.store.workspace(workspaceId)

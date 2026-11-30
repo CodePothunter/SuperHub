@@ -2,7 +2,7 @@ import type { V2Attachment, V2AttachmentRef } from './workspace-v2.ts'
 import type { SpeakerPortraits } from './workspace-avatars.ts'
 import type { Person } from './poc.ts'
 
-export const HISTORY_KINDS = ['room', 'person', 'commitment', 'line', 'meeting', 'project', 'goal', 'document'] as const
+export const HISTORY_KINDS = ['room', 'person', 'commitment', 'line', 'meeting', 'project', 'goal', 'document', 'material'] as const
 export type HistoryKind = typeof HISTORY_KINDS[number]
 
 /** A source key is only a lookup in the active brain's catalog. */
@@ -22,7 +22,7 @@ export interface HistoryList {
   scope: string
   available: number
   total: number
-  counts: Record<HistoryKind, number>
+  counts: Record<Exclude<HistoryKind, 'material'>, number> & {material?: number}
   items: HistoryItem[]
   nextOffset?: number
   importedAt?: string

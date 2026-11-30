@@ -116,7 +116,7 @@ describe('收单的对话与工单页', () => {
     const list = {scope:'brain', unread:1, total:1, items:[{id:'n', orderId:'d', workspaceId:'w', sessionId:'s', title:'工单回报', workspaceName:'方舟',
       orderTitle:'方舟八题', at, version:'v', read:false, kind:'report', attachments:[], orderDone:true}]}
     vi.spyOn(api, 'useV2Read').mockImplementation((_resource, valid) => ({data: valid(list as never, '/v2/notices') ? list as never : undefined, error: undefined, refresh: async () => {}}))
-    const html = renderToStaticMarkup(<OrderResultInbox today goToday={() => {}} openOrder={() => {}} openSource={() => {}}/>)
+    const html = renderToStaticMarkup(<OrderResultInbox today goToday={() => {}}/>)
     expect(html).toContain('方舟八题 · 工单已完成 · ')
   })
 })

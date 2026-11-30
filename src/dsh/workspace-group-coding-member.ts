@@ -15,6 +15,7 @@ import type { ChatAttachments } from './chat-attachments.ts'
 import type { CodingGate, GateLease } from './coding-gate.ts'
 import type { Logger, Subprocess } from './ports.ts'
 import { appendCommandLog, type CommandLine } from './workspace-command-log.ts'
+import { DOCUMENT_MEDIA_GUIDE } from './workspace-document-prompt.ts'
 import { codingTurn, CodingTurnError, processSummary, type CodingInput, type CodingSteer, type CodingTool } from './workspace-v2-coding.ts'
 import { experienceDelta, experienceHistory, experiencePrompt, experienceRevoked, memberInputs, memoriesRevoked, seenMemories, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
@@ -288,7 +289,8 @@ export class CodingMemberRunner implements MemberRunner {
       try {
         const recap = !resumable && first
         if (revoked && selection && !first) throw new Error('群成员的经验授权已变化，请重新叫这位成员。')
-        await attempt(resumable, resumable ? text : opening(recap ? call.recap?.(ownerReplayOnly) ?? text : text),
+        const resumed = first ? DOCUMENT_MEDIA_GUIDE + '\n\n' + text : text
+        await attempt(resumable, resumable ? resumed : opening(recap ? call.recap?.(ownerReplayOnly) ?? text : text),
           recap ? ownerReplayOnly ? call.ownerRecapInputs ?? {} : call.recapInputs ?? call : first ? call : undefined)
       } catch (error) {
         // Only a continuation that never reached the model starts over, as a new session with the recent lines.

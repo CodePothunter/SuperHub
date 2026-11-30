@@ -4,6 +4,7 @@ import type { SpeakerPortraits } from './workspace-avatars.ts'
 import type { ChatInputAttachment } from './chat-attachments.ts'
 import type { SavedOrderResults } from './workspace-notices.ts'
 import type { WorkspaceIcon } from './workspace-icons.ts'
+import type { V2DocumentAsset } from './workspace-document-media.ts'
 
 /** Public SuperHub 2.0 objects. Native handles and filesystem paths stay with the source. */
 export type V2Executor = 'codex' | 'claude-code' | 'dsh'
@@ -198,7 +199,15 @@ export interface WorkspaceOutput extends WorkOrderOutput {
   /** Other deliveries of this file when their exact source is recorded. */
   versions?: (WorkOrderOutput & {at: string; orderId: string})[]
 }
-export interface V2Attachment extends V2AttachmentRef { format: 'markdown' | 'text' | 'html'; content: string }
+export type V2DocumentReceipt = Pick<WorkOrderOutput, 'sessionId' | 'messageId' | 'sessionDeletedAt'> & {
+  traceId: string
+  attachment: V2AttachmentRef & {version: string}
+}
+export interface V2Attachment extends V2AttachmentRef {
+  format: 'markdown' | 'text' | 'html'
+  content: string
+  media?: V2DocumentAsset[]
+}
 export interface V2Message {
   id: string
   /** The conversation version in which this message first appeared. */
@@ -216,6 +225,8 @@ export interface V2Message {
   workOrderDeletedAt?: string
   replyTo?: string
   attachments?: V2AttachmentRef[]
+  /** The host could not keep an offered document complete, e.g. a local figure was missing. */
+  deliveryIssues?: string[]
   /** Materials the owner supplied with this message or the liaison relayed to this order. */
   inputAttachments?: ChatInputAttachment[]
   /**
@@ -430,6 +441,8 @@ export interface V2DialogueSource {
   savedResults?(session: V2Session, requestId: string): SavedOrderResults | undefined
   /** Experience versions and staff scope carried by a locally completed turn. */
   experienceSource?(session: V2Session, turnId: string): {refs: readonly {id: string; version: number}[]; staffId?: string} | undefined
+  /** Whether an executor reply must stay with the owner when saved to the library. */
+  materialOwnerOnly?(session: V2Session, messageId?: string): boolean
   /** Opaque identity of the published file's location, when the host archived an explicit output link. */
   resultFileIdentity?(session: V2Session, fileId: string): string | undefined
   /** SuperHub's own working directory for the order (or the discussion) of a coding session; nothing is created. */

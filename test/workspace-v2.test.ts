@@ -81,6 +81,73 @@ function fixture(turnLimit = 4, approvals?: WorkspaceApprovals) {
     store: () => store, assign: (id:string,text:string, selected?:string) => route.assign(id,text,'codex',selected) }
 }
 
+describe('workspace management', () => {
+  it('edits the selected workspace with field checks while keeping its existing order and session', async () => {
+    const f = fixture(), w = await f.workspace(), sameName = await f.workspace()
+    const session = await f.session(w), order = await f.job(w, '旧工单', session)
+    const path = '/' + w.id + '/edit'
+    const edit = {requestId:'edit-workspace', name:'旅行计划', goal:'整理七天路线', icon:'learning', expected:{name:w.name, goal:w.goal, icon:null}}
+    expect((await f.call(path, edit, {owner:false})).status).toBe(403)
+    expect((await f.call(path, edit, {scope:'brain-b'})).status).toBe(409)
+    expect((await f.call(path, {requestId:'edit-unread-value', name:'试图覆盖'})).status).toBe(400)
+    const saved = await f.call<{workspace:V2Workspace}>(path, edit, {via:'public'})
+    expect(saved).toMatchObject({status:200,data:{scope,workspace:{id:w.id, name:'旅行计划', goal:'整理七天路线', icon:'learning', iconMode:'manual'}}})
+    expect(await f.call(path, edit)).toEqual(saved)
+    expect(await f.view(sameName)).toMatchObject({workspace:sameName})
+
+    // An edit based on a stale avatar must not commit an otherwise valid rename.
+    const conflict = await f.call(path, {requestId:'stale-icon', name:'已核对的名称', icon:'travel', expected:{name:'旅行计划', icon:null}})
+    expect(conflict).toMatchObject({status:409,data:{error:expect.stringContaining('头像刚刚已变更')}})
+    expect((await f.view(w)).workspace).toEqual(saved.data.workspace)
+    expect((await f.call(path, {requestId:'bad-icon', icon:'made-up', expected:{icon:'learning'}})).status).toBe(400)
+
+    expect((await f.call(path, {requestId:'only-rename', name:'新的旅行计划', expected:{name:'旅行计划', goal:w.goal}})).data)
+      .toMatchObject({workspace:{icon:'learning', iconMode:'manual'}})
+    expect(await f.call(path, {requestId:'auto-empty-goal', goal:'', icon:null, expected:{goal:'整理七天路线', icon:'learning'}}))
+      .toMatchObject({status:200,data:{workspace:{name:'新的旅行计划', goal:'', icon:'travel', iconMode:'auto'}}})
+    f.restart()
+    const stored = await f.view(w)
+    expect(stored).toMatchObject({workspace:{id:w.id, name:'新的旅行计划', goal:'', icon:'travel'},
+      sessions:[{id:session.id}], orders:[{id:order.id,sessionId:session.id}]})
+    await f.send(session,'请继续核对原工单',undefined,order.id)
+    expect(f.source.send.mock.calls.at(-1)?.[1].context?.workspace).toMatchObject({id:w.id, name:'新的旅行计划', goal:''})
+
+    const archivePath = '/' + sameName.id
+    expect((await f.call(archivePath + '/archive', {requestId:'archive-peer'})).status).toBe(200)
+    expect(await f.call(archivePath + '/edit', {requestId:'edit-archived', name:'不能编辑'}))
+      .toMatchObject({status:409,data:{error:WORKSPACE_ARCHIVED}})
+  })
+
+  it('shares the saved display order across clients and preserves archived slots through new work and restart', async () => {
+    const f = fixture()
+    const a = await f.workspace('甲'), b = await f.workspace('乙'), c = await f.workspace('丙')
+    const read = async (via: Via = 'dsh') => (await f.call<{workspaces:V2Workspace[]}>('', undefined, {via})).data.workspaces.map(row => row.id)
+    const initial = [a.id,b.id,c.id], rearranged = [c.id,b.id,a.id]
+    expect(await read()).toEqual(initial)
+    const first = {requestId:'arrange-workspaces', expected:initial, order:rearranged}
+    expect((await f.call('/order', first, {marker:false})).status).toBe(403)
+    const saved = await f.call('/order', first)
+    expect(saved).toEqual({status:200,data:{scope,order:rearranged}})
+    expect(await read('public')).toEqual(rearranged)
+    expect(await f.call('/order', {...first, requestId:'other-view'})).toMatchObject({status:409,data:{error:expect.stringContaining('顺序已变更')}})
+
+    expect((await f.call('/' + b.id + '/archive', {requestId:'shelve-b'})).status).toBe(200)
+    const d = await f.workspace('丁')
+    const active = [c.id,a.id,d.id]
+    const last = [d.id,a.id,c.id]
+    expect(await read()).toEqual([c.id,b.id,a.id,d.id])
+    expect((await f.call('/order', {requestId:'insert-shelved', expected:active, order:[b.id,a.id,d.id]})).status).toBe(400)
+    expect((await f.call('/order', {requestId:'repeat-space', expected:active, order:[a.id,a.id,d.id]})).status).toBe(400)
+    expect((await f.call('/order', {requestId:'same-three-stale', expected:rearranged, order:rearranged})).status).toBe(409)
+    expect((await f.call('/order', {requestId:'arrange-remaining', expected:active, order:last}, {via:'public'})).status).toBe(200)
+    expect((await f.call('/' + b.id + '/restore', {requestId:'restore-b'})).status).toBe(200)
+    f.restart()
+    expect(await f.call('/order', first)).toEqual(saved)
+    expect(await read()).toEqual([d.id,b.id,a.id,c.id])
+    expect(f.store().list().map(row => row.id)).toEqual([...initial,d.id])
+  })
+})
+
 describe('workspace deletion', () => {
   it('stops only the deleted order, retains its old message and lets its sibling take the next turn', async () => {
     const f = fixture(), w = await f.workspace(), s = await f.session(w)

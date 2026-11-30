@@ -118,7 +118,7 @@ describe('编程成员收到的聊天材料', () => {
 })
 
 describe('Codex 成员', () => {
-  it('首次带身份开新 thread，记下 thread；之后续接同一 thread 只送增量；中途的话与最终回复分开报', async () => {
+  it('首次带身份开新 thread，之后续接收增量和当前交付指引；中途的话与最终回复分开报', async () => {
     let gate!: CodingGate
     const t = setup(async (spec, _prompt, { say }) => {
       say({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: '我先看看 arkcli 版本。' } })
@@ -146,7 +146,8 @@ describe('Codex 成员', () => {
     await t.runner.run(t.call('c2', '#5 主人：@工程师 再看一下配额'), second.sink)
     await second.done
     expect(t.h.calls[1]!.resume).toBe('thread-eng')
-    expect(t.h.calls[1]!.prompt).toBe('#5 主人：@工程师 再看一下配额')
+    expect(t.h.calls[1]!.prompt).toContain('主动判断配图')
+    expect(t.h.calls[1]!.prompt.endsWith('#5 主人：@工程师 再看一下配额')).toBe(true)
     // Every record names the member that ran it.
     expect(t.lines().every(line => line.memberId === 'eng' && line.memberName === '工程师')).toBe(true)
   })
@@ -349,7 +350,8 @@ describe('Claude Code 成员', () => {
     await t.runner.run(t.call('c2', '#3 主人：再看看'), next.sink)
     await next.done
     expect(t.h.calls[1]!.resume).toBe('claude-1')
-    expect(t.h.calls[1]!.prompt).toBe('#3 主人：再看看')
+    expect(t.h.calls[1]!.prompt).toContain('主动判断配图')
+    expect(t.h.calls[1]!.prompt.endsWith('#3 主人：再看看')).toBe(true)
   })
 })
 

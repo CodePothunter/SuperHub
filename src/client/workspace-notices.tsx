@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { OrderResultNotice, ResultNoticeList } from '../core/workspace-notices.ts'
 import { Markdown } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
-import { Issue, readableTime, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
-import { isAttachmentView } from './workspace-v2-response.ts'
-import { V2AttachmentContent } from './workspace-v2-talk.tsx'
+import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
+import { DocumentBody, noticeDocument, useOpenDocument, type DocumentRequest } from './workspace-document.tsx'
+import type { V2Attachment } from '../core/workspace-v2.ts'
 
 const path = '/v2/notices'
 interface NoticeDetail extends Scoped { notice:OrderResultNotice; text:string }
@@ -33,27 +33,24 @@ const status = {report:'提交了报告，完成情况见正文', partial:'提�
 interface Props {
   today: boolean
   goToday: () => void
-  openOrder: (row: OrderResultNotice) => void
-  openSource: (row: OrderResultNotice) => void
+  revision?: number
 }
-export function OrderResultInbox({today, goToday, openOrder, openSource}: Props) {
+export function OrderResultInbox({today, goToday, revision}: Props) {
+  const openDocument = useOpenDocument()
   const [offset,setOffset] = useState(0)
   const [history,setHistory] = useState(false)
-  const [selected,setSelected] = useState<string>()
-  const historyButton = useRef<HTMLButtonElement>(null)
-  const query = useV2Read(path + (offset ? '?offset=' + offset : ''),validList,6000)
+  const query = useV2Read(path + (offset ? '?offset=' + offset : ''),validList,6000,revision)
   const list = query.data
   if (!today) return list?.unread ? <button className="v2-link v2-result-alert" onClick={() => {setOffset(0);goToday()}}>
     <V2Icon name="book"/>{list.unread} 条新交付</button> : null
-  if (!list?.total && !selected) return query.error ? <Issue text={query.error} retry={query.refresh}/> : null
+  if (!list?.total) return query.error ? <Issue text={query.error} retry={query.refresh}/> : null
   const rows = list?.items.filter(row => history || !row.read) ?? []
-  const close = () => setSelected(undefined)
   return <section className="v2-result-inbox" aria-label="工单交付提醒">
     <div className="v2-section-head"><h2 aria-live="polite"><V2Icon name="book"/>工单交付{list?.unread ? '（' + list.unread + ' 条未读）' : ''}</h2>
-      {list && list.total > list.unread && <button ref={historyButton} className="v2-link" onClick={() => {setOffset(0);setHistory(!history)}}>{history ? '只看未读' : '查看已读'}</button>}</div>
+      {list.total > list.unread && <button data-document-return className="v2-link" onClick={() => {setOffset(0);setHistory(!history)}}>{history ? '只看未读' : '查看已读'}</button>}</div>
     <Issue text={query.error} retry={query.refresh}/>
     {rows.length > 0 && <div className="v2-card">{rows.map(row => <button type="button" key={row.id} className="v2-row"
-      onClick={() => setSelected(row.id)}>
+      onClick={event => openDocument(noticeDocument(row), event.currentTarget)}>
       <span className="v2-row-title"><strong>{row.title}</strong><V2Icon name="next"/></span>
       <small>{row.orderTitle}{row.orderDeletedAt ? ' · 工单已删除' : row.orderDone && ' · 工单已完成'}
         {row.sessionDeletedAt && ' · 会话已删除'} · {status[row.kind]} · {readableTime(row.at)}{history && (row.read ? ' · 已读' : ' · 未读')}</small>
@@ -62,44 +59,50 @@ export function OrderResultInbox({today, goToday, openOrder, openSource}: Props)
       {offset > 0 && <button className="v2-link" onClick={() => setOffset(Math.max(0,offset-25))}>上一页</button>}
       {list?.nextOffset !== undefined && <button className="v2-link" onClick={() => setOffset(list.nextOffset!)}>下一页</button>}
     </div>}
-    {selected && <ResultReader key={selected} id={selected} close={close} changed={query.refresh} fallbackFocus={historyButton}
-      openOrder={row => {close();openOrder(row)}} openSource={row => {close();openSource(row)}}/>}
   </section>
 }
 
-function ResultReader({id,close,changed,openOrder,openSource,fallbackFocus}: {
-  id:string;close:()=>void;changed:()=>Promise<void>;openOrder:Props['openOrder'];openSource:Props['openSource'];
-  fallbackFocus:RefObject<HTMLButtonElement | null>
+export function NoticeDocumentBody({request,openOrder,openSource,changed,children}: {
+  request:DocumentRequest
+  openOrder:(row:OrderResultNotice)=>void; openSource:(row:OrderResultNotice)=>void
+  changed:()=>void
+  children?:(item:V2Attachment | undefined,row:OrderResultNotice)=>ReactNode
 }) {
-  const base = path + '/' + segment(id)
+  const target = request.target.kind === 'notice' ? request.target : undefined
+  const openDocument = useOpenDocument()
+  const id = target?.itemId
+  const base = id ? path + '/' + segment(id) : undefined
   const query = useV2Read(base,validDetail)
   const record = query.data?.notice
   const write = useV2Write(validRead)
-  const attempted = useRef(false)
-  const [choice,setChoice] = useState<string>()
-  const selected = record?.attachments.find(ref => ref.id === choice) ?? record?.attachments[0]
-  const document = useV2Read(selected ? base + '/attachments/' + segment(selected.id) : undefined,isAttachmentView)
+  const attempted = useRef<string>(undefined)
+  const matched = record && target && (target.attachmentId
+    ? record.attachments.some(ref => ref.id === target.attachmentId && (!target.version || target.version === ref.version))
+    : !target.version || target.version === record.version)
   async function markRead() {
+    if (!base) return
     const receipt = await write.post<Scoped & {notice:OrderResultNotice}>(base + '/read',{})
-    if (receipt?.notice.id === id && receipt.notice.read) await changed()
+    if (receipt && receipt.notice.id === id && receipt.notice.read) changed()
   }
   useEffect(() => {
-    if (!record || record.read || attempted.current) return
-    attempted.current = true
+    if (!matched || !record || record.read || attempted.current === record.id) return
+    attempted.current = record.id
     void markRead()
-  },[record?.id,record?.read])
-  return <V2Dialog title={record?.title ?? '交付报告'} meta={record?.workspaceName} close={close} fallbackFocus={fallbackFocus}>
+  },[record?.id,record?.read,matched])
+  return <>
     <Issue text={query.error} retry={query.refresh}/><Issue text={write.error} retry={markRead}/>
-    {record && <><p className="v2-quiet">{status[record.kind]} · {readableTime(record.at)}</p>
-      {record.attachments.length > 1 && <div className="v2-actions">{record.attachments.map(ref => <button className="v2-link"
-        key={ref.id} aria-pressed={selected?.id === ref.id} onClick={() => setChoice(ref.id)}>{ref.label}</button>)}</div>}
-      <Issue text={document.error} retry={document.refresh}/>
-      {document.data ? <V2AttachmentContent item={document.data.attachment}/>
-        : selected && !document.error ? <p role="status">正在读取报告…</p> : <Markdown text={query.data!.text} className="v2-markdown"/>}
+    {!query.error && !record && <p role="status">正在读取报告…</p>}
+    {record && !matched && <p role="status">此交付版本当前不可读。</p>}
+    {record && matched && <><p className="v2-document-meta">{status[record.kind]} · {readableTime(record.at)}</p>
+      {target?.attachmentId ? <DocumentBody request={request}>{children && (item => children(item,record))}</DocumentBody>
+        : <><h1 data-document-title>{record.title}</h1>{children?.(undefined,record)}<Markdown text={query.data!.text} className="v2-markdown"/></>}
+      {!request.versions && record.attachments.length > 1 && <div className="v2-actions">{record.attachments.map(ref =>
+        <button type="button" key={ref.id} className="v2-link" aria-pressed={target?.attachmentId === ref.id}
+          onClick={() => openDocument({...noticeDocument(record), target:{kind:'notice',itemId:record.id,attachmentId:ref.id,version:ref.version}})}>{ref.label}</button>)}</div>}
       <div className="v2-actions">
         {record.orderDeletedAt ? <span className="v2-quiet">工单已删除</span> : <button className="v2-button" onClick={() => openOrder(record)}>打开工单</button>}
         {record.sessionDeletedAt ? <span className="v2-quiet">来源会话已删除</span>
           : record.messageId && <button className="v2-link" onClick={() => openSource(record)}>定位原话</button>}</div>
     </>}
-  </V2Dialog>
+  </>
 }

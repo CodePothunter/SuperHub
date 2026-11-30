@@ -8,13 +8,15 @@ import { CSS } from './style.ts'
 import type { Scoped } from './superhub-api.ts'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { Issue, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
-import { V2AttachmentDialog } from './workspace-v2-talk.tsx'
+import { useOpenDocument } from './workspace-document.tsx'
 import { ChatAvatar, chatAvatarStyle } from './workspace-chat-avatar.tsx'
 import { isSpeakerId, isSpeakerPortraits, registerSpeakers } from '../core/workspace-avatars.ts'
+import { isMaterialId } from '../core/workspace-materials.ts'
+import { MATERIAL_RECOMMENDATIONS, MaterialCandidates, MaterialRecord, useMaterials } from './workspace-materials.tsx'
 
 const ROOT = '/v2/history'
 const names: Record<HistoryKind, string> = {
-  room: '群聊', person: '人物', commitment: '承诺', line: '工作线', meeting: '会议', project: '项目', goal: '目标', document: '文档',
+  room: '群聊', person: '人物', commitment: '承诺', line: '工作线', meeting: '会议', project: '项目', goal: '目标', document: '文档', material: '已保存',
 }
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -32,7 +34,7 @@ export function isHistoryItem(value: unknown): value is HistoryItem {
 function listOf(value: Scoped): value is HistoryList {
   if (!record(value) || !record(value.counts)) return false
   const counts = value.counts
-  return count(value.available) && count(value.total) && HISTORY_KINDS.every(k => count(counts[k]))
+  return count(value.available) && count(value.total) && HISTORY_KINDS.every(k => k === 'material' && counts[k] === undefined || count(counts[k]))
     && Array.isArray(value.items) && value.items.every(isHistoryItem)
     && (value.nextOffset === undefined || count(value.nextOffset)) && optionalText(value.importedAt) && optionalText(value.sourceIssue)
 }
@@ -99,18 +101,20 @@ export function PersonRows({ items, openItem }: { items: HistoryItem[]; openItem
 }
 
 export function HistoryHome({ openLibrary, openItem }: { openLibrary: () => void; openItem: (id: string) => void }) {
-  const index = useV2Read(ROOT + '?limit=3', listOf)
+  const materials = useMaterials()
+  const index = useV2Read(ROOT + '?limit=3', listOf, 15_000, materials?.revision)
   const data = index.data
   return <section className="v2-history" aria-label="已有资料"><style>{historyStyle}</style>
     <div className="v2-section-head"><h2><V2Icon name="book"/>已有资料</h2>
       <button type="button" className="v2-link" onClick={openLibrary}>{data?.total ? '查看全部资料' : '打开资料库'}<V2Icon name="next"/></button></div>
+    {!!materials?.candidates && <button type="button" className="v2-link" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates} 项</button>}
     <Issue text={index.error} retry={index.refresh}/>
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
     {data?.total ? <Rows items={data.items} openItem={openItem}/>
       : data ? <div className="v2-empty">{data.available
         ? <><p>找到 {data.available} 项可导入的资料。</p>
           <button type="button" className="v2-link" onClick={openLibrary}>查看可导入的资料</button></>
-        : data.sourceIssue ? '暂时无法核对可导入的资料。' : '还没有已导入的资料。'}</div>
+        : data.sourceIssue ? '暂时无法核对可导入的资料。' : '可将对话或工单里的内容存到这里。'}</div>
       : !index.error && <p className="v2-quiet" role="status">正在读取已有资料…</p>}
   </section>
 }
@@ -121,10 +125,12 @@ export function HistoryPanel({ itemId, openItem, back }: {
   const [kind, setKind] = useState<HistoryKind | ''>('')
   const [offset, setOffset] = useState(0)
   const [receipt, setReceipt] = useState<HistoryImport>()
+  const materials = useMaterials()
+  const pending = itemId === MATERIAL_RECOMMENDATIONS
   const limit = 30
   const params = new URLSearchParams({limit:String(limit),offset:String(offset)})
   if (kind) params.set('kind', kind)
-  const index = useV2Read(itemId ? undefined : ROOT + '?' + params, listOf)
+  const index = useV2Read(itemId && !pending ? undefined : ROOT + '?' + params, listOf, 15_000, materials?.revision)
   const write = useV2Write(receiptOf)
   const importOld = async () => {
     const result = await write.post<HistoryImport>(ROOT + '/import', {})
@@ -134,31 +140,41 @@ export function HistoryPanel({ itemId, openItem, back }: {
     await index.refresh()
   }
   if (itemId?.startsWith('ticket:')) return <div className="v2-empty">这张工单已不可用。 <button className="v2-link" onClick={back}>返回资料库</button></div>
-  if (itemId) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem}/>
+  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} back={back}/>
+  if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem}/>
   const data = index.data
   return <section className="v2-history" aria-label="资料库"><style>{historyStyle}</style>
     <div className="v2-section-head v2-history-head"><h2><V2Icon name="book"/>资料库</h2>
-      {data && <button className="v2-button" disabled={write.busy || (!data.available && !data.total)} onClick={importOld}>{write.busy ? '正在导入…' : data.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
-    {receipt && <p className="v2-feedback" role="status">本次新增 {receipt.added} 项，更新 {receipt.updated} 项，已有 {receipt.unchanged} 项内容相同。库中共 {receipt.total} 项。
+      {data && <button className="v2-button" disabled={write.busy || (!data.available && data.total === (data.counts.material ?? 0))} onClick={importOld}>{write.busy ? '正在导入…' : data.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
+    {receipt && <p className="v2-feedback" role="status">本次新增 {receipt.added} 项，更新 {receipt.updated} 项，已有 {receipt.unchanged} 项内容相同。已导入旧版资料共 {receipt.total} 项。
       {!!receipt.retained && ` 有 ${receipt.retained} 项来源已移走，保留上次导入的版本。`}
       {!!receipt.incomplete && ` 有 ${receipt.incomplete} 项来源尚待补全。`}</p>}
     <Issue text={write.error}/>
     <Issue text={index.error} retry={index.refresh}/>
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
-    {!data && !index.error && <p className="v2-quiet" role="status">正在读取资料…</p>}
-    {data && (data.total ? <>
+    {pending ? <>
+      <nav className="v2-history-filter" aria-label="资料分类">
+        <button type="button" onClick={back}>全部 {data?.total ?? ''}</button>
+        <button type="button" aria-pressed="true">待确认 {materials?.candidates ?? ''}</button>
+      </nav>
+      <MaterialCandidates openItem={openItem}/>
+    </> : !data && !index.error && <p className="v2-quiet" role="status">正在读取资料…</p>}
+    {!pending && data && <>
       <nav className="v2-history-filter" aria-label="资料分类">
         <button aria-pressed={!kind} onClick={() => {setKind('');setOffset(0)}}>全部 {data.total}</button>
-        {HISTORY_KINDS.filter(k => data.counts[k] || k === kind).map(k => <button key={k} aria-pressed={kind === k} onClick={() => {setKind(k);setOffset(0)}}>{names[k]} {data.counts[k]}</button>)}
+        {HISTORY_KINDS.filter(k => data.counts[k] || k === kind).map(k => <button key={k} aria-pressed={kind === k} onClick={() => {setKind(k);setOffset(0)}}>{names[k]} {data.counts[k] ?? 0}</button>)}
+        {materials && <button type="button" aria-pressed="false" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates}</button>}
       </nav>
-      {data.items.length ? kind === 'person' ? <PersonRows items={data.items} openItem={openItem}/> : <Rows items={data.items} openItem={openItem}/> : <p className="v2-empty">这一页没有资料。</p>}
+      {data.total ? data.items.length ? kind === 'person' ? <PersonRows items={data.items} openItem={openItem}/> : <Rows items={data.items} openItem={openItem}/>
+        : <p className="v2-empty">这一页没有资料。</p>
+        : <div className="v2-empty">{data.available
+          ? <><strong>找到 {data.available} 项已有资料</strong><p>导入后可按类别查看群聊、人物和文档。</p></>
+          : data.sourceIssue ? '暂时无法核对可导入的旧记录。' : '可从对话、工单或交付文档保存资料。'}</div>}
       {(offset > 0 || data.nextOffset !== undefined) && <nav aria-label="资料翻页">
         <button className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-limit))}>上一页</button>
         <span>第 {Math.floor(offset/limit)+1} 页</span>
         <button className="v2-link" disabled={data.nextOffset === undefined} onClick={() => data.nextOffset !== undefined && setOffset(data.nextOffset)}>下一页</button></nav>}
-    </> : <div className="v2-empty">{data.available
-      ? <><strong>找到 {data.available} 项已有资料</strong><p>导入后可按类别查看群聊、人物和文档。</p></>
-      : data.sourceIssue ? '暂时无法核对可导入的旧记录。' : '此资料目录目前没有可导入的旧记录。'}</div>)}
+    </>}
   </section>
 }
 
@@ -167,7 +183,7 @@ export function HistoryRecord({ id, back, openItem, personDirectory = false }: {
 }) {
   const path = (personDirectory ? '/v2/people' : ROOT) + '/' + segment(id)
   const query = useV2Read(path, detailOf, personDirectory ? 15000 : undefined)
-  const [file, setFile] = useState<V2AttachmentRef>()
+  const openDocument = useOpenDocument()
   const data = query.data
   const messages = new Map(data?.messages.map(message => [message.id,message]))
   const portraits = data?.portraits ?? registerSpeakers({}, data?.messages.flatMap(m => m.speakerId ? [m.speakerId] : []) ?? [])
@@ -192,10 +208,12 @@ export function HistoryRecord({ id, back, openItem, personDirectory = false }: {
             <Markdown text={m.text} className="v2-markdown"/></div></div></li>
         })}</ol></section>}
       {data.attachments.length > 0 && <section><div className="v2-section-head"><h2>交付物和附件</h2></div>
-        {data.attachments.map(a => <button className="v2-link v2-history-link" key={a.id} onClick={() => setFile(a)}><V2Icon name="box"/>{a.label}</button>)}</section>}
+        {data.attachments.map(a => <button className="v2-link v2-history-link" key={a.id} onClick={event => openDocument({
+          target:{kind:personDirectory ? 'person' : 'history',itemId:id,attachmentId:a.id,version:a.version},
+          label:a.label,context:data.item.title,
+        }, event.currentTarget)}><V2Icon name="file"/>{a.label}</button>)}</section>}
       {data.links.length > 0 && <section><div className="v2-section-head"><h2>关联资料</h2></div>
         {data.links.map(link => <button className="v2-link v2-history-link" key={link.id} onClick={() => openItem(link.id)}>{link.label}<V2Icon name="next"/></button>)}</section>}
-      {file && data.attachments.some(a => a.id === file.id) && <V2AttachmentDialog path={path + '/attachments/' + segment(file.id)} reference={file} context={data.item.title} close={() => setFile(undefined)}/>}
     </>}
   </article>
 }

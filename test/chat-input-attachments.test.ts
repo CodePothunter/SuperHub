@@ -112,6 +112,33 @@ function fixture(profilePatch?: string) {
 }
 
 describe('DSH chat input attachments', () => {
+  it('sends the exact saved Markdown and admitted figures through native attachments in the selected scope', async () => {
+    const f = fixture()
+    const png = Buffer.from('89504e470d0a1a0a01','hex')
+    const text = '# 已保存报告\n\n![现场照片](images/source.png)\n\n数据点是 42。'
+    const file = {identity:'material:mock',name:'已保存报告.md',text,images:[
+      {name:'图-1.png',hrefs:['images/source.png'],image:{type:'image/png' as const,bytes:png}},
+      {name:'图-2.png',hrefs:['images/unavailable.png']},
+    ]}
+    const bundle = await f.service.attachMaterial(order,file,signal)
+    expect(bundle.attachments.map(ref => [ref.kind,ref.name])).toEqual([['file',file.name],['image','图-1.png']])
+    expect(bundle.omittedImages).toBe(1)
+    const ids = bundle.attachments.map(ref => ref.id)
+    expect(f.service.resolve(order,ids)).toEqual(bundle.attachments)
+    expect(() => f.service.resolve(group,ids)).toThrow('没有这份附件')
+    expect(() => f.service.grant(owner,bundle.attachments)).toThrow('只在所选范围')
+    expect(() => f.service.grant({...order,workspaceId:'other'},bundle.attachments)).toThrow('只在所选范围')
+    expect((await f.service.promptParts('new-order-agent',bundle.attachments,signal)).map(part => f.staged.get(part.receiptId)))
+      .toEqual(['new-order-agent','new-order-agent'])
+    await expect(f.service.readDocument('new-order-agent',{id:ids[0]},signal)).rejects.toThrow('没有这份附件')
+    f.service.allowRead('new-order-agent',bundle.attachments)
+    expect((await f.service.readDocument('new-order-agent',{id:ids[0]},signal)).text).toContain(text)
+    expect((await f.service.readDocument('new-order-agent',{id:ids[0]},signal)).text).toContain('未随此次引用送达')
+    expect((await f.service.readDocument('new-order-agent',{id:ids[1]},signal)).image?.mediaType).toBe('image/png')
+    f.restart()
+    expect(await f.service.attachMaterial(order,file,signal)).toEqual(bundle)
+  })
+
   it('streams ordinary files beyond the JSON limit, authenticates both transports and scopes every read', async () => {
     const f = fixture(), chunks = Array.from({length: 12}, () => Buffer.alloc(32 * 1024, 17))
     const a = await f.upload(group, '../给我;".dat', chunks)
@@ -281,5 +308,12 @@ describe('DSH chat input attachments', () => {
     expect(preview.bytes).toEqual(readFileSync(paths[1]!.path))
     f.service.allowRead('member', [a])
     expect(await f.service.readDocument('member', {id:a.id}, signal)).toMatchObject({text:'native-frost-84'})
+
+    const saved = await f.service.attachMaterial(order,{identity:'material:latest-report',name:'现场报告.md',
+      text:'原文 ![现场](site.png)',images:[{name:'现场.png',hrefs:['site.png'],image:{type:'image/png',bytes:rgba}}]},signal)
+    const staged = await f.service.promptParts('member',saved.attachments,signal)
+    expect(staged.map(part => uploads.resolve(agents.get('member') as Agent,part.receiptId))).toMatchObject([
+      {type:'file',attachment:{name:'现场报告.md'}},{type:'image',attachment:{width:19,height:11}},
+    ])
   })
 })

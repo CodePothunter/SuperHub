@@ -22,7 +22,9 @@ function personOrder(a: HistoryItem, b: HistoryItem) {
   return (left ?? '').localeCompare(right ?? '','zh-CN') || importance(a) - importance(b)
 }
 
-export function workspaceHistoryRoutes(deps: HistoryDependencies): Route & { personName(id:string):string|undefined; personDetail(id:string):Promise<HistoryDetail>; dispose(): void } {
+export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: () => HistoryItem[]): Route & {
+  personName(id:string):string|undefined; personDetail(id:string):Promise<HistoryDetail>; dispose(): void
+} {
   const { scope } = deps
   const store = new WorkspaceHistoryStore(deps.brain.root,scope)
   let disposed = false
@@ -90,15 +92,19 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies): Route & { per
     if (kind !== null && !HISTORY_KINDS.includes(kind as HistoryKind)) workspaceError(400,'资料类型无效')
     const offset = numberOption(params,'offset',0,0,Number.MAX_SAFE_INTEGER)
     const limit = numberOption(params,'limit',50,1,100)
-    const counts: Record<HistoryKind,number> = { room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0 }
+    const counts: Record<HistoryKind,number> = { room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0,material:0 }
     const items = Object.values(index.entries).filter(visibleHistorySnapshot).map(row => row.item)
+    let materialIssue: string | undefined
+    try { items.push(...(materials?.() ?? [])) }
+    catch { materialIssue = '暂时无法读取已保存的资料，旧版资料及导入仍可使用。' }
     for (const row of items) counts[row.kind]++
     const matches = items.filter(row => !kind || row.kind === kind)
       .sort((a,b) => (kind === 'person' ? personOrder(a,b) : (b.at ?? '').localeCompare(a.at ?? ''))
         || a.title.localeCompare(b.title,'zh-CN') || a.id.localeCompare(b.id))
     let available = 0, sourceIssue: string | undefined
     try { available = importableSources(index).size } catch { sourceIssue = '暂时无法核对原资料。已导入的内容仍可打开。' }
-    return { scope,available,total:items.length,counts,items:matches.slice(offset,offset+limit),importedAt:index.importedAt,sourceIssue,
+    return { scope,available,total:items.length,counts,items:matches.slice(offset,offset+limit),importedAt:index.importedAt,
+      sourceIssue:[materialIssue,sourceIssue].filter(Boolean).join(' ') || undefined,
       ...offset+limit < matches.length ? { nextOffset:offset+limit } : {} }
   }
   function personEntries(onlyId?: string) {

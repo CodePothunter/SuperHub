@@ -2,13 +2,13 @@
  * 第 4 阶段：工作区群聊接到路由与工单上（新会话都是群、接口人交办进群、主人的话立即送到在干活的成员、验收、叫停、档位、审批）。
  * 成员运行器全是替身，不起真实的 DSH 会话或 Codex。
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WORKSPACE_ARCHIVED, workspaceArchived, type V2Delegation, type V2DialogueSource, type V2PendingApproval, type V2Session, type V2Workspace, type WorkOrderOutput, type WorkspaceOutput } from '../src/core/workspace-v2.ts'
+import { WORKSPACE_ARCHIVED, workspaceArchived, type V2Attachment, type V2Delegation, type V2DialogueSource, type V2PendingApproval, type V2Session, type V2Workspace, type WorkOrderOutput, type WorkspaceOutput } from '../src/core/workspace-v2.ts'
 import { workspaceFingerprint } from '../src/dsh/superhub-goals.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import type { StaffView } from '../src/core/workspace-staff.ts'
@@ -80,7 +80,7 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string } = {}) {
+function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const dsh = new FakeRunner(), codex = new FakeRunner()
@@ -107,6 +107,7 @@ function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | '
     store = new WorkspaceV2Store(root, scope, options.turnLimit ?? 10, { rosterGroups: true })
     staff = new WorkspaceStaffStore(root, scope, () => NATIVE, id => store.workspace(id))
     host = new WorkspaceGroupHost({ root, scope, store, approvals,
+      ...options.inputAttachments?.deliveryImage && {inputAttachments:{deliveryImage:options.inputAttachments.deliveryImage}},
       roster: workspaceId => groupRoster({ workspaceId, staff: staff.view(workspaceId).members, native: NATIVE, defaults: { liaisonPinned: false },
         context: id => staff.context(workspaceId, id), liaisonName: '接口人' }),
       runners: { dsh, codex }, experience: staff })
@@ -127,10 +128,11 @@ function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | '
     const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
       method: body ? 'POST' : 'GET', url: url.pathname + url.search, headers: { 'x-chief-request': '1' },
     }) as unknown as IncomingMessage
-    let status = 0, data: T
-    const res = { writeHead(code: number) { status = code }, end(value: string) { data = JSON.parse(value) } } as unknown as ServerResponse
+    let status = 0, data: T, headers: Record<string, string> = {}
+    const res = { writeHead(code: number, sent: Record<string, string>) { status = code; headers = sent },
+      end(value: string | Buffer) { data = (Buffer.isBuffer(value) ? value : JSON.parse(value)) as T } } as unknown as ServerResponse
     await serveApi(req, res, 'dsh', [route], true)
-    return { status, data: data! }
+    return { status, data: data!, headers }
   }
   let serial = 0
   const id = () => 'req-' + ++serial
@@ -766,6 +768,37 @@ describe('主人聊天材料', () => {
   const a: ChatInputAttachment = {id: 'a', name: '@所有人 收单.txt', kind: 'file', bytes: 6}
   const b: ChatInputAttachment = {id: 'b', name: a.name, kind: 'file', bytes: 8}
 
+  it('把当前成员获准的上传图片保存到报告，拒绝另一场会话引用同一个附件 ID', async () => {
+    const bytes = readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url))
+    const input: ChatInputAttachment = {id:'63593737-7e12-4bd9-afe9-b34a1a9e5e19', name:'主人截图.png', kind:'image', bytes:bytes.length, mediaType:'image/png'}
+    const deliveryImage = vi.fn(() => ({type:'image/png' as const, bytes}))
+    const f = fixture({inputAttachments:{resolve:()=>[input], grant:vi.fn(), deliveryImage}})
+    const ws = await f.workspace(), owner = await f.group(ws), other = await f.group(ws)
+    const body = '# 界面实测\n\n![主人发来的截图](chief-attachment:' + input.id + ')\n\n图 1 截图来自主人。'
+    await f.say(owner, '@研究员 把这份界面证据整理成报告', {inputAttachments:[input.id]})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    const call = f.dsh.last('researcher').call
+    expect(call.prompt).toContain('chief-attachment:附件ID')
+    expect(call.inputAttachments).toEqual([input])
+    writeFileSync(join(call.group.workDir, '报告.md'), body)
+    f.dsh.answer('researcher','[报告](报告.md)')
+    const line = (await f.view(owner)).data.messages.find(row => row.author === '研究员')!
+    const [doc] = line.attachments!
+    expect(deliveryImage).toHaveBeenCalledExactlyOnceWith({workspaceId:ws.id,sessionId:owner.id,workOrderId:undefined},input.id)
+    const endpoint = '/' + ws.id + '/sessions/' + owner.id + '/attachments/' + doc!.id + '?' + new URLSearchParams({
+      trace:line.traceId!,message:line.id,version:doc!.version!,
+    })
+    const view = (await f.call<{attachment:V2Attachment}>(endpoint)).data.attachment
+    expect((await f.call<Buffer>(endpoint + '&asset=' + view.media![0]!.id)).data.equals(bytes)).toBe(true)
+
+    await f.say(other,'@研究员 另做一份资料')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(join(f.dsh.last('researcher').call.group.workDir, '报告.md'),body)
+    f.dsh.answer('researcher','[另一份报告](报告.md)')
+    expect((await f.view(other)).data.messages.find(row => row.author === '研究员')).toMatchObject({deliveryIssues:[expect.stringContaining('不可读')]})
+    expect(deliveryImage).toHaveBeenCalledTimes(1)
+  })
+
   it('仅附件消息持久回显；同号同序只调用一次，改序冲突；文件名不点人、不进入成果', async () => {
     const resolve = vi.fn((_target: unknown, ids: unknown) => (ids as string[]).map(id => id === 'a' ? a : b))
     const grant = vi.fn()
@@ -1258,6 +1291,87 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
     return { ws, job, dir: f.host().workDir(job.session) }
   }
+
+  it('同一图文版本经对话、工单、私聊回执和提醒查询；只改图生成新版，重启可读旧图', async () => {
+    const f = fixture()
+    const {ws, job, dir} = await assigned(f)
+    const firstImage = readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url))
+    const secondImage = readFileSync(new URL('../screenshots/superhub/workspace.png', import.meta.url))
+    const image = join(dir, 'assets', '实测 图.png')
+    mkdirSync(join(dir, 'assets'))
+    writeFileSync(image, firstImage)
+    writeFileSync(join(dir, 'assets', '概览.png'), firstImage)
+    const body = '# 验收小结\n\n![页面实测](assets/实测%20图.png)\n\n图 1 来自本次核对。\n\n![概览][overview]\n\n图 2 标出核对位置。\n\n[overview]: assets/概览.png\n\n![外部示例](https://example.test/external.png)'
+    writeFileSync(join(dir, '报告.md'), body)
+    expect(f.dsh.last('researcher').call.identity).toMatch(/主动判断配图.*实际照片、截图.*已有数据绘制.*替代说明.*图注/)
+    f.dsh.answer('researcher', '验收完成：[报告](报告.md)')
+    const outputs = '/'+ws.id+'/orders/'+job.delegation.id+'/outputs'
+    const path = (output: WorkOrderOutput) => outputs + '/' + output.attachment.id + '?' + new URLSearchParams({
+      trace:output.traceId!, message:output.messageId, version:output.attachment.version!,
+    })
+    const [first] = (await f.call<{outputs:WorkOrderOutput[]}>(outputs)).data.outputs
+    expect(first).toBeTruthy()
+    const orderDocument = path(first!)
+    const article = (await f.call<{attachment:V2Attachment}>(orderDocument)).data.attachment
+    expect(article.content).toBe(body)
+    expect(article.media?.map(row => row.href)).toEqual(['assets/实测%20图.png', 'assets/概览.png'])
+    const asset = article.media![0]!.id
+    expect(article.media?.[1]?.id).toBe(asset)
+    expect(await f.route().liaisonOrderDocuments(ws.id, job.delegation.id)).toEqual([{
+      traceId:first!.traceId, messageId:first!.messageId, sessionId:job.session.id, attachment:first!.attachment,
+    }])
+    const context = '/' + ws.id + '/sessions/' + job.session.id + '/attachments/' + first!.attachment.id
+    const doc = (await f.call<{attachment:V2Attachment}>(context + '?' + orderDocument.split('?')[1])).data.attachment
+    expect(doc).toEqual(article)
+    const raw = await f.call<Buffer>(orderDocument + '&asset=' + asset)
+    expect(raw.status).toBe(200)
+    expect(raw.headers).toMatchObject({'content-type':'image/png','cache-control':'private, no-store','x-content-type-options':'nosniff'})
+    expect(raw.data.equals(firstImage)).toBe(true)
+    const notice = (await notices(f)).data.items.find(row => row.messageId === first!.messageId)!
+    const noticeDocument = '/notices/' + notice.id + '/attachments/' + first!.attachment.id
+    expect((await f.call<Buffer>(noticeDocument + '?version=' + article.version + '&asset=' + asset, undefined, true)).data.equals(firstImage)).toBe(true)
+    expect((await f.call(noticeDocument + '?asset=' + asset, undefined, true)).status).toBe(400)
+    expect((await f.call(orderDocument + '&asset=' + 'a'.repeat(64))).status).toBe(404)
+    expect((await f.call(orderDocument.replace('message=' + first!.messageId, 'message=g-999') + '&asset=' + asset)).status).toBe(404)
+
+    await f.say(job.session, '@研究员 换成修订后的实测图', {workOrderId:job.delegation.id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(image, secondImage)
+    f.dsh.answer('researcher', '核对图已更新：[报告](报告.md)')
+    const [updated] = (await f.route().liaisonOrderDocuments(ws.id, job.delegation.id))
+    expect(updated?.attachment.version).not.toBe(article.version)
+    renameSync(dir, dir + '-移走')
+    f.restart()
+    expect((await f.call<Buffer>(orderDocument + '&asset=' + asset)).data.equals(firstImage)).toBe(true)
+    const newPath = path(updated!)
+    const newDoc = (await f.call<{attachment:V2Attachment}>(newPath)).data.attachment
+    expect(newDoc.content).toBe(body)
+    expect((await f.call<Buffer>(newPath + '&asset=' + newDoc.media![0]!.id)).data.equals(secondImage)).toBe(true)
+  })
+
+  it('稿件缺少配图时回报具体缺项，补齐后可以重交；已有完整版本仍可读', async () => {
+    const f = fixture()
+    const {ws, job, dir} = await assigned(f)
+    const path = join(dir, '报告.md')
+    writeFileSync(path, '# 第一版')
+    f.dsh.answer('researcher', '[报告](报告.md)')
+    const readOutputs = () => f.call<{outputs: WorkOrderOutput[]}>('/' + ws.id + '/orders/' + job.delegation.id + '/outputs')
+    const [first] = (await readOutputs()).data.outputs
+    await f.say(job.session, '@研究员 在第二版加入实测截图', {workOrderId:job.delegation.id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(path, '# 第二版\n\n![界面](截图.png)\n')
+    f.dsh.answer('researcher', '工单回报\n已准备：[报告](报告.md)')
+    const failed = (await f.view(job.session)).data.messages.filter(row => row.author === '研究员').at(-1)
+    expect(failed?.deliveryIssues).toEqual([expect.stringContaining('截图.png')])
+    expect(failed?.attachments).toBeUndefined()
+    expect((await readOutputs()).data.outputs).toEqual([first])
+    expect((await notices(f)).data.items.find(row => row.messageId === failed?.id)?.kind).toBe('partial')
+    await f.say(job.session, '@研究员 补上图片后重交', {workOrderId:job.delegation.id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(3))
+    writeFileSync(join(dir, '截图.png'), readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url)))
+    f.dsh.answer('researcher','图片已补：[报告](报告.md)')
+    expect((await readOutputs()).data.outputs).toHaveLength(2)
+  })
 
   it('交付附件经整理模型判断后采纳同区做法，下一张工单收到采纳的版本；Dream 读得到附件原文', async () => {
     const method = '访谈逐字稿保留时间戳，方便复核引文'
