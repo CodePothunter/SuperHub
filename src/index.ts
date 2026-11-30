@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import manifest from '../package.json' with { type: 'json' }
 import { API_PREFIX, json, serveApi, type ApiCall, type Route } from './dsh/http.ts'
 import { revokeSessions, sendMobileFile, startMobileServer, type MobileServer } from './dsh/mobile-server.ts'
 import type { HostContext } from './dsh/ports.ts'
@@ -201,7 +202,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (!owner) return json(res, 403, { error: '请使用主人的 DSH 连接打开工作区' }), true
       const configure = via === 'dsh'
       const build = typeof __BUILD__ === 'string' ? __BUILD__ : 'dev'
-      if (runtime) return json(res, 200, { scope: runtime.scope, configure, build }), true
+      if (runtime) return json(res, 200, { scope: runtime.scope, configure, build, version: manifest.version }), true
       if (!configure) return json(res, 200, { needsDesktopSetup: true }), true
       return json(res, 200, { setup: { suggested: SUGGESTED_BRAIN, git: hasGit(), ...problem ? { problem } : {} } }), true
     }

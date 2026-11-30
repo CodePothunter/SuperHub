@@ -96,6 +96,7 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-result-inbox~.v2-history,.wv2 .v2-result-inbox~.v2-today { grid-row:4; }
 .wv2 .v2-result-alert { margin:0 0 14px; }
 .wv2 .v2-home>.v2-feedback { grid-column:1/-1; }
+.wv2 .v2-home-version { grid-column:1/-1; justify-self:end; color:var(--v-muted); font-size:12px; overflow-wrap:anywhere; }
 .wv2 .v2-home .v2-history .v2-card { border:0; border-radius:0; overflow:visible; background:transparent; }
 .wv2 .v2-home .v2-history .v2-row { padding:14px 2px; border:0; border-bottom:1px solid var(--v-soft); }
 .wv2 .v2-home .v2-row-title strong { font:630 17px/1.5 var(--v-font); }

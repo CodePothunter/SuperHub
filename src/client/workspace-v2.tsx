@@ -41,7 +41,7 @@ import { WORKSPACE_DOCUMENT_STYLE } from './workspace-document-style.ts'
 import { materialSource, type MaterialItem } from '../core/workspace-materials.ts'
 import { MaterialNavigation, SaveMaterialButton } from './workspace-materials.tsx'
 
-interface Props { scope: string; native?: () => void; configure: boolean; reloadBrain: () => Promise<void> }
+interface Props { scope: string; native?: () => void; configure: boolean; version?: string; reloadBrain: () => Promise<void> }
 type Place = { view: SuperhubSurface | 'profile'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'; delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string }
 type Popup = 'new-space' | 'switch-space' | 'manage-spaces' | 'edit-space' | 'delegate' | 'new-session' | 'narrow' | 'cancel' | 'liaison' | 'import' | 'export'
 
@@ -89,7 +89,7 @@ function saveDocument(item: V2Attachment, provenance: {workspaceId: string; sess
   return source && <div className="v2-document-actions"><SaveMaterialButton key={item.id + '/' + item.version} source={source}/></div>
 }
 
-function Home({ scope, native, configure, reloadBrain }: Props) {
+function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const [place, setPlace] = useState<Place>(() => readPlace(scope))
   const [opening, setOpening] = useState<Place>()
   const [popup, setPopup] = useState<Popup>()
@@ -435,6 +435,7 @@ function Home({ scope, native, configure, reloadBrain }: Props) {
               }}/></>)}
         </>)}
       {notice && <p className="v2-feedback" role="status">{notice}</p>}
+      {place.view === 'today' && version && <footer className="v2-home-version">SuperHub {version}</footer>}
     </div></main>
     {popup === 'liaison' && oldLiaisonSource && !shownLiaisonSource && <V2Dialog title="定位接口人原话" close={() => {setPopup(undefined);setLiaisonSource(undefined)}}>
       {sourceLookup.error ? <Issue text={sourceLookup.error} retry={sourceLookup.refresh}/> : <p role="status">正在查找原话…</p>}
