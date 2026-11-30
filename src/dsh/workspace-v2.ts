@@ -2169,7 +2169,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       }
       if (sharedOnly && body.audience !== 'shared') return workspaceError(400,'请从幕僚页面管理专属经验')
       if (['proposed','witnessedToken','evidence','observed','source','discoveredBy','dependencies','actor',
-        'supports','supportsComplete','premise','maintenance','conflict','supportCount','experienceExpiresAt'].some(key => body[key] !== undefined)) {
+        'supports','supportsComplete','premise','maintenance','conflict','supportCount','experienceExpiresAt',
+        'pendingReason','reviewNote','duplicateId','duplicateVersion'].some(key => body[key] !== undefined)) {
         return workspaceError(400, '从经验页面手动保存时，来源为本人操作；请从原会话登记其他证据')
       }
       if (body.orderId !== undefined) {

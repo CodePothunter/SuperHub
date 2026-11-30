@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
 import { workspaceFingerprint } from '../src/dsh/superhub-goals.ts'
-import { renderExperience, type ExperienceEvidence, type ExperienceSupport } from '../src/core/workspace-experience.ts'
+import { renderExperience, type ExperienceEvidence } from '../src/core/workspace-experience.ts'
 
 const roots: string[] = []
 afterEach(()=>{ for (const directory of roots.splice(0)) rmSync(directory,{recursive:true,force:true}) })
@@ -115,6 +115,25 @@ describe('幕僚与工作区的经验',()=>{
     expect(f.store.view('alpha').memories.map(m=>m.text)).toEqual(['新调查改变了结论'])
     expect(f.ctx('beta').memories).toEqual([])
     expect(()=>f.apply('alpha','learn',{text:'过期结果',proposed:true,witnessedToken:before.token})).toThrow('来源已变化')
+  })
+
+  it('整理改写来源经验不会连带停用主人确认的派生经验；主人更正来源仍会撤回',()=>{
+    const f = setup()
+    const batch = (id: string, changes: Record<string,unknown>[]) => f.store.applyExperienceBatch('alpha',{id,changes})
+    batch('learn-a',[{action:'learn',audience:'shared',text:'登录缺陷先按账号类型复测',reason:'两次交付都按账号类型复测后定位',actor:'system'}])
+    const source = f.store.experienceMemories('alpha').find(m=>m.text==='登录缺陷先按账号类型复测')!
+    batch('learn-b',[{action:'learn',audience:'shared',text:'复测登录缺陷时保留各账号类型的失败截图',proposed:true,
+      reason:'只有一次交付',missing:'另一张工单的印证',dependencies:[{id:source.id,version:source.version}],actor:'system'}])
+    const derived = f.store.experienceMemories('alpha').find(m=>m.text.startsWith('复测登录缺陷时保留'))!
+    f.store.apply('alpha',{action:'accept',audience:'shared',memoryId:derived.id,version:derived.version,requestId:randomUUID()})
+    batch('revise-a',[{action:'revise',audience:'shared',memoryId:source.id,version:source.version,
+      text:'登录缺陷先按账号类型和登录方式复测',reason:'新交付表明登录方式也会影响结果',actor:'system'}])
+    const kept = f.store.experienceMemories('alpha').find(m=>m.id===derived.id)!
+    expect(kept).toMatchObject({status:'active',maintenance:{actor:'manual'}})
+    expect(f.store.selectExperience({workspaceId:'alpha',task:'复测登录缺陷，保留失败截图'}).entries.map(m=>m.id)).toContain(derived.id)
+    const current = f.store.experienceMemories('alpha').find(m=>m.id===source.id)!
+    f.store.apply('alpha',{action:'revise',audience:'shared',memoryId:source.id,version:current.version,text:'登录缺陷改由服务端日志定位',requestId:randomUUID()})
+    expect(f.store.experienceMemories('alpha').find(m=>m.id===derived.id)).toMatchObject({status:'retired',maintenance:{action:'expire'}})
   })
 
   it('已接管名册的原角色退休后不能借旧授权工作，恢复角色要重新加入',()=>{
@@ -247,7 +266,7 @@ describe('共享智能体经验',()=>{
     expect(readDelivery()).toMatchObject([{...target,entries:[{id:source.id,version:1}]}])
     const evidence = {kind:'owner',id:'message-id',workspaceId:'alpha'}
     const feedback = {id:'feedback-id',memory:{id:source.id,version:1},kind:'owner-correction',evidence,sessionId:'group-one'}
-    const revise = {action:'revise',audience:'shared',memoryId:source.id,version:1,text:'登录缺陷按账号类型复测'}
+    const revise = {action:'revise',audience:'shared',memoryId:source.id,version:1,text:'登录缺陷按账号类型复测',reason:'主人改为按账号类型',actor:'owner'}
     const batch = {id:'change-set',basedOn:[source],changes:[revise,{action:'feedback',feedback}]}
     const stale = {id:'stale-set',basedOn:[source],changes:[{action:'learn',audience:'shared',text:'可能使已停用经验复活'}]}
     expect(()=>f.store.applyExperienceBatch('alpha',{id:'failed-set',changes:[revise,{...revise,version:5}]}))
@@ -279,32 +298,116 @@ describe('自动维护的经验版本',()=>{
   const operate = (f: ReturnType<typeof setup>, action: string, extra: Record<string,unknown>) =>
     f.store.apply('alpha',{action,audience:'shared',requestId:randomUUID(),...extra},true)
 
-  it('在第二份独立工单原件到达后自动采纳，并在同一批次保存依据和历史',()=>{
+  it('补充依据不升版本也不自动采纳；只有带理由的系统采纳生效，并在同一批次保存依据和历史',()=>{
     const f = setup()
     const candidate = operate(f,'learn',{text:'访谈引文保留时间戳',proposed:true}).sharedExperiences![0]!
-    const support = (orderId: string, origin: string): ExperienceSupport => ({orderId,origin,evidence:[artifact(orderId,orderId)]})
-    const batch = (id: string, supports: ExperienceSupport[]) => ({id,changes:[{
-      action:'support',audience:'shared',memoryId:candidate.id,version:1,supports,supportsComplete:true,
-    }]})
-    f.store.applyExperienceBatch('alpha',batch('first',[support('interview-a','original-a')]))
-    f.store.applyExperienceBatch('alpha',batch('followup',[support('interview-a','original-a'),support('interview-a','followup-a')]))
+    const support = (id: string, evidence: ExperienceEvidence[]) => ({id,changes:[{
+      action:'support',audience:'shared',memoryId:candidate.id,version:1,evidence,reason:'又一张工单印证',pendingReason:'还缺不同访谈的结果'}]})
+    f.store.applyExperienceBatch('alpha',support('first',[artifact('interview-a','interview-a')]))
+    f.store.applyExperienceBatch('alpha',support('second',[artifact('interview-b','interview-b')]))
     expect(f.store.selectExperience(task).entries).toEqual([])
-    f.store.applyExperienceBatch('alpha',batch('copies',[support('interview-a','original-a'),support('interview-b','original-a')]))
-    expect(f.store.selectExperience(task).entries).toEqual([])
-    expect(f.store.view('alpha',true).sharedExperiences?.[0]).toMatchObject({version:1,status:'proposed',supportCount:1})
-    expect(f.store.view('alpha',true).sharedExperiences?.[0]).not.toHaveProperty('supports')
-    const privateSupport = {...support('private','private-origin'),evidence:[{...artifact('private','private'),staffId:'researcher'}]}
-    expect(()=>f.store.applyExperienceBatch('alpha',batch('private',[privateSupport]))).toThrow('本范围')
+    expect(f.store.view('alpha',true).sharedExperiences?.[0]).toMatchObject({version:1,status:'proposed',pendingReason:'还缺不同访谈的结果',
+      evidence:[{orderId:'interview-a'},{orderId:'interview-b'}]})
+    expect(f.store.view('alpha',true).sharedExperiences?.[0]).not.toHaveProperty('supportCount')
+    const privateProof = {...artifact('private','private'),staffId:'researcher'}
+    expect(()=>f.store.applyExperienceBatch('alpha',support('private',[privateProof]))).toThrow('本范围')
     expect(()=>operate(f,'accept',{memoryId:candidate.id,version:1,actor:'system'})).toThrow('只接受主人操作')
-    const verified = batch('second',[support('interview-a','original-a'),support('interview-b','original-b')])
-    f.open().applyExperienceBatch('alpha',verified)
-    expect(f.open().hasExperienceBatch('alpha',verified.id,verified.changes)).toBe(true)
-    expect(f.open().applyExperienceBatch('alpha',verified)).toBe('duplicate')
-    expect(memory(f)).toMatchObject({version:2,status:'active',maintenance:{actor:'system',action:'accept'},
-      evidence:[{orderId:'interview-a',fileId:'transcript'},{orderId:'interview-b',fileId:'transcript'}]})
-    expect(f.open().experienceVersion('alpha',candidate.id,1,true)).toMatchObject({status:'proposed',supportCount:1})
+    for (const action of ['review','keep','merge']) {
+      expect(()=>operate(f,action,{memoryId:candidate.id,version:1,reason:'页面不能代写'})).toThrow('只接受主人操作')
+    }
+    expect(()=>operate(f,'revise',{memoryId:candidate.id,version:1,pendingReason:'页面不能代写'})).toThrow('只接受主人操作')
+    const accept = {id:'accept',changes:[{action:'accept',audience:'shared',memoryId:candidate.id,version:1,reason:'两场访谈都按时间戳复核了引文'}]}
+    f.open().applyExperienceBatch('alpha',accept)
+    expect(f.open().hasExperienceBatch('alpha',accept.id,accept.changes)).toBe(true)
+    expect(f.open().applyExperienceBatch('alpha',accept)).toBe('duplicate')
+    expect(memory(f)).toMatchObject({version:2,status:'active',maintenance:{actor:'system',action:'accept',reason:'两场访谈都按时间戳复核了引文'}})
+    expect(memory(f)).not.toHaveProperty('pendingReason')
+    expect(f.open().experienceVersion('alpha',candidate.id,1,true)).toMatchObject({status:'proposed',pendingReason:'还缺不同访谈的结果'})
     expect(f.open().selectExperience(task).entries).toMatchObject([{id:candidate.id,version:2}])
     expect(f.open().selectExperience({...task,workspaceId:'beta'}).entries).toEqual([])
+  })
+
+  it('主人条目、主人手动采纳和旧版手动采纳的条目只接受系统的复核建议，复核不升版本',()=>{
+    const f = setup()
+    const owner = operate(f,'learn',{text:'核对访谈引文时间戳'}).sharedExperiences![0]!
+    const proposed = operate(f,'learn',{text:'访谈后复述约定',proposed:true}).sharedExperiences!.find(m=>m.status==='proposed')!
+    operate(f,'accept',{memoryId:proposed.id,version:1})
+    f.store.applyExperienceBatch('alpha',{id:'legacy',changes:[{action:'learn',audience:'shared',text:'访谈前确认录音许可',reason:'旧版'}]})
+    const path = join(f.root,'ops','superhub-staff',workspaceFingerprint('my-brain') + '.json')
+    const raw = JSON.parse(readFileSync(path,'utf8'))
+    const legacy = raw.memories.find((m: {text:string})=>m.text==='访谈前确认录音许可')
+    delete legacy.maintenance
+    writeFileSync(path,JSON.stringify(raw))
+    const system = (id: string, change: Record<string,unknown>) => ()=>f.open().applyExperienceBatch('alpha',{id,changes:[
+      {audience:'shared',reason:'整理',...change}]})
+    for (const [ref,version] of [[owner.id,1],[proposed.id,2],[legacy.id,1]] as const) {
+      for (const action of ['revise','retire','pause','accept','support']) {
+        expect(system(action + ref,{action,memoryId:ref,version,text:'改写',evidence:[artifact('a','a'),artifact('b','b')]}))
+          .toThrow('主人确认')
+      }
+    }
+    const entry = f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)!
+    f.open().applyExperienceBatch('alpha',{id:'review',changes:[{action:'review',audience:'shared',memoryId:legacy.id,version:1,
+      reason:'与主人条目说的是同一件事'}]})
+    expect(f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)).toMatchObject({version:entry.version,status:'active',
+      reviewNote:{reason:'与主人条目说的是同一件事'}})
+    expect(f.open().view('alpha',true).sharedExperiences?.find(m=>m.id===legacy.id)).toMatchObject({reviewSuggested:true})
+    expect(()=>system('review-without-reason',{action:'review',memoryId:legacy.id,version:1,reason:undefined})()).toThrow('理由')
+    // The owner acting on the entry settles the suggestion with the new version.
+    operate(f,'revise',{memoryId:legacy.id,version:1,text:'访谈前确认录音许可和用途'})
+    expect(memory(f) && f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)).not.toHaveProperty('reviewNote')
+  })
+
+  it('主人停用的正文在该受众内拒绝系统记回、采纳和改写；主人自己再记下后解除',()=>{
+    const f = setup()
+    const owner = operate(f,'learn',{text:'访谈引文保留时间戳'}).sharedExperiences![0]!
+    const candidate = operate(f,'learn',{text:'访谈引文保留时间戳！',proposed:true}).sharedExperiences!.find(m=>m.status==='proposed')!
+    const other = operate(f,'learn',{text:'访谈引文用页码',proposed:true}).sharedExperiences!.find(m=>m.text==='访谈引文用页码')!
+    operate(f,'retire',{memoryId:owner.id,version:1})
+    const batch = (id: string, change: Record<string,unknown>) => ()=>f.store.applyExperienceBatch('alpha',{id,changes:[
+      {audience:'shared',reason:'整理',...change}]})
+    expect(batch('learn',{action:'learn',text:'访谈引文 保留时间戳',proposed:true})).toThrow('不能自动记回')
+    expect(batch('accept',{action:'accept',memoryId:candidate.id,version:1})).toThrow('不能自动记回')
+    expect(batch('revise',{action:'revise',memoryId:other.id,version:1,text:'访谈引文保留时间戳'})).toThrow('不能自动记回')
+    expect(f.store.applyExperienceBatch(undefined,{id:'global',changes:[{action:'learn',audience:'shared',text:'访谈引文保留时间戳',
+      proposed:true}]})).toBe('applied')
+    expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(true)
+    // A member proposing the same wording (runtime `propose`, manual path) does not lift the owner's decision.
+    const proposal = operate(f,'learn',{text:'访谈引文保留时间戳。',proposed:true}).sharedExperiences!.find(m=>m.text==='访谈引文保留时间戳。')!
+    expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(true)
+    expect(batch('accept-proposal',{action:'accept',memoryId:proposal.id,version:1})).toThrow('不能自动记回')
+    operate(f,'restore',{memoryId:owner.id,version:2,restoreVersion:1})
+    expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(false)
+    expect(batch('accept-now',{action:'accept',memoryId:candidate.id,version:1})()).toBe('applied')
+  })
+
+  it('跨受众合并只保留共同条目，停用本区成员的专属副本且不带走成员材料；主人条目不能被合并掉',()=>{
+    const f = setup()
+    const own = {...artifact('own','own-order'),staffId:'researcher'}
+    f.store.applyExperienceBatch('alpha',{id:'copies',changes:[
+      {action:'learn',audience:'shared',text:'核对访谈引文时间戳',reason:'回报'},
+      {action:'learn',staffId:'researcher',text:'核对访谈引文时间戳',reason:'回报',evidence:[own]},
+    ]})
+    const owner = f.store.apply('alpha',{action:'learn',staffId:'researcher',text:'访谈引文附录音位置',requestId:'owner'}).memories
+      .find(m=>m.text==='访谈引文附录音位置')!
+    const [shared,copy] = f.store.experienceMemories('alpha')
+    const merge = (id: string, duplicate: {id:string;version:number}, extra: Record<string,unknown> = {}) =>
+      ()=>f.store.applyExperienceBatch('alpha',{id,changes:[{action:'merge',audience:'shared',memoryId:shared!.id,version:1,
+        duplicateId:duplicate.id,duplicateVersion:duplicate.version,reason:'同一件事',...extra}]})
+    expect(merge('owner',owner)).toThrow('主人确认')
+    expect(merge('stale',{id:copy!.id,version:5})).toThrow('经验已变化')
+    expect(()=>f.store.applyExperienceBatch('alpha',{id:'reverse',changes:[{action:'merge',staffId:'researcher',memoryId:copy!.id,
+      version:1,duplicateId:shared!.id,duplicateVersion:1,reason:'反向'}]})).toThrow('受众')
+    merge('merge',copy!)()
+    const memories = f.store.experienceMemories('alpha')
+    expect(memories.find(m=>m.id===shared!.id)).toMatchObject({version:1,status:'active'})
+    expect(memories.find(m=>m.id===shared!.id)?.evidence ?? []).toEqual([])
+    expect(memories.find(m=>m.id===copy!.id)).toMatchObject({version:2,status:'retired',maintenance:{actor:'system',action:'retire',reason:'同一件事'}})
+    const selected = f.store.selectExperience({workspaceId:'alpha',staffId:'researcher',task:'核对访谈引文时间戳'}).entries.map(e=>e.id)
+    expect(selected).toContain(shared!.id)
+    expect(selected).not.toContain(copy!.id)
+    f.store.apply('alpha',{action:'restore',staffId:'researcher',memoryId:copy!.id,version:2,restoreVersion:1,requestId:'restore'})
+    expect(f.store.experienceMemories('alpha').find(m=>m.id===copy!.id)).toMatchObject({version:3,status:'active'})
   })
 
   it('过期立即影响执行和旧版恢复，修改期限以新版本恢复，低频只提醒',()=>{
@@ -332,7 +435,7 @@ describe('自动维护的经验版本',()=>{
     const f = setup()
     const original = artifact('template-old','template-order')
     const replacement = artifact('template-new','template-order-2','v2')
-    f.store.applyExperienceBatch('alpha',{id:'learn',changes:[{action:'learn',audience:'shared',
+    f.store.applyExperienceBatch('alpha',{id:'learn',changes:[{action:'learn',audience:'shared',reason:'原模板写明',
       text:'访谈引文使用原模板',situation:'访谈引文',source:'observation',evidence:[original],premise:original}]})
     const {id:memoryId} = memory(f)
     const live = f.store.selectExperience(task)
@@ -342,12 +445,12 @@ describe('自动维护的经验版本',()=>{
     expect(memory(f)).toMatchObject({version:1,status:'active',replacementPending:true})
     expect(f.open().view('alpha',true).sharedExperiences?.[0]).toMatchObject({replacementPending:true})
     const revise = {action:'revise',audience:'shared',memoryId,version:1,text:'访谈引文使用新模板',evidence:[replacement],
-      premise:replacement,supersedes:true}
+      premise:replacement,supersedes:true,reason:'新模板替代原模板'}
     f.store.applyExperienceBatch('alpha',{id:'revise',changes:[revise]})
     expect(memory(f)).toMatchObject({version:2,text:revise.text,maintenance:{actor:'system',action:'revise'}})
     expect(()=>operate(f,'restore',{memoryId,version:2,restoreVersion:1})).toThrow('材料已失效')
     const conflict = artifact('alternate','alternate-order')
-    const batch = {id:'pause',changes:[{action:'pause',audience:'shared',memoryId,version:2,evidence:[replacement,conflict]}]}
+    const batch = {id:'pause',changes:[{action:'pause',audience:'shared',memoryId,version:2,evidence:[replacement,conflict],reason:'两份模板矛盾'}]}
     f.store.applyExperienceBatch('alpha',batch)
     expect(f.store.selectExperience(task).entries).toEqual([])
     expect(memory(f)).toMatchObject({version:3,status:'retired',maintenance:{actor:'system',action:'pause'},conflict:[replacement,conflict]})

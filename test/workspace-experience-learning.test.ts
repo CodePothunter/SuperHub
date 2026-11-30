@@ -11,11 +11,18 @@ import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
 const dirs: string[] = []
 afterEach(() => { for (const path of dirs.splice(0)) rmSync(path, {recursive: true, force: true}) })
 
+type DreamEvidence = {key: string; kind: string; readable: boolean; excerpt?: string}
+type DreamEntry = {id: string; version: number; status: string; readOnly: boolean; text: string; evidence: DreamEvidence[]}
 type ModelInput = {
   text?: string
   kind?: string
+  summary?: string
   evidence: (ExperienceEvidence & {original?: boolean})[]
-  existing: {id: string; version?: number; text: string; replacement?: string}[]
+  existing: {id: string; version?: number; text: string; readOnly?: boolean; replacement?: string}[]
+  /** Dream input. */
+  audience?: {workspaceId: string | null; member: string | null}
+  entries?: DreamEntry[]
+  otherAudiences?: {id: string; version: number; audience: string; text: string}[]
 }
 type Answer = (input: ModelInput) => unknown | Promise<unknown>
 
@@ -39,7 +46,11 @@ function setup(now?: () => Date) {
   }
   const edit = (action: string, requestId: string, fields: Record<string, unknown>) =>
     store.apply('alpha', {action, requestId, audience: 'shared', ...fields})
-  return {root, store, open, edit, requests}
+  /** The organizer's own writes, as a model-judged batch would make them. */
+  const system = (id: string, changes: Record<string, unknown>[], workspaceId = 'alpha') =>
+    store.applyExperienceBatch(workspaceId, {id, changes})
+  const dreams = () => requests.filter(input => input.entries)
+  return {root, store, open, edit, system, requests, dreams}
 }
 
 const resultText = 'pnpm test -- version cache: 3 tests passed'
@@ -47,12 +58,14 @@ function result(id = 'native-result-1', kind: ExperienceEvidence['kind'] = 'test
   return {id, workspaceId: 'alpha', kind: 'delivery', sessionId: 'test-session', turnId: 'test-turn', summary: resultText,
     evidence: [{kind, id: 'test-proof', workspaceId: 'alpha', sessionId: 'test-session', quote: resultText}]}
 }
-const observe = ({evidence}: ModelInput) => ({
-  changes: [{action: 'learn', text: resultText, claim: 'observation', exactEvidenceQuote: resultText,
-    situation: '版本缓存已有测试', boundary: '只覆盖这三项缓存行为', basis: [evidence[0]!.id]}],
+/** A candidate the model does not adopt yet: wording identical to the original does not make it active. */
+const observe = (input: ModelInput) => input.entries ? {changes: []} : ({
+  changes: [{action: 'learn', text: resultText, situation: '版本缓存已有测试', boundary: '只覆盖这三项缓存行为',
+    basis: [input.evidence[0]!.id], verdict: 'candidate', reason: '只有一次测试结果', missing: '另一张工单的同类结果'}],
 })
 const askToRemember = {id: 'owner-1', workspaceId: 'alpha', sessionId: 'test-session',
   text: '以后修版本缓存要检查同类调用路径'}
+const queueFile = (root: string) => join(root, 'ops', 'superhub-experience-learning', workspaceFingerprint('brain') + '.json')
 
 function artifact(id: string, orderId: string, quote: string): ExperienceSignal {
   const sessionId = 'interviews', workspaceId = 'alpha'
@@ -85,29 +98,250 @@ describe('SuperHub 经验学习', () => {
     expect(f.requests).toHaveLength(0)
   })
 
-  it('只把有精确结果的观察采纳，模型评议保留为候选，忽略不存在或他区依据', async () => {
+  it('模型给出 accept 才直接生效，理由取自模型；与原文逐字相同但没有采纳结论时只是候选', async () => {
     const f = setup()
-    const learning = f.open(input => {
-      const response = observe(input)
-      return {changes: [...response.changes,
-        {action: 'learn', text: '不要采用模型捏造的依据', basis: ['invented-id']},
-        {action: 'learn', text: '所有缓存都应该永远绕过强制刷新', basis: [input.evidence[0]!.id], claim: 'inference'}]}
-    })
-    // Separate areas would not share any authorized source text. A mismatched reference never reaches the model.
-    const other = result('cross-workspace-try')
-    expect(learning.observe({...other, workspaceId: 'beta'})).toBeUndefined()
-    await learning.settle(result())
-    expect(f.store.experienceMemories('alpha').map(({text, status, source}) => [text, status, source])).toEqual([
-      [resultText, 'active', 'observation'],
-      ['所有缓存都应该永远绕过强制刷新', 'proposed', 'suggestion'],
-    ])
-    const review = result('review-only', 'model-review')
-    await learning.settle({...review, kind: 'review', evidence: [{...review.evidence[0]!, quote: '看上去通过'}]})
-    expect(f.store.experienceMemories('alpha').filter(memory => memory.status === 'active')).toHaveLength(1)
+    const cited = (input: ModelInput) => input.evidence[0]!.id
+    await f.open(input => ({changes: [{action: 'learn', text: resultText, situation: '版本缓存已有测试', boundary: '只覆盖这三项缓存行为',
+      basis: [cited(input)], reason: '测试输出原样', citations: [{basis: cited(input), quote: resultText}]}]})).settle(result())
+    const [candidate] = f.store.experienceMemories('alpha')
+    expect(candidate).toMatchObject({text: resultText, status: 'proposed', source: 'suggestion',
+      maintenance: {action: 'learn', actor: 'system', reason: '测试输出原样'}})
+    expect(f.store.selectExperience({workspaceId: 'alpha', task: 'version cache tests'}).entries).toEqual([])
 
-    const fresh = setup()
-    await fresh.open(observe).settle(result('review-only', 'model-review'))
-    expect(fresh.store.experienceMemories('alpha')[0]).toMatchObject({status: 'proposed', source: 'suggestion'})
+    const reason = '两次修复都在核对同类调用路径后才通过，以后修缓存可以直接照做'
+    await f.open(input => ({changes: [{action: 'learn', text: '修版本缓存后逐一检查同类调用路径', situation: '版本缓存修复',
+      boundary: '只限本项目的缓存层', basis: [cited(input)], verdict: 'accept', reason}]})).settle(result('second'))
+    const adopted = f.store.experienceMemories('alpha').find(memory => memory.text.startsWith('修版本缓存'))
+    expect(adopted).toMatchObject({status: 'active', source: 'suggestion', maintenance: {action: 'accept', actor: 'system', reason}})
+    expect(f.store.selectExperience({workspaceId: 'alpha', task: '修版本缓存 同类调用路径'}).entries).toEqual([
+      expect.objectContaining({id: adopted!.id})])
+
+    // The same evidence again: the model's verdict alone adopts the waiting candidate, with its own reason.
+    await f.open(input => ({changes: [{action: 'support', id: input.existing.find(entry => entry.text === resultText)!.id,
+      basis: [cited(input)], verdict: 'accept', reason: '第三次运行与原测试一致，可以直接使用'}]})).settle(result('third'))
+    expect(f.store.experienceMemories('alpha').find(memory => memory.id === candidate!.id)).toMatchObject({status: 'active',
+      version: 2, maintenance: {action: 'accept', actor: 'system', reason: '第三次运行与原测试一致，可以直接使用'}})
+    expect(() => f.system('no-reason', [{action: 'learn', audience: 'shared', text: '没有理由的采纳'}])).toThrow('理由')
+    expect(() => f.system('no-accept-reason', [{action: 'accept', audience: 'shared', memoryId: adopted!.id, version: 1}]))
+      .toThrow('理由')
+  })
+
+  it('引用清单外、他区或已删除工单的证据、引文不在原件里的项被丢弃，其余照写；答复无法解析时不写', async () => {
+    const f = setup()
+    const ok = result()
+    const deleted: ExperienceEvidence = {kind: 'group', id: 'deleted-line', workspaceId: 'alpha', sessionId: 'test-session',
+      orderId: 'deleted-order', messageId: 'g-3', quote: '已删除工单里的发言'}
+    const signal = {...ok, id: 'mixed', evidence: [...ok.evidence, deleted,
+      {...ok.evidence[0]!, id: 'beta-proof', workspaceId: 'beta'}]}
+    const extra = {verifyEvidence: (item: ExperienceEvidence) => item.orderId !== 'deleted-order'}
+    const learning = f.open(input => {
+      expect(input.evidence.map(item => [item.kind, item.workspaceId, item.orderId ?? null])).toEqual([['test', 'alpha', null]])
+      const key = input.evidence[0]!.id
+      return {changes: [
+        {action: 'learn', text: '凭空依据', basis: ['invented-id'], verdict: 'accept', reason: '模型编的编号'},
+        {action: 'learn', text: '引文对不上', basis: [key], verdict: 'accept', reason: '引文改了数字',
+          citations: [{basis: key, quote: 'version cache: 5 tests passed'}]},
+        {action: 'learn', text: '合法的一项', basis: [key], reason: '只有一次结果', citations: [{basis: key, quote: '3 tests passed'}]},
+      ]}
+    }, extra)
+    expect(await learning.settle(signal)).toMatchObject({processed: 1, changes: 1, failed: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => [memory.text, memory.status])).toEqual([['合法的一项', 'proposed']])
+    learning.dispose()
+
+    const before = f.store.experienceMemories('alpha')
+    for (const answer of ['不是 JSON', {changes: '没有列表'}, {changes: Array.from({length: 4}, () => ({action: 'review'}))}]) {
+      const broken = f.open(() => answer, extra)
+      await expect(broken.settle(result('broken'))).rejects.toThrow()
+      broken.dispose()
+    }
+    expect(f.store.experienceMemories('alpha')).toEqual(before)
+    expect(JSON.parse(readFileSync(queueFile(f.root), 'utf8')).pending).toHaveLength(1)
+  })
+
+  it('主人原话与主人手动采纳的条目只读：整理只能写建议复核，改写、停用和合并都被拒', async () => {
+    const f = setup()
+    const owner = f.edit('learn', 'owner', {text: '以后核对缓存路径'}).sharedExperiences![0]!
+    const candidate = f.edit('learn', 'candidate', {text: '缓存清理后重新预热', proposed: true}).sharedExperiences!
+      .find(memory => memory.status === 'proposed')!
+    f.edit('accept', 'manual-accept', {memoryId: candidate.id, version: candidate.version})
+    f.system('legacy', [{action: 'learn', audience: 'shared', text: '以后核对缓存路径。', reason: '旧数据', source: 'suggestion'}])
+    const path = join(f.root, 'ops', 'superhub-staff', workspaceFingerprint('brain') + '.json')
+    const raw = JSON.parse(readFileSync(path, 'utf8'))
+    // Adopted by hand before maintenance was recorded.
+    delete raw.memories.find((memory: {text: string}) => memory.text === '以后核对缓存路径。').maintenance
+    writeFileSync(path, JSON.stringify(raw))
+    const legacy = f.store.experienceMemories('alpha').find(memory => memory.text === '以后核对缓存路径。')!
+    const before = f.store.experienceMemories('alpha').map(memory => [memory.id, memory.version, memory.status])
+    const learning = f.open(input => {
+      expect(input.entries!.every(entry => entry.readOnly)).toBe(true)
+      return {changes: [
+        {action: 'revise', id: owner.id, version: owner.version, text: '核对缓存路径和预热', basis: [input.entries![0]!.evidence[0]?.key], reason: '改写'},
+        {action: 'retire', id: candidate.id, reason: '模型觉得过时'},
+        {action: 'merge', id: owner.id, duplicateId: legacy.id, reason: '同一句话'},
+        {action: 'review', id: legacy.id, reason: '与主人原话重复，建议主人决定保留哪条'},
+      ]}
+    })
+    expect(await learning.flush('alpha')).toMatchObject({processed: 1, changes: 1, failed: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => [memory.id, memory.version, memory.status])).toEqual(before)
+    expect(f.store.view('alpha', true).sharedExperiences?.find(memory => memory.id === legacy.id)).toMatchObject({
+      reviewNote: {reason: '与主人原话重复，建议主人决定保留哪条'}, reviewSuggested: true})
+    for (const change of [{action: 'retire', memoryId: candidate.id, version: 2}, {action: 'revise', memoryId: owner.id, version: 1, text: '改'},
+      {action: 'merge', memoryId: owner.id, version: 1, duplicateId: legacy.id, duplicateVersion: legacy.version}]) {
+      expect(() => f.system('owner-' + change.action, [{...change, audience: 'shared', reason: '整理'}])).toThrow('主人确认')
+    }
+  })
+
+  it('主人停用过的内容，整理不能以相同内容再次记回或采纳；主人自己重新记下后不再拦截', async () => {
+    const f = setup()
+    const first = f.edit('learn', 'owner-version', {text: resultText}).sharedExperiences![0]!
+    f.edit('retire', 'owner-retires', {memoryId: first.id, version: first.version, reason: '不再适用'})
+    const learning = f.open(input => input.entries ? {changes: []} : {changes: [
+      {action: 'learn', text: ' PNPM test — version cache:  3 tests passed。', basis: [input.evidence[0]!.id], verdict: 'accept', reason: '原样'},
+    ]})
+    expect(await learning.settle(result())).toMatchObject({processed: 1, changes: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => memory.status)).toEqual(['retired'])
+    expect(() => f.system('relearn', [{action: 'learn', audience: 'shared', text: resultText, proposed: true}])).toThrow('不能自动记回')
+    const staffMember = f.store.apply('alpha', {action: 'create', name: '雪松', brief: '测试', requestId: 'member'}).members[0]!
+    // Another audience is not affected by the owner's decision for the shared one.
+    f.system('member-copy', [{action: 'learn', audience: 'staff', staffId: staffMember.id, text: resultText, proposed: true}])
+    f.edit('learn', 'owner-again', {text: resultText})
+    f.system('after-owner', [{action: 'learn', audience: 'shared', text: resultText, proposed: true}])
+    expect(f.store.experienceMemories('alpha').filter(memory => memory.text === resultText)).toHaveLength(4)
+  })
+
+  it('主人停用的正文还留在另一条系统条目上时，Dream 只改情境也被单项丢弃，同批其他变更照写', async () => {
+    const f = setup()
+    const proof: ExperienceEvidence = {kind: 'delivery', id: 'report', workspaceId: 'alpha', sessionId: 'group', orderId: 'order',
+      messageId: 'g-1', quote: '交付前核对了每条引文的出处'}
+    const owner = f.edit('learn', 'owner', {text: '交付前核对引文出处'}).sharedExperiences![0]!
+    f.system('entries', [
+      {action: 'learn', audience: 'shared', text: '交付前核对引文出处。', reason: '回报', evidence: [proof]},
+      {action: 'learn', audience: 'shared', text: '64 静卦、4032 个组合通过对照', reason: '测试输出原样'},
+    ])
+    f.edit('retire', 'owner-retires', {memoryId: owner.id, version: 1, reason: '不再适用'})
+    const copy = f.store.experienceMemories('alpha').find(memory => memory.text === '交付前核对引文出处。')!
+    const output = f.store.experienceMemories('alpha').find(memory => memory.text.startsWith('64'))!
+    const learning = f.open(input => {
+      const entry = input.entries!.find(item => item.id === copy.id)!
+      return {changes: [
+        {action: 'revise', id: copy.id, version: 1, situation: '所有交付', basis: [entry.evidence[0]!.key], reason: '情境更宽'},
+        {action: 'retire', id: output.id, version: 1, reason: '一次测试的计数，需要时可重读测试输出'},
+      ]}
+    })
+    expect(await learning.flush('alpha')).toMatchObject({changes: 1, failed: 0, pending: 0})
+    const after = f.store.experienceMemories('alpha')
+    expect(after.find(memory => memory.id === copy.id)).toMatchObject({version: 1, status: 'active'})
+    expect(after.find(memory => memory.id === copy.id)).not.toHaveProperty('situation')
+    expect(after.find(memory => memory.id === output.id)).toMatchObject({version: 2, status: 'retired'})
+  })
+
+  it('同一工作区里共同条目与成员专属条目同文时，Dream 保留共同条目，被合并的专属副本可从历史恢复', async () => {
+    const f = setup()
+    const member = f.store.apply('alpha', {action: 'create', name: '雪松', brief: '测试', requestId: 'member'}).members[0]!
+    const rule = '时间必须显式带 UTC 偏移，仅支持整分钟'
+    f.system('copies', [{action: 'learn', audience: 'shared', text: rule, reason: '接口说明'},
+      {action: 'learn', audience: 'staff', staffId: member.id, text: rule, reason: '接口说明'}])
+    const shared = f.store.experienceMemories('alpha').find(memory => memory.audience === 'shared')!
+    const own = f.store.experienceMemories('alpha').find(memory => memory.audience === 'staff')!
+    const learning = f.open(input => {
+      if (input.audience?.member === null) {
+        expect(input.otherAudiences).toEqual([expect.objectContaining({id: own.id, audience: 'staff:雪松', text: rule})])
+        return {changes: [{action: 'merge', id: shared.id, duplicateId: own.id, reason: '与本区共同经验相同，雪松也会收到共同条目'}]}
+      }
+      return {changes: []}
+    })
+    // G5: a member's copy never absorbs the shared entry; that would narrow the audience.
+    expect(() => f.system('reverse', [{action: 'merge', audience: 'staff', staffId: member.id, memoryId: own.id, version: 1,
+      duplicateId: shared.id, duplicateVersion: 1, reason: '反向合并'}])).toThrow('受众')
+    expect(await learning.flush('alpha')).toMatchObject({processed: 2, changes: 1, failed: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => [memory.audience, memory.status])).toEqual([['shared', 'active'], ['staff', 'retired']])
+    const retired = f.store.view('alpha').retiredMemories?.find(memory => memory.id === own.id)
+    expect(retired).toMatchObject({maintenance: {action: 'retire', actor: 'system', reason: '与本区共同经验相同，雪松也会收到共同条目'},
+      previousVersions: [1]})
+    expect(f.store.selectExperience({workspaceId: 'alpha', staffId: member.id, task: '时间 UTC 偏移'}).entries.map(entry => entry.id))
+      .toEqual([shared.id])
+    // Nothing new after the merge: the next dream does not ask about the same entries again.
+    expect(await learning.flush('alpha')).toMatchObject({processed: 0, changes: 0})
+    // The member's batch had nothing left to review after the merge.
+    expect(f.dreams()).toHaveLength(1)
+    f.store.apply('alpha', {action: 'restore', staffId: member.id, memoryId: own.id, version: retired!.version, restoreVersion: 1, requestId: 'restore'})
+    expect(f.store.experienceMemories('alpha').find(memory => memory.id === own.id)).toMatchObject({status: 'active', text: rule})
+  })
+
+  it('Dream 按受众分批、候选与近期送达优先，同一状态不再调用模型，旧版候选待办直接完成', async () => {
+    const f = setup()
+    f.system('many', Array.from({length: 31}, (_, index) => ({action: 'learn', audience: 'shared',
+      text: '条目 ' + String(index).padStart(2, '0'), reason: '测试', ...(index === 30 && {proposed: true})})))
+    const delivered = f.store.experienceMemories('alpha').find(memory => memory.text === '条目 17')!
+    f.system('marker', [{action: 'revise', audience: 'shared', memoryId: delivered.id, version: 1, text: '送达标记 marker', reason: '测试'}])
+    const selection = f.store.selectExperience({workspaceId: 'alpha', task: '送达标记 marker'})
+    f.store.recordExperienceDelivery(selection, {sessionId: 's', turnId: 't', executorId: 'e'})
+    const learning = f.open(() => ({changes: []}))
+    expect(await learning.flush('alpha')).toMatchObject({processed: 2, changes: 0, failed: 0})
+    const [first, second] = f.dreams()
+    expect(first!.entries).toHaveLength(30)
+    expect(second!.entries).toHaveLength(1)
+    expect(first!.entries!.slice(0, 2).map(entry => [entry.status, entry.text])).toEqual([['proposed', '条目 30'], ['active', '送达标记 marker']])
+    expect(await learning.flush('alpha')).toMatchObject({processed: 0})
+    expect(await learning.flush()).toMatchObject({processed: 0})
+    expect(f.dreams()).toHaveLength(2)
+
+    const queue = JSON.parse(readFileSync(queueFile(f.root), 'utf8'))
+    const legacy = {kind: 'candidate', memory: {id: delivered.id, version: 2}, policy: 1}
+    queue.pending.push({id: 'legacy-candidate', hash: workspaceFingerprint(legacy), workspaceId: 'alpha', material: legacy})
+    writeFileSync(queueFile(f.root), JSON.stringify(queue))
+    expect(await learning.flush('alpha')).toMatchObject({processed: 1, changes: 0, pending: 0})
+    expect(JSON.parse(readFileSync(queueFile(f.root), 'utf8')).receipts['legacy-candidate']).toBe(workspaceFingerprint(legacy))
+    expect(f.requests).toHaveLength(2)
+  })
+
+  it('Dream 交给模型宿主读出的原文，读不到或已删除的证据标为不可读且不能作为采纳依据', async () => {
+    const f = setup()
+    const where = {workspaceId: 'alpha', sessionId: 'group'}
+    const gone: ExperienceEvidence = {...where, kind: 'group', id: 'gone', messageId: 'g-1', orderId: 'kept', quote: '存的引文'}
+    const deleted: ExperienceEvidence = {...where, kind: 'delivery', id: 'deleted', orderId: 'deleted-order', messageId: 'g-2'}
+    const readable: ExperienceEvidence = {...where, kind: 'delivery', id: 'present', orderId: 'kept', messageId: 'g-3'}
+    f.system('candidates', [
+      {action: 'learn', audience: 'shared', text: '只有读不到的依据', proposed: true, evidence: [gone, deleted]},
+      {action: 'learn', audience: 'shared', text: '有可读原文的做法', proposed: true, evidence: [readable]},
+    ])
+    const learning = f.open(input => {
+      const unread = input.entries!.find(entry => entry.text === '只有读不到的依据')!
+      const read = input.entries!.find(entry => entry.text === '有可读原文的做法')!
+      expect(unread.evidence.map(({kind, readable, excerpt}) => [kind, readable, excerpt])).toEqual([
+        ['group', false, undefined], ['delivery', false, undefined]])
+      expect(read.evidence).toEqual([{key: expect.stringMatching(/^e\d$/), kind: 'delivery', readable: true, excerpt: '回报原文：present'}])
+      const [key] = read.evidence.map(item => item.key)
+      return {changes: [
+        {action: 'accept', id: unread.id, basis: [unread.evidence[0]!.key], reason: '看起来可以'},
+        {action: 'accept', id: read.id, basis: [key], reason: '回报原文写明了这样做的结果', citations: [{basis: key, quote: '回报原文'}]},
+      ]}
+    }, {verifyEvidence: item => item.orderId !== 'deleted-order',
+      readEvidence: item => item.id === 'gone' ? undefined : {excerpt: '回报原文：' + item.id}})
+    expect(await learning.flush('alpha')).toEqual({processed: 1, changes: 1, pending: 0, failed: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => [memory.text, memory.status, memory.maintenance?.reason])).toEqual([
+      ['只有读不到的依据', 'proposed', undefined], ['有可读原文的做法', 'active', '回报原文写明了这样做的结果']])
+  })
+
+  it('Dream 用 keep 写明候选还缺什么，不升版本；淘汰一次性输出并写明理由', async () => {
+    const f = setup()
+    const where = {workspaceId: 'alpha', sessionId: 'group', orderId: 'order'}
+    f.system('entries', [
+      {action: 'learn', audience: 'shared', text: '交付前先核对引文出处', proposed: true,
+        evidence: [{...where, kind: 'delivery', id: 'report', messageId: 'g-1'}]},
+      {action: 'learn', audience: 'shared', text: '64 静卦、4032 个组合通过对照', reason: '测试输出原样'},
+    ])
+    const [candidate, output] = f.store.experienceMemories('alpha')
+    const learning = f.open(() => ({changes: [
+      {action: 'keep', id: candidate!.id, version: 1, missing: '另一张工单里同样核对出处的结果', reason: '只有一份回报'},
+      {action: 'retire', id: output!.id, version: 1, reason: '一次测试的计数，需要时可重读测试输出'},
+    ]}))
+    expect(await learning.flush('alpha')).toMatchObject({changes: 2})
+    expect(f.store.view('alpha', true).sharedExperiences).toEqual([
+      expect.objectContaining({id: candidate!.id, version: 1, status: 'proposed', pendingReason: '另一张工单里同样核对出处的结果'}),
+      expect.objectContaining({id: output!.id, version: 2, status: 'retired',
+        maintenance: expect.objectContaining({actor: 'system', action: 'retire', reason: '一次测试的计数，需要时可重读测试输出'})}),
+    ])
   })
 
   it('主人临时指令不落库，明确的长期要求按原话入库且重启后保持幂等', async () => {
@@ -124,10 +358,31 @@ describe('SuperHub 经验学习', () => {
     expect(f.store.experienceMemories('alpha')).toHaveLength(1)
   })
 
+  it('升级前已解读但未提交的主人原话按原变更集提交，不让模型重新解读', async () => {
+    const f = setup()
+    const blocked = f.open(input => ({action: 'remember', quote: input.text}), {staff: {
+      experienceMemories: f.store.experienceMemories.bind(f.store),
+      experienceDeliveries: f.store.experienceDeliveries.bind(f.store),
+      view: f.store.view.bind(f.store),
+      applyExperienceBatch() { throw new Error('not committed') },
+    }})
+    await expect(blocked.interpretOwner(askToRemember)).rejects.toThrow('not committed')
+    blocked.dispose()
+    const queue = JSON.parse(readFileSync(queueFile(f.root), 'utf8'))
+    queue.pending[0].batch.policy = 1
+    writeFileSync(queueFile(f.root), JSON.stringify(queue))
+    // Asked again, the model would now read the same words as a one-off.
+    const recovered = f.open(input => input.entries ? {changes: []} : {action: 'none'})
+    expect(await recovered.flush('alpha')).toMatchObject({failed: 0, pending: 0})
+    expect(f.store.experienceMemories('alpha')).toEqual([expect.objectContaining({text: askToRemember.text, status: 'active',
+      source: 'owner', maintenance: expect.objectContaining({actor: 'owner'})})])
+    expect(f.requests.filter(input => input.text !== undefined)).toHaveLength(1)
+  })
+
   it('只把经验存储能接收的依据交给整理模型，全部引用仍能落盘', async () => {
     const f = setup()
     const learning = f.open(input => ({
-      changes:[{action:'learn',text:'使用真实缓存检查结果',basis:input.evidence.map(evidence=>evidence.id)}],
+      changes:[{action:'learn',text:'使用真实缓存检查结果',basis:input.evidence.map(evidence=>evidence.id),reason:'多份测试结果'}],
     }))
     const signal = result()
     expect(await learning.settle({...signal,evidence:Array.from({length:EXPERIENCE_EVIDENCE_LIMIT + 2},(_,index)=>
@@ -135,19 +390,25 @@ describe('SuperHub 经验学习', () => {
     expect(f.store.experienceMemories('alpha')[0]?.evidence).toHaveLength(EXPERIENCE_EVIDENCE_LIMIT)
   })
 
-  it('群聊点名的长期做法属于指定幕僚，旧候选按版本整理，即使没有新成果也不重读历史', async () => {
+  it('群聊点名的长期做法属于指定幕僚；Dream 把重复的候选合并到主人条目，没有新变化时不再重读', async () => {
     const f = setup()
     const member = f.store.apply('alpha', {action: 'create', name: '雪松', brief: '测试', requestId: 'member'}).members[0]!
-    f.edit('learn', 'old-active', {text: resultText})
+    const active = f.edit('learn', 'old-active', {text: resultText}).sharedExperiences![0]!
     f.edit('learn', 'old-candidate', {text: resultText, proposed: true})
     const quote = '雪松，以后修版本缓存要检查同类调用路径'
-    const learning = f.open(() => ({action: 'remember', quote, staffName: '雪松'}))
+    const learning = f.open(input => {
+      if (!input.entries) return {action: 'remember', quote, staffName: '雪松'}
+      const duplicate = input.entries.find(entry => entry.status === 'proposed')
+      return {changes: duplicate ? [{action: 'merge', id: active.id, duplicateId: duplicate.id, reason: '与已采纳的主人条目相同'}] : []}
+    })
     await learning.interpretOwner({...askToRemember, text: quote})
     expect(f.store.experienceMemories('alpha').find(memory => memory.text === quote))
       .toMatchObject({staffId: member.id, audience: 'staff', status: 'active'})
-    expect(await learning.flush('alpha')).toMatchObject({processed: 1, changes: 1, pending: 0, failed: 0})
-    expect(f.store.experienceMemories('alpha').find(memory => memory.status === 'retired')?.text).toBe(resultText)
-    expect(f.requests).toHaveLength(1)
+    expect(await learning.flush('alpha')).toMatchObject({processed: 2, changes: 1, pending: 0, failed: 0})
+    expect(f.store.experienceMemories('alpha').map(memory => [memory.text, memory.status, memory.maintenance?.reason])).toEqual([
+      [resultText, 'active', undefined], [resultText, 'retired', '与已采纳的主人条目相同'], [quote, 'active', undefined]])
+    expect(await learning.flush('alpha')).toMatchObject({processed: 0, changes: 0})
+    expect(f.requests).toHaveLength(3)
   })
 
   it('变更提交后、处理位置写入前中断时，重启以同一变更集回放，周时钟和手动走同一队列', async () => {
@@ -166,17 +427,19 @@ describe('SuperHub 经验学习', () => {
     expect(first.startedAt).toBe(cutoff)
     await expect(first.settle(result())).rejects.toThrow('simulated crash')
     first.dispose()
-    const queuePath = join(f.root, 'ops', 'superhub-experience-learning', workspaceFingerprint('brain') + '.json')
-    const queue = JSON.parse(readFileSync(queuePath, 'utf8'))
+    const queue = JSON.parse(readFileSync(queueFile(f.root), 'utf8'))
     delete queue.pending[0].batch.policy
-    writeFileSync(queuePath, JSON.stringify(queue))
-    const recovered = f.open(() => { throw new Error('unexpected reanalysis') })
+    writeFileSync(queueFile(f.root), JSON.stringify(queue))
+    const recovered = f.open(input => {
+      if (!input.entries) throw new Error('unexpected reanalysis')
+      return {changes: []}
+    })
     expect(recovered.startedAt).toBe(cutoff)
     const [weekly, manual] = await Promise.all([recovered.scheduled('clock:weekly-dream:2026-11-29'), recovered.flush('alpha')])
-    expect(weekly).toMatchObject({processed: 1, changes: 0, pending: 0, failed: 0})
+    expect(weekly).toMatchObject({processed: 2, changes: 0, pending: 0, failed: 0})
     expect(manual).toMatchObject({processed: 0, changes: 0, pending: 0, failed: 0})
     expect(f.store.experienceMemories('alpha')).toHaveLength(1)
-    expect(f.requests).toHaveLength(1)
+    expect(f.requests).toHaveLength(2)
     recovered.dispose()
     expect(await f.open(observe).scheduled('clock:weekly-dream:2026-11-29')).toBeUndefined()
   })
@@ -188,7 +451,9 @@ describe('SuperHub 经验学习', () => {
     const signal = result()
     const mock: Answer = input => {
       if (f.requests.length === 1) f.edit('retire', 'retire-while-organizing', {memoryId: original!.id, version: original!.version})
-      return {changes: [...observe(input).changes, {action: 'learn', text: '新的同区候选', basis: [input.evidence[0]!.id]}]}
+      if (input.entries) return {changes: []}
+      return {changes: [{action: 'learn', text: resultText, basis: [input.evidence[0]!.id], verdict: 'accept', reason: '原样'},
+        {action: 'learn', text: '新的同区候选', basis: [input.evidence[0]!.id], reason: '只有一次结果'}]}
     }
     const learning = f.open(mock)
     learning.observe(signal)
@@ -196,7 +461,7 @@ describe('SuperHub 经验学习', () => {
     expect(f.store.experienceMemories('alpha').map(memory => [memory.text, memory.status])).toEqual([[resultText, 'retired']])
     expect(await learning.flush('alpha')).toMatchObject({pending: 0, failed: 0, changes: 1})
     await learning.settle(signal)
-    expect(f.requests).toHaveLength(2)
+    expect(f.requests.filter(input => !input.entries)).toHaveLength(2)
     expect(f.store.experienceMemories('alpha').map(memory => [memory.text, memory.status])).toEqual([
       [resultText, 'retired'], ['新的同区候选', 'proposed'],
     ])
@@ -225,51 +490,6 @@ describe('SuperHub 经验学习', () => {
     expect(f.store.experienceMemories('beta')).toHaveLength(0)
   })
 
-  it('同一工单多次证明或异单转发现有原件只算一次，第二份独立原件让候选在下一单自动送达', async () => {
-    const f = setup()
-    const method = '访谈引文保留时间戳以便复核'
-    const condition = '已获准录音的访谈引文'
-    const performed = '摘录加注时间戳'
-    const firstResult = '对照录音核对了第 1 条引文'
-    const alternateResult = '同一访谈补核第 3 条引文'
-    const secondResult = '对照录音核对了第 2 条引文'
-    const firstQuote = [condition, performed, firstResult].join('。')
-    const alternateQuote = [condition, performed, alternateResult].join('。')
-    const secondQuote = [condition, performed, secondResult].join('。')
-    const model: Answer = input => {
-      const item = input.evidence[0]!
-      const existing = input.existing.find(candidate => candidate.text === method)
-      const result = [firstResult, alternateResult, secondResult].find(phrase => item.quote?.includes(phrase))
-      return {changes: [{action: existing ? 'support' : 'learn', id: existing?.id, text: method, basis: [item.id],
-        ...(item.original && {proofs: [{basis: item.id, method: performed, condition, result}]})}]}
-    }
-    const learning = f.open(model)
-    const original = artifact('report-1', 'order-1', firstQuote)
-    const selection = () => f.store.selectExperience({workspaceId: 'alpha', task: '访谈引文保留时间戳以便复核'})
-    await learning.settle({...original, id: 'initial-summary', evidence: [{...original.evidence[0]!, kind: 'delivery'}]})
-    expect(f.store.experienceMemories('alpha')[0]).toMatchObject({status: 'proposed'})
-    await learning.settle(original)
-    expect(f.store.experienceMemories('alpha')[0]).toMatchObject({status: 'proposed', situation: condition, supports: [{orderId: 'order-1'}]})
-    await learning.settle(artifact('report-1-new', 'order-1', alternateQuote))
-    await learning.settle(artifact('report-copied', 'order-copied', firstQuote))
-    await learning.settle(artifact('report-alternate-copied', 'order-copied', alternateQuote))
-    expect(f.store.view('alpha').sharedExperiences?.[0]?.supportCount).toBe(1)
-    expect(selection().entries).toEqual([])
-    const second = artifact('report-2', 'order-2', secondQuote)
-    await learning.settle(second)
-    const [adopted] = f.store.experienceMemories('alpha')
-    expect(adopted).toMatchObject({status: 'active', maintenance: {actor: 'system', action: 'accept'},
-      supports: [{orderId: 'order-1'}, {orderId: 'order-1'}, {orderId: 'order-2'}]})
-    const sent = selection()
-    expect(sent.entries).toEqual([expect.objectContaining({id: adopted!.id, version: adopted!.version})])
-    f.store.recordExperienceDelivery(sent, {sessionId: 'interviews', turnId: 'turn-3', executorId: 'main', orderId: 'order-3'})
-    expect(f.store.experienceDeliveries({workspaceId: 'alpha', turnId: 'turn-3'})[0]).toMatchObject({
-      entries: [{id: adopted!.id, version: adopted!.version}],
-    })
-    await learning.settle(second)
-    expect(f.store.experienceMemories('alpha')[0]?.version).toBe(adopted!.version)
-  })
-
   it('保存自动更正、证据冲突和自动过期的来源及历史，人工恢复后同一次整理不会重开冲突', async () => {
     const f = setup()
     const old = '按行号引用'
@@ -289,35 +509,37 @@ describe('SuperHub 经验学习', () => {
       const item = input.evidence[0]!
       const incumbent = input.existing[0]
       if (item.quote === first.evidence[0]!.quote) {
-        return {changes: [{action: 'learn', text: old, exactEvidenceQuote: old, claim: 'observation',
-          situation: '访谈引文规则', boundary: '只限这份模板', basis: [item.id], premise: item.id}]}
+        return {changes: [{action: 'learn', text: old, situation: '访谈引文规则', boundary: '只限这份模板', basis: [item.id],
+          premise: item.id, verdict: 'accept', reason: '正式模板写明按行号引用'}]}
       }
       if (item.quote === next.evidence[0]!.quote) {
         expect(incumbent?.replacement).toBe(item.id)
-        return {changes: [{action: 'revise', id: incumbent!.id, oldQuote: old, exactEvidenceQuote: revised, basis: [item.id]}]}
+        return {changes: [{action: 'revise', id: incumbent!.id, text: revised, basis: [item.id], reason: '新版模板改为段号'}]}
       }
       if (item.quote === conflict.evidence[0]!.quote) {
-        return {changes: [{action: 'pause', id: incumbent!.id, oldQuote: revised, exactEvidenceQuote: opposing, basis: [item.id]}]}
+        return {changes: [{action: 'pause', id: incumbent!.id, basis: [item.id], reason: '另一张工单的同一模板写的是页码'}]}
       }
       return {changes: '没有可核实的新引用规则'}
     }
     const learning = f.open(model, {verifyOriginal: verification})
     await learning.settle({...first, summary: '访谈引文规则。' + old})
     const [before] = f.store.experienceMemories('alpha')
-    expect(before).toMatchObject({status: 'active', text: old, maintenance: {action: 'accept', actor: 'system'}})
+    expect(before).toMatchObject({status: 'active', text: old, premise: {id: 'old'},
+      maintenance: {action: 'accept', actor: 'system', reason: '正式模板写明按行号引用'}})
     await learning.settle({...next, summary: '访谈引文规则。' + revised})
     const [corrected] = f.store.experienceMemories('alpha')
     expect(corrected).toMatchObject({id: before!.id, version: before!.version + 1, status: 'active', text: revised,
-      maintenance: {action: 'revise', actor: 'system'}, premise: {id: 'new'}})
+      maintenance: {action: 'revise', actor: 'system', reason: '新版模板改为段号'}, premise: {id: 'new'}})
     expect(f.store.experienceVersion('alpha', before!.id, before!.version)).toMatchObject({text: old})
     await learning.settle({...conflict, summary: '访谈引文规则。' + revised})
     const [paused] = f.store.experienceMemories('alpha')
-    expect(paused).toMatchObject({status: 'retired', conflict: [{id: 'new'}, {id: 'contradictory'}],
-      maintenance: {action: 'pause', actor: 'system'}})
+    expect(paused).toMatchObject({status: 'retired', conflict: [{id: 'contradictory'}, {id: 'new'}],
+      maintenance: {action: 'pause', actor: 'system', reason: '另一张工单的同一模板写的是页码'}})
     f.edit('restore', 'owner-adjudicates', {memoryId: paused!.id, version: paused!.version, restoreVersion: corrected!.version})
     await learning.settle({...conflict, summary: '访谈引文规则。' + revised})
     expect(f.store.experienceMemories('alpha')[0]).toMatchObject({status: 'active', text: revised,
       maintenance: {action: 'restore', actor: 'manual'}})
+    // A verified replacement of the premise stops the entry even when the model gives no usable answer.
     await learning.settle(withdrawal)
     expect(f.store.experienceMemories('alpha')[0]).toMatchObject({status: 'retired',
       maintenance: {action: 'expire', actor: 'system'}, evidence: [{id: 'withdrawal'}]})
@@ -339,7 +561,7 @@ describe('SuperHub 经验学习', () => {
     expect(f.store.experienceMemories('alpha')[0]).toMatchObject({maintenance: {action: 'expire', actor: 'system'}})
   })
 
-  it('升级后重新复核已存的原件，但不会提交在旧规则下缓存且未执行的改动', async () => {
+  it('升级后不提交旧规则下缓存且未执行的改动；Dream 按读出的原件复核旧候选并由模型决定采纳', async () => {
     const f = setup()
     const signal = artifact('history', 'history-order', '可核实的时间戳示例')
     const oldDelivery: ExperienceEvidence = {...signal.evidence[0]!, kind: 'delivery', id: 'historical-receipt'}
@@ -349,7 +571,7 @@ describe('SuperHub 经验学习', () => {
     const legacy = JSON.parse(readFileSync(path, 'utf8'))
     delete legacy.memories[0].maintenance
     writeFileSync(path, JSON.stringify(legacy))
-    const blocked = f.open(observe, {staff: {...f.store,
+    const blocked = f.open(observe, {staff: {
       experienceMemories: f.store.experienceMemories.bind(f.store),
       experienceDeliveries: f.store.experienceDeliveries.bind(f.store),
       view: f.store.view.bind(f.store),
@@ -357,20 +579,20 @@ describe('SuperHub 经验学习', () => {
     }})
     await expect(blocked.settle(result())).rejects.toThrow('not committed')
     blocked.dispose()
-    const queuePath = join(f.root, 'ops', 'superhub-experience-learning', workspaceFingerprint('brain') + '.json')
-    const queue = JSON.parse(readFileSync(queuePath, 'utf8'))
+    const queue = JSON.parse(readFileSync(queueFile(f.root), 'utf8'))
     delete queue.pending[0].batch.policy
-    writeFileSync(queuePath, JSON.stringify(queue))
+    writeFileSync(queueFile(f.root), JSON.stringify(queue))
+    const reason = '交付原件里的时间戳示例与条目一致'
     const recovered = f.open(input => {
-      if (input.kind !== 'candidate-recheck') return {changes: []}
-      const item = input.evidence[0]!
-      const candidate = input.existing[0]!
-      return {changes: [{action: 'accept', id: candidate.id, text: candidate.text, exactEvidenceQuote: item.quote,
-        claim: 'observation', basis: [item.id]}]}
+      if (!input.entries) return {changes: []}
+      const [candidate] = input.entries
+      const original = candidate!.evidence.find(item => item.kind === 'artifact')!
+      expect(original).toMatchObject({readable: true, excerpt: signal.evidence[0]!.quote})
+      return {changes: [{action: 'accept', id: candidate!.id, basis: [original.key], reason}]}
     }, {resolveOriginals: item => item.id === oldDelivery.id ? signal.evidence : []})
     expect(await recovered.flush('alpha')).toMatchObject({processed: 2, changes: 1, failed: 0, pending: 0})
     expect(f.store.experienceMemories('alpha')).toEqual([expect.objectContaining({text: signal.evidence[0]!.quote,
-      status: 'active', maintenance: {action: 'accept', actor: 'system', at: expect.any(String), reason: expect.any(String)}})])
+      status: 'active', maintenance: {action: 'accept', actor: 'system', at: expect.any(String), reason}})])
   })
 
   it('共同经验的整理计数与模型输入都不包含专属材料', async () => {
@@ -382,31 +604,8 @@ describe('SuperHub 经验学习', () => {
       evidence: privateResult.evidence.map(item => ({...item, staffId: member.id}))})
     expect(await learning.flush('alpha', true)).toEqual({processed: 0, changes: 0, pending: 0, failed: 0})
     expect(f.requests).toHaveLength(0)
-    expect(await learning.flush('alpha')).toMatchObject({processed: 1, changes: 1, pending: 0, failed: 0})
+    expect(await learning.flush('alpha')).toMatchObject({processed: 2, changes: 1, pending: 0, failed: 0})
     expect(f.store.experienceMemories('alpha')).toEqual([expect.objectContaining({staffId: member.id, audience: 'staff'})])
-  })
-
-  it('在第二份证明到来后复核先前材料，无法回读的证明不能推动采纳', async () => {
-    const f = setup()
-    const topic = '访谈引文与时间戳'
-    const performed = '为原话增加分钟位置'
-    const condition = '访谈已获准录音'
-    const first = artifact('revoked-paper', 'order-1', [performed, condition, '已复查甲稿'].join('。'))
-    const second = artifact('available-paper', 'order-2', [performed, condition, '已复查乙稿'].join('。'))
-    let revoked = false
-    const learning = f.open(input => {
-      const proof = input.evidence[0]!
-      const previous = input.existing[0]
-      const result = previous ? '已复查乙稿' : '已复查甲稿'
-      if (previous) revoked = true
-      return {changes: [{action: previous ? 'support' : 'learn', id: previous?.id, text: topic,
-        basis: [proof.id], proofs: [{basis: proof.id, method: performed, condition, result}]}]}
-    }, {verifyOriginal: item => item.id !== 'revoked-paper' || !revoked
-      ? {origin: workspaceFingerprint(item.quote), source: item.id} : undefined})
-    await learning.settle(first)
-    expect(f.store.experienceMemories('alpha')[0]?.supports?.[0]?.orderId).toBe('order-1')
-    await learning.settle(second)
-    expect(f.store.experienceMemories('alpha')[0]).toMatchObject({status: 'proposed', supports: [{orderId: 'order-2'}]})
-    expect(f.store.selectExperience({workspaceId: 'alpha', task: topic}).entries).toEqual([])
+    expect(f.dreams().map(input => input.audience)).toEqual([{workspaceId: 'alpha', member: '雪松'}])
   })
 })
