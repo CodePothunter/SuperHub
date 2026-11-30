@@ -18,6 +18,7 @@ import type { StaffContext, StaffMember } from '../core/workspace-staff.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ModelSelection } from './ports.ts'
 import { teammateSelection, type ModelDefaults } from './staff-models.ts'
+import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { GROUP_LIMITS, type FinishStatus, type GroupMember } from './workspace-group-scheduler.ts'
 
@@ -67,13 +68,20 @@ export interface GroupRosterMember extends GroupMember {
   token?: string
 }
 
-/** 一场群在运行器眼里的样子。 */
-export interface GroupContext {
+export interface GroupIdentity {
   scope: string
   workspaceId: string
   /** 群 = 工作区里的一场会话的 id。 */
   groupId: string
   traceId?: string
+}
+
+/** 回合号由各会话版本分配，共用的运行器按完整来源查找回合。 */
+export const groupCallKey = (group: GroupIdentity, callId: string) =>
+  dialogueKey(group.scope, group.workspaceId, group.groupId, group.traceId ?? INITIAL_WORKSPACE_TRACE, callId)
+
+/** 一场群在运行器眼里的样子。 */
+export interface GroupContext extends GroupIdentity {
   canStart?: () => boolean
   workspaceName: string
   title: string
@@ -142,15 +150,15 @@ export interface MemberRunner {
    * 把主人的话立即送进这一回合（DSH 会话 `prompt({mode:'steer'})`、Codex `turn/steer`、Claude Code 追加 stream-json）。
    * 没有在跑的回合、协议拒绝时为 `rejected`，宿主改为排队叫它。没有这个方法的运行器一律排队。
    */
-  steer?(callId: string, words: MemberWords): Promise<MemberSteer>
+  steer?(callId: string, words: MemberWords, group: GroupIdentity): Promise<MemberSteer>
   /**
    * 把这次被叫交给成员的会话。成员的会话接下这句话后兑现（之后引擎记下已读）；没送达就拒绝，且不会再报 `finished`。
    */
   run(call: MemberCall, sink: MemberCallSink): Promise<void>
   /** 同一会话再推一次（调度器的续推）；送达后兑现。 */
-  continue(callId: string, text: string): Promise<void>
+  continue(callId: string, text: string, group: GroupIdentity): Promise<void>
   /** 停掉在跑的回合；之后迟到的上报由调度器忽略。 */
-  cancel(callId: string): void
+  cancel(callId: string, group: GroupIdentity): void
   /** 宿主重启后：这一回合是否还在跑；在跑就接着把事件报给 `sink`（已结束的会马上报 `finished`）。 */
   reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean>
   dispose(): void

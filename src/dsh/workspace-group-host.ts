@@ -23,7 +23,7 @@ import { snapshotDocumentMedia } from './workspace-document-media.ts'
 import { redactSecrets } from '../core/redact.ts'
 import { GROUP_LEDGER_FILE, readGroupLedger, type GroupLine } from './workspace-group-ledger.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
-import { GROUP_MEMBERS_FILE, GroupMemberSessions, type GroupContext, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from './workspace-group-members.ts'
+import { GROUP_MEMBERS_FILE, groupCallKey, GroupMemberSessions, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner, type MemberWords } from './workspace-group-members.ts'
 import type { GroupEffect, GroupLimits } from './workspace-group-scheduler.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { scopedDirectory } from './workspace-v2-dialogue.ts'
@@ -339,7 +339,7 @@ export class WorkspaceGroupHost {
   }
 }
 
-interface GroupLock { key: string; holder: DirectoryHolder; held: boolean; active: Set<string>; waiting: { callId: string; resolve: () => void; reject: (error: Error) => void }[]; cancel?: () => void }
+interface GroupLock { key: string; holder: DirectoryHolder; held: boolean; active: Set<string>; waiting: { callKey: string; resolve: () => void; reject: (error: Error) => void }[]; cancel?: () => void }
 
 /**
  * A roster group holds its project directory while any member call runs there: the same lock as coding turns, so a coding
@@ -355,53 +355,57 @@ export class GroupDirectoryLocks {
 
   wrap(inner: MemberRunner): MemberRunner {
     const self = this
-    const sinkFor = (sink: MemberCallSink): MemberCallSink => ({
+    const sinkFor = (group: GroupIdentity, sink: MemberCallSink): MemberCallSink => ({
       ...sink,
       finished(callId, result) {
-        const name = self.callGroup.get(callId)
+        const callKey = groupCallKey(group, callId)
+        const name = self.callGroup.get(callKey)
         const lock = name ? self.groups.get(name) : undefined
-        lock?.active.delete(callId)
+        lock?.active.delete(callKey)
         try { sink.finished(callId, result) }
         finally { if (name) self.settle(name) }
       },
     })
     return {
       async run(call: MemberCall, sink: MemberCallSink) {
-        await self.enter(call.group, call.callId)
+        const callKey = groupCallKey(call.group, call.callId)
+        await self.enter(call.group, callKey)
         try {
           if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
-          await inner.run(call, sinkFor(sink))
+          await inner.run(call, sinkFor(call.group, sink))
         }
-        catch (error) { self.leave(call.callId); throw error }
+        catch (error) { self.leave(callKey); throw error }
       },
-      async continue(callId: string, text: string) {
-        const name = self.callGroup.get(callId)
+      async continue(callId: string, text: string, group: GroupIdentity) {
+        const callKey = groupCallKey(group, callId)
+        const name = self.callGroup.get(callKey)
         const lock = name ? self.groups.get(name) : undefined
-        lock?.active.add(callId)
-        try { await inner.continue(callId, text) }
-        catch (error) { self.leave(callId); throw error }
+        lock?.active.add(callKey)
+        try { await inner.continue(callId, text, group) }
+        catch (error) { self.leave(callKey); throw error }
       },
-      cancel(callId: string) {
-        self.abandon(callId)
-        inner.cancel(callId)
+      cancel(callId: string, group: GroupIdentity) {
+        self.abandon(groupCallKey(group, callId))
+        inner.cancel(callId, group)
       },
       async reattach(call: MemberReattach, sink: MemberCallSink) {
         // Held before the runner catches up (it may report the end at once); given back when the call is gone.
-        self.resume(call.group, call.callId)
+        const callKey = groupCallKey(call.group, call.callId)
+        self.resume(call.group, callKey)
         let alive = false
-        try { alive = await inner.reattach(call, sinkFor(sink)) }
-        finally { if (!alive) self.leave(call.callId) }
+        try { alive = await inner.reattach(call, sinkFor(call.group, sink)) }
+        finally { if (!alive) self.leave(callKey) }
         return alive
       },
-      ...inner.steer && { steer: (callId: string, words: { id: string; text: string }) => inner.steer!(callId, words) },
+      ...inner.steer && { steer: (callId: string, words: MemberWords, group: GroupIdentity) => inner.steer!(callId, words, group) },
       dispose() { inner.dispose() },
     }
   }
 
-  private nameOf(group: GroupContext) { return [group.scope, group.workspaceId, group.groupId, group.traceId].join('\u0000') }
+  private nameOf(group: GroupContext) { return [group.scope, group.workspaceId, group.groupId, group.traceId ?? INITIAL_WORKSPACE_TRACE].join('\u0000') }
 
   /** Join the group's hold on its directory: at once when the group holds it or it is free, otherwise wait in line. */
-  private enter(group: GroupContext, callId: string): Promise<void> {
+  private enter(group: GroupContext, callKey: string): Promise<void> {
     let key: string | undefined
     try { key = this.place(group) } catch { key = undefined }
     if (!key) return Promise.resolve()
@@ -412,23 +416,23 @@ export class GroupDirectoryLocks {
       lock = { key, holder: { sessionId: group.groupId, requestId: 'group-' + group.groupId + '-' + ++this.serial, title: '群聊「' + group.title + '」' }, held: false, active: new Set(), waiting: [] }
       this.groups.set(name, lock)
     }
-    this.callGroup.set(callId, name)
+    this.callGroup.set(callKey, name)
     if (!lock.held && this.locks.take(lock.key, lock.holder)) lock.held = true
-    if (lock.held) { lock.active.add(callId); return Promise.resolve() }
+    if (lock.held) { lock.active.add(callKey); return Promise.resolve() }
     const entered = Promise.withResolvers<void>()
-    lock.waiting.push({ callId, resolve: entered.resolve, reject: entered.reject })
+    lock.waiting.push({ callKey, resolve: entered.resolve, reject: entered.reject })
     const current = lock
     current.cancel ??= this.locks.wait(current.key, current.holder, () => {
       current.cancel = undefined
       if (this.groups.get(name) !== current || !this.locks.take(current.key, current.holder)) return
       current.held = true
-      for (const row of current.waiting.splice(0)) { current.active.add(row.callId); row.resolve() }
+      for (const row of current.waiting.splice(0)) { current.active.add(row.callKey); row.resolve() }
     })
     return entered.promise
   }
 
   /** A call that survived a restart runs again in the group's directory: take it back when possible, never block it. */
-  private resume(group: GroupContext, callId: string) {
+  private resume(group: GroupContext, callKey: string) {
     let key: string | undefined
     try { key = this.place(group) } catch { key = undefined }
     if (!key) return
@@ -438,18 +442,18 @@ export class GroupDirectoryLocks {
       lock = { key, holder: { sessionId: group.groupId, requestId: 'group-' + group.groupId + '-' + ++this.serial, title: '群聊「' + group.title + '」' }, held: false, active: new Set(), waiting: [] }
       this.groups.set(name, lock)
     }
-    this.callGroup.set(callId, name)
-    lock.active.add(callId)
+    this.callGroup.set(callKey, name)
+    lock.active.add(callKey)
     if (!lock.held) lock.held = this.locks.take(lock.key, lock.holder)
     if (!lock.held) this.logger?.warn('群聊「%s」续上的成员回合所在目录正被别的回合占用', group.title)
   }
 
   /** The call is gone (cancelled before or while waiting): it no longer holds or waits. */
-  private abandon(callId: string) {
-    const name = this.callGroup.get(callId)
+  private abandon(callKey: string) {
+    const name = this.callGroup.get(callKey)
     const lock = name ? this.groups.get(name) : undefined
     if (!lock) return
-    const waiting = lock.waiting.find(row => row.callId === callId)
+    const waiting = lock.waiting.find(row => row.callKey === callKey)
     if (waiting) {
       lock.waiting = lock.waiting.filter(row => row !== waiting)
       waiting.reject(new Error('这一回合已叫停'))
@@ -457,11 +461,11 @@ export class GroupDirectoryLocks {
     this.settle(name!)
   }
 
-  private leave(callId: string) {
-    const name = this.callGroup.get(callId)
+  private leave(callKey: string) {
+    const name = this.callGroup.get(callKey)
     if (!name) return
-    this.groups.get(name)?.active.delete(callId)
-    this.callGroup.delete(callId)
+    this.groups.get(name)?.active.delete(callKey)
+    this.callGroup.delete(callKey)
     this.settle(name)
   }
 
@@ -478,7 +482,7 @@ export class GroupDirectoryLocks {
     this.groups.delete(name)
     lock.cancel?.()
     if (lock.held) this.locks.release(lock.key, lock.holder.requestId)
-    for (const [callId, group] of this.callGroup) if (group === name) this.callGroup.delete(callId)
+    for (const [callKey, group] of this.callGroup) if (group === name) this.callGroup.delete(callKey)
   }
 
   dispose() {

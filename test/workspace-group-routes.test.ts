@@ -2031,11 +2031,34 @@ describe('群聊占着项目目录（与编程回合同一把锁）', () => {
     expect(locks.holder('dir:/superhub')).toBeUndefined()
     // A cancelled waiter stops waiting.
     expect(locks.take('dir:/other', { sessionId: 'coding', requestId: 't3', title: '编程' })).toBe(true)
-    const stuck = runner.run(callOf('c5', group('/other', 'g3')), sink(log))
-    runner.cancel('c5')
+    const other = group('/other', 'g3')
+    const stuck = runner.run(callOf('c5', other), sink(log))
+    runner.cancel('c5', other)
     await expect(stuck).rejects.toThrow('已叫停')
     placed.dispose()
     expect(locks.busy('dir:/repo')).toBe(false)
+  })
+
+  it('不同群的相同回合号各自持有并释放目录锁', async () => {
+    const locks = new DirectoryLocks()
+    const placed = new GroupDirectoryLocks(locks, g => 'dir:' + g.workDir)
+    const inner = new FakeRunner()
+    const runner = placed.wrap(inner)
+    const first = group('/repo-a', 'g1'), second = group('/repo-b', 'g2')
+    const done = {text:'完成', status:'completed' as const, toolCalls:1}
+    try {
+      await runner.run(callOf('c3', first), sink([]))
+      const firstSink = inner.sinks.get('c3')!
+      await runner.run(callOf('c3', second), sink([]))
+      const secondSink = inner.sinks.get('c3')!
+      expect(locks.holder('dir:/repo-a')?.sessionId).toBe('g1')
+      expect(locks.holder('dir:/repo-b')?.sessionId).toBe('g2')
+      firstSink.finished('c3', done)
+      expect(locks.busy('dir:/repo-a')).toBe(false)
+      expect(locks.busy('dir:/repo-b')).toBe(true)
+      secondSink.finished('c3', done)
+      expect(locks.busy('dir:/repo-b')).toBe(false)
+    } finally { placed.dispose() }
   })
 })
 

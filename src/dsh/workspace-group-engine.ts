@@ -21,7 +21,7 @@ import type { ExperienceRef, ExperienceSelection } from '../core/workspace-exper
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { Logger } from './ports.ts'
 import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupSay } from './workspace-group-ledger.ts'
-import { experienceHistory, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
+import { experienceHistory, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
 import {
   GroupScheduler, HOST_ID, HOST_NAME, OWNER_ID, OWNER_NAME, type GroupCall, type GroupCallReason, type GroupCallStatus, type GroupEffect, type GroupLimits, type GroupMember, type GroupSchedulerOptions, type GroupSchedulerState, type MemberActivity,
 } from './workspace-group-scheduler.ts'
@@ -405,7 +405,7 @@ export class GroupEngine {
         if (experience) this.callExperience.set(call.id, experience)
         const identity = memberIdentity(experience ? {...member, memories: undefined} : member, this.options.info(), group.workDir)
         if (await runner.reattach({ callId: call.id, group, member, identity, experience, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)) {
-          if (this.closing || blocked?.(call.workOrderId)) runner.cancel(call.id)
+          if (this.closing || blocked?.(call.workOrderId)) runner.cancel(call.id, group)
           else alive.push(call.id)
         }
       } catch (error) { this.options.logger?.warn('群成员 %s 的回合没能续上：%s', member.name, String(error)) }
@@ -682,7 +682,7 @@ export class GroupEngine {
     this.closing = true
     try { if (this.ready && !this.viewOnly) this.stop() }
     catch (error) {
-      for (const call of this.scheduler?.calls ?? []) this.runnerOf(call.memberId)?.cancel(call.id)
+      for (const call of this.scheduler?.calls ?? []) this.runnerOf(call.memberId)?.cancel(call.id, this.groupIdentity)
       this.options.logger?.warn('群聊停止未能写入记录：%s', String(error))
     } finally { this.dispose() }
   }
@@ -763,11 +763,16 @@ export class GroupEngine {
     for (const member of next) this.kinds.set(member.id, member.kind)
   }
 
+  private get groupIdentity(): GroupIdentity {
+    const {scope, workspaceId, groupId} = this.options
+    return {scope, workspaceId, groupId, traceId:this.traceId}
+  }
+
   private context(): GroupContext {
     const info = this.options.info()
-    return { scope: this.options.scope, workspaceId: this.options.workspaceId, groupId: this.options.groupId, workspaceName: info.workspaceName,
+    return { ...this.groupIdentity, workspaceName: info.workspaceName,
       title: info.title, workDir: this.options.workDir(), sessions: this.sessions, commandsPath: join(this.options.dir, GROUP_COMMANDS_FILE),
-      experience: this.options.experience, traceId: this.traceId, canStart: this.options.canStart }
+      experience: this.options.experience, canStart: this.options.canStart }
   }
 
   private selectExperience(member: GroupRosterMember, triggerSeq: number, workOrderId?: string) {
@@ -954,10 +959,10 @@ export class GroupEngine {
         case 'continue': {
           const runner = this.runnerOf(effect.memberId)
           if (!runner) { this.fail(effect.callId, '这位成员现在没法运行'); break }
-          runner.continue(effect.callId, effect.text).catch((error: unknown) => this.fail(effect.callId, error instanceof Error ? error.message : String(error)))
+          runner.continue(effect.callId, effect.text, this.groupIdentity).catch((error: unknown) => this.fail(effect.callId, error instanceof Error ? error.message : String(error)))
           break
         }
-        case 'cancel': this.doing.delete(effect.callId); this.runnerOf(effect.memberId)?.cancel(effect.callId); break
+        case 'cancel': this.doing.delete(effect.callId); this.runnerOf(effect.memberId)?.cancel(effect.callId, this.groupIdentity); break
         case 'steer': this.steer(effect); break
         default: break
       }
@@ -1052,7 +1057,7 @@ export class GroupEngine {
     if (!lines.some(line => line.seq === effect.seq)) { const own = this.ledger.get(effect.seq); if (own) lines.push(own) }
     let sent: Promise<MemberSteer>
     const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, lines)
-    try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text: steerText(lines) + refs.note, ...refs.materials }) }
+    try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text: steerText(lines) + refs.note, ...refs.materials }, this.groupIdentity) }
     catch (error) { sent = Promise.reject(error) }
     const done = sent.then(outcome => {
       if (outcome === 'rejected' || this.disposed) return fallback()

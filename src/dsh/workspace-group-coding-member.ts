@@ -17,7 +17,7 @@ import type { Logger, Subprocess } from './ports.ts'
 import { appendCommandLog, type CommandLine } from './workspace-command-log.ts'
 import { DOCUMENT_MEDIA_GUIDE } from './workspace-document-prompt.ts'
 import { codingTurn, CodingTurnError, processSummary, type CodingInput, type CodingSteer, type CodingTool } from './workspace-v2-coding.ts'
-import { experienceDelta, experienceHistory, experiencePrompt, experienceRevoked, memberInputs, memoriesRevoked, seenMemories, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
+import { experienceDelta, experienceHistory, experiencePrompt, experienceRevoked, groupCallKey, memberInputs, memoriesRevoked, seenMemories, type GroupIdentity, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
 /** 一次被叫最长跑多久（与编程会话的单轮上限相同）。 */
 export const MEMBER_TURN_LIMIT_MS = 4 * 60 * 60_000
@@ -37,6 +37,7 @@ export interface CodingMemberRunnerOptions {
 }
 
 interface Run {
+  key: string
   call: MemberCall
   sink: MemberCallSink
   push: number
@@ -61,21 +62,22 @@ export class CodingMemberRunner implements MemberRunner {
   constructor(private readonly options: CodingMemberRunnerOptions) {}
 
   run(call: MemberCall, sink: MemberCallSink): Promise<void> {
-    if (this.runs.get(call.callId)?.active) return Promise.reject(new Error('这一回合已经在跑了。'))
-    const run: Run = { call, sink, push: 0, controller: new AbortController(), cancelled: false, toolCalls: 0, active: false }
-    this.runs.set(call.callId, run)
+    const key = groupCallKey(call.group, call.callId)
+    if (this.runs.get(key)?.active) return Promise.reject(new Error('这一回合已经在跑了。'))
+    const run: Run = { key, call, sink, push: 0, controller: new AbortController(), cancelled: false, toolCalls: 0, active: false }
+    this.runs.set(key, run)
     return this.push(run, call.prompt, true)
   }
 
-  continue(callId: string, text: string): Promise<void> {
-    const run = this.runs.get(callId)
+  continue(callId: string, text: string, group: GroupIdentity): Promise<void> {
+    const run = this.runs.get(groupCallKey(group, callId))
     if (!run || run.active || run.cancelled) return Promise.reject(new Error('这一回合已经不在了，没法续推。'))
     return this.push(run, text, false)
   }
 
   /** 主人的话送进在跑的回合：Codex `turn/steer`（被拒即 `rejected`），Claude Code 追加用户消息（`pending`）。 */
-  async steer(callId: string, words: MemberWords): Promise<MemberSteer> {
-    const run = this.runs.get(callId)
+  async steer(callId: string, words: MemberWords, group: GroupIdentity): Promise<MemberSteer> {
+    const run = this.runs.get(groupCallKey(group, callId))
     if (!run?.active || run.cancelled || !run.steer) return 'rejected'
     try {
       const steer = run.steer
@@ -94,17 +96,18 @@ export class CodingMemberRunner implements MemberRunner {
     } catch { return 'rejected' }
   }
 
-  cancel(callId: string) {
-    const run = this.runs.get(callId)
+  cancel(callId: string, group: GroupIdentity) {
+    const key = groupCallKey(group, callId)
+    const run = this.runs.get(key)
     if (!run) return
     run.cancelled = true
     run.controller.abort()
-    if (!run.active) this.runs.delete(callId)
+    if (!run.active) this.runs.delete(key)
   }
 
   /** 进程活不过宿主重启：按中断处理。同一运行器里还在跑的（引擎重建、宿主没重启）改报给新的引擎。 */
   async reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean> {
-    const run = this.runs.get(call.callId)
+    const run = this.runs.get(groupCallKey(call.group, call.callId))
     if (run?.active && !run.cancelled) { run.sink = sink; return true }
     call.group.sessions.clearLive(call.callId)
     return false
@@ -146,11 +149,11 @@ export class CodingMemberRunner implements MemberRunner {
       run.active = false
       run.steer = undefined
       if (!accepted) {
-        this.runs.delete(run.call.callId)
+        this.runs.delete(run.key)
         delivered.reject(new Error(outcome.status === 'completed' ? `${label(this.options.tool)} 没有接下这句话。` : outcome.detail ?? `${label(this.options.tool)} 没有接下这句话。`))
         return
       }
-      if (run.cancelled) { this.runs.delete(run.call.callId); outcome = { ...outcome, status: 'cancelled', text: '' } }
+      if (run.cancelled) { this.runs.delete(run.key); outcome = { ...outcome, status: 'cancelled', text: '' } }
       if (this.disposed) return
       run.sink.finished(run.call.callId, { text: outcome.text, status: outcome.status, toolCalls: run.toolCalls, ...outcome.detail && { detail: outcome.detail } })
       if (!run.active) this.trim()

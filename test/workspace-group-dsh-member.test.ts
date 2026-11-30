@@ -169,7 +169,7 @@ describe('群成员的原生材料输入', () => {
     const agent = t.host.agents.get(t.sessionId)!
     agent.status = 'running'
     t.host.turn(t.sessionId, queued.requestId, () => {}, '')
-    const steer = t.runner.steer('material', {id:'new', text:'请看新版', inputAttachments:[image]})
+    const steer = t.runner.steer('material', {id:'new', text:'请看新版', inputAttachments:[image]}, t.group)
     await vi.waitFor(() => expect(seen.mock.calls.at(-1)![0].mode).toBe('steer'))
     const extra = seen.mock.calls.at(-1)![0]
     expect(extra.content.at(-1)).toEqual({type:'file', receiptId: t.sessionId + '/image-b'})
@@ -208,7 +208,7 @@ describe('群成员的原生材料输入', () => {
     t.host.agents.get(t.sessionId)!.status = 'running'
     t.host.turn(t.sessionId, t.host.prompts[0]!.requestId, () => {}, '')
     const extra = {...file,id:'revision'}
-    void t.runner.steer('one', {id:'steer-4',text:'核对新版',inputAttachments:[extra]})
+    void t.runner.steer('one', {id:'steer-4',text:'核对新版',inputAttachments:[extra]}, t.group)
     await vi.waitFor(() => expect(t.host.prompts.at(-1)!.mode).toBe('steer'))
     const request = t.host.prompts.at(-1)!.requestId
     expect(t.sessions.live('one')?.inputSteers).toEqual([{id:'steer-4',request,refs:[extra]}])
@@ -367,13 +367,13 @@ describe('DSH 成员会话的事件', () => {
     const { sink, log, finished } = sinkLog()
     await t.runner.run(t.call('c1'), sink)
     t.host.turn(t.sessionId, t.host.prompts[0]!.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '收到，我去查。' }] } }))
-    await t.runner.continue('c1', '你上一句说要开工……')
+    await t.runner.continue('c1', '你上一句说要开工……', t.group)
     expect(t.host.prompts[1]).toMatchObject({ sessionId: t.sessionId, mode: 'queue', text: '你上一句说要开工……', requestId: expect.stringMatching(/^chief-grp-c1-2-/) })
     t.host.turn(t.sessionId, t.host.prompts[1]!.requestId, emit => emit('tool/call', { callId: 'x', name: 'bash', arguments: '{}' }), 'aborted')
     expect(finished.map(row => [row.status, row.toolCalls, row.detail])).toEqual([['completed', 0, undefined], ['failed', 1, '回合被中断了']])
     await t.runner.run(t.call('c2'), sink)
     t.host.turn(t.sessionId, t.host.prompts[2]!.requestId, () => {}, '')
-    t.runner.cancel('c2')
+    t.runner.cancel('c2', t.group)
     expect(t.host.controllerCancels).toEqual([t.sessionId])
     t.host.emit(t.sessionId, 'turn/end', { turn: 3, reason: { kind: 'aborted', reason: { kind: 'user' } } })
     expect(log.at(-1)).toEqual(['finished', 'c2', 'cancelled'])
@@ -385,7 +385,7 @@ describe('DSH 成员会话的事件', () => {
     await t.runner.run(t.call('c1'), sink)
     const agent = t.host.agents.get(t.sessionId)!
     agent.inboxItems.push({ id: 'in-1', source: { kind: 'user', rpcId: t.host.prompts[0]!.requestId } })
-    t.runner.cancel('c1')
+    t.runner.cancel('c1', t.group)
     expect(agent.inboxItems).toEqual([])
     expect(log).toEqual([['finished', 'c1', 'cancelled']])
   })
@@ -429,6 +429,34 @@ describe('DSH 成员会话重启后续上', () => {
     t.host.emit(t.sessionId, 'turn/end', { turn: 9, reason: { kind: 'completed' } })
     expect(finished).toEqual([expect.objectContaining({ text: '端点有 3 个。', status: 'completed' })])
     expect(t.host.agents.get(t.sessionId)!.sections.at(-1)!.text()).toBe('身份')
+  })
+
+  it('重启后，两场会话用相同的旧回合号各自续上原生回合', async () => {
+    const t = setup()
+    const directory = temp()
+    const other = {...t.group, groupId:'g2', workDir:directory,
+      sessions:new GroupMemberSessions(join(directory,'group')), commandsPath:join(directory,'group','commands.jsonl')}
+    const calls = [t.call('c1'), t.call('c1', {group:other})]
+    for (const call of calls) {
+      await t.runner.run(call, sinkLog().sink)
+      const {sessionId, requestId} = t.host.prompts.at(-1)!
+      t.host.agents.get(sessionId)!.status = 'running'
+      t.host.emit(sessionId, 'turn/start', {turn:1})
+      t.host.emit(sessionId, 'user/message', {source:{kind:'user', rpcId:requestId}})
+    }
+    t.runner.dispose()
+    const runner = new DshMemberRunner(t.host.ctx, {scope:'brain', gate:t.gate})
+    cleanups.push(() => runner.dispose())
+    const restored = [sinkLog(), sinkLog()]
+    for (const [index, call] of calls.entries()) {
+      await expect(runner.reattach(call, restored[index]!.sink)).resolves.toBe(true)
+    }
+    for (const [index, {sessionId}] of t.host.prompts.entries()) {
+      t.host.emit(sessionId, 'assistant/message', {message:{content:[{type:'text', text:'交回 ' + index}]}})
+      t.host.emit(sessionId, 'turn/end', {turn:1, reason:{kind:'completed'}})
+    }
+    expect(restored.map(log => log.finished.map(row => row.text))).toEqual([['交回 0'],['交回 1']])
+    expect(calls.map(call => call.group.sessions.live('c1'))).toEqual([undefined,undefined])
   })
 
   it('不在时已经结束：续上并马上报结束', async () => {
@@ -560,18 +588,18 @@ describe('主人的话立即送进在干活的 DSH 成员', () => {
     const request = t.host.prompts[0]!.requestId
     const agent = t.host.agents.get(t.sessionId)!
     // Not taken yet / not running: nothing to steer into.
-    await expect(t.runner.steer('c1', { id: 'steer-2', text: '#2 主人：先别动' })).resolves.toBe('rejected')
+    await expect(t.runner.steer('c1', { id: 'steer-2', text: '#2 主人：先别动' }, t.group)).resolves.toBe('rejected')
     t.host.emit(t.sessionId, 'turn/start', { turn: 1 })
     t.host.emit(t.sessionId, 'user/message', { source: { kind: 'user', rpcId: request }, content: [] })
     agent.status = 'running'
-    const steered = t.runner.steer('c1', { id: 'steer-2', text: '#2 主人：先别动' })
+    const steered = t.runner.steer('c1', { id: 'steer-2', text: '#2 主人：先别动' }, t.group)
     await vi.waitFor(() => expect(t.host.prompts).toHaveLength(2))
     expect(t.host.prompts[1]).toMatchObject({ sessionId: t.sessionId, mode: 'steer', text: '#2 主人：先别动' })
     t.host.emit(t.sessionId, 'agent/inbox/spliced', { inserted: [{ source: { kind: 'user', rpcId: t.host.prompts[1]!.requestId } }] })
     await expect(steered).resolves.toBe('steered')
 
     // A second word arrives as the turn ends: it leaves the inbox and is reported as not taken.
-    const late = t.runner.steer('c1', { id: 'steer-3', text: '#3 主人：再加一项' })
+    const late = t.runner.steer('c1', { id: 'steer-3', text: '#3 主人：再加一项' }, t.group)
     await vi.waitFor(() => expect(t.host.prompts).toHaveLength(3))
     agent.inboxItems.push({ id: 'i3', source: { kind: 'user', rpcId: t.host.prompts[2]!.requestId } })
     t.host.emit(t.sessionId, 'assistant/message', { message: { content: [{ type: 'text', text: '已停手。' }] } })
@@ -579,6 +607,6 @@ describe('主人的话立即送进在干活的 DSH 成员', () => {
     await expect(late).resolves.toBe('rejected')
     expect(agent.inboxItems).toEqual([])
     expect(finished).toEqual([expect.objectContaining({ status: 'completed', text: '已停手。' })])
-    await expect(t.runner.steer('c1', { id: 'steer-4', text: '回合已结束' })).resolves.toBe('rejected')
+    await expect(t.runner.steer('c1', { id: 'steer-4', text: '回合已结束' }, t.group)).resolves.toBe('rejected')
   })
 })
