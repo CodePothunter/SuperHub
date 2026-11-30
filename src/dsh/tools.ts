@@ -4,7 +4,7 @@
  *   chief_brief   作战简报（dsh-go 中显示为原生卡片）
  *   chief_ticket  查看工单，或代主人回答 / 批准 / 验收 / 停止
  *   chief_lookup  查人物、横向线、承诺、会议
- *   chief_record  记录事实：互动、人物的角色与团队、承诺、横向线进展、会议
+ *   chief_record  记录互动和花名册事实，按主人要求更正人物姓名
  *   chief_schedule 定时安排：到点在接口人对话里提醒主人（可推送），主人要求的周期提醒或接口人自己的一次性跟进
  *   chief_staff   加幕僚、改幕僚、让幕僚退休（主人说了才用）
  *   chief_ui      改作战台的样子：主题、版式、自定义面板（立即生效）；开发模式下还能交给界面师改源码
@@ -15,8 +15,7 @@
  * 安全：幕僚团派出的子代理也能看到全局工具。它们不得以主人的身份行事，
  * 所以凡是祖先链上有参谋长会话的调用方，一律只能查看，不能投递或改变工单。
  *
- * 混合写入：chief_record 只接受事实，幕僚也可以调用；关系温度、影响力、立场、画像、横向线健康度
- * 这些判断不在它的参数里——幕僚要改只能写提案，主人在作战台里改。
+ * 幕僚可以用 chief_record 记录事实。更名需要接口人核实本轮主人原话，判断字段由主人授权。
  */
 import { inTurnOwnerMessages, type NativeRooms, type RequestRoomExecution } from './rooms.ts'
 import type { Connectors } from './connectors.ts'
@@ -29,7 +28,7 @@ import type { CustomStore } from './custom-store.ts'
 import { briefCard, briefText, stageLabel, ticketDetail, ticketThread, toolCard, warroomState, type StateDeps } from './view.ts'
 import { workBrief } from './room-work.ts'
 import { deliveryDocument } from './discussions.ts'
-import { nativeAttachmentOnlyTurn, nativeIntakeSource, type IntakeItem, type IntakeReceipt, type SuperhubIntake } from './superhub.ts'
+import { nativeAttachmentOnlyTurn, nativeIntakeSource, previousNativeOwnerText, type IntakeItem, type IntakeReceipt, type SuperhubIntake } from './superhub.ts'
 import { renderChatDocument, type ChatAttachments } from './chat-attachments.ts'
 import { featureAnchors, featureMenu } from '../core/superhub-intake.ts'
 import { canonicalSelection } from './models.ts'
@@ -1124,7 +1123,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           const origin = deps.superhub?.ownerTurnOrigin(source)?.context
           if (origin?.surface !== 'people' || origin.selectedId !== selected) throw new Error('只能读取本轮人物页面中选中的档案。')
           const detail = await deps.personDetail(selected)
-          return { id:detail.item.id, name:detail.item.title, ...detail.item.person, origin:detail.origin, body:detail.body, links:detail.links, issue:detail.issue }
+          return { id:detail.item.id, sourceId:detail.item.sourceId, name:detail.item.title, ...detail.item.person, origin:detail.origin, body:detail.body, links:detail.links, issue:detail.issue }
         }
         const id = str(args.id)
         if (args.what === 'person') {
@@ -1148,6 +1147,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         '往主人的花名册里记一条事实。只记发生过的事和对方说过的话，不记你的评价（对人的判断、关系好坏、横向线是否健康，写成提案交主人）。kind：',
         'interaction 记一次互动（person、text，可选 date、channel 如 1:1 / 周会 / 飞书）；',
         'person 记人物的事实（person，可选 role、team、organization（组织主归属；空字符串清空）、reports_to、text 作为一条事实；groups 整组替换、add_groups / remove_groups 增删这个人所属的组，组是主人对人的分类，例如 本组、上游、下游、老板线、前同事，一个人可以属于多个组，用已有的组名，不要造近义的新组）；',
+        'person_rename 改已有档案的显示姓名，仅在本轮主人明确要求或确认更名时使用。先用 chief_lookup 核对原档案，person 给实时花名册的 id（从人物页读取时用 sourceId），expected_name 给查到的当前姓名，new_name 照录本轮或紧邻上一条主人原话中的新姓名。目标有歧义时先请主人核对。',
         'commitment 登记个人花名册承诺（direction=mine 或 theirs，person、text，可选 due、line）。记录主人交给 SuperHub 跟进的约定和待回应请求，用 chief_order_followup 在所属工单保存原话。',
         'commitment_close 结掉承诺（id，status=done 或 dropped）；',
         'line_progress 记横向线进展（line，可选 text、blocker 当前阻塞（空串表示解除）、next_sync）；',
@@ -1158,10 +1158,12 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       parameters: {
         type: 'object', additionalProperties: false, required: ['kind'],
         properties: {
-          kind: { type: 'string', enum: ['interaction', 'person', 'commitment', 'commitment_close', 'line_progress', 'meeting', 'line', 'judgement'] },
+          kind: { type: 'string', enum: ['interaction', 'person', 'person_rename', 'commitment', 'commitment_close', 'line_progress', 'meeting', 'line', 'judgement'] },
           warmth: { type: 'string', enum: ['warm', 'neutral', 'cold'] }, influence: { type: 'string', enum: ['high', 'mid', 'low'] },
           stance: { type: 'string' }, health: { type: 'string', enum: ['green', 'yellow', 'red'] },
-          person: { type: 'string', description: '人物姓名（即人物卡的名称）' },
+          person: { type: 'string', description: '人物姓名或已核对的花名册 ID。记事实或互动遇到歧义时用 person:<id> 指定原档案。person_rename 直接给原档案 ID。' },
+          expected_name: { type: 'string', description: 'person_rename 必填，花名册查到的原显示姓名。' },
+          new_name: { type: 'string', description: 'person_rename 必填，主人确认的新显示姓名。' },
           text: { type: 'string' },
           date: { type: 'string', description: 'YYYY-MM-DD，缺省今天' },
           channel: { type: 'string' },
@@ -1184,7 +1186,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         switch (args.kind) {
           case 'interaction': {
             const id = roster.logInteraction(args.person, { text: str(args.text) ?? '', ...str(args.date) ? { date: str(args.date)! } : {}, ...str(args.channel) ? { channel: str(args.channel)! } : {} })
-            return done(`已记录与 ${id} 的互动。`)
+            return done(`已记录与 ${roster.person(id)?.name ?? id} 的互动。`)
           }
           case 'person': {
             const id = roster.recordPersonFacts(args.person, {
@@ -1195,7 +1197,22 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               ...Array.isArray(args.add_groups) ? { addGroups: args.add_groups as string[] } : {},
               ...Array.isArray(args.remove_groups) ? { removeGroups: args.remove_groups as string[] } : {},
             })
-            return done(`已更新 ${id} 的事实。`)
+            return done(`已更新 ${roster.person(id)?.name ?? id} 的事实。`)
+          }
+          case 'person_rename': {
+            const { source, events } = activeWorkspaceOwner(execution, '更改人物姓名需要本轮接口人会话中经宿主确认的主人原话。请等主人亲自确认。')
+            if (deps.superhub?.ownerTurnOrigin(source)?.operation === 'read') throw new Error('主人本轮指定了只读，请按只读方式回答。')
+            const { new_name: newName, expected_name: expectedName } = args
+            if (typeof expectedName !== 'string' || !expectedName.trim()) throw new Error('请先核对原档案，再填写当前显示姓名。')
+            if (typeof newName !== 'string' || !newName.trim()) throw new Error('请填写主人确认的新姓名。')
+            const name = newName.trim().normalize('NFC')
+            const originalName = source.text.normalize('NFC').includes(name)
+              || previousNativeOwnerText(events, source.requestId)?.normalize('NFC').includes(name)
+            if (!originalName) {
+              throw new Error('本轮和上一条主人原话里没有这个新姓名，请主人确认姓名后再改。')
+            }
+            const updated = roster.renamePerson(args.person, newName, expectedName)
+            return { ...updated, message: `已将原人物档案的姓名改为「${updated.name}」。` }
           }
           case 'commitment': {
             const agent = (execution as ToolExecution & { agent?: import('./ports.ts').Agent }).agent

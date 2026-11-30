@@ -240,7 +240,7 @@ function contextOf(value: unknown): IntakeContext | undefined {
  * Native tool authorization only uses a human RPC input observed in the active turn: the latest
  * owner message that started the turn (`user/message`) or was spliced into it while it ran.
  */
-function nativeOwnerInput(events: readonly SessionEventLike[]) {
+function nativeOwnerInput(events: readonly SessionEventLike[], skipRequestId?: string) {
   type Input = { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: unknown }
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]!
@@ -252,6 +252,7 @@ function nativeOwnerInput(events: readonly SessionEventLike[]) {
     for (const { input: data, fallback } of inputs.reverse()) {
       if (data?.source?.kind !== 'user') continue
       if (typeof data.source.rpcId !== 'string' || !data.source.rpcId || !Array.isArray(data.content)) return undefined
+      if (data.source.rpcId === skipRequestId) continue
       const blocks = data.content as { type?: string; text?: unknown }[]
       const text = blocks.flatMap(block => block.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n')
       const at = new Date(event.time).toJSON()
@@ -267,6 +268,14 @@ function nativeOwnerInput(events: readonly SessionEventLike[]) {
 export function nativeIntakeSource(events: readonly SessionEventLike[]) {
   const input = nativeOwnerInput(events)
   return input?.source.text.trim() ? input.source : undefined
+}
+
+/** One immediately preceding human input, including an empty string for an attachment-only input. */
+export function previousNativeOwnerText(events: readonly SessionEventLike[], requestId: string): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const input = nativeOwnerInput([events[i]!], requestId)
+    if (input) return input.source.text
+  }
 }
 
 export function nativeAttachmentOnlyTurn(events: readonly SessionEventLike[]): boolean {

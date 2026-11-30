@@ -177,6 +177,30 @@ describe('历史资料导入与跨端读取', () => {
     await expect(t.routes.personDetail('person:顾经理')).rejects.toMatchObject({status:409})
   })
 
+  it('人物更名后原链接和名单读取新姓名，实时档案覆盖旧标题快照', async () => {
+    const t = fixture()
+    const options = {resource:'people'} as const
+    const original = '现任负责人'
+    const oldLink = t.detail('person', original)
+    t.roster.recordPersonFacts(original,{organization:'示例团队',role:'负责人',fact:'交接已完成'})
+    t.roster.logInteraction(original,{text:'核对离职沟通安排'})
+    t.roster.recordPersonFacts('p-2',{reportsTo:original})
+    await t.importWith('existing-roster')
+    expect((await t.call<HistoryDetail>(oldLink,undefined,options)).result.item.title).toBe(original)
+
+    t.roster.renamePerson(original,'周岚',original)
+    t.roster.recordPersonFacts('周岚',{fact:'补充原任职时间'})
+    t.restart()
+    const directory = (await t.call<PeopleList>('',undefined,options)).result
+    expect(directory.items).toHaveLength(2)
+    expect(directory.items.filter(item => item.title === '周岚')).toEqual([expect.objectContaining({sourceId:original,id:'person:' + original})])
+    const renamed = (await t.call<HistoryDetail>(oldLink,undefined,options)).result
+    expect(renamed).toMatchObject({origin:'roster',item:{sourceId:original,title:'周岚',person:{organization:'示例团队',role:'负责人'}}})
+    for (const text of ['交接已完成','核对离职沟通安排','补充原任职时间']) expect(renamed.body).toContain(text)
+    const linked = (await t.call<HistoryDetail>(t.detail('person','p-2'),undefined,options)).result
+    expect(linked.links).toEqual([{id:'person:' + original,label:'汇报给 ' + original}])
+  })
+
   it('读回公开群聊及快照，重复和并发导入不重复派工', async () => {
     const t = fixture()
     t.ticket('T-0001')

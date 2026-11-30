@@ -17,6 +17,20 @@ describe('Markdown 渲染', () => {
     expect(out).toContain('md-check on')
   })
 
+  it('只为两列长说明的三列表格标记对照排版并保留单元格对齐', () => {
+    const header = '| 场景 | 做法 | 反例 |\n| --- | :---: | ---: |\n'
+    const left = '提前核对现场条件与可用资源，及时向负责人确认本轮检查和交接安排。'
+    const right = '线路和交接规则都没有提前确认，所有问题到最后一刻才交给现场同事处理。'
+    const long = html(header + `| 系统上线、工程安全 | ${left} | ${right} |`)
+    expect(long).toContain('data-comparison="true"')
+    expect(long).toContain(`<td style="text-align:center">${left}</td>`)
+    expect(long).toContain(`<td style="text-align:right">${right}</td>`)
+    expect(html(header + '| 桌面 | 正常 | 超时 |')).not.toContain('data-comparison')
+    expect(html(header + `| 桌面 | ${left} | 超时 |`)).not.toContain('data-comparison')
+    const url = 'https://example.com/documents/longer-than-the-link-label'
+    expect(html(header + `| 桌面 | [清单](${url}) | [回执](${url}) |`)).not.toContain('data-comparison')
+  })
+
   it('原始 HTML 当文字显示，危险链接不可点', () => {
     const out = html('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n[点我](javascript:alert(1)) [正常](https://example.com) ![图](https://x/y.png)')
     expect(out).not.toContain('<script')

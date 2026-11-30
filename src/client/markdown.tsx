@@ -65,8 +65,8 @@ function inline(tokens: readonly Token[] | undefined, key = '', render?: Renderi
 /** marked 会把 & < > 转义成实体，我们以文本方式渲染，需要还原。 */
 const unescape = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
 
-/** 一个块的纯文本，用作批注引用。 */
-export function plainOf(token: Token): string {
+/** 一个块或单元格中实际可读的文本。 */
+export function plainOf(token: Token | Tokens.TableCell): string {
   type Node = { type?: string; tokens?: Node[]; items?: Node[]; header?: Node[]; rows?: Node[][]; text?: unknown; raw?: unknown }
   const walk = (t: Node): string => {
     if (Array.isArray(t.tokens) && t.tokens.length) return t.tokens.map(walk).join('')
@@ -105,7 +105,11 @@ function block(t: Token, key: string, a?: Annotate, render?: Rendering): ReactNo
     case 'table': {
       const tb = t as Tokens.Table
       const align = (i: number) => tb.align[i] ?? undefined
-      return wrap(<div className="md-table"><table>
+      const comparison = tb.header.length === 3 && [1, 2].every(column => tb.rows.some(row => {
+        const cell = row[column]
+        return cell !== undefined && plainOf(cell).length >= 24
+      }))
+      return wrap(<div className="md-table" data-comparison={comparison || undefined}><table>
         <thead><tr>{tb.header.map((c, i) => <th key={i} style={align(i) ? { textAlign: align(i)! } : undefined}>{inline(c.tokens, '', render)}</th>)}</tr></thead>
         <tbody>{tb.rows.map((r, j) => <tr key={j}>{r.map((c, i) => <td key={i} style={align(i) ? { textAlign: align(i)! } : undefined}>{inline(c.tokens, '', render)}</td>)}</tr>)}</tbody>
       </table></div>)

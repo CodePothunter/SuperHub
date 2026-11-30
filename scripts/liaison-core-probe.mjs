@@ -16,6 +16,13 @@ export const T0020_BRIEF = '请每位幕僚分别汇报当前实际使用的模�
 /** The staff the discussion lead spawned in production room ticket-T-0020 (21:07), plus the researcher. */
 export const ROOM_MEMBERS = ['chief', 'engineer', 'liaison', 'reviewer', 'scribe', 'strategist', 'researcher']
 export const SELF_REPORT = '〔模型自述〕'
+export const PERSON_RENAME = {
+  id: '现任负责人（姓名待确认）',
+  name: '周岚',
+  request: '把「现任负责人（姓名待确认）」那张人物卡改名为周岚',
+  followUp: '在周岚的原档案里记下，下周核对交接清单。',
+  fact: '下周核对交接清单。',
+}
 export const INTRO_REQUEST = '让他们自我介绍一下'
 export const INTRO_TITLE = '幕僚团自我介绍'
 export const INTRO_ANSWERS = {
@@ -35,6 +42,13 @@ const INTRO_READY = '已汇总这次自我介绍。'
  * every staff member answering → chief_room discuss only; one staff member doing one thing → chief_inbox with a declared operation.
  */
 export const liaisonScript = {
+  [PERSON_RENAME.request]: [
+    [['chief_lookup', { what: 'person', id: PERSON_RENAME.id }]],
+    [['chief_record', { kind: 'person_rename', person: PERSON_RENAME.id, expected_name: PERSON_RENAME.id, new_name: PERSON_RENAME.name }]],
+  ],
+  [PERSON_RENAME.followUp]: [
+    [['chief_record', { kind: 'person', person: PERSON_RENAME.name, text: PERSON_RENAME.fact }]],
+  ],
   '我现在有几个幕僚？': [
     [['chief_staff', { action: 'list' }]],
   ],

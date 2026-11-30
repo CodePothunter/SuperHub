@@ -9,7 +9,7 @@
  * 这些目录是受保护的：幕僚不能直接改文件，只能经这里的方法写入，而这里按"事实 / 判断"分开设限
  * （见 src/core/poc.ts）。每次写入都只提交自己改动的文件。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   assertId, cleanGroups, isDate, isDateTime, validId,
@@ -18,39 +18,73 @@ import {
 
 // ───────────── 带头部元数据和小节的 Markdown ─────────────
 
-interface Doc { meta: Record<string, string>; sections: Map<string, string> }
+interface Doc { meta: Record<string, string>; sections: Map<string, string>; preamble?: string }
+const DOC_HEADER = /^(---(?:\r\n|\n|\r))(?:---(?=[\r\n]|$)|([\s\S]*?)(?:\r\n|\n|\r)---)(?:\r\n|\n|\r)?([\s\S]*)$/
 
 export function parseDoc(text: string): Doc {
-  text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  text = text.replace(/^\uFEFF/, '')
   const meta: Record<string, string> = {}
   let body = text
-  const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text)
+  const match = DOC_HEADER.exec(text)
   if (match) {
-    body = match[2]!
-    for (const line of match[1]!.split('\n')) {
+    body = match[3]!
+    for (const line of (match[2] ?? '').split(/\r\n|\n|\r/)) {
       const kv = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line.trim())
       if (kv) meta[kv[1]!] = kv[2]!.replace(/^["']|["']$/g, '')
     }
   }
   const sections = new Map<string, string>()
+  const lines = body.split(/(\r\n|\n|\r)/)
+  let preamble = ''
   let current: string | undefined
-  for (const line of body.split('\n')) {
+  for (let i = 0; i < lines.length; i += 2) {
+    const line = lines[i]!
     const heading = /^##\s+(.+?)\s*$/.exec(line)
     if (heading) { current = heading[1]!; sections.set(current, ''); continue }
     if (current !== undefined) sections.set(current, `${sections.get(current)}${line}\n`)
+    else preamble += line + (lines[i + 1] ?? '')
   }
   for (const [key, value] of sections) sections.set(key, value.trim())
-  return { meta, sections }
+  return { meta, sections, ...preamble.trim() && { preamble } }
 }
 
 /** 元数据值写成单行：换行会破坏头部格式，也是注入其他字段的途径。 */
 const oneLine = (value: string) => value.replace(/[\r\n]+/g, ' ').trim()
+const storedName = (name: string) => /^["']|["']$/.test(name) ? `"${name}"` : name
 
 export function formatDoc(doc: Doc, order: readonly string[]): string {
-  const meta = Object.entries(doc.meta).filter(([, v]) => v !== '').map(([k, v]) => `${k}: ${oneLine(v)}`)
+  const meta = Object.entries(doc.meta).filter(([, v]) => v !== '').map(([k, v]) => {
+    const value = oneLine(v)
+    return `${k}: ${k === 'name' ? storedName(value) : value}`
+  })
   const names = [...order, ...[...doc.sections.keys()].filter(name => !order.includes(name))]
   const body = names.map(name => `## ${name}\n${doc.sections.get(name) ?? ''}`.trimEnd()).join('\n\n')
-  return `---\n${meta.join('\n')}\n---\n\n${body}\n`
+  const preamble = doc.preamble ? doc.preamble + (/[\r\n]$/.test(doc.preamble) ? '' : '\n\n') : '\n'
+  return `---\n${meta.join('\n')}\n---\n${preamble}${body}\n`
+}
+
+/** Patch only the display-name field, keeping the original bytes of the rest of the card. */
+function withPersonName(text: string, name: string): string {
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const original = text.slice(bom.length)
+  const eol = /\r\n|\n|\r/.exec(original)?.[0] ?? '\n'
+  const header = DOC_HEADER.exec(original)
+  const field = `name: ${storedName(name)}`
+  if (!header) return [bom + '---', field, '---', '', original].join(eol)
+
+  const opening = header[1]!
+  const fields = header[2]
+  if (fields === undefined) return bom + opening + field + eol + original.slice(opening.length)
+  const lines = fields.split(/(\r\n|\n|\r)/)
+  const suffix = original.slice(opening.length + fields.length)
+  // parseDoc uses the last value for a repeated key.
+  for (let i = lines.length - 1; i >= 0; i -= 2) {
+    const line = lines[i]!
+    if (!line.trimStart().startsWith('name:')) continue
+    lines[i] = line.slice(0, line.length - line.trimStart().length) + field
+    return bom + opening + lines.join('') + suffix
+  }
+  return bom + opening + (fields ? fields + eol : '') + field + suffix
 }
 
 const bullets = (text: string | undefined) => (text ?? '').split('\n').map(l => l.replace(/^[-*]\s+/, '').trim()).filter(Boolean)
@@ -85,12 +119,13 @@ export class Roster {
 
   // ───────────── 人物 ─────────────
 
-  private readPerson(id: string): { doc: Doc; person: Person } | undefined {
+  private readPerson(id: string): { doc: Doc; person: Person; text: string } | undefined {
     const file = join(this.root, 'people', `${id}.md`)
-    if (!validId(id) || !existsSync(file)) return undefined
-    const doc = parseDoc(readFileSync(file, 'utf8'))
+    if (!validId(id) || !statSync(file, { throwIfNoEntry: false })?.isFile()) return undefined
+    const text = readFileSync(file, 'utf8')
+    const doc = parseDoc(text)
     const m = doc.meta
-    return { doc, person: {
+    return { doc, text, person: {
       id, name: m.name || id, facts: bullets(doc.sections.get('事实')), log: bullets(doc.sections.get('互动')),
       ...m.role ? { role: m.role } : {}, ...m.team ? { team: m.team } : {}, ...m.reports_to ? { reportsTo: m.reports_to } : {},
       ...m.organization?.trim() ? { organization: m.organization.trim() } : {},
@@ -109,11 +144,38 @@ export class Roster {
     this.write(`people/${id}.md`, formatDoc(doc, PERSON_SECTIONS), message)
   }
 
-  /** 取出人物文档；不存在则新建一张只有名字的卡。 */
-  private ensurePerson(nameOrId: unknown): { id: string; doc: Doc } {
-    const id = assertId(nameOrId, '人物')
-    const found = this.readPerson(id)
-    return { id, doc: found?.doc ?? { meta: { name: id }, sections: new Map() } }
+  /** 改已有档案的显示名，继续用原文件 ID。expectedName 是接口人查到的标题。 */
+  renamePerson(personId: unknown, newName: string, expectedName: string): Pick<Person, 'id' | 'name'> {
+    const id = assertId(personId, '人物档案 ID')
+    const name = newName.trim()
+    if (!name || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(newName)) throw new Error('请提供一行有效的人物新姓名。')
+    const record = this.readPerson(id)
+    if (!record) throw new Error(`没有这个人物档案「${id}」，请先核对当前花名册的档案 ID。`)
+    if (record.person.name === name) return { id, name }
+    if (record.person.name !== expectedName) throw new Error(`该档案当前姓名为「${record.person.name}」，请重新核对后更名。`)
+    this.write(`people/${id}.md`, withPersonName(record.text, name), `人物：${id} 更名为 ${name}`)
+    return { id, name }
+  }
+
+  /** 沿用唯一匹配的档案。person:<id> 或按 ID 访问的路径可以明确选择。 */
+  private ensurePerson(nameOrId: unknown, target?: 'id'): { id: string; doc: Doc } {
+    const value = typeof nameOrId === 'string' ? nameOrId.trim() : ''
+    const fromLink = value.startsWith('person:')
+    if (fromLink || target === 'id') {
+      const id = assertId(fromLink ? value.slice('person:'.length) : value, '人物档案 ID')
+      const record = this.readPerson(id)
+      if (record) return { id, doc: record.doc }
+      if (fromLink) throw new Error(`没有这个人物档案「${id}」，请先核对花名册。`)
+    } else {
+      const matches = this.ids('people', '.md').flatMap(id => {
+        const record = this.readPerson(id)
+        return record && (id === value || record.person.name === value) ? [{ id, doc: record.doc }] : []
+      })
+      if (matches.length > 1) throw new Error(`有多张档案匹配「${value}」，请先核对并使用 person:<id> 选择。`)
+      if (matches[0]) return matches[0]
+    }
+    const id = assertId(value, '人物')
+    return { id, doc: { meta: { name: id }, sections: new Map() } }
   }
 
   /** 记录事实字段（角色、团队、汇报线、组）与一条事实。幕僚与主人都可以调用。groups 整体替换；addGroups / removeGroups 增删。 */
@@ -141,10 +203,10 @@ export class Roster {
   }
 
   /** 记一次互动，并更新最近接触日期。 */
-  logInteraction(nameOrId: unknown, entry: { date?: string; channel?: string; text: string }): string {
+  logInteraction(nameOrId: unknown, entry: { date?: string; channel?: string; text: string }, target?: 'id'): string {
     const text = oneLine(entry.text ?? '')
     if (!text) throw new Error('互动内容不能为空')
-    const { id, doc } = this.ensurePerson(nameOrId)
+    const { id, doc } = this.ensurePerson(nameOrId, target)
     const date = isDate(entry.date) ? entry.date : this.today()
     const channel = entry.channel ? `[${oneLine(entry.channel).slice(0, 20)}] ` : ''
     const list = [`${date} ${channel}${text.slice(0, 800)}`, ...bullets(doc.sections.get('互动'))].sort((a, b) => b.slice(0, 10).localeCompare(a.slice(0, 10))).slice(0, MAX_LOG)
