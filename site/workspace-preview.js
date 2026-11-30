@@ -34,7 +34,7 @@
   answer:'先记录错误率、请求延迟和关键流程的成功率，发布后按同一口径比较。指标越过约定阈值时先停下扩大范围，再切回上一版本并验证三项指标是否恢复。',
  };
  let selected='product',panel='overview',orderIndex=0,showOrdinaryDialogue=false,liaisonTurns=0;
- const picker=$('#workspace-picker'),documentDialog=$('#workspace-document'),liaisonDialog=$('#liaison-preview');
+ const picker=$('#workspace-picker'),liaisonDialog=$('#liaison-preview');
  const liaisonOpen=$('#liaison-demo-open'),liaisonSend=$('#liaison-demo-send'),liaisonLog=$('#liaison-demo-messages');
  function file(label,kind){return `<button class="ws-file" data-ws-document="${kind}">${icon('report')}<span>${label}<small>${kind==='material'?'本单材料':'本单成果'}</small></span><b>↗</b></button>`;}
  function message(author,avatar,words,extra=''){
@@ -179,11 +179,14 @@
   const attachment=event.target.closest('[data-ws-document]');
   if(attachment){
    const source=attachment.dataset.wsSource;
-   const order=projects[selected].orders[source===undefined?orderIndex:Number(source)];
+   const project=projects[selected];
+   const order=project.orders[source===undefined?orderIndex:Number(source)];
    const material=attachment.dataset.wsDocument==='material';
-   $('#workspace-document-title').textContent=material?order.material:order.output;
-   $('#workspace-document-copy').textContent=material?`这份材料用于「${order.title}」。本次交办：${order.request}`:order.doc;
-   documentDialog.showModal();
+   attachment.dispatchEvent(new CustomEvent('preview-document',{bubbles:true,detail:{
+    title:material?order.material:order.output,
+    source:`${project.name} · ${order.title}`,
+    text:material?order.request:order.doc,
+   }}));
    return;
   }
   const order=event.target.closest('[data-ws-order]');
@@ -194,6 +197,5 @@
   render();
   $('#workspace-tab-execution').focus();
  });
- $('#workspace-document-close').addEventListener('click',()=>documentDialog.close());
  render();
 })();

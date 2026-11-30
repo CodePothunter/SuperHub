@@ -10,6 +10,8 @@
   <a href="https://codepothunter.github.io/SuperHub/">在线演示</a> ·
   <a href="https://github.com/CodePothunter/SuperHub/releases/latest">下载最新版</a> ·
   <a href="#使用工作区">工作区</a> ·
+  <a href="#图文交付">图文交付</a> ·
+  <a href="#保存和引用已有资料">已有资料</a> ·
   <a href="#经验怎样积累和使用">经验</a> ·
   <a href="#导入与导出">导入与导出</a>
 </p>
@@ -26,10 +28,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-下载 `SuperHub-0.4.0.tgz`。在运行 DSH 的机器上，将命令里的路径换成安装包的实际位置。[SuperHub 0.4.0](https://github.com/CodePothunter/SuperHub/releases/tag/v0.4.0)
+下载 `SuperHub-0.5.0.tgz`。在运行 DSH 的机器上，将命令里的路径换成安装包的实际位置。[SuperHub 0.5.0](https://github.com/CodePothunter/SuperHub/releases/tag/v0.5.0)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.4.0.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.0.tgz
 dsh web
 ```
 
@@ -108,7 +110,9 @@ npm pack
 
 例如，产品研发保留接入排查的记录与验证方案，客户访谈保留原话与下一轮追问。回来时从本区的会话与工单接上。工作区的「经验」页集中查看共同做法，幕僚自己的成长记录留在「幕僚」页。
 
-项目的日常配置也可以从接口人聊天发起。例如「把产品研发的目标改成每周复盘发布质量」「把刚才那个工作区改名为发布保障」。还可以绑定、更换或解除项目目录，以及查询、创建和调整本区专属幕僚。接口人会说明实际改了哪个工作区和哪些字段。归档、恢复和删除在对应页面操作。
+点工作区标题旁的「编辑工作区」，可以改名称、当前目标和头像。头像可从内置图案选，也可按名称和目标自动推荐。在「今天 → 我的工作区 → 管理」拖动项目或用「上移」「下移」调整顺序，再点「保存顺序」。首页和「切换工作区」按同一顺序展示。
+
+日常配置也可以从接口人聊天发起。例如「把产品研发的目标改成每周复盘发布质量」「把刚才那个工作区改名为发布保障」。还可以绑定、更换或解除项目目录，以及查询、创建和调整本区专属幕僚。接口人会说明实际改了哪个工作区和哪些字段。归档、恢复和删除在对应页面操作。
 
 ![产品研发工单的原对话、报告附件与工单信息](screenshots/superhub/workspace.png)
 
@@ -142,6 +146,18 @@ npm pack
 
 <img src="screenshots/superhub/mobile.png" width="280" alt="在手机浏览器里查看接口人汇报、打开附件并补充方向">
 
+## 图文交付
+
+从工作区「产物」、对话或工单的「交付成果」点开文档，进入独立阅读页。点图片可放大。宽屏在有来源时可以点「对照原话」，手机可全屏阅读。点「返回」回到打开前的位置，接着写原来的草稿。
+
+交付报告、方案或总结时，成员会判断照片、截图或数据图表能否帮助核对证据、理解操作或比较数据。适合配图时，在 Markdown 对应段落嵌入已获准的实际图片，并写明图注和来源。文档随版本保存正文和配图，打开旧版可看到当时的内容。
+
+## 保存和引用已有资料
+
+1. 在值得留存的对话发言、工单决定或交付文档点「存为资料」。在「今天 → 已有资料 → 待确认」也可以核对系统推荐的内容和出处，再选择保存或忽略。
+2. 在资料详情点「打开出处」回看仍可访问的原记录。已保存的文档可按当时的版本阅读正文和配图。
+3. 在同一工作区的后续对话或工单，点输入区的「引用已有资料」选择可用条目。私聊中保存的资料可在接口人私聊引用。发送前可以决定是否同时带上配图。
+
 ## 导入与导出
 
 换个工具，默契不用从零开始。在「今天 → 导入 → 从别的助手导入」复制提示词，发给你常用的助手，再把它对你的了解贴回来。在「核对资料」逐条查看原话和依据，选择采纳、修改后采纳或跳过。也可以把回答交给接口人，从回执进入核对页。
@@ -174,7 +190,7 @@ npm pack
 
 ## 体验在线演示
 
-[打开 SuperHub 演示](https://codepothunter.github.io/SuperHub/)。用滚轮或左右方向键推进协作场景。也可以在工作区预览点击「一句话交办」，发送示例消息，从回执打开普通对话。切换「产品研发」「客户访谈」「研究周报」可查看不同项目的工单、材料、共同经验与幕僚成长记录。演示使用内置样例。
+用滚轮或左右方向键推进协作场景。也可以在工作区预览点击「一句话交办」，发送示例消息，从回执打开普通对话。切换「产品研发」「客户访谈」「研究周报」可查看各项目的工单、材料、共同经验与幕僚成长记录。点示例报告进入阅读页，点「返回」继续原场景。[打开 SuperHub 演示](https://codepothunter.github.io/SuperHub/)
 
 [查看 SuperHub 机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html)。八张图说明跨工作区开聊、交办、注意力管理、工单、工作区边界、经验记忆和权限。
 
@@ -182,7 +198,7 @@ npm pack
 
 ## 数据存放
 
-业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，定时安排位于 `ops/superhub-schedules.json`。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
+业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，定时安排位于 `ops/superhub-schedules.json`。已存资料及图文交付的配图分别位于 `ops/superhub-library/` 与 `ops/superhub-v2-document-media/`，备份第二大脑时一并保留。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
 
 ## 开发
 
