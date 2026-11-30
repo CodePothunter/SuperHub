@@ -10,7 +10,7 @@ interface EntryProps {
   reconnect?: () => void
   connectionState?: 'connected' | 'connecting' | 'disconnected'
 }
-type Bootstrap = { scope: string; configure: boolean; build: string } | SetupState | { needsDesktopSetup: true }
+type Bootstrap = { scope: string; configure: boolean; build: string; version?: string } | SetupState | { needsDesktopSetup: true }
 
 function validBootstrap(value: unknown): value is Bootstrap {
   if (!value || typeof value !== 'object') return false
@@ -25,6 +25,7 @@ function validBootstrap(value: unknown): value is Bootstrap {
   return 'scope' in value && typeof value.scope === 'string' && !!value.scope.trim()
     && 'configure' in value && typeof value.configure === 'boolean'
     && 'build' in value && typeof value.build === 'string'
+    && (!('version' in value) || typeof value.version === 'string' && !!value.version.trim())
 }
 
 const entryStyle = `
@@ -93,6 +94,6 @@ function WorkspaceHome({ native, reconnect, connectionState }: EntryProps) {
   return <>
     {(error || connectionState === 'disconnected') && <div className="chief-connection-banner" role="status">{error || 'DSH 连接已断开'} <button onClick={retry}>重试连接</button></div>}
     {entry.configure && <CommandApprovals key={'approvals-' + entry.scope} />}
-    <WorkspaceV2 key={entry.scope} scope={entry.scope} native={native} configure={entry.configure} reloadBrain={refresh}/>
+    <WorkspaceV2 key={entry.scope} scope={entry.scope} native={native} configure={entry.configure} version={entry.version} reloadBrain={refresh}/>
   </>
 }

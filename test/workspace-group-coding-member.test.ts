@@ -87,7 +87,7 @@ describe('编程成员收到的聊天材料', () => {
     }, {tool, inputAttachments:{cliInputs}})
     const s = sinkLog()
     await t.runner.run({...t.call('material'), inputAttachments:[file, image]}, s.sink)
-    const result = await t.runner.steer('material', {id:'extra', text:'看看新版', inputAttachments:[image, file]})
+    const result = await t.runner.steer('material', {id:'extra', text:'看看新版', inputAttachments:[image, file]}, t.group)
     expect(result).toBe(tool === 'codex' ? 'steered' : 'pending')
     await s.done
     const [initial, extra] = t.h.calls[0]!.inputs
@@ -226,10 +226,34 @@ describe('Codex 成员', () => {
     await t.runner.run(t.call('c1'), s.sink)
     await s.done
     const again = s.next()
-    await t.runner.continue('c1', '你上一句说要开工……')
+    await t.runner.continue('c1', '你上一句说要开工……', t.group)
     await again
     expect(t.h.calls[1]!.resume).toBe('thread-eng')
     expect(s.finished.map(row => row.text)).toEqual(['收到，我去查。', '已完成。'])
+  })
+
+  it('两张工单可用相同的本地回合号同时调用 Codex，插话和停止只影响对应会话', async () => {
+    const t = setup(async (_spec, _prompt, {nextSteer, say}) => {
+      const text = await nextSteer()
+      say({type:'item.completed', item:{id:'m', type:'agent_message', text}})
+      say({type:'turn.completed'})
+      return 0
+    })
+    const first = t.call('c3', '甲单')
+    const directory = temp()
+    const second = {...t.call('c3', '乙单'), workOrderId:'d2', group:{...t.group, groupId:'g2', workDir:directory,
+      sessions:new GroupMemberSessions(join(directory,'group')), commandsPath:join(directory,'group','commands.jsonl')}}
+    const a = sinkLog(), b = sinkLog()
+    await t.runner.run(first, a.sink)
+    await t.runner.run(second, b.sink)
+    expect(t.h.calls.map(call => call.spec.cwd)).toEqual([t.dir,directory])
+    await expect(t.runner.steer(second.callId, {id:'steer-1', text:'只给乙单'}, second.group)).resolves.toBe('steered')
+    await b.done
+    expect(a.finished).toHaveLength(0)
+    t.runner.cancel(first.callId, first.group)
+    await a.done
+    expect(a.finished[0]?.status).toBe('cancelled')
+    expect(b.finished[0]).toMatchObject({status:'completed', text:'只给乙单'})
   })
 
   it('请求批准档：高危命令出审批卡（写明成员与工具），等批准时让出发言位', async () => {
@@ -256,7 +280,7 @@ describe('Codex 成员', () => {
     const t = setup(async (_spec, _prompt, { interrupted }) => { await interrupted; return 0 })
     const s = sinkLog()
     await t.runner.run(t.call('c1'), s.sink)
-    t.runner.cancel('c1')
+    t.runner.cancel('c1', t.group)
     await s.done
     expect(s.finished).toEqual([expect.objectContaining({ status: 'cancelled', text: '' })])
   })
@@ -365,19 +389,19 @@ describe('主人的话立即送进在干活的编程工具成员', () => {
     })
     const s = sinkLog()
     await t.runner.run(t.call('c1'), s.sink)
-    await expect(t.runner.steer('c1', { id: 'steer-7', text: '#7 主人：先别删，先列出来' })).resolves.toBe('steered')
+    await expect(t.runner.steer('c1', { id: 'steer-7', text: '#7 主人：先别删，先列出来' }, t.group)).resolves.toBe('steered')
     await s.done
     expect(t.h.calls[0]!.steers).toEqual(['#7 主人：先别删，先列出来'])
     expect(s.finished[0]!.text).toBe('收到主人的话：#7 主人：先别删，先列出来')
-    await expect(t.runner.steer('c1', { id: 'steer-8', text: '晚了' })).resolves.toBe('rejected')
-    await expect(t.runner.steer('nobody', { id: 'x', text: 'x' })).resolves.toBe('rejected')
+    await expect(t.runner.steer('c1', { id: 'steer-8', text: '晚了' }, t.group)).resolves.toBe('rejected')
+    await expect(t.runner.steer('nobody', { id: 'x', text: 'x' }, t.group)).resolves.toBe('rejected')
 
     const refused = cliHost(async (_spec, _prompt, { say, interrupted }) => { await Promise.race([interrupted, new Promise(r => setTimeout(r, 50))]); say({ type: 'turn.completed' }); return 0 }, { refuseSteer: true })
     const runner = new CodingMemberRunner({ tool: 'codex', subprocess: () => refused.subprocess, executable: () => '/usr/bin/codex' })
     cleanups.push(() => runner.dispose())
     const r = sinkLog()
     await runner.run(t.call('c9'), r.sink)
-    await expect(runner.steer('c9', { id: 'steer-1', text: '先停一下' })).resolves.toBe('rejected')
+    await expect(runner.steer('c9', { id: 'steer-1', text: '先停一下' }, t.group)).resolves.toBe('rejected')
     await r.done
   })
 
@@ -393,7 +417,7 @@ describe('主人的话立即送进在干活的编程工具成员', () => {
     }, { tool: 'claude-code' })
     const s = sinkLog()
     await t.runner.run(t.call('c1'), s.sink)
-    await expect(t.runner.steer('c1', { id: 'steer-3', text: '#3 主人：用中文' })).resolves.toBe('pending')
+    await expect(t.runner.steer('c1', { id: 'steer-3', text: '#3 主人：用中文' }, t.group)).resolves.toBe('pending')
     await s.done
     expect(s.finished[0]).toMatchObject({ status: 'completed', text: '按主人的话改了：#3 主人：用中文' })
   })

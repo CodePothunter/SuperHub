@@ -49,6 +49,7 @@ try {
   }
   tarball = resolve(tarball)
   const files = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' }).split('\n').filter(Boolean)
+  const manifest = JSON.parse(execFileSync('tar', ['-xOzf', tarball, 'package/package.json'], { encoding:'utf8' }))
   check(files.includes('package/lib/index.js') && files.includes('package/lib/client.js') && files.includes('package/lib/mobile/app.js'), '包里有构建产物')
   check(files.includes('package/templates/brain/AGENTS.md') && files.includes('package/templates/brain/gitignore'), '包里有模板')
   check(!files.some(f => /^package\/(src|test|scripts|preview|docs)\//.test(f)), '包里没有源码、测试和开发脚本')
@@ -101,6 +102,8 @@ try {
   state = await call('/state')
   check(state.status === 200 && !state.value.setup && Array.isArray(state.value.staff) && state.value.staff.length === 7, '   状态正常，幕僚团就位', JSON.stringify(state.value).slice(0, 300))
   check(state.value.dev === false, '   从 npm 包安装不是开发模式')
+  const bootstrap = await call('/v2/bootstrap')
+  check(bootstrap.status === 200 && bootstrap.value.version === manifest.version, '   首页启动接口返回已安装的版本')
   check((await call('/setup', { dir: brain })).status === 409, '   不能重复初始化')
 
   step('原生 DSH 团队讨论')
