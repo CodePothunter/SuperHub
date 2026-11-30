@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -135,6 +135,18 @@ describe('花名册', () => {
     expect(roster.person(id)?.log).toEqual([expect.stringContaining('对齐安排')])
     expect(roster.person(otherId)?.log).toEqual([expect.stringContaining('明确目标')])
     expect(roster.people().map(person => person.id)).toEqual([id,otherId])
+  })
+
+  it('按姓名查找档案时跳过以 .md 结尾的目录', () => {
+    const { roster, root } = setup()
+    const id = roster.recordPersonFacts('p-1', { fact: '参与试点' })
+    roster.renamePerson(id, '林澄', id)
+    mkdirSync(join(root, 'people', '历史资料.md'))
+
+    expect(roster.recordPersonFacts('林澄', { fact: '确认日期' })).toBe(id)
+    expect(roster.logInteraction('林澄', { text: '对齐安排' })).toBe(id)
+    expect(roster.people().map(person => person.id)).toEqual([id])
+    expect(() => roster.renamePerson('历史资料', '林澄', '历史资料')).toThrow(/没有这个人物档案/)
   })
 
   it('显示名与另一档案的文件 ID 冲突时要求明确选择', () => {

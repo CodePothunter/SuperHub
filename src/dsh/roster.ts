@@ -9,7 +9,7 @@
  * 这些目录是受保护的：幕僚不能直接改文件，只能经这里的方法写入，而这里按"事实 / 判断"分开设限
  * （见 src/core/poc.ts）。每次写入都只提交自己改动的文件。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   assertId, cleanGroups, isDate, isDateTime, validId,
@@ -121,7 +121,7 @@ export class Roster {
 
   private readPerson(id: string): { doc: Doc; person: Person; text: string } | undefined {
     const file = join(this.root, 'people', `${id}.md`)
-    if (!validId(id) || !existsSync(file)) return undefined
+    if (!validId(id) || !statSync(file, { throwIfNoEntry: false })?.isFile()) return undefined
     const text = readFileSync(file, 'utf8')
     const doc = parseDoc(text)
     const m = doc.meta
