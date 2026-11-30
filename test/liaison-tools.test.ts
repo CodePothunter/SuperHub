@@ -34,6 +34,7 @@ import { workspaceArchived, type V2Message, type V2Workspace } from '../src/core
 import { ScheduleStore } from '../src/dsh/schedules.ts'
 import { liaisonSurfaceContext } from '../src/core/workspace-product.ts'
 import { briefText } from '../src/dsh/view.ts'
+import { chatFromEvents, LIAISON_PROMPT } from '../src/dsh/chat.ts'
 
 type Definition = Parameters<Tools['register']>[0]
 const cleanup: (() => void)[] = []
@@ -151,6 +152,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     superhub, workspaceStore, staffStore, ...(groups && {groups}), groupTurn: (id: string) => groupTurns.get(id), orderFollowup:workspaceRoutes.followup, assign:workspaceRoutes.assign, follow:workspaceRoutes.follow,
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
+    liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
     activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults,
   } as unknown as Parameters<typeof registerTools>[1])
 
@@ -641,6 +643,38 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     const read=await f.call('chief_workspace',{action:'read_order',name:'方舟',work_order_id:delegation.id})
     expect(read.order).toMatchObject({id:delegation.id,title:'方舟八题'})
     expect(read.order).not.toHaveProperty('nextCheckAt')
+  })
+
+  it('接口人在私聊读工单时回传受宿主确认的可读产物版本', async () => {
+    const f = host()
+    const input = {requestId:'deliverable-space',name:'采购资料'}
+    const {workspace:space} = f.workspaceStore.createWorkspace(mutationKey(['v2','workspaces'],input),input)
+    const body = {requestId:'deliverable-order',title:'三家报价比对'}
+    const {delegation} = f.workspaceStore.createDelegation(mutationKey(['v2','workspaces',space.id,'orders'],body),space,body)
+    const session = f.workspaceStore.session(space.id,delegation.sessionId)
+    const published: V2Message = {id:'m-report', role:'agent', author:'研究员', traceId:'initial', at:'2026-11-30T12:00:00Z',
+      workOrderId:delegation.id, text:'本次报告', attachments:[{id:'a-report',label:'比较报告.md',version:'a'.repeat(64)}]}
+    f.messages.set(session.id, [published, {...published,id:'m-owner',role:'user',attachments:[{id:'owner-file',label:'主人上传',version:'b'.repeat(64)}]}])
+    const args = {action:'read_order',work_order_id:delegation.id}
+    const turn = f.ownerTurn('给我看看三家报价对比工单的文档。')
+    const result = plain(await f.call('chief_workspace',args,f.liaison(turn)))
+    const expected = [{sessionId:session.id,messageId:published.id,traceId:published.traceId,attachment:published.attachments![0]}]
+    expect(result.documents).toEqual(expected)
+    const meta = f.registered.get('chief_workspace')!.output.presentationMeta!(args,result)
+    const read = chatFromEvents([...turn,
+      {type:'tool/call',seq:3,time:3,data:{callId:'read-artifacts',name:'chief_workspace'}},
+      {type:'tool/result',seq:4,time:4,data:{message:{toolCallId:'read-artifacts'},meta}},
+      {type:'turn/end',seq:5,time:5,data:{}}])
+    expect(read.messages.at(-1)?.workspaces?.[0]).toMatchObject({id:space.id,delegationId:delegation.id,documents:expected})
+    expect(LIAISON_PROMPT).toMatch(/实际照片、截图或基于真实数据的图表.*Markdown.*图注和来源/)
+    const remove = {requestId:'delete-delivery-session'}
+    const deleted = f.workspaceStore.deleteTarget(mutationKey(['v2','workspaces',space.id,'sessions',session.id,'delete'],remove),
+      space.id,'session',session.id)
+    const retained = plain(await f.call('chief_workspace',args,f.liaison(f.ownerTurn('打开保留的报价文档。'))))
+    expect(retained).not.toHaveProperty('session')
+    expect(retained.order).toMatchObject({id:delegation.id,sessionDeletedAt:deleted.deletedAt})
+    expect(retained.documents).toEqual([{...expected[0],sessionDeletedAt:deleted.deletedAt}])
+    expect(retained.message).toContain('来源会话已删除')
   })
 
   it('assign 的命令档位：只在主人明确要求时填写，省略即完全访问，非法取值不建单', async () => {

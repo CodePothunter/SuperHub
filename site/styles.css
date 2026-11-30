@@ -1061,7 +1061,15 @@ to{opacity:1;transform:none}}
 .ws-picker-list b{font-size:14px;font-weight:600;display:block}
 .ws-picker-list small{font-size:11px;line-height:1.8;color:var(--muted);display:block;margin-top:4px}
 .ws-picker-list i{margin-left:auto;font-style:normal;color:var(--muted)}
-#workspace-document-copy{margin-top:21px;line-height:1.9}
+body > [hidden]{display:none}
+.demo-document{min-height:100dvh}
+.demo-document-tools{position:sticky;top:0;z-index:1;padding:12px clamp(16px,4vw,52px);background:var(--paper);border-bottom:1px solid var(--line)}
+.demo-document-tools .button{min-height:44px;padding:8px 16px}
+.demo-document-content{width:min(720px,calc(100% - 32px));margin:auto;padding:clamp(24px,5vw,64px) 0 48px;overflow-wrap:anywhere}
+.demo-document-content h1{font-size:clamp(30px,5vw,46px);letter-spacing:-.04em;margin:10px 0 28px}
+.demo-document-content h2{font-size:21px;margin:28px 0 8px}
+.demo-document-content h2:first-child{margin-top:0}
+.demo-document-content code{background:var(--soft);border-radius:4px;padding:3px 6px}
 .workspace-section+.team-section{padding-top:85px}
 @media(max-width:1024px){.workspace-preview-page{padding:24px}
 .workspace-preview-bar{padding:0 21px;gap:16px}

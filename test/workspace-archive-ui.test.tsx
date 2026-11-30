@@ -9,6 +9,7 @@ import * as api from '../src/client/workspace-v2-api.ts'
 import { ArchivedBanner, ArchiveWorkspace, Overview, TodaySpaces, WorkOrderPage, WorkspaceSwitcher } from '../src/client/workspace-v2.tsx'
 import { ARCHIVED_NOTE, ArchivedWorkspace } from '../src/client/workspace-v2-elements.tsx'
 import { ProjectDirectory } from '../src/client/workspace-directory.tsx'
+import { EditSpace, ManageWorkspaces } from '../src/client/workspace-management.tsx'
 import { OrderFollowup } from '../src/client/workspace-followup.tsx'
 import type { FollowupView } from '../src/core/workspace-followup.ts'
 import { ConversationBoard, MessageChoices } from '../src/client/workspace-v2-talk.tsx'
@@ -131,6 +132,16 @@ describe('已归档工作区页', () => {
     expect(html).toContain('确认下一步')
     for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '调整本区职责', '移出本区', '添加经验', '采纳', '共享经验', '更正', '停用', '重置本区记忆', '到来源工作区管理'])
       expect(buttons(html)).not.toContain(label)
+  })
+
+  it('keeps an open editor read-only after archive and only offers active rows in the organizer', () => {
+    const edited = inside(true, <EditSpace workspace={shelved} close={vi.fn()} saved={vi.fn()} refresh={vi.fn()}/>)
+    expect(edited).toContain('工作区已归档，恢复后可继续编辑。')
+    expect(edited).toMatch(/class="v2-button primary" disabled="">保存修改/)
+    const managed = renderToStaticMarkup(<ManageWorkspaces spaces={[other,shelved,{...space,id:'copy'}]} close={vi.fn()} refresh={vi.fn()}/>)
+    expect([...managed.matchAll(/data-workspace-row="([^"]+)"/g)].map(match => match[1])).toEqual([other.id,'copy'])
+    expect(managed).toContain('aria-label="上移 客户访谈" disabled=""')
+    expect(managed).toContain('aria-label="下移 字节 Landing" disabled=""')
   })
 
   it('keeps archived shared experience and evidence readable without management controls', () => {

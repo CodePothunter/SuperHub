@@ -15,6 +15,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { redactSecrets } from '../core/redact.ts'
+import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ExperienceRef, ExperienceSelection } from '../core/workspace-experience.ts'
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
@@ -54,7 +55,7 @@ export interface GroupEngineOptions {
   inheritedLegacyThrough?: number
   idPrefix?: string
   canStart?: () => boolean
-  archiveFiles?: (files: GroupAttachment[], workDir: string) => GroupAttachment[]
+  archiveFiles?: (files: GroupAttachment[], workDir: string, source: GroupLineInput, inputImages: ReadonlySet<string>) => Pick<GroupLineInput, 'attachments' | 'deliveryIssues'>
   /** 成员干活的目录：工作区绑定的项目目录，未绑定时 SuperHub 工作目录（每次被叫时现读）。 */
   workDir: () => string
   info: () => GroupInfo
@@ -191,7 +192,8 @@ export function lineText(line: GroupLine): string {
   if (line.kind === 'event') return `#${line.seq} [${cut(line.text)}]`
   const files = line.attachments?.length ? `（附件：${line.attachments.map(file => file.name).join('、')}）` : ''
   const quote = line.quote ? `\n${line.quote.label}：\n${cut(line.quote.text).split('\n').map(row => '> ' + row).join('\n')}` : ''
-  return `#${line.seq} ${line.author}${line.kind === 'progress' ? '（进行中）' : ''}：${cut(line.text)}${files}${quote}`
+  const issues = line.deliveryIssues?.length ? '\n交付文件待补齐：' + line.deliveryIssues.join('；') : ''
+  return `#${line.seq} ${line.author}${line.kind === 'progress' ? '（进行中）' : ''}：${cut(line.text)}${files}${quote}${issues}`
 }
 
 /** 送进成员在跑的回合的话：它没读过的新行（含主人这句），主人的话优先。 */
@@ -213,6 +215,7 @@ export function memberIdentity(member: GroupRosterMember, info: GroupInfo, workD
     `- ${GROUP_REPLY}`,
     `- 你以主人的身份在 ${workDir} 里真实执行命令、读写文件；高危命令由 SuperHub 按本工作区的命令档位把关，被拒绝的不要换写法绕过，继续做其余的并说明这一步没做。`,
     `- ${GROUP_DELIVERY}`,
+    `- ${DOCUMENT_MEDIA_GUIDE}`,
     '- 一件活只在本群里做、结果在本群交回；不要另开子代理、定时任务或弹窗提问。',
   ].filter(Boolean).join('\n')
 }
@@ -744,8 +747,15 @@ export class GroupEngine {
     let workDir: string
     try { workDir = this.options.workDir() } catch { return input }
     const links = linkedGroupFiles(input.text, workDir)
-    const attachments = this.options.archiveFiles?.(links, workDir) ?? links
-    return attachments.length ? { ...input, attachments } : input
+    if (!links.length) return input
+    if (!this.options.archiveFiles) return {...input, attachments: links}
+    const trigger = input.replyTo
+    // The member's trigger and already-delivered messages determine which inputs may become inline evidence.
+    const visibleThrough = Math.max(trigger ?? 0, this.ledger.seen(input.speakerId) ?? 0)
+    const materials = input.memberCallId && trigger !== undefined && this.ledger.hasInputs
+      ? this.inputsFor(input.speakerId, input.workOrderId, trigger, this.ledger.all().filter(line => line.seq <= visibleThrough)).materials : {}
+    const images = new Set([...materials.inputAttachments ?? [], ...materials.readAttachments ?? []].filter(file => file.kind === 'image').map(file => file.id))
+    return {...input, ...this.options.archiveFiles(links, workDir, input, images)}
   }
 
   private useRoster(next: GroupRosterMember[]) {
@@ -1004,7 +1014,7 @@ export class GroupEngine {
     }
     for (const ref of primary ?? []) inputs.delete(ref.id)
     return {materials: {...primary?.length && {inputAttachments: primary}, ...inputs.size && {readAttachments: [...inputs.values()]}},
-      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') : ''}
+      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') + '\n' + GROUP_DOCUMENT_INPUT_GUIDE : ''}
   }
 
   /**

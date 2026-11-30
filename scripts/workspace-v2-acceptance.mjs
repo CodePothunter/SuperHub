@@ -233,9 +233,9 @@ try {
   const messages = desktop.getByRole('list', {name:'会话发言'})
   await messages.getByText('我先核对两个必填字段。', {exact:true}).waitFor()
   await button(messages,'打开报名表').click()
-  const preview = desktop.getByRole('dialog', {name:'打开报名表'})
+  const preview = desktop.getByRole('main', {name:'文档阅读页'})
   await preview.getByText('请填写姓名和邮箱。', {exact:true}).waitFor()
-  await button(preview,'关闭详情').click()
+  await button(preview,'返回').click()
   assert.equal(await messages.getByText('fixture-internal-only').count(), 0)
   const codingHash = new URL(desktop.url()).hash
   await picture(desktop, 'web-coding')

@@ -2,13 +2,13 @@ import type { EngagementCoordinator, EngagementDecision, EngagementMessage, Enga
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
-import type { V2Attachment } from '../core/workspace-v2.ts'
+import type { V2Attachment, V2DocumentReceipt } from '../core/workspace-v2.ts'
 import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
-import { LIAISON_MEMBER_ID } from './workspace-group-members.ts'
+import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-members.ts'
 import { GROUP_COMMANDS_FILE, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
@@ -35,6 +35,10 @@ import { directoryLocks, type DirectoryHolder, type DirectoryLocks } from './dir
 import { directoryKey } from './project-directory.ts'
 import { commandExperienceEvidence, verifyCommandExperience } from './workspace-experience-evidence.ts'
 import { pageQuery, pageWindow, type PageQuery } from '../core/paging.ts'
+import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
+import { readDocumentMedia, sendDocumentImage } from './workspace-document-media.ts'
+import type { MaterialSource } from '../core/workspace-materials.ts'
+import { materialTitle, type MaterialOriginal, type MaterialProbe } from './workspace-materials.ts'
 
 /** Owner approvals of the command gate (pending cards and decisions). */
 export interface WorkspaceApprovals {
@@ -53,7 +57,8 @@ interface LiaisonDialogueResult {
 }
 
 interface Options {
-  inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'>
+  inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'assertReferenceScope'>>
+  observeMaterials?: (sources: readonly MaterialProbe[]) => void
   learning?: ExperienceLearning
   learningProblem?: (error: unknown) => void
   liaisonTrace?: () => string
@@ -142,13 +147,17 @@ interface SendMode { owner?: boolean; wait?: boolean; discussion?: boolean; revi
 
 /** The executor's answers of a turn and what its files hold, as the liaison reads them for its review. */
 export function resultSummary(evidence: SavedOrderResults, limit = RESULTS_LIMIT) {
-  let text = evidence.messages.map(message => message.text.trim()).filter(Boolean).join('\n\n')
+  let text = evidence.messages.map(message => [message.text.trim(), deliveryIssuesText(message.deliveryIssues)].filter(Boolean).join('\n')).filter(Boolean).join('\n\n')
   for (const file of evidence.attachments) {
     const room = limit - text.length - file.label.length - 12
     if (room <= 0) break
     text += '\n\n【文件：' + file.label + '】\n' + file.content.slice(0, room)
   }
   return text.slice(0, limit)
+}
+
+function deliveryIssuesText(issues?: string[]) {
+  return issues?.length ? '〔宿主核对·交付文件待补齐〕\n' + issues.join('\n') : ''
 }
 
 /**
@@ -179,7 +188,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, observeMaterials }: Options) {
   const scope = store.scope
   const flights = new Map<string, InFlight>()
   let disposed = false
@@ -190,7 +199,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   })
   const notices = new WorkspaceResultNotices(store, source, current, now, () => runAcceptances(),
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
-    result => learnResult(result))
+    result => {
+      learnResult(result)
+      if (observeMaterials) observeMaterials(materialResultProbes(result))
+    })
   const reviews = new AbortController()
   const reviewing = new Set<string>()
   function submitLearning(signal: Parameters<ExperienceLearning['settle']>[0], deferred: boolean) {
@@ -405,6 +417,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           const id = lineId(line.seq) + '-' + index, version = versionOf(file, id)
           return {id, label: file.name, ...version && {version}}
         })},
+        ...line.deliveryIssues?.length && {deliveryIssues: line.deliveryIssues.slice()},
         ...line.inputAttachments?.length && {inputAttachments: line.inputAttachments.map(file => ({...file}))},
         ...line.quote && {quote: {...line.quote}}, ...line.event !== undefined && {event: line.event},
         ...mentions?.some(part => 'memberId' in part || 'all' in part) && {mentions},
@@ -591,6 +604,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
 
   async function liaisonDialogue(input: LiaisonDialogueRequest) {
     current()
+    if (input.inputAttachments?.length) inputAttachments?.assertReferenceScope?.(input.workspaceId,input.inputAttachments)
     if (input.staffId) activeMember(input.workspaceId, input.staffId)
     const record = store.beginLiaisonDialogue({...input,liaisonTraceId:liaisonTrace?.()})
     if (record.progress.state === 'pending' || record.progress.state === 'failed') await dispatchLiaisonDialogue(record)
@@ -653,6 +667,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (disposed || store.deletedReason(session.workspaceId, session.id)) return
     try { store.settleGroupOrders(session.workspaceId, session.id, engine.busyOrders()) } catch { /* shown again after the next change */ }
     try { publishGroup(session, engine.ledger.all()) } catch { /* published on the next change or collect */ }
+    if (observeMaterials) observeMaterials(groupMaterialProbes(session,engine.ledger.all()))
     if (coordinate && !session.closed) {
       try { queueEngagement(session, engine.ledger.all()) } catch { /* retried on the next change or recover */ }
       runEngagement()
@@ -765,7 +780,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     try { base = realpathSync(groups!.workDir(session)) } catch { base = undefined }
     const rows: GroupResultLine[] = lines.flatMap(line => line.seq > from && (since === undefined || Date.parse(line.at) >= since)
       && (line.kind === 'message' || line.kind === 'progress') && line.ref === undefined && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID
-      && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId,
+      && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId, deliveryIssues: line.deliveryIssues,
         files: (line.attachments ?? []).flatMap((file, index) => {
           const id = lineId(line.seq) + '-' + index
           const version = file.version ?? (oldVersions ??= groupVersions(session)).get(id)
@@ -1075,8 +1090,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const files = full ? (saved ? saved.attachments.flatMap(ref => groupResultFile(saved, ref.id) ?? []) :
       line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: file.content.slice(0, 600)})) :
       saved?.attachments.map(file => ({label: file.label})) ?? []
-    return {seq: line.seq, speakerId: line.speakerId, author: line.author, text: line.text,
-      ...(line.quote && {text: line.text + '\n〔主人原话〕' + line.quote.text}),
+    const text = [line.text, line.quote && '〔主人原话〕' + line.quote.text, deliveryIssuesText(line.deliveryIssues)].filter(Boolean).join('\n')
+    return {seq: line.seq, speakerId: line.speakerId, author: line.author, text,
       replyTo: line.replyTo, workOrderId: line.workOrderId, ownerActionId: line.engagement?.answerTo,
       ...files.length && {attachments: files}}
   }
@@ -1101,7 +1116,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const visibleLine = history.find(row => row.seq === line.seq)
       if (ownerQuestionCheck && (!visibleLine || gaps.some(gap => gap.seq === line.seq))) { store.closeEngagement(job.id); return }
       const source = visibleLine ?? {...line, text: '（宿主说明）这条发言依据的经验已停用、已更新或无法核对，接口人不能读取原文。这不是主人能在群里授权解除的限制。',
-        attachments: undefined, inputAttachments: undefined, quote: undefined}
+        attachments: undefined, inputAttachments: undefined, deliveryIssues: undefined, quote: undefined}
       // Re-checked after the model call; the liaison's own lines carry only the versions it may use itself.
       const readableRefs = [...new Map(history.flatMap(row => row.experienceRefs ?? [])
         .map(ref=>[JSON.stringify(ref),ref] as const)).values()]
@@ -2034,6 +2049,130 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }))
   }
 
+  function materialResultProbes(result: StoredResult): MaterialProbe[] {
+    const {workspaceId,sessionId,orderId,messageId,traceId} = result
+    const common = {workspaceId,sessionId,orderId,traceId:traceId ?? INITIAL_WORKSPACE_TRACE}
+    if (messageId && result.attachments.length) return result.attachments.map(file => ({
+      source:{kind:'document',...common,messageId,attachmentId:file.id,version:file.version},
+      reason:'这是工单正式交付的文档，适合在后续工作中核对原版。'}))
+    return result.text.trim() && result.kind !== 'partial' ? [{
+      source:{kind:'report',...common,messageId,reportId:result.id,version:result.version},
+      reason:'这条工单回报保留了交付结论和当时的记录。'}] : []
+  }
+
+  function groupMaterialProbes(session: V2Session, lines: readonly GroupLine[]): MaterialProbe[] {
+    const {workspaceId,id:sessionId} = session
+    return lines.slice(-35).flatMap(line => {
+      if (line.speakerId === OWNER_ID || line.speakerId === HOST_ID || line.kind === 'event') return []
+      const base = {workspaceId,sessionId,traceId:line.traceId ?? INITIAL_WORKSPACE_TRACE,
+        messageId:lineId(line.seq),orderId:messageWorkOrder(session,{at:line.at,workOrderId:line.workOrderId})}
+      const documents = (line.attachments ?? []).flatMap((file,i): MaterialProbe[] => file.version ? [{
+        source:{kind:'document',...base,attachmentId:base.messageId + '-' + i,version:file.version},
+        reason:'这份文档在对话中正式交付，可以按原版继续使用。'}] : [])
+      if (documents.length) return documents
+      return line.kind === 'message' && (line.memberCompleted || line.speakerId === LIAISON_MEMBER_ID && !line.ref)
+        && line.text.trim().length >= 40 ? [{source:{kind:'message',...base}}] : []
+    })
+  }
+
+  function recentMaterialSources(): MaterialProbe[] {
+    current()
+    const workspaces = store.list().filter(space => !workspaceArchived(space))
+    const groupsToRead = groups ? store.rosterSessions().filter(session => workspaces.some(space => space.id === session.workspaceId)).slice(-20) : []
+    const groupsFound = groupsToRead.flatMap(session => {
+      try {return groupMaterialProbes(session,groups!.lines(session))}
+      catch {return []}
+    })
+    const decisions: MaterialProbe[] = workspaces.flatMap(workspace => store.view(workspace.id).decisions.slice(-8)).flatMap(decision =>
+      store.reference(decision.workspaceId,'order',decision.delegationId)?.deletedAt ? [] : [{
+        source:{kind:'decision',workspaceId:decision.workspaceId,orderId:decision.delegationId,decisionId:decision.id,version:decision.version},
+        reason:'主人已在工单记录这项决定，可留作后续工作的依据。'}])
+    const results = store.resultNotices().toSorted((a,b) => a.at.localeCompare(b.at)).slice(-35).flatMap(materialResultProbes)
+    return [...groupsFound,...decisions,...results]
+  }
+
+  function materialSourceState(ref: Exclude<MaterialSource,{kind:'liaison'}>) {
+    current()
+    const workspace = store.list().find(row => row.id === ref.workspaceId)
+    if (!workspace) return 'unavailable' as const
+    const order = ref.orderId ? store.reference(ref.workspaceId,'order',ref.orderId) : undefined
+    const session = 'sessionId' in ref ? store.reference(ref.workspaceId,'session',ref.sessionId) : undefined
+    if (ref.orderId && (!order || order.deletedAt) || 'sessionId' in ref && (!session || session.deletedAt)) return 'deleted' as const
+    return workspaceArchived(workspace) ? 'archived' as const : 'available' as const
+  }
+
+  function materialOwnerOnly(session: V2Session, traceId: string, messageId?: string, line?: GroupLine) {
+    if (!roster(session)) return source.materialOwnerOnly?.(store.traceBinding(session,traceId),messageId) === true
+    if (!line || !groups) return true
+    if (line.speakerId === OWNER_ID) return false
+    return line.experienceRefs !== undefined ? line.experienceRefs.length > 0
+      : new GroupMemberSessions(groups.paths(session,line.traceId ?? INITIAL_WORKSPACE_TRACE).dir).hasLegacyExperience()
+  }
+
+  async function materialOriginal(ref: Exclude<MaterialSource,{kind:'liaison'}>): Promise<MaterialOriginal> {
+    current()
+    const {workspaceId} = ref, workspace = store.workspace(workspaceId)
+    const label = (orderId?:string, title?:string) =>
+      [workspace.name,orderId ? store.reference(workspaceId,'order',orderId)?.title : title].filter(Boolean).join(' · ')
+    if (ref.kind === 'decision') {
+      store.delegation(workspaceId,ref.orderId)
+      const decision = store.view(workspaceId).decisions.find(row => row.delegationId === ref.orderId && row.id === ref.decisionId && row.version === ref.version)
+      if (!decision) return workspaceError(404,'工单找不到这一版决定')
+      return {source:ref,body:decision.text,title:materialTitle(decision.text,'工单决定'),author:'你',at:decision.at,sourceLabel:label(ref.orderId)}
+    }
+    const session = store.session(workspaceId,ref.sessionId)
+    if (ref.kind === 'report') {
+      const result = store.resultNotices().find(row => row.id === ref.reportId && row.workspaceId === workspaceId
+        && row.orderId === ref.orderId && row.sessionId === session.id && row.version === ref.version)
+      if (!result) return workspaceError(404,'工单找不到这一版回报')
+      const traceId = result.traceId ?? INITIAL_WORKSPACE_TRACE
+      const line = groups && roster(session) ? groups.lines(session,traceId).find(row => lineId(row.seq) === result.messageId) : undefined
+      const native = !roster(session) && result.messageId && (await read(session,traceId,true)).messages.find(message => message.id === result.messageId)
+      const author = line ? line.author : native ? native.author : result.kind === 'weekly' ? LIAISON_AUTHOR : '工单回报'
+      const nativeRefs = !roster(session) && result.requestId && source.experienceSource?.(store.traceBinding(session,traceId),result.requestId)?.refs
+      return {source:{...ref,traceId,messageId:result.messageId},body:result.text,title:result.title,author,at:result.at,sourceLabel:label(ref.orderId),
+        ...(materialOwnerOnly(session,traceId,result.messageId,line) || nativeRefs && nativeRefs.length) && {ownerOnly:true}}
+    }
+    const selected = store.traceBinding(session,ref.traceId).traceId
+    const traceLines = groups && roster(session) ? groups.lines(session,selected) : undefined
+    const line = traceLines?.find(row => lineId(row.seq) === ref.messageId && row.kind !== 'event' && row.speakerId !== HOST_ID)
+    const transcript = traceLines === undefined ? await read(session,selected,true) : undefined
+    current()
+    const message = line ? {at:line.at,text:line.text,role:line.speakerId === OWNER_ID ? 'user' as const : 'agent' as const,
+      author:line.speakerId === OWNER_ID ? '你' : line.author,traceId:line.traceId ?? INITIAL_WORKSPACE_TRACE,
+      workOrderId:line.workOrderId} : transcript?.messages.find(row => row.id === ref.messageId)
+    if (!message || (ref.kind === 'message' && line && line.kind !== 'message')) return workspaceError(404,'会话找不到这条已发布的原话')
+    const orderId = messageWorkOrder(session,message)
+    if (ref.orderId && ref.orderId !== orderId) return workspaceError(404,'这条原话不属于所选工单')
+    if (orderId) store.delegation(workspaceId,orderId)
+    const traceId = message.traceId ?? selected ?? INITIAL_WORKSPACE_TRACE
+    const ownerOnly = message.role === 'agent' && materialOwnerOnly(session,traceId,ref.messageId,line)
+    const common = {author:message.author,at:message.at,sourceLabel:label(orderId,session.title),...ownerOnly && {ownerOnly:true as const}}
+    if (ref.kind === 'document') {
+      const params = new URLSearchParams({trace:traceId,message:ref.messageId,version:ref.version})
+      const {attachment} = await sessionAttachment(session,ref.attachmentId,params,orderId)
+      return {...common,source:{...ref,traceId,orderId},document:attachment,body:attachment.content,title:attachment.label}
+    }
+    return {...common,source:{...ref,traceId,orderId},body:message.text,title:materialTitle(message.text,'会话结论')}
+  }
+
+  async function orderOutputs(workspaceId: string, orderId: string) {
+    const order = store.delegation(workspaceId, orderId)
+    const base = store.outputSources(workspaceId, order.id)[0]
+    const sources = base ? await allOutputSources(base).catch(() => []) : []
+    current()
+    return base ? publishedOutputs(base.session, sources.map(row => row.transcript), order.id, (id, trace) =>
+      sources.find(row => row.transcript.traceId === trace)?.fileOf?.(id)) : []
+  }
+
+  /** Only host-published, version-addressable outputs are carried into a private liaison reply. */
+  async function liaisonOrderDocuments(workspaceId: string, orderId: string): Promise<V2DocumentReceipt[]> {
+    return (await orderOutputs(workspaceId, orderId)).toReversed().flatMap(({traceId, messageId, sessionId, sessionDeletedAt, attachment}) => {
+      const {version, ...ref} = attachment
+      return traceId && version ? [{traceId, messageId, sessionId, attachment: {...ref, version}, ...sessionDeletedAt && {sessionDeletedAt}}] : []
+    }).slice(0, 12)
+  }
+
   async function sessionAttachment(session: V2Session, attachmentId: string, params: URLSearchParams, orderId?: string) {
     const traceId = params.get('trace') ?? undefined, requestedVersion = params.get('version') ?? undefined
     const messageId = params.get('message') ?? undefined
@@ -2125,6 +2264,18 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       return workspaceError(409, '第二大脑已切换，请重新打开工作区')
     }
     const ok = (data: object) => { json(res, 200, { scope, ...data }); return true }
+    const viewDocument = (data: {traceId?: string; attachment: V2Attachment}, sessionBound = false) => {
+      const version = url.searchParams.get('version'), asset = url.searchParams.get('asset')
+      if (version !== null && version !== data.attachment.version) return workspaceError(404, '没有这份交付的所选版本')
+      if (asset === null) return ok(data)
+      if (!DOCUMENT_ASSET_ID.test(asset) || !version || sessionBound && (!url.searchParams.get('trace') || !url.searchParams.get('message'))) {
+        return workspaceError(400, '请提供有效的文档来源、版本和配图标识')
+      }
+      current()
+      const image = readDocumentMedia(store.root, data.attachment, asset)
+      if (!image) return workspaceError(404, '这份文档版本没有这张可读的配图')
+      return sendDocumentImage(res, image)
+    }
     if (seg[1] === 'owner-actions') {
       if (method === 'GET' && seg.length === 2) return ok({items: store.ownerActions()})
       if (method === 'POST' && workspaceId && child === 'reply' && seg.length === 4) {
@@ -2204,12 +2355,15 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       if (!id && method === 'GET') return ok(notices.list(Number(url.searchParams.get('offset') ?? 0)))
       if (id && seg.length === 3 && method === 'GET') return ok(notices.detail(id))
       if (id && command === 'read' && seg.length === 4 && method === 'POST') return ok({notice:notices.read(id,body)})
-      if (id && command === 'attachments' && fileId && seg.length === 5 && method === 'GET') return ok({attachment:notices.attachment(id,fileId)})
+      if (id && command === 'attachments' && fileId && seg.length === 5 && method === 'GET') return viewDocument({attachment:notices.attachment(id,fileId)})
       return workspaceError(404,'找不到这项交付提醒操作')
     }
     if (listing) {
       const personalWorkspaceId = store.personalWorkspaceId()
-      return ok({ workspaces: store.list(), ...(personalWorkspaceId && {personalWorkspaceId}) })
+      return ok({ workspaces: store.displayList(), ...(personalWorkspaceId && {personalWorkspaceId}) })
+    }
+    if (seg[1] === 'workspaces' && workspaceId === 'order' && seg.length === 3 && method === 'POST') {
+      return ok(store.reorderWorkspaces(mutationKey(seg, body), body))
     }
     if (seg[1] === 'approvals') {
       if (method !== 'GET' || seg.length !== 2) return workspaceError(404,'找不到这项审批操作')
@@ -2264,6 +2418,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       }
       // Read-only until restored: every other write here is refused, whatever it would change.
       if (workspaceArchived(workspace)) return workspaceError(409, WORKSPACE_ARCHIVED)
+      if (child === 'edit' && seg.length === 4) return ok(store.updateWorkspace(mutation, workspaceId, body, true))
       if ((child === 'sessions' || child === 'delegations') && childId && action === 'delete' && seg.length === 6) {
         return ok(remove(mutation, workspaceId, child === 'sessions' ? 'session' : 'order', childId))
       }
@@ -2435,18 +2590,12 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         return ok({workspaceId,orderId:childId,original:store.orderOriginal(workspaceId,childId)})
       }
       if (child === 'delegations' && childId && action === 'outputs' && seg.length === 6) {
-        const order = store.delegation(workspaceId,childId)
-        const base = store.outputSources(workspaceId, order.id)[0]
-        const sources = base ? await allOutputSources(base).catch(() => []) : []
-        const outputs = base ? publishedOutputs(base.session, sources.map(row => row.transcript), order.id, (id, trace) =>
-          sources.find(row => row.transcript.traceId === trace)?.fileOf?.(id)) : []
-        current()
-        return ok({workspaceId,delegationId:childId,outputs})
+        return ok({workspaceId,delegationId:childId,outputs:await orderOutputs(workspaceId, childId)})
       }
       if (child === 'delegations' && childId && action === 'outputs' && attachmentId && seg.length === 7) {
         const base = store.outputSources(workspaceId, childId)[0]
         if (!base) return workspaceError(404, '没有这张工单的交付记录')
-        return ok(await sessionAttachment(base.session, attachmentId, url.searchParams, childId))
+        return viewDocument(await sessionAttachment(base.session, attachmentId, url.searchParams, childId), true)
       }
       if (child === 'delegations' && childId && action === 'execution' && seg.length === 6) {
         const order = store.delegation(workspaceId,childId)
@@ -2506,7 +2655,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           return ok({workspaceId,sessionId:session.id,...view})
         }
         if (seg.length === 7 && action === 'attachments' && attachmentId) {
-          return ok(await sessionAttachment(session, attachmentId, url.searchParams))
+          return viewDocument(await sessionAttachment(session, attachmentId, url.searchParams), true)
         }
       }
     }
@@ -2519,6 +2668,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
    */
   function assign(sourceId: string, text: string, executor?: V2Executor, selected?: string, selectedSession?: string, brief?:Partial<OrderBrief>, staffId?:string, permission?: V2CodingPermission, handoff?: string, directory?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting, ownerContext?: LiaisonOrderContext) {
     current()
+    if (refs?.length) inputAttachments?.assertReferenceScope?.(selected,refs)
     const dialogue = ownerContext && store.liaisonDialogue(ownerContext.actionRequestId ?? ownerContext.original.requestId)
     if (dialogue?.liaisonTraceId && liaisonTrace && liaisonTrace() !== dialogue.liaisonTraceId) {
       return workspaceError(409, '接口人对话已续写，请在当前对话重新提出这项交办')
@@ -2548,6 +2698,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   }
   async function follow(sourceId:string, text:string, workspaceId:string, workOrderId:string, handoff?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting) {
     current()
+    if (refs?.length) inputAttachments?.assertReferenceScope?.(workspaceId,refs)
     const delegation = store.delegation(workspaceId,workOrderId)
     const session = store.session(workspaceId,delegation.sessionId)
     if (roster(session)) {
@@ -2565,7 +2716,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     return {workspace:store.workspace(workspaceId), delegation, session, state}
   }
-  return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, follow, followup, notices, resolveLearningOriginals, verifyLearningOriginal, recover() {
+  return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, follow, followup, notices,
+    materialOriginal, materialSourceState, recentMaterialSources, resolveLearningOriginals, verifyLearningOriginal, recover() {
     if (disposed) return
     if (learning) for (const result of store.resultNotices()) {
       if (!archived(result.workspaceId)) learnResult(result, true)

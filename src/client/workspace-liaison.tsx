@@ -4,7 +4,7 @@ import type { SuperhubSurface } from '../core/workspace-product.ts'
 import { DiscussionReply, RoomReceipts } from './chat.tsx'
 import { Markdown } from './markdown.tsx'
 import { V2Client } from './workspace-v2-api.ts'
-import { Issue, readableTime, V2Dialog } from './workspace-v2-elements.tsx'
+import { Issue, readableTime, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 import { ChatAvatar, chatAvatarStyle, usePortraitArrivals } from './workspace-chat-avatar.tsx'
 import { liaisonPortrait, ownerPortrait } from '../core/workspace-avatars.ts'
 import { hasPublicReply, liaisonNotice } from '../core/liaison-unread.ts'
@@ -16,6 +16,9 @@ import { NewerEdge, OlderEdge, historyEdgeStyle } from './history-edge.tsx'
 import { useEdgeSentinel, usePrependAnchor } from './scroll-anchor.ts'
 import { speechCursor } from '../core/paging.ts'
 import { MessageByline, MessageEditor, type MessageEdit } from './workspace-conversation-actions.tsx'
+import { MaterialPicker, SaveMaterialButton } from './workspace-materials.tsx'
+import type { MaterialSource } from '../core/workspace-materials.ts'
+import { useOpenDocument, workspaceDocument } from './workspace-document.tsx'
 
 interface Links {
   openProfileImport: (id: string) => void
@@ -34,6 +37,7 @@ interface Props extends Links {
   sourceMessage?: string
   sourceSession?: string
   currentTrace?: () => void
+  presentation?: 'modal' | 'inline' | 'hidden'
 }
 
 const style = `
@@ -53,7 +57,7 @@ const style = `
 `
 
 const speechId = (m: Pick<ChatMessage, 'role' | 'seq' | 'firstSeq' | 'messageId'>) => m.role + '-' + speechCursor(m)
-type LiaisonSpeech = Pick<ChatMessage, 'role' | 'time' | 'text' | 'discussions' | 'workspaces' | 'profileImports' | 'inputAttachments'>
+type LiaisonSpeech = Pick<ChatMessage, 'role' | 'time' | 'text' | 'discussions' | 'workspaces' | 'profileImports' | 'inputAttachments' | 'materialTraceId'>
 type ChatNotice = ChatView['notices'][number]
 
 function WorkspaceReceipts({ receipts, openWorkspace, openDelegation, openSession }: Pick<Links, 'openWorkspace' | 'openDelegation' | 'openSession'> & {
@@ -80,6 +84,16 @@ function WorkspaceReceipts({ receipts, openWorkspace, openDelegation, openSessio
   })
 }
 
+function WorkspaceReceiptDocuments({receipts}: {receipts:ChatMessage['workspaces']}) {
+  const openDocument = useOpenDocument()
+  return receipts?.flatMap(receipt => (receipt.documents ?? []).map(file =>
+    <button type="button" className="v2-link v2-attachment"
+      key={JSON.stringify([receipt.id,receipt.delegationId,file.sessionId,file.messageId,file.attachment.id,file.attachment.version])}
+      onClick={event => openDocument(workspaceDocument(receipt.id,{...file,orderId:receipt.delegationId},
+        receipt.delegationTitle ?? receipt.sessionTitle ?? receipt.name,!!receipt.delegationId),event.currentTarget)}>
+      <V2Icon name="file"/>{file.attachment.label}</button>))
+}
+
 /** A reminder the liaison sends on its own (an order completed, waits for the owner, or stopped short), as one of its turns. */
 function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules'> & { notice: ChatNotice }) {
   return <>
@@ -92,8 +106,9 @@ function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Li
   </>
 }
 
-function LiaisonTurn({ message, result, notice, id, scope, sessionId, editMessage, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
+function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, editMessage, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
   id?: string; scope: string; sessionId?: string; message: LiaisonSpeech; result?: DiscussionResult; notice?: ChatNotice; editMessage?: () => void; editor?: ReactNode
+  material?: MaterialSource
 }) {
   const mine = message.role === 'you'
   const at = new Date(message.time).toISOString()
@@ -108,13 +123,15 @@ function LiaisonTurn({ message, result, notice, id, scope, sessionId, editMessag
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
         <WorkspaceReceipts receipts={message.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
+        <WorkspaceReceiptDocuments receipts={message.workspaces}/>
         {message.profileImports?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
+        {material && <SaveMaterialButton source={material}/>}
       </div>}
     </div>
   </li>
 }
 
-export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules, workspace, surface, selectedId, sessionId, sessionTraceId, workOrderId, changed, pending, trace, sourceMessage, sourceSession, currentTrace }: Props) {
+export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules, workspace, surface, selectedId, sessionId, sessionTraceId, workOrderId, changed, pending, trace, sourceMessage, sourceSession, currentTrace, presentation }: Props) {
   const { revoke } = useContext(V2Client)
   const following = useRef(!sourceMessage)
   const chat = useChat(changed, scope, revoke, () => following.current, {trace, message:sourceMessage, sessionId:sourceSession})
@@ -147,8 +164,10 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   const inRange = (at: number) => (!chat.hasOlder || !loaded.length || at >= loaded[0]!.time) && (!chat.hasNewer || !loaded.length || at <= loaded.at(-1)!.time)
   const results = (chat.discussionResults ?? []).filter(result => inRange(Date.parse(result.at)))
   const notices = chat.notices.filter(notice => liaisonNotice(notice) && inRange(Date.parse(notice.at)))
-  const feed: { id: string | undefined; message: LiaisonSpeech; editableId?: string; result?: DiscussionResult; notice?: ChatNotice }[] = messages.map(message => ({
+  const confirmed = new Set(loaded.map(speechId))
+  const feed: { id: string | undefined; message: LiaisonSpeech; editableId?: string; materialId?: string; result?: DiscussionResult; notice?: ChatNotice }[] = messages.map(message => ({
     id: speechId(message), message, ...(message.role === 'you' && message.canEdit && {editableId:speechCursor(message)}),
+    ...(message.text.trim() && confirmed.has(speechId(message)) && {materialId:speechCursor(message)}),
   }))
   for (const result of results) feed.push({ id: result.id, result, message: { role: 'liaison', text: '', time: Date.parse(result.at) } })
   for (const notice of notices) feed.push({ id: 'notice-' + notice.key, notice, message: { role: 'liaison', text: '', time: Date.parse(notice.at) } })
@@ -188,7 +207,8 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   }, [anchored])
   // What the owner sees here is read: on opening, and whenever the newest message (or a reminder) changes.
   // A reply still being written is not counted as unread, so it is marked when it lands.
-  useMarkLiaisonSeen(historical ? undefined : chat.observedAt, feed.filter(row => !live || row.id !== liveId).map(row => row.id + (row.notice?.done ? '!' : '')).join('|'))
+  useMarkLiaisonSeen(historical || presentation === 'hidden' ? undefined : chat.observedAt,
+    feed.filter(row => !live || row.id !== liveId).map(row => row.id + (row.notice?.done ? '!' : '')).join('|'))
 
   function edit(value: string) {
     setDraft(value)
@@ -219,7 +239,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
     }
   }
 
-  return <V2Dialog title="接口人" meta={workspace?.name} close={close} size="wide">
+  return <V2Dialog title="接口人" meta={workspace?.name} close={close} size="wide" presentation={presentation}>
     <style>{style + chatAvatarStyle + SCHEDULE_STYLE + historyEdgeStyle}</style><div className="v2-liaison">
       {pending && !historical && <div className="v2-liaison-actions">{pending}</div>}
       {historical && <div className="v2-source-status">编辑前的对话 {currentTrace && <button type="button" className="v2-link" onClick={currentTrace}>返回当前对话</button>}</div>}
@@ -229,9 +249,10 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
       }}>
         <OlderEdge edge={top} hasOlder={chat.hasOlder} loading={chat.loadingOlder} error={chat.olderError} count={loaded.length} load={loadOlder}/>
         {feed.length > 0 && <ol className="v2-turns" aria-label="接口人对话">
-          {feed.map(({ id, message, editableId, result, notice }) => {
+          {feed.map(({ id, message, editableId, materialId, result, notice }) => {
             const editing = activeEdit?.rowId === id ? activeEdit : undefined
             return <LiaisonTurn key={id ?? 'liaison-live'} id={id} scope={scope} sessionId={chatSessionId} message={message} result={result} notice={notice}
+              material={chatSessionId && chat.traceId && materialId ? {kind:'liaison',sessionId:chatSessionId,traceId:message.materialTraceId ?? chat.traceId,messageId:materialId} : undefined}
               editMessage={!activeEdit && !historical && !sending && editableId && id && activeTraceId && chatSessionId ? () => {
                 following.current = false
                 setRevision({rowId:id, message, sessionId:chatSessionId,
@@ -253,6 +274,8 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
       {historical && <Issue text={chat.error} retry={chat.refresh}/>}
       {!historical && <form className="v2-compose" onSubmit={event => { event.preventDefault(); void send() }}>
         <ChatComposer draft={files} text={draft} sending={sending} disabled={!chatSessionId || !!activeEdit}
+          accessory={chatSessionId && <MaterialPicker key={chatSessionId + '/' + (chat.traceId ?? '')} target={{sessionId:chatSessionId}}
+            add={files.addReferences} disabled={sending || !!activeEdit}/>}
           status={chat.busy ? '正在等待接口人回复…' : delivered && !draft && !files.items.length ? '已送达接口人' : !chat.sessionId && !chat.error ? '正在连接接口人…' : ''}>
           <textarea rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
             onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }}/>

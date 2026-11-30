@@ -7,6 +7,7 @@ import type { ExperienceEntry, WorkspaceExperiencePort } from '../src/core/works
 import type { Agent, HostContext, NativeTeamMember, SessionEventLike, StepDecision } from '../src/dsh/ports.ts'
 import { turnWords, createV2DialogueSource } from '../src/dsh/workspace-v2-dialogue.ts'
 import { dialogueKey, groupSpeech, ownerMessageId } from '../src/dsh/workspace-v2-group.ts'
+import { readDocumentMedia } from '../src/dsh/workspace-document-media.ts'
 import { cliHost, type FakeOptions, type Spec } from './coding-cli-fake.ts'
 
 const roots: string[] = []
@@ -168,21 +169,60 @@ describe('workspace-bound native dialogue sources', () => {
     expect(host.facts.leadId).not.toBe(first.leadId)
     expect(host.facts.narrow).toContain(active[0]!.text)
     expect(host.facts.narrow).not.toContain('旧版笔记')
-    const messages = (await source.read(group)).messages.filter(m=>m.role==='user')
+    const history = (await source.read(group)).messages
+    const messages = history.filter(m=>m.role==='user')
     expect(messages.map(m=>[m.id,m.text])).toEqual([
       [ownerMessageId(first.leadId,turn.id),turn.text],
       [ownerMessageId(first.leadId,next.id),next.text],
     ])
+    const replies = history.filter(row=>row.role==='agent')
+    expect(replies.length).toBeGreaterThan(0)
+    expect(replies.every(row=>source.materialOwnerOnly?.(group,row.id) === true)).toBe(true)
     source.dispose()
+  })
+
+  it('retains the owner-only status of exact coding replies with experience provenance', async () => {
+    const root = temp()
+    const host = codingHost((_spec, _prompt, say) => {
+      say(codexSays('result','这轮的核对结果。'))
+      say(codexDone)
+      return 0
+    })
+    let active: ExperienceEntry[] = []
+    const experience: WorkspaceExperiencePort = {
+      selectExperience:query=>({query,scope:'brain-a',authority:'v1',entries:active,authorized:active}),
+      assertExperienceCurrent:()=>{},
+      recordExperienceDelivery:()=>{},
+    }
+    const sourceOptions = {...options(host.ctx,root),experience}
+    const source = createV2DialogueSource(sourceOptions)
+    await source.send(session,turn,signal())
+    active = [{id:'restricted-method',version:1,text:'仅用于本次核对的做法'}]
+    await source.send(session,{...turn,id:'two',text:'使用本次允许的经验继续核对。'},signal())
+    const [plain, restricted] = (await source.read(session)).messages.filter(m=>m.role==='agent')
+    expect(plain).toBeDefined()
+    expect(restricted).toBeDefined()
+    expect(source.materialOwnerOnly?.(session,plain!.id)).toBe(false)
+    expect(source.materialOwnerOnly?.(session,restricted!.id)).toBe(true)
+    source.dispose()
+
+    active = []
+    const restarted = createV2DialogueSource(sourceOptions)
+    expect(restarted.materialOwnerOnly?.(session,plain!.id)).toBe(false)
+    expect(restarted.materialOwnerOnly?.(session,restricted!.id)).toBe(true)
+    restarted.dispose()
   })
 
   it('publishes only explicit coding speech and immutable scoped files, retaining both sides and narrowed context across restart', async () => {
     const root = temp(), outside = join(root,'other.md')
     writeFileSync(outside, 'other-workspace')
+    const body = '# 初稿\n\n![界面实测](figure.png)\n\n图 1 本次实测界面。\n'
+    const image = readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url))
     const output = '初稿已写好。[初稿](draft.md) [隐藏](.hidden.md) [路径](../other.md) [软链](linked.md) [硬链](hard.md) [网页](https://example.test/test.md)'
     const host = codingHost((spec, _prompt, say) => {
       if (host.calls.length === 1) {
-        writeFileSync(join(spec.cwd,'draft.md'), '# 初稿\n')
+        writeFileSync(join(spec.cwd,'draft.md'), body)
+        writeFileSync(join(spec.cwd,'figure.png'), image)
         writeFileSync(join(spec.cwd,'.hidden.md'), 'hidden')
         writeFileSync(join(spec.cwd,'unmentioned.md'), 'not linked')
         symlinkSync(outside,join(spec.cwd,'linked.md'))
@@ -204,6 +244,7 @@ describe('workspace-bound native dialogue sources', () => {
     expect(host.calls[0]!.spec.argv).not.toContain('--ignore-user-config')
     expect(host.calls[0]!.prompt).toContain('只能修订摘要')
     expect(host.calls[0]!.prompt).toContain('只保留两段')
+    expect(host.calls[0]!.prompt).toMatch(/主动判断配图.*实际照片、截图.*已有数据绘制.*图注/)
     const refs = first.messages.at(-1)!.attachments!
     expect(refs.map(r=>r.label)).toEqual(['初稿'])
     const nativeReceipt = source.savedResults!(session,turn.id)!
@@ -221,12 +262,15 @@ describe('workspace-bound native dialogue sources', () => {
     expect(source.savedResults!({...session,workspaceId:'work-b'},turn.id)).toBeUndefined()
     const id = refs[0]!.id
     writeFileSync(join(host.calls[0]!.spec.cwd,'draft.md'), 'replaced later')
+    rmSync(join(host.calls[0]!.spec.cwd,'figure.png'))
     source.dispose()
     const next = createV2DialogueSource(options(host.ctx,root))
     expect(await next.read(session)).toEqual(first)
     expect(await next.confirmed!(session,turn.id)).toBe(true)
     expect(await next.confirmed!({...session,workspaceId:'work-b'},turn.id)).toBe(false)
-    expect(await next.attachment(session,id)).toMatchObject({id,format:'markdown',content:'# 初稿\n'})
+    const document = await next.attachment(session,id)
+    expect(document).toMatchObject({id,format:'markdown',content:body,media:[{href:'figure.png',type:'image/png'}]})
+    expect(readDocumentMedia(root,document!,document!.media![0]!.id)?.bytes.equals(image)).toBe(true)
     expect(await next.attachment({...session,workspaceId:'work-b'},id)).toBeUndefined()
     const elsewhere = createV2DialogueSource({...options(host.ctx,root),scope:'brain-b'})
     expect((await elsewhere.read(session)).messages).toEqual([])

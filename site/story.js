@@ -40,7 +40,7 @@
  const scene = $('#story-scene');
  const section = $('#story-sequence');
  const sticky = $('.story-sticky');
- const report = $('#report');
+ const reading = () => !$('#document-preview').hidden;
  const lastFrame = frames.length - 1;
  let current = -1;
  let stepSize = 260;
@@ -79,6 +79,7 @@
  }
 
  function measure() {
+  if (reading()) return;
   stepSize = innerWidth < 741 ? 210 : 260;
   section.style.setProperty('--player-h', `${sticky.offsetHeight}px`);
   section.style.setProperty('--travel', `${lastFrame * stepSize}px`);
@@ -86,12 +87,12 @@
  }
 
  function active() {
-  return scrollY >= start - 5 && scrollY <= start + lastFrame * stepSize + 45;
+  return !reading() && scrollY >= start - 5 && scrollY <= start + lastFrame * stepSize + 45;
  }
 
  function sync() {
   pendingScroll = false;
-  render(Math.round((scrollY - start) / stepSize));
+  if (!reading()) render(Math.round((scrollY - start) / stepSize));
  }
 
  function leave(direction = 1) {
@@ -166,9 +167,5 @@
  });
 
  $('#skip-story').addEventListener('click', event => { event.preventDefault(); leave(); });
- document.addEventListener('click', event => {
-  if (event.target.closest('[data-report]')) report.showModal();
- });
- $('#close-report').addEventListener('click', () => report.close());
  document.fonts.ready.then(() => { measure(); sync(); });
 })();

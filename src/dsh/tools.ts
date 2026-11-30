@@ -44,7 +44,7 @@ import { followupParameters, liaisonOrderFollowup, type OrderFollowupAccess } fr
 import { hasWorkspaceTarget, workspaceListRow, workspaceMatches, workspaceOwnerEvidence, workspaceQuoted, workspaceRequestSource,
   workspaceSessionTarget, workspaceSourceMeta, workspaceTarget, WorkspaceTargetChoices, workspaceTargetHistory, workspaceTargetProperties } from './liaison-workspace-target.ts'
 import { BRIEF_GUIDE } from './workspace-order-brief.ts'
-import type { V2Workspace } from '../core/workspace-v2.ts'
+import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { isStaffMemberExecutor, type StaffMember } from '../core/workspace-staff.ts'
@@ -97,18 +97,20 @@ const textOut = (value: unknown) => [{ type: 'text' as const, text: typeof value
 const OBJECT = { type: 'object', additionalProperties: true }
 
 const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknown) => textOut(value), presentationMeta: (_args: unknown, value: unknown) => {
-  const { workspace, delegation, session, traceId, sourceMessageId } = value as {
+  const { workspace, delegation, session, traceId, sourceMessageId, documents } = value as {
     workspace?: Pick<V2Workspace, 'id'|'name'>
     delegation?: {id: string; title: string}
     session?: {id: string; title: string}
     traceId?: string
     sourceMessageId?: string
+    documents?: V2DocumentReceipt[]
   }
   const evidence = workspaceSourceMeta(value)
   if (!workspace) return evidence
   return { ...evidence, 'dsh-chief/workspace': {
     id: workspace.id, name: workspace.name,
     ...(delegation && {delegationId: delegation.id, delegationTitle: delegation.title}),
+    ...(documents?.length && {documents}),
     ...(session && !delegation && {sessionId: session.id, sessionTitle: session.title, ...(traceId && {sessionTraceId: traceId}), ...(sourceMessageId && {sourceMessageId})}),
   } }
 } }
@@ -170,6 +172,7 @@ export interface GroupTurn { workspaceId?: string; owner?: { requestId: string; 
 
 export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; isLiaison: (id: string) => boolean; lookup: AgentLookup; worklines?: Worklines; readOnlyExecution?: (id: string) => boolean; executionBinding?: (id: string) => { ticketId: string; assignmentId: string } | undefined; schedules: ScheduleAccess; ui: UiControl; control: ChiefControl; importer: Importer; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; groups?: Pick<WorkspaceGroupHost, 'refresh'>; groupTurn?: (agentId: string) => GroupTurn | undefined; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
   activeLiaison?: (id: string) => boolean; workspaceDialogue?: LiaisonDialogue; workspaceDialogueStatus?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueStatus'];
+  liaisonOrderDocuments?: ReturnType<typeof workspaceV2Routes>['liaisonOrderDocuments'];
   workspaceHistory?: (id: string) => readonly SessionEventLike[];
   workspaceDialogueCancel?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueCancel'];
   liaisonSource?: NonNullable<Parameters<typeof liaisonOrderFollowup>[5]> }): (() => void)[] {
@@ -588,10 +591,13 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             if (!found) throw new Error('当前范围没有这张工单，请用 list_orders 核对实际工单与会话。')
             // A stored follow-up time (an old default) is not a commitment; recurring runs are read with chief_order_followup.
             const {nextCheckAt: _stored, ...order} = found
-            const session = store.session(order.workspaceId,order.sessionId)
+            const session = order.sessionDeletedAt ? undefined : store.session(order.workspaceId,order.sessionId)
             const {id:workspaceId,name} = store.workspace(order.workspaceId)
-            return {workspace:{id:workspaceId,name},order,delegation:{id:order.id,title:order.title,sessionId:session.id},
-              session:{id:session.id,title:session.title,executor:session.executor},message:'已读回这张工单及其负责会话。'}
+            const documents = await deps.liaisonOrderDocuments?.(workspaceId, order.id)
+            const location = session ? '已读回工单及其负责会话。' : '已读回工单，来源会话已删除。'
+            return {workspace:{id:workspaceId,name},order,delegation:{id:order.id,title:order.title,sessionId:order.sessionId},
+              ...(session && {session:{id:session.id,title:session.title,executor:session.executor}}), ...(documents?.length && {documents}),
+              message:location + (documents?.length ? '本轮回执可直接打开已交付文档。' : '')}
           }
           const offset = offsetOf()
           return { orders:orders.slice(offset,offset+40).map(({id,workspaceId,sessionId,title,status}) => ({id,workspaceId,sessionId,title,status})),

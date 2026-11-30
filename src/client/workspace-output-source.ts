@@ -5,8 +5,8 @@ export function outputSourceKey(row: WorkOrderOutput) {
   return JSON.stringify([row.sessionId, row.traceId, row.messageId, row.attachment.id, row.attachment.version, row.orderId])
 }
 
-export function attachmentResource(base: string, row: WorkOrderOutput) {
-  const path = row.sessionDeletedAt && row.orderId && row.attachment.version
+export function attachmentResource(base: string, row: WorkOrderOutput, viaOrder = false) {
+  const path = (viaOrder || row.sessionDeletedAt) && row.orderId && row.attachment.version
     ? base + '/orders/' + segment(row.orderId) + '/outputs/' + segment(row.attachment.id)
     : base + '/sessions/' + segment(row.sessionId) + '/attachments/' + segment(row.attachment.id)
   if (!row.traceId && !row.attachment.version) return path

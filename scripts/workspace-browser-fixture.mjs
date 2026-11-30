@@ -6,12 +6,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export function providerBinaries() {
+export function providerBinaries({documentImages = false} = {}) {
   const binaries = mkdtempSync(join(tmpdir(), 'superhub-v2-providers-'))
   for (const name of ['codex', 'claude']) {
     const file = join(binaries, name)
     copyFileSync(fileURLToPath(new URL('./workspace-v2-cli-fixture.mjs', import.meta.url)), file)
     chmodSync(file, 0o700)
+  }
+  if (documentImages) {
+    for (const name of ['today','workspace','team']) {
+      copyFileSync(fileURLToPath(new URL('../screenshots/superhub/' + name + '.png', import.meta.url)), join(binaries,name + '.png'))
+    }
   }
   return binaries
 }

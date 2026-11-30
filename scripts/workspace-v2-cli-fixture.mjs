@@ -5,7 +5,7 @@
  * messages and replays each one it takes (`--input-format stream-json --replay-user-messages`).
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -71,6 +71,23 @@ function respond(prompt) {
     if (prompt.includes('/registrations')) throw new Error('普通文稿不应收到报名服务的执行要求')
     writeFileSync('交接清单.md','# 交接清单\n\n核对交付日期\n')
     return {answers: ['[交接清单](交接清单.md)']}
+  }
+  const report = request === '把这两张样例截图和现场检查结论整理成报告，方便团队逐项核对。'
+  const reviseReport = request === '把首页截图换成更新的那张，报告文字和其他内容保持原样。'
+  if (report || reviseReport) {
+    if (report && !prompt.includes('主动判断配图是否能核实证据')) throw new Error('实际执行器需要收到使用配图的交付指导')
+    mkdirSync('assets',{recursive:true})
+    copyFileSync(new URL(reviseReport ? './team.png' : './today.png',import.meta.url), 'assets/today.png')
+    if (report) {
+      copyFileSync(new URL('./workspace.png',import.meta.url), 'assets/workspace.png')
+      writeFileSync('现场检查报告.md', [
+        '# 现场检查', '## 首页检查', '首页可以进入已有资料和交付回报。',
+        '![首页巡检截图](assets/today.png)', '图 1 · 首页入口。',
+        '## 工作区检查', '按工单查看结果和原话。',
+        '![工作区巡检截图](assets/workspace.png)', '图 2 · 工作区中的工单。',
+      ].join('\n\n'))
+    }
+    return {answers:['[现场检查报告](现场检查报告.md)']}
   }
   if (codex) {
     writeFileSync('报名表.md', '# 报名表\n\n请填写姓名和邮箱。\n')

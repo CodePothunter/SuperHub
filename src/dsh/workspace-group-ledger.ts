@@ -48,6 +48,7 @@ export interface GroupLine {
   workOrderId?: string
   batchId?: string
   attachments?: GroupAttachment[]
+  deliveryIssues?: string[]
   inputAttachments?: ChatInputAttachment[]
   /** 事件行的原因代码（`missed`、`paused`、`stopped`……）。 */
   event?: string
@@ -119,6 +120,8 @@ function validLine(value: unknown): value is GroupLine {
     && validExperienceRefs(line.experienceRefs)
     && (line.all === undefined || line.all === true) && optionalString(line.ref) && optionalString(line.requestId)
     && (line.inputAttachments === undefined || Array.isArray(line.inputAttachments) && line.inputAttachments.every(isChatInputAttachment))
+    && (line.deliveryIssues === undefined || Array.isArray(line.deliveryIssues) && line.deliveryIssues.length <= 12
+      && line.deliveryIssues.every(item => typeof item === 'string' && item.length <= 500))
     && (line.quote === undefined || (!!line.quote && typeof line.quote === 'object' && typeof (line.quote as {label?: unknown}).label === 'string'
       && typeof (line.quote as {text?: unknown}).text === 'string'))
     && (line.attachments === undefined || (Array.isArray(line.attachments) && line.attachments.every(item => item && typeof item === 'object'
@@ -210,6 +213,7 @@ export class GroupLedger implements GroupSay {
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId },
       ...input.batchId !== undefined && { batchId: input.batchId },
       ...input.attachments !== undefined && input.attachments.length > 0 && { attachments: input.attachments.map(item => ({ ...item })) },
+      ...input.deliveryIssues?.length && {deliveryIssues: input.deliveryIssues.slice()},
       ...input.inputAttachments?.length && { inputAttachments: input.inputAttachments.map(item => ({ ...item })) },
       ...input.event !== undefined && { event: input.event },
       ...input.quote !== undefined && { quote: { label: input.quote.label, text: input.quote.text } },

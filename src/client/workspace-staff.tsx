@@ -4,14 +4,13 @@ import { ModelPicker } from './model-select.tsx'
 import type { ExperienceEvidence, ExperienceMemory } from '../core/workspace-experience.ts'
 import { workspaceArchived, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
 import { ARCHIVED_NOTE, Issue, readableTime, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
-import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
+import { useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { defaultStaffPortrait } from '../core/workspace-avatars.ts'
 import { ChatAvatar } from './workspace-chat-avatar.tsx'
 import { StaffPortraitPicker } from './workspace-staff-portrait.tsx'
 import { DreamScheduleNote } from './workspace-schedules.tsx'
 import { isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffRecipients, isStaffView, staffPath } from './workspace-staff-response.ts'
-import { isAttachmentView } from './workspace-v2-response.ts'
-import { V2AttachmentContent } from './workspace-v2-talk.tsx'
+import { useOpenDocument } from './workspace-document.tsx'
 
 interface Props {
   workspace?: V2WorkspaceView
@@ -262,25 +261,22 @@ const evidenceLabels: Record<ExperienceEvidence['kind'], string> = {
   owner:'主人原话', group:'群消息', delivery:'交付', tool:'工具结果', test:'测试结果',
   'model-review':'模型评议', 'owner-acceptance':'主人验收', order:'来源工单', artifact:'交付原件',
 }
-function artifactPath(source: ExperienceEvidence) {
-  if (source.kind === 'artifact' && source.resultId && source.fileId) {
-    return '/v2/notices/' + segment(source.resultId) + '/attachments/' + segment(source.fileId)
-  }
-}
-
 function ExperienceSources({sources, openEvidence}: {sources:ExperienceEvidence[]; openEvidence?:Props['openEvidence']}) {
-  const [selected,setSelected] = useState<string>()
-  const artifact = selected ? sources.find(source=>artifactPath(source) === selected) : undefined
-  const document = useV2Read(artifact ? selected : undefined,isAttachmentView)
-  const original = document.error ? undefined : document.data?.attachment
+  const openDocument = useOpenDocument()
   return <>{sources.map(source=>{
-    const path = artifactPath(source)
+    const artifact = source.kind === 'artifact' && source.resultId && source.fileId ? {
+      kind:'evidence' as const,itemId:source.resultId,attachmentId:source.fileId,version:source.version,
+    } : undefined
     return <div key={JSON.stringify([source.kind,source.id,source.traceId,source.version,source.quote])}>
       <strong>{evidenceLabels[source.kind]}</strong>
       <div><small>来源编号 · {source.id}{source.version && ' · 来源版本 '+source.version}</small></div>
       {source.quote && <p>{source.quote}</p>}
       <div className="v2-actions">
-        {path && <button className="v2-link" onClick={()=>setSelected(path)}>查看交付原件</button>}
+        {artifact && <button className="v2-link" onClick={event => openDocument({
+          target:artifact, label:'交付原件', sourceDeleted:!!source.sessionDeletedAt,
+          source:source.workspaceId && source.sessionId && source.messageId ? {kind:'workspace', workspaceId:source.workspaceId,
+            sessionId:source.sessionId, messageId:source.messageId, traceId:source.traceId, orderId:source.orderId} : undefined,
+        },event.currentTarget)}>查看交付原件</button>}
         {source.orderDeletedAt && <span className="v2-quiet">工单已删除</span>}
         {source.sessionDeletedAt && <span className="v2-quiet">来源会话已删除</span>}
         {openEvidence && source.workspaceId && (source.messageId && source.sessionId && !source.sessionDeletedAt || source.orderId && !source.orderDeletedAt)
@@ -288,11 +284,6 @@ function ExperienceSources({sources, openEvidence}: {sources:ExperienceEvidence[
       </div>
     </div>
   })}
-    {artifact && <V2Dialog title={original?.label ?? '交付原件'} meta={artifact.version && '来源版本 ' + artifact.version} close={()=>setSelected(undefined)}>
-      <Issue text={document.error} retry={document.refresh}/>
-      {original && <V2AttachmentContent item={original}/>}
-      {!original && !document.error && <p role="status">正在读取交付原件…</p>}
-    </V2Dialog>}
   </>
 }
 

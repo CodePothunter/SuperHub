@@ -8,6 +8,7 @@ import type { FollowupView } from '../core/workspace-followup.ts'
 import type { V2OrderOriginal } from '../core/workspace-v2.ts'
 import { isSpeakerId, isSpeakerPortraits } from '../core/workspace-avatars.ts'
 import { isWorkspaceIcon } from '../core/workspace-icons.ts'
+import { isV2DocumentMedia } from '../core/workspace-document-media.ts'
 import { CODING_PERMISSIONS, DIRECTORY_SOURCE_LABEL, V2_DELIVERIES, V2_HELD, type V2DirectorySuggestions, type V2MessageAction, type V2WorkDirectory } from '../core/workspace-v2.ts'
 
 type Row = Record<string, unknown>
@@ -89,6 +90,7 @@ function message(value: unknown): value is V2Message {
     && groupLine(value)
     && (value.inputAttachments === undefined || Array.isArray(value.inputAttachments) && value.inputAttachments.every(isChatInputAttachment))
     && (value.attachments === undefined || Array.isArray(value.attachments) && value.attachments.every(fileRef))
+    && (value.deliveryIssues === undefined || Array.isArray(value.deliveryIssues) && value.deliveryIssues.every(issue => typeof issue === 'string'))
     && (value.delivery === undefined || V2_DELIVERIES.some(state => state === value.delivery))
     && (value.quote === undefined || record(value.quote) && strings(value.quote, 'label', 'text')) && (value.relayed === undefined || value.relayed === true)
     && (value.held === undefined || V2_HELD.some(state => state === value.held))
@@ -152,9 +154,11 @@ export function isAttachmentView(value: Scoped, resource: string): value is File
   const [path, query] = resource.split('?')
   const version = new URLSearchParams(query).get('version')
   const suffix = '/' + encodeURIComponent(file.id)
-  return !!(path?.endsWith('/attachments' + suffix) || path?.endsWith('/outputs' + suffix) && version !== null)
+  const saved = /^\/v2\/library\/material%3A[a-f0-9]{64}\/document$/.test(path ?? '')
+  return !!(path?.endsWith('/attachments' + suffix) || (saved || path?.endsWith('/outputs' + suffix)) && version !== null)
     && (version === null || file.version === version)
     && (file.format === 'html' || file.format === 'markdown' || file.format === 'text') && typeof file.content === 'string'
+    && (file.media === undefined || file.format === 'markdown' && !!file.version && isV2DocumentMedia(file.media))
 }
 
 function sameOrderPath(resource: string, workspace: string, order: string, suffix: string) {
@@ -286,8 +290,9 @@ export function hasMutationObject(value: Scoped, resource: string) {
   if (!record(value)) return false
   const [, , , workspaceId, collection, objectId] = resource.split('/')
   if (!workspaceId) return workspace(value.workspace)
-  // Archive and restore answer with the workspace itself, like a directory change.
-  if (collection === 'directory' || collection === 'archive' || collection === 'restore') return workspace(value.workspace) && encodeURIComponent(value.workspace.id) === workspaceId
+  if (collection === 'directory' || collection === 'archive' || collection === 'restore' || collection === 'edit') {
+    return workspace(value.workspace) && encodeURIComponent(value.workspace.id) === workspaceId
+  }
   const object = collection === 'orders' && delegation(value.order) ? value.order
     : collection === 'delegations' && delegation(value.delegation) ? value.delegation
     : collection === 'sessions' && session(value.session) ? value.session : undefined

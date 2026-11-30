@@ -8,7 +8,9 @@ import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 
 export interface StoredResult extends Omit<OrderResultNotice, 'orderTitle' | 'workspaceName'> { text: string; requestId?: string }
 
-export const fileVersion = (file: Pick<V2Attachment, 'format' | 'content'>) => workspaceFingerprint([file.format, file.content])
+export const fileVersion = (file: Pick<V2Attachment, 'format' | 'content' | 'media'>) => workspaceFingerprint(file.media?.length
+  ? [file.format, file.content, file.media.map(({href, id, type}) => [href, id, type])]
+  : [file.format, file.content])
 const priorDay = 86_400_000
 
 /** A native receipt describes the report submitted. Closing an order belongs to its separate lifecycle. */
@@ -32,13 +34,14 @@ function orderResults(scope: string, space: V2Workspace, order: V2Delegation, se
     })
     const report = submitted(message.text)
     if (!attachments.length && !report) continue
-    const text = report?.text ?? message.text
+    const partial = report?.partial || !!message.deliveryIssues?.length
+    const text = withDeliveryIssues(report?.text ?? message.text, message.deliveryIssues)
     const version = workspaceFingerprint([text,attachments])
     results.push({id:workspaceFingerprint([scope,space.id,order.id,session.id,message.id,version]),version,
       workspaceId:space.id,orderId:order.id,sessionId:session.id,
       ...session.traceId && {traceId: session.traceId},
-      messageId:message.id,requestId,title:attachments[0]?.label || (report?.partial ? '阶段回报' : '工单回报'),
-      kind:report?.partial ? 'partial' : 'report',at:message.at,read:false,attachments,text})
+      messageId:message.id,requestId,title:attachments[0]?.label || (partial ? '阶段回报' : '工单回报'),
+      kind:partial ? 'partial' : 'report',at:message.at,read:false,attachments,text})
   }
   return results
 }
@@ -47,7 +50,12 @@ function orderResults(scope: string, space: V2Workspace, order: V2Delegation, se
 export interface GroupResultLine {
   seq: number; at: string; text: string; orderId: string
   traceId?: string
-  files: (Pick<V2Attachment, 'id' | 'label' | 'format' | 'content'>)[]
+  deliveryIssues?: string[]
+  files: (Pick<V2Attachment, 'id' | 'label' | 'format' | 'content' | 'media'>)[]
+}
+
+function withDeliveryIssues(text: string, issues?: string[]): string {
+  return issues?.length ? text + '\n\n交付文件待补齐\n' + issues.join('\n') : text
 }
 
 /**
@@ -68,14 +76,15 @@ export function groupResults(scope: string, space: V2Workspace, session: V2Sessi
     })
     const report = submitted(line.text)
     if (!attachments.length && !report) continue
-    const text = report?.text ?? line.text
+    const partial = report?.partial || !!line.deliveryIssues?.length
+    const text = withDeliveryIssues(report?.text ?? line.text, line.deliveryIssues)
     const version = workspaceFingerprint([text, attachments])
     const messageId = 'g-' + line.seq
     results.push({id: workspaceFingerprint([scope, space.id, line.orderId, session.id, messageId, version]), version,
       workspaceId: space.id, orderId: line.orderId, sessionId: session.id, messageId,
       ...line.traceId && {traceId: line.traceId},
-      title: attachments[0]?.label || (report?.partial ? '阶段回报' : '工单回报'),
-      kind: report?.partial ? 'partial' : 'report', at: line.at, read: false, attachments, text})
+      title: attachments[0]?.label || (partial ? '阶段回报' : '工单回报'),
+      kind: partial ? 'partial' : 'report', at: line.at, read: false, attachments, text})
   }
   return results
 }

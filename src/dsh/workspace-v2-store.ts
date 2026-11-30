@@ -20,7 +20,8 @@ import { INITIAL_WORKSPACE_TRACE, initialTraceState, type WorkspaceDialogueEdit,
 
 export type WorkspaceTarget = 'session' | 'order'
 interface Deletion { id: string; deletedAt: string }
-type MutationResult = { workspace: V2Workspace; outcome?: 'created' | 'existing' } | { delegation: V2Delegation } | { session: V2Session; stopped?: string } | Deletion
+type MutationResult = { workspace: V2Workspace; outcome?: 'created' | 'existing' } | { delegation: V2Delegation }
+  | { session: V2Session; stopped?: string } | { order: string[] } | Deletion
 interface SavedMutation { kind: 'mutation'; hash: string; result: MutationResult }
 interface Turn {
   staffToken?:string
@@ -366,6 +367,7 @@ interface Board {
   starts?: AssignmentStart[]
   signupStarts?: AssignmentStart[]
   workspaces: V2Workspace[]
+  workspaceDisplayOrder?: string[]
   delegations: V2Delegation[]
   sessions: V2Session[]
   decisions: V2Decision[]
@@ -459,6 +461,23 @@ function findSession(board: Board, workspaceId: string, id: string): V2Session {
 }
 function newBoard(): Board {
   return { schema: 2, workspaces: [], delegations: [], sessions: [], decisions: [], receipts: {} }
+}
+
+function displayWorkspaces(board: Board): V2Workspace[] {
+  if (!Array.isArray(board.workspaceDisplayOrder)) return board.workspaces
+  const remaining = new Map(board.workspaces.map(space => [space.id, space]))
+  const ordered: V2Workspace[] = []
+  for (const id of board.workspaceDisplayOrder) {
+    const space = remaining.get(id)
+    if (!space) continue
+    ordered.push(space)
+    remaining.delete(id)
+  }
+  return [...ordered, ...remaining.values()]
+}
+
+function workspaceIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(id => typeof id === 'string' && !!id) && new Set(value).size === value.length
 }
 
 function parseBoard(raw: string): Board {
@@ -690,7 +709,7 @@ export class WorkspaceV2Store {
    * `internal`: private storage outside the brain that is never a project directory (e.g. the plugin home).
    * `rosterGroups`: every new session is a group on the group engine (the host wires the engine).
    */
-  constructor(root: string, readonly scope: string, private readonly turnLimit = 40, options: { internal?: string[]; directoryRules?: Partial<DirectoryRules>; rosterGroups?: boolean } = {}) {
+  constructor(readonly root: string, readonly scope: string, private readonly turnLimit = 40, options: { internal?: string[]; directoryRules?: Partial<DirectoryRules>; rosterGroups?: boolean } = {}) {
     if (!Number.isSafeInteger(turnLimit) || turnLimit < 1) throw new Error('执行额度必须是正整数')
     this.rosterGroups = options.rosterGroups === true
     this.rules = {brainRoot: root, internal: options.internal ?? [], ...options.directoryRules}
@@ -874,6 +893,8 @@ export class WorkspaceV2Store {
 
   /** Every workspace, archived ones included (`workspace(id)` reads through it). */
   list() { this.current(); return this.board.workspaces }
+  /** The owner's display preference applies only to the workspace index. */
+  displayList() { this.current(); return displayWorkspaces(this.board) }
   /** The liaison's default workspace 「我的交办」, once it exists. */
   personalWorkspaceId(): string | undefined { this.current(); return this.board.personalWorkspaceId }
   /** The workspace page the owner speaks from. An archived workspace is no target (`archived`: read it anyway). */
@@ -1829,23 +1850,60 @@ export class WorkspaceV2Store {
     })
   }
 
-  updateWorkspace(mutation: Mutation, workspaceId: string, body: Body) {
+  updateWorkspace(mutation: Mutation, workspaceId: string, body: Body, requireExpected = false) {
     this.workspace(workspaceId)
     this.writable(workspaceId)
     return this.write(mutation, board => {
       const workspace = board.workspaces.find(row => row.id === workspaceId)!
-      const expected = body.expected as Partial<Pick<V2Workspace, 'name' | 'goal'>> | undefined
-      if (body.name === undefined && body.goal === undefined) return workspaceError(400, '请选择要更新的工作区名称或目标')
+      if (body.name === undefined && body.goal === undefined && body.icon === undefined) return workspaceError(400, '请选择要更新的工作区名称、目标或头像')
+      if (body.expected !== undefined && (!body.expected || typeof body.expected !== 'object' || Array.isArray(body.expected))) {
+        return workspaceError(400, '请提供已读取的工作区信息')
+      }
+      const expected = body.expected as Body | undefined
+      if (requireExpected && ['name', 'goal', 'icon'].some(key => body[key] !== undefined && expected?.[key] === undefined)) {
+        return workspaceError(400, '请重新读取工作区后提交要修改字段的原值')
+      }
       if (body.name !== undefined) {
+        if (expected?.name !== undefined && typeof expected.name !== 'string') return workspaceError(400, '请提供有效的原工作区名称')
         if (expected?.name !== undefined && workspace.name !== expected.name) return workspaceError(409, '工作区名称刚刚已变更，请核对当前名称')
         workspace.name = field(body.name, '工作区名称', 160)
       }
       if (body.goal !== undefined) {
+        if (expected?.goal !== undefined && typeof expected.goal !== 'string') return workspaceError(400, '请提供有效的原工作区目标')
         if (expected?.goal !== undefined && workspace.goal !== expected.goal) return workspaceError(409, '工作区目标刚刚已变更，请核对当前目标')
         workspace.goal = body.goal === '' ? '' : field(body.goal, '工作区目标', 4000)
       }
-      if (workspace.iconMode !== 'manual') recommendIcon(workspace)
+      if (body.icon !== undefined) {
+        const icon = body.icon
+        const previous = expected?.icon
+        if (icon !== null && !isWorkspaceIcon(icon) || previous !== undefined && previous !== null && !isWorkspaceIcon(previous)) {
+          return workspaceError(400, '请选择可用的工作区头像或自动推荐')
+        }
+        const selection = workspace.iconMode === 'manual' ? workspace.icon ?? null : null
+        if (previous !== undefined && previous !== selection) return workspaceError(409, '工作区头像刚刚已变更，请核对当前头像')
+        if (icon === null) recommendIcon(workspace)
+        else { workspace.icon = icon; workspace.iconMode = 'manual' }
+      } else if (workspace.iconMode !== 'manual') recommendIcon(workspace)
       return { workspace }
+    })
+  }
+
+  reorderWorkspaces(mutation: Mutation, body: Body) {
+    return this.write(mutation, board => {
+      const { expected, order } = body
+      if (!workspaceIds(expected) || !workspaceIds(order)) return workspaceError(400, '请选择有效的工作区顺序')
+      const shown = displayWorkspaces(board)
+      const active = shown.filter(space => !workspaceArchived(space)).map(space => space.id)
+      if (active.length !== expected.length || active.some((id, index) => id !== expected[index])) {
+        return workspaceError(409, '工作区列表或顺序已变更，请重新读取后再排序')
+      }
+      const known = new Set(active)
+      if (order.length !== known.size || order.some(id => !known.has(id))) {
+        return workspaceError(400, '排序须包含每个活动工作区且各出现一次')
+      }
+      let slot = 0
+      board.workspaceDisplayOrder = shown.map(space => workspaceArchived(space) ? space.id : order[slot++]!)
+      return { order }
     })
   }
 

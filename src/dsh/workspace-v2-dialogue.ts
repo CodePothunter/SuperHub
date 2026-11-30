@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { LIAISON_AUTHOR, messageWorkOrder, type V2Attachment, type V2DialogueSource, type V2ExecutionView, type V2Interjection, type V2Message, type V2Session,
   type V2SteerOutcome, type V2Transcript, type V2TurnEvents, type V2TurnInput, type V2TurnProcess } from '../core/workspace-v2.ts'
@@ -15,6 +15,10 @@ import type { ExperienceRef, ExperienceSelection, WorkspaceExperiencePort } from
 import { experienceDelta, experienceHistory, experiencePrompt, experienceRevoked } from './workspace-group-members.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { fileVersion } from './workspace-notices.ts'
+import { readGroupFile } from './workspace-group-files.ts'
+import { snapshotDocumentMedia } from './workspace-document-media.ts'
+import { DOCUMENT_MEDIA_GUIDE } from './workspace-document-prompt.ts'
+import { redactSecrets } from '../core/redact.ts'
 
 export interface CodingExperienceResult {
   workspaceId: string
@@ -174,40 +178,29 @@ function versionFiles(messages: V2Message[], attachments: readonly V2Attachment[
 }
 
 /** Snapshot only explicit output links resolving inside the public agent message's bound directory. */
-function linkedFiles(text: string, messageId: string, work: string): ArchivedAttachment[] {
-  const result: ArchivedAttachment[] = []
+function linkedFiles(text: string, messageId: string, work: string, brain: string) {
+  const files: ArchivedAttachment[] = [], deliveryIssues: string[] = []
   for (const link of text.matchAll(/\[([^\]\n]{1,160})\]\((?:<([^>\n]+)>|([^()\s]+))\)/g)) {
-    if (result.length >= 12) break
+    if (files.length + deliveryIssues.length >= 12) break
     let path: string
     try { path = decodeURIComponent(link[2] ?? link[3]!) } catch { continue }
     if (path.length > 4096 || /[:?#\\\x00-\x1f]/.test(path) || path.split('/').includes('..')) continue
-    const format = formats[extname(path).toLowerCase()]
-    if (!format) continue
-    let fd: number | undefined
+    if (!formats[extname(path).toLowerCase()]) continue
+    const full = resolve(work, path), rel = relative(work, full)
+    if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith('.'))) continue
+    const label = link[1]!
+    const textFile = readGroupFile(work, {path: full, name: label})
+    if (!textFile) continue
     try {
-      const full = resolve(work, path), rel = relative(work, full)
-      if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith('.')) || realpathSync(full) !== full) continue
-      fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-      const stat = fstatSync(fd)
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 512 * 1024) continue
-      if (process.platform === 'linux' && realpathSync('/proc/self/fd/' + fd) !== full) continue
-      const data = Buffer.alloc(stat.size)
-      let used = 0
-      while (used < data.length) {
-        const n = readSync(fd, data, used, data.length - used, used)
-        if (!n) break
-        used += n
-      }
-      const after = fstatSync(fd)
-      if (used !== data.length || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.nlink !== 1) continue
-      const content = data.toString('utf8')
-      if (!data.equals(Buffer.from(content)) || content.includes('\0')) continue
-      const id = 'a-' + dialogueKey(messageId, rel, content).slice(0, 36)
-      if (!result.some(a => a.id === id)) result.push({id, label: link[1]!, format, content, locationId: dialogueKey(work, rel)})
-    } catch { /* Missing or out-of-scope references stay in the author's original text. */ }
-    finally { if (fd !== undefined) closeSync(fd) }
+      const document = snapshotDocumentMedia(brain, work, full, textFile)
+      const id = 'a-' + dialogueKey(messageId, rel, document.content, ...(document.media ? [fileVersion(document)] : [])).slice(0, 36)
+      if (!files.some(a => a.id === id)) files.push({id, label, ...document, locationId: dialogueKey(work, rel)})
+    } catch (error) {
+      const message = error instanceof Error && !('code' in error) ? error.message : '无法保存配图，请稍后重新交付。'
+      deliveryIssues.push(redactSecrets(`「${label}」${message}`).slice(0, 500))
+    }
   }
-  return result
+  return {files, deliveryIssues}
 }
 
 /** A named fenced document is published by its actual group author, inline in their message. */
@@ -276,7 +269,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     return {journal: join(records, 'source.json'), work, commands: join(records, 'commands.jsonl')}
   }
   /** `relay`: host-authored liaison words; links in them are never snapshotted as the liaison's deliverables. */
-  function publish(journal: Journal, messages: V2Message[], work: string, group = false, relay = false) {
+  function publish(journal: Journal, messages: V2Message[], work: string, group = false, relay = false, captureLinks = !group) {
     let changed = false
     for (const msg of messages) {
       const at = journal.messages.findIndex(m => m.id === msg.id)
@@ -285,8 +278,11 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       if (previous && previous.text === msg.text && previous.replyTo === msg.replyTo && previous.author === msg.author
         && (!msg.speakerId || previous.speakerId === msg.speakerId) && (!msg.workOrderId || previous.workOrderId === msg.workOrderId)
         && (!group || previous.at === msg.at)) continue
-      const attachments = msg.role !== 'agent' || relay ? [] : group ? groupDocuments(msg) : linkedFiles(msg.text, msg.id, work)
-      const visible = attachments.length ? {...msg, attachments: attachments.map(file => ({id: file.id, label: file.label, version: fileVersion(file)}))} : msg
+      const publishFile = msg.role === 'agent' && !relay
+      const linked = publishFile && captureLinks ? linkedFiles(msg.text, msg.id, work, root) : undefined
+      const attachments = [...publishFile && group ? groupDocuments(msg) : [], ...linked?.files ?? []].slice(0, 12)
+      const visible: V2Message = {...msg, ...attachments.length && {attachments: attachments.map(file => ({id: file.id, label: file.label, version: fileVersion(file)}))},
+        ...linked?.deliveryIssues.length && {deliveryIssues: linked.deliveryIssues}}
       for (const a of attachments) if (!journal.attachments.some(stored => stored.id === a.id)) journal.attachments.push(a)
       if (at === -1) journal.messages.push(visible)
       else journal.messages[at] = {...previous, ...visible, at: group ? msg.at : previous!.at}
@@ -516,7 +512,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
           speakerId:workspaceSpeakerId(lead,'staff',staff.member.staffId),workOrderId:job.id,at:new Date().toISOString(),text:output}],location.work,true)
         for (const row of added) resolve(row.id, 'steered')
       } else if (group) {
-        const instruction = '你在本工作区的具名讨论群中。需要协作者时使用本群原生团队工具，并让实际参与者自己发言。向群成员发送的文字会出现在群记录中。需要交付文件时，将全文放在 Markdown 围栏代码块里，首行写三个反引号、markdown、text 或 html，再写 title="文件名"。要引用本轮发言，可在消息开头单独写〔回复原话 "' + userId + '"〕。' + SPEAKER_GUIDE + '\n' + context
+        const instruction = '你在本工作区的具名讨论群中。需要协作者时使用本群原生团队工具，并让实际参与者自己发言。向群成员发送的文字会出现在群记录中。若交付图文，把文件写在本群工作目录，再在回复中用 Markdown 相对链接提交。纯文字可将全文放进具名围栏，首行写三个反引号、markdown、text 或 html，再写 title="文件名"。要引用本轮发言，可在消息开头单独写〔回复原话 "' + userId + '"〕。' + SPEAKER_GUIDE + '\n' + DOCUMENT_MEDIA_GUIDE + '\n' + context
         const selection = groupSelection
         const behavior = selection && experiencePrompt(selection)
         const safeToReplay = !selection || !experienceRevoked(selection, journal.replayGroupExperience)
@@ -535,7 +531,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         try {
           stillCurrent()
           await groups.run(group.lead, group.teams, input.id, words, [instruction,behavior,ownerContext].filter(Boolean).join('\n\n'), signal, (rows, members) => {
-            const changed = publish(journal, rows, location.work, true)
+            const changed = publish(journal, rows, location.work, true, false, true)
             if (changed || JSON.stringify(members) !== JSON.stringify(journal.members)) {
               journal.members = members
               save(location.journal, journal)
@@ -568,7 +564,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         const prompt = (replay: boolean) => [project
           ? '你在主人的项目目录中工作（就是当前工作目录），按项目自己的约定行事，不要在项目里另建 SuperHub 的文件。需要把文本、Markdown 或 HTML 文件交给主人查看时，用相对路径的 Markdown 链接附在回复中。' + SPEAKER_GUIDE
           : '你在独立的工作区会话中直接回复。交付本会话生成的文本、Markdown 或 HTML 文件时，用相对路径的 Markdown 链接附在回复中。' + SPEAKER_GUIDE,
-          context, replay && replayable.length ? '本场会话已公开的发言（按顺序，保留上下文）\n' + JSON.stringify(replayable) : '',
+          DOCUMENT_MEDIA_GUIDE, context, replay && replayable.length ? '本场会话已公开的发言（按顺序，保留上下文）\n' + JSON.stringify(replayable) : '',
           '本轮发言\n' + words].filter(Boolean).join('\n\n')
         turn.startedAt = new Date().toISOString()
         turn.cwd = workDir
@@ -794,6 +790,13 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     experienceSource(session, turnId) {
       const turn = load(files(session).journal).turns.find(row => row.id === turnId && row.state === 'done')
       if (turn) return {refs: turn.experience ?? [], staffId: turn.experienceStaffId}
+    },
+    materialOwnerOnly(session, messageId) {
+      // The older native workgroup journal has no per-message grants. A group's active
+      // context can be reset while its earlier public replies remain in that journal.
+      if (session.kind === 'group') return true
+      return load(files(session).journal).turns.some(turn =>
+        !!turn.experience?.length && (!messageId || !turn.replyIds || turn.replyIds.includes(messageId)))
     },
     resultFileIdentity(session, fileId) {
       return load(files(session).journal).attachments.find(file => file.id === fileId)?.locationId

@@ -4,6 +4,7 @@ import * as api from '../src/client/api.ts'
 import { pendingIntent } from '../src/client/request-id.ts'
 import { WorkspaceLiaison } from '../src/client/workspace-liaison.tsx'
 import * as v2 from '../src/client/workspace-v2-api.ts'
+import * as liaisonUnread from '../src/client/workspace-liaison-unread.tsx'
 import { UnreadBadge, unreadLabel, useLiaisonUnread } from '../src/client/workspace-liaison-unread.tsx'
 import { reconcilePending } from '../src/client/chat-state.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
@@ -170,6 +171,21 @@ describe('一句话交办', () => {
     expect(renderToStaticMarkup(<Probe open={false}/>)).toBe('<b>7</b>')
     expect(renderToStaticMarkup(<Probe open/>)).toBe('<b>0</b>')
     expect(read).toHaveBeenCalledWith('/chat/unread', expect.any(Function), 6000, 0)
+  })
+
+  it('defers marking a reply as seen until the preserved liaison conversation is visible', () => {
+    const message = {seq:1,time:1,role:'liaison' as const,text:'新回报'}
+    vi.spyOn(api,'useChat').mockReturnValue({
+      sessionId:'hq',observedAt:3,traceId:'main',activeTraceId:'main',confirmedMessages:[message],messages:[message],
+      live:undefined,notices:[],workReplies:[],busy:false,error:undefined,say:vi.fn(),refresh:vi.fn(),tick:0,...noPaging,
+    })
+    const seen = vi.spyOn(liaisonUnread,'useMarkLiaisonSeen')
+    const render = (presentation: 'hidden' | 'inline') => renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" presentation={presentation}
+      changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
+    expect(render('hidden')).toContain('新回报')
+    expect(seen).toHaveBeenLastCalledWith(undefined,'liaison-1')
+    render('inline')
+    expect(seen).toHaveBeenLastCalledWith(3,'liaison-1')
   })
 
   it('keeps the request ID for a dropped reply even after closing the dialog, scoped to the same brain and origin', () => {

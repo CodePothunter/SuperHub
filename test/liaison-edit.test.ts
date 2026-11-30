@@ -112,6 +112,9 @@ describe('接口人编辑历史消息', () => {
     expect(original.inbox?.nextTurn).toEqual([])
     expect(await words(f.chat)).toEqual(['保留我', '修订后'])
     expect(await words(f.chat, 'initial')).toEqual(['保留我', '重复原话', '重复原话'])
+    const inherited = (await f.chat.view()).messages.find(message => message.text === '收到 保留我')!
+    expect(inherited.materialTraceId).toBe('initial')
+    await expect(f.chat.materialMessage('hq',revised.traceId,chatCursor(inherited))).resolves.toMatchObject({message:{text:'收到 保留我'},traceId:'initial'})
     expect((await f.chat.view({ limit:10, around: revised.messageId })).messages.some(row => row.messageId === revised.messageId)).toBe(true)
     expect((await f.chat.view(undefined, 'initial')).messages.every(row => !row.canEdit)).toBe(true)
     await expect(f.chat.source('hq','native-b')).resolves.toEqual({sessionId:'hq',traceId:'initial',messageId:anchor})
