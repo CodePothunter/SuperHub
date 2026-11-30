@@ -530,7 +530,8 @@ describe('工具返回值的无损 JSON 契约', () => {
       chief_brief: [[{}]],
       chief_ticket: [[{ id: ticketId, action: 'view' }]],
       chief_lookup: [[{ what: 'overview' }]],
-      chief_record: [[{ kind: 'person', person: '周岚', role: '评审' }]],
+      chief_record: [[{ kind: 'person', person: '现任评审', role: '评审' }],
+        [{kind:'person_rename',person:'现任评审',expected_name:'现任评审',new_name:'周岚'},f.liaison(f.ownerTurn('把现任评审的档案姓名改成周岚'))]],
       chief_schedule: [[{ action: 'list' }], [{ action: 'set', for: 'self', at: '2026-11-27T09:00', text: '看评审意见' }],
         [{ action: 'set', title: '未关闭工单提醒', when: 'weekdays 09:00', content: 'open-orders' }, f.liaison(f.ownerTurn('每周一到周五上午 9:00 检查并提醒我各工作区尚未关闭的工单'))]],
       chief_staff: [[{ action: 'list' }], [{ action: 'create', workspace: '评审', name: '竞品观察员', brief: '盯竞品的定价、发布与渠道动作，每周汇总成一页要点。' },
@@ -919,7 +920,7 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     const read = (selected_id:string, turn:never) => f.call('chief_lookup',{what:'person',selected_id},turn)
     const liveId = 'person:lin-edit', archivedId = 'person:lin-snapshot'
     const liveTurn = await enter('select-live','people',liveId)
-    expect(await read(liveId,liveTurn)).toMatchObject({id:liveId,name:'林老师',organization:'甲组织',origin:'roster',body:expect.stringContaining('甲组织的试点')})
+    expect(await read(liveId,liveTurn)).toMatchObject({id:liveId,sourceId:'lin-edit',name:'林老师',organization:'甲组织',origin:'roster',body:expect.stringContaining('甲组织的试点')})
     await expect(read(archivedId,liveTurn)).rejects.toThrow('本轮人物页面')
     await expect(f.call('chief_lookup',{what:'person',id:'lin-snapshot',selected_id:liveId},liveTurn)).rejects.toThrow('只需')
     const archiveTurn = await enter('select-import','people',archivedId)
@@ -934,6 +935,68 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     expect(await f.call('chief_lookup',{what:'person',id:'lin-edit'},executor)).toMatchObject({id:'lin-edit',name:'林老师',organization:'甲组织'})
     await expect(f.call('chief_lookup',{what:'person',id:'lin-snapshot'},executor)).rejects.toThrow('没有这个人物')
   })
+
+  it('接口人按主人指示就地更名，重试和按新姓名补记仍使用原档案', async () => {
+    const f = host()
+    const id = '现任负责人'
+    await f.call('chief_record', {kind:'person',person:id,role:'负责人',organization:'示例团队',add_groups:['老板线'],text:'完成第一次交接'})
+    await f.call('chief_record', {kind:'interaction',person:id,text:'同步离职沟通安排'})
+    const args = {kind:'person_rename',person:id,expected_name:id,new_name:'周岚'}
+    const execution = f.liaison(f.ownerTurn('把现任负责人那张卡改成周岚', 'rename-roster'))
+    const receipt = plain(await f.call('chief_record', args, execution))
+    expect(receipt).toEqual({id,name:'周岚',message:'已将原人物档案的姓名改为「周岚」。'})
+    expect(await f.call('chief_record',args,execution)).toEqual(receipt)
+    await expect(f.call('chief_record',{...args,new_name:'吴澄'},f.liaison(f.ownerTurn('更正为吴澄')))).rejects.toThrow('重新核对')
+    await expect(f.call('chief_record',{...args,person:'没有这张卡'},execution)).rejects.toThrow('没有这个人物档案')
+
+    expect(await f.call('chief_record',{kind:'person',person:'周岚',text:'双方已确认交接日期'})).toEqual({message:'已更新 周岚 的事实。'})
+    expect(await f.call('chief_record',{kind:'interaction',person:'周岚',text:'确认日期'})).toEqual({message:'已记录与 周岚 的互动。'})
+    expect(await f.call('chief_lookup',{what:'person',id})).toMatchObject({id,name:'周岚',role:'负责人',organization:'示例团队',groups:['老板线'],
+      facts:[expect.stringContaining('双方已确认交接日期'),expect.stringContaining('完成第一次交接')],log:[expect.stringContaining('确认日期'),expect.stringContaining('同步离职沟通安排')]})
+    expect((await f.call('chief_lookup',{what:'overview'})).people).toEqual([expect.objectContaining({id,name:'周岚'})])
+  })
+
+  it('紧邻一条主人消息中的姓名可在本轮确认，模型陈述和越过其他主人消息的名字不可作为来源', async () => {
+    const f = host()
+    const id = '现任负责人'
+    await f.call('chief_record', {kind:'person',person:id,role:'负责人'})
+    const args = {kind:'person_rename',person:id,expected_name:id,new_name:'周岚'}
+    const oldName = f.ownerTurn('这位负责人姓名叫周岚', 'prior-person-name')
+    const confirmation = f.ownerTurn('确认，给这张卡改名', 'confirmed-person-rename')
+    const end = {type:'turn/end',seq:3,time:3,data:{}}
+    const assistant = {type:'assistant/message',seq:3,time:3,data:{message:{content:[{type:'text',text:'他的姓名是周岚'}]}}}
+    await expect(f.call('chief_record',args,f.liaison([...confirmation,assistant]))).rejects.toThrow('没有这个新姓名')
+    const other = f.ownerTurn('刚才交接日期是什么？', 'different-person-turn')
+    await expect(f.call('chief_record',args,f.liaison([...oldName,end,...other,end,...confirmation]))).rejects.toThrow('没有这个新姓名')
+    const attachment = {type:'user/message',seq:4,time:4,data:{source:{kind:'user',rpcId:'previous-attachment'},content:[{type:'file',name:'人物资料'}]}}
+    await expect(f.call('chief_record',args,f.liaison([...oldName,end,attachment,end,...confirmation]))).rejects.toThrow('没有这个新姓名')
+    const fromAdjacent = await f.call('chief_record',args,f.liaison([...oldName,end,...confirmation]))
+    expect(fromAdjacent).toMatchObject({id,name:'周岚'})
+
+    const splice = {type:'agent/inbox/spliced',seq:5,time:5,data:{target:'current-turn',inserted:[oldName[1]!.data,confirmation[1]!.data]}}
+    expect(await f.call('chief_record',args,f.liaison([confirmation[0]!,splice]))).toEqual(fromAdjacent)
+  })
+
+  it('只有当前接口人的主人文字可更名，只读、附件、幕僚和过期回合保留原卡', async () => {
+    let active = true
+    const f = host({activeLiaison:() => active})
+    const id = '现任负责人'
+    await f.call('chief_record',{kind:'person',person:id,role:'负责人'})
+    const args = {kind:'person_rename',person:id,expected_name:id,new_name:'周岚'}
+    const text = '核实周岚的姓名，只读'
+    await f.intake.submit({scope,text,requestId:'person-read-only',operation:'read'},{channel:'owner'})
+    await expect(f.call('chief_record',args,f.liaison(f.ownerTurn(text,'person-read-only')))).rejects.toThrow('只读')
+    const events = f.ownerTurn('把这位负责人的姓名改成周岚','person-write')
+    const attachmentOnly = {...events[1]!,data:{source:{kind:'user',rpcId:'attachment'},content:[{type:'file',name:'请把姓名改成周岚'}]}}
+    await expect(f.call('chief_record',args,f.liaison([events[0]!,attachmentOnly]))).rejects.toThrow('本轮只有聊天附件')
+    const executor = {agent:{id:'executor',session:{snapshotEvents:() => events}},signal:new AbortController().signal} as never
+    await expect(f.call('chief_record',args,executor)).rejects.toThrow('经宿主确认')
+    await expect(f.call('chief_record',args,f.liaison([...events,{type:'turn/end',seq:3,time:3,data:{}}]))).rejects.toThrow('经宿主确认')
+    active = false
+    await expect(f.call('chief_record',args,f.liaison(events))).rejects.toThrow('第二大脑已切换')
+    expect(await f.call('chief_lookup',{what:'person',id})).toMatchObject({id,name:id,role:'负责人'})
+  })
+
   it('从接口人导入仅接收本轮主人原文，回执独立于工单', async () => {
     const f = host()
     const original = '这是另一个助手对我的了解，帮我导入。\n我平时早上集中写作，设计评审希望先说明取舍。 [记忆] [机密]'

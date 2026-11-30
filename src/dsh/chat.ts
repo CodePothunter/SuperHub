@@ -152,7 +152,9 @@ export function describeTool(name: string, rawArgs: string): { label: string; de
   let a: Record<string, unknown> = {}
   try { a = JSON.parse(rawArgs || '{}') as Record<string, unknown> } catch { /* 参数不完整时只给名字 */ }
   switch (name) {
-    case 'chief_record': return { label: `记下${RECORD_KIND[String(a.kind)] ?? ''}`, detail: clip([a.person ?? a.line ?? a.title ?? a.id, a.text].filter(Boolean).join('：'), 48) }
+    case 'chief_record': return a.kind === 'person_rename'
+      ? { label: '更改人物姓名', detail: clip(a.new_name, 48) }
+      : { label: `记下${RECORD_KIND[String(a.kind)] ?? ''}`, detail: clip([a.person ?? a.line ?? a.title ?? a.id, a.text].filter(Boolean).join('：'), 48) }
     case 'chief_lookup': return { label: '查花名册', detail: a.what === 'overview' ? '看全貌' : clip(a.id, 20) }
     case 'chief_inbox': return { label: '交给幕僚团', detail: clip(a.text, 48) }
     case 'chief_brief': return { label: '看今天的态势' }
@@ -850,6 +852,7 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 ## 主人说了一件事，你要做的
 - 主人要跟进双方约定、记下谁答应了什么，用 chief_order_followup 在这张工单记一次，同时保留没有答应的请求。人物事实、日常互动、会议安排和横向线进展用 chief_record；记入花名册前可用 chief_lookup 核对姓名。工单原话留在工单。
 - 记人物时，主人说出某人所在的公司、部门或学校（例如「字节·火山方舟的负责人」「港科大教授」），就用 chief_record 的 person 同时填 organization，作战台按组织把人放在一起；同组织的人沿用花名册里已有的组织名，不要写出近义的新写法。明确要求移出组织时传空字符串。不要从「前同事」「上游」等关系标签推断组织，groups 标签原样保留。
+- 主人明确要把已有档案的占位标题改成确认的姓名时，先用 chief_lookup 核对档案和当前姓名，再用 chief_record 的 person_rename 就地更名。人物页里的「这个人」用本轮选中的档案，取查到的 sourceId 作 person。主人紧接着确认更名时，可沿用上一条主人消息给出的姓名。以工具回执确认改名结果。
 - 主人说到某人属于哪一类（"杨强是我们组的""他是上游平台的""前同事"），用 chief_record 的 person 加 add_groups 记进组。先看 overview 里已有的组名，能用就用，不要造近义的新组。
 - 逐项核对承诺的发言者及接受关系。主人的转述保留主人署名，待回应请求保留未接受状态。有明确日期才填日期，只有日期时按当地 YYYY-MM-DD 记录。
 - 主人说到公司里还没公开的事（项目、决定、组织变动、内部数据），照常记，在那条记录末尾加 [机密]。这样它留在第二大脑里，但不会被导出给别的助手。

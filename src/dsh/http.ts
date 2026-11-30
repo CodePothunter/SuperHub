@@ -104,7 +104,7 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       })
       return ok(res, { id: pid }), true
     }
-    if (kind === 'people' && id && verb === 'log') { roster.logInteraction(id, { text: text(body.text), ...opt(body.date) ? { date: opt(body.date)! } : {}, ...opt(body.channel) ? { channel: opt(body.channel)! } : {} }); return ok(res), true }
+    if (kind === 'people' && id && verb === 'log') { roster.logInteraction(id, { text: text(body.text), ...opt(body.date) ? { date: opt(body.date)! } : {}, ...opt(body.channel) ? { channel: opt(body.channel)! } : {} }, 'id'); return ok(res), true }
     if (kind === 'people' && id && verb === 'prep') {
       if (!roster.person(id)) throw new Error(`没有这个人物：${id}`)
       await inbox(`准备与「${id}」的下一次 1:1。读 people/${id}.md、相关横向线和未结承诺（用 chief_lookup），写一份准备材料：对方现在关心什么、上次聊到哪、我欠对方和对方欠我的、这次我想拿到什么、建议的开场和三个问题。`, { channel: 'warroom', person: id })

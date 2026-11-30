@@ -31,7 +31,7 @@ import { pathToFileURL } from 'node:url'
 import { FileStore } from '../src/core/store.ts'
 import { acceptanceHost, delay, until } from './acceptance-host.mjs'
 import { signIn } from './workspace-browser-fixture.mjs'
-import { INTRO_ANSWERS, INTRO_LIMIT, INTRO_REQUEST, INTRO_TITLE, leadScript, liaisonScript, ROOM_MEMBERS, SELF_REPORT, T0020_BRIEF } from './liaison-core-probe.mjs'
+import { INTRO_ANSWERS, INTRO_LIMIT, INTRO_REQUEST, INTRO_TITLE, leadScript, liaisonScript, PERSON_RENAME, ROOM_MEMBERS, SELF_REPORT, T0020_BRIEF } from './liaison-core-probe.mjs'
 
 const argv = process.argv.slice(2)
 const liveIndex = argv.indexOf('--live-model')
@@ -234,6 +234,31 @@ try {
     console.log(`  「${text}」\n${describeRows(rows)}`)
     return rows
   }
+
+  if (!live) await check('人物档案更名', '经接口人修改原卡，原链接和历史可读，按新姓名续写时仍是一张卡', async () => {
+    const { id, name, request, followUp, fact } = PERSON_RENAME
+    const itemId = 'person:' + id
+    const original = '\uFEFF' + ['---', 'name: ' + id, 'organization: 交接小组', 'role: 负责人', 'groups: 前同事', '---',
+      '', '## 事实', '- 已按原计划完成交接。', '', '## 互动', '- 2026-11-23 [会议] 讨论交接。', ''].join('\r\n')
+    const file = join(host.brain, 'people', id + '.md')
+    writeFileSync(file, original)
+    const location = `/v2/people/${encodeURIComponent(itemId)}?scope=${encodeURIComponent(scope)}`
+    assert.equal((await host.api(location)).item.title, id)
+
+    const rename = ok((await liaisonTurn(request)).find(row => row.name === 'chief_record'), 'chief_record person_rename')
+    assert.ok(rename.text.includes(name), '回执应使用写入后的显示名')
+    assert.equal(readFileSync(file, 'utf8'), original.replace('name: ' + id, 'name: ' + name))
+    ok((await liaisonTurn(followUp)).find(row => row.name === 'chief_record'), 'chief_record person')
+
+    const detail = await host.api(location)
+    assert.equal(detail.item.id, itemId)
+    assert.equal(detail.item.title, name)
+    assert.equal(detail.origin, 'roster')
+    assert.deepEqual(detail.item.person, { organization: '交接小组', role: '负责人', groups: ['前同事'] })
+    for (const text of ['已按原计划完成交接。', '讨论交接。', fact]) assert.ok(detail.body.includes(text))
+    const directory = await host.api(`/v2/people?scope=${encodeURIComponent(scope)}`)
+    assert.deepEqual(directory.items.filter(item => item.title === name || item.title === id).map(item => item.id), [itemId])
+  })
 
   // ── 私聊：查模型 ──
   {
