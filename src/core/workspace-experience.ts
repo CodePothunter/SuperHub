@@ -198,13 +198,24 @@ export function relevantExperience(entries: readonly ExperienceEntry[], query: E
   const taskText = [query.task, ...query.domains ?? [], ...query.taskTypes ?? []].join(' ')
   const task = terms(taskText)
   const normalizedText = taskText.normalize('NFKC').toLowerCase()
+  // A tag is mentioned when the task names it, or names at least two thirds of its terms ("六爻……排盘" for "六爻排盘").
+  const mentionsTag = (tags: readonly string[] | undefined) => tags?.some(tag => {
+    const normalizedTag = tag.normalize('NFKC').toLowerCase()
+    if (normalizedText.includes(normalizedTag)) return true
+    const tagTerms = terms(normalizedTag)
+    return tagTerms.size > 0 && overlap(tagTerms, task) >= Math.ceil(tagTerms.size * 2 / 3)
+  }) ?? false
   const scored = entries.map(entry => {
-    const mentionsTag = (tags: readonly string[] | undefined) => tags?.some(tag => normalizedText.includes(tag.normalize('NFKC').toLowerCase()))
     const taskTypeMatch = tagMatch(entry.taskTypes, query.taskTypes) || mentionsTag(entry.taskTypes)
     const domainMatch = tagMatch(entry.domains, query.domains) || mentionsTag(entry.domains)
     const contentMatch = overlap(task, terms([entry.text, entry.situation ?? '', entry.purpose ?? ''].join(' ')))
-    const outsideDeclaredType = entry.taskTypes?.length && !taskTypeMatch && (query.taskTypes?.length || !contentMatch)
-    const score = outsideDeclaredType ? 0 : contentMatch + (taskTypeMatch ? 8 : 0) + (domainMatch ? 3 : 0)
+    // Declared domains and task types bound where an entry applies. Tags on the query are authoritative; otherwise a
+    // single shared word is not enough and the content must overlap on at least two terms. Untagged entries rely on
+    // content overlap alone.
+    const declaresScope = !!(entry.taskTypes?.length || entry.domains?.length)
+    const queryTagged = !!(query.taskTypes?.length || query.domains?.length)
+    const outsideDeclaredScope = declaresScope && !taskTypeMatch && !domainMatch && (queryTagged || contentMatch < 2)
+    const score = outsideDeclaredScope ? 0 : contentMatch + (taskTypeMatch ? 8 : 0) + (domainMatch ? 3 : 0)
     return {entry, score}
   }).filter(item => item.score > 0)
     .sort((a, b) => b.score - a.score || Number(!!b.entry.workspaceId) - Number(!!a.entry.workspaceId)
