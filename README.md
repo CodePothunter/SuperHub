@@ -28,10 +28,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-下载 `SuperHub-0.5.0.tgz`。在运行 DSH 的机器上，将命令里的路径换成安装包的实际位置。[SuperHub 0.5.0](https://github.com/CodePothunter/SuperHub/releases/tag/v0.5.0)
+下载 `SuperHub-0.5.1.tgz`。在运行 DSH 的机器上，将命令里的路径换成安装包的实际位置。[SuperHub 0.5.1](https://github.com/CodePothunter/SuperHub/releases/tag/v0.5.1)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.0.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.1.tgz
 dsh web
 ```
 
@@ -73,6 +73,8 @@ npm pack
 在已安装插件的目录运行 `node bin/cli.mjs doctor`。
 
 若宿主使用自定义 `DSH_HOME`，请在终端使用相同的配置。`doctor` 会显示第二大脑和运行环境。安装或升级之后，按宿主提示重启或刷新页面。
+
+打开「今天」页，工作区列表下方会显示正在运行的 SuperHub 版本。
 
 </details>
 
