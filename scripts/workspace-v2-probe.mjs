@@ -6,6 +6,25 @@ const call = (id, name, args) => ({ type: 'tool-call', id, name, arguments: JSON
 const said = message => (message.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
 const systemText = system => typeof system === 'string' ? system : JSON.stringify(system ?? '')
 
+export const MARKDOWN_REPLY_QUERY = '请用表格比较这些工作场景。'
+export const MARKDOWN_REPLY_HEADING = '在哪些场景里有效'
+export const MARKDOWN_REPLY = [
+  `## ${MARKDOWN_REPLY_HEADING}`,
+  '',
+  '先核对支持条件，再比较同一场景的反例。',
+  '',
+  '| 场景 | 什么条件下有效 | 同一场景的反例 |',
+  '| --- | --- | --- |',
+  '| 系统上线、工程安全 | 团队允许提前演练和准备备用方案。检查清单有明确的负责人，验证后可以完成交接。 | 临时压缩发布周期又跳过检查。出了问题时没有人能说清下次要如何发现与处理。 |',
+  '| 活动、旅行安排 | 提前了解同行人员的需要，分配任务并留出余量。成员遇到变化时知道可以找谁。 | 路线、时间和费用由一个人安排，成员只能在最后才知道怎样配合。 |',
+  '| 审核、质量检查 | 检查对象有限，风险有分级，验收标准明确。检查时可以把精力放在真正会影响交付的部分。 | 检查范围反复变动，每个细节都按同样的优先级对待，完成后也没有明确回执。 |',
+  '',
+  '> 用一次具体的交接来验证。',
+  '',
+  '- 核对负责范围。',
+  '- 记录实际结果。',
+].join('\n')
+
 /**
  * Members of a SuperHub group chat (`chief-v2-member-…` sessions): the liaison is the admin, staff answer when @-called.
  * Who speaks is in the member identity (`〔群成员身份〕你是「名字」`); what it was asked is its latest prompt.
@@ -18,6 +37,7 @@ function member({ messages, system }) {
     (said(m).includes('群成员：') || said(m).startsWith('〔群里的新消息：主人在你干活时说了话'))) ?? {})
   const replied = text => messages.some(m => m.role === 'assistant' && said(m).includes(text))
   if (name === '接口人') {
+    if (prompt.includes(MARKDOWN_REPLY_QUERY)) return text(MARKDOWN_REPLY)
     if (prompt.includes('交接前需要核对哪两项？')) return text('交接前请核对来源和日期。')
     if (prompt.includes('补充材料最晚哪天交？')) return text('请提供交接日期，我再核对补充材料的最晚提交日。')
     if (prompt.includes('核对一下试点的联系人')) return text('我已经核对了试点联系人，可以在这张工单里查看结果。')
@@ -70,6 +90,7 @@ function response({ messages, sessionId, tools, system }) {
   const done = id => messages.some(m => m.role === 'tool' && m.toolCallId === id)
   const owner = messages.findLast(m => m.role === 'user' && m.source?.kind === 'user')
   const words = owner?.content?.filter(b => b.type === 'text').map(b => b.text).join('\n').trim()
+  if (words === MARKDOWN_REPLY_QUERY) return text(MARKDOWN_REPLY)
   if (words === '接口人续写保留的共同前文') return text('记住了续写验收的共同前文。')
   if (words === '请先拟七天的续写验收计划') return text('旧版计划按七天安排。')
   if (words === '接口人续写时排除这条后文') return text('旧版后文已经收到。')
