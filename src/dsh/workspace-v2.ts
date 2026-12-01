@@ -38,7 +38,7 @@ import { pageQuery, pageWindow, type PageQuery } from '../core/paging.ts'
 import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
 import { readDocumentMedia, sendDocumentImage } from './workspace-document-media.ts'
 import type { MaterialSource } from '../core/workspace-materials.ts'
-import { materialTitle, type MaterialOriginal, type MaterialProbe } from './workspace-materials.ts'
+import { materialTitle, type MaterialOriginal } from './workspace-materials.ts'
 
 /** Owner approvals of the command gate (pending cards and decisions). */
 export interface WorkspaceApprovals {
@@ -58,7 +58,7 @@ interface LiaisonDialogueResult {
 
 interface Options {
   inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'assertReferenceScope'>>
-  observeMaterials?: (sources: readonly MaterialProbe[]) => void
+  observeMaterials?: (sources: readonly MaterialSource[]) => void
   learning?: ExperienceLearning
   learningProblem?: (error: unknown) => void
   liaisonTrace?: () => string
@@ -201,7 +201,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
     result => {
       learnResult(result)
-      if (observeMaterials) observeMaterials(materialResultProbes(result))
+      if (observeMaterials) observeMaterials(resultMaterialSources(result))
     })
   const reviews = new AbortController()
   const reviewing = new Set<string>()
@@ -667,7 +667,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (disposed || store.deletedReason(session.workspaceId, session.id)) return
     try { store.settleGroupOrders(session.workspaceId, session.id, engine.busyOrders()) } catch { /* shown again after the next change */ }
     try { publishGroup(session, engine.ledger.all()) } catch { /* published on the next change or collect */ }
-    if (observeMaterials) observeMaterials(groupMaterialProbes(session,engine.ledger.all()))
+    if (observeMaterials) observeMaterials(groupMaterialSources(session,engine.ledger.all()))
     if (coordinate && !session.closed) {
       try { queueEngagement(session, engine.ledger.all()) } catch { /* retried on the next change or recover */ }
       runEngagement()
@@ -2049,45 +2049,45 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }))
   }
 
-  function materialResultProbes(result: StoredResult): MaterialProbe[] {
+  function resultMaterialSources(result: StoredResult): MaterialSource[] {
     const {workspaceId,sessionId,orderId,messageId,traceId} = result
     const common = {workspaceId,sessionId,orderId,traceId:traceId ?? INITIAL_WORKSPACE_TRACE}
     if (messageId && result.attachments.length) return result.attachments.map(file => ({
-      source:{kind:'document',...common,messageId,attachmentId:file.id,version:file.version},
-      reason:'这是工单正式交付的文档，适合在后续工作中核对原版。'}))
+      kind:'document',...common,messageId,attachmentId:file.id,version:file.version,
+    }))
     return result.text.trim() && result.kind !== 'partial' ? [{
-      source:{kind:'report',...common,messageId,reportId:result.id,version:result.version},
-      reason:'这条工单回报保留了交付结论和当时的记录。'}] : []
+      kind:'report',...common,messageId,reportId:result.id,version:result.version,
+    }] : []
   }
 
-  function groupMaterialProbes(session: V2Session, lines: readonly GroupLine[]): MaterialProbe[] {
+  function groupMaterialSources(session: V2Session, lines: readonly GroupLine[]): MaterialSource[] {
     const {workspaceId,id:sessionId} = session
     return lines.slice(-35).flatMap(line => {
       if (line.speakerId === OWNER_ID || line.speakerId === HOST_ID || line.kind === 'event') return []
       const base = {workspaceId,sessionId,traceId:line.traceId ?? INITIAL_WORKSPACE_TRACE,
         messageId:lineId(line.seq),orderId:messageWorkOrder(session,{at:line.at,workOrderId:line.workOrderId})}
-      const documents = (line.attachments ?? []).flatMap((file,i): MaterialProbe[] => file.version ? [{
-        source:{kind:'document',...base,attachmentId:base.messageId + '-' + i,version:file.version},
-        reason:'这份文档在对话中正式交付，可以按原版继续使用。'}] : [])
+      const documents = (line.attachments ?? []).flatMap((file,i): MaterialSource[] => file.version ? [{
+        kind:'document',...base,attachmentId:base.messageId + '-' + i,version:file.version,
+      }] : [])
       if (documents.length) return documents
       return line.kind === 'message' && (line.memberCompleted || line.speakerId === LIAISON_MEMBER_ID && !line.ref)
-        && line.text.trim().length >= 40 ? [{source:{kind:'message',...base}}] : []
+        && line.text.trim().length >= 40 ? [{kind:'message',...base}] : []
     })
   }
 
-  function recentMaterialSources(): MaterialProbe[] {
+  function recentMaterialSources(): MaterialSource[] {
     current()
     const workspaces = store.list().filter(space => !workspaceArchived(space))
     const groupsToRead = groups ? store.rosterSessions().filter(session => workspaces.some(space => space.id === session.workspaceId)).slice(-20) : []
     const groupsFound = groupsToRead.flatMap(session => {
-      try {return groupMaterialProbes(session,groups!.lines(session))}
+      try {return groupMaterialSources(session,groups!.lines(session))}
       catch {return []}
     })
-    const decisions: MaterialProbe[] = workspaces.flatMap(workspace => store.view(workspace.id).decisions.slice(-8)).flatMap(decision =>
+    const decisions: MaterialSource[] = workspaces.flatMap(workspace => store.view(workspace.id).decisions.slice(-8)).flatMap(decision =>
       store.reference(decision.workspaceId,'order',decision.delegationId)?.deletedAt ? [] : [{
-        source:{kind:'decision',workspaceId:decision.workspaceId,orderId:decision.delegationId,decisionId:decision.id,version:decision.version},
-        reason:'主人已在工单记录这项决定，可留作后续工作的依据。'}])
-    const results = store.resultNotices().toSorted((a,b) => a.at.localeCompare(b.at)).slice(-35).flatMap(materialResultProbes)
+        kind:'decision',workspaceId:decision.workspaceId,orderId:decision.delegationId,decisionId:decision.id,version:decision.version,
+      }])
+    const results = store.resultNotices().toSorted((a,b) => a.at.localeCompare(b.at)).slice(-35).flatMap(resultMaterialSources)
     return [...groupsFound,...decisions,...results]
   }
 

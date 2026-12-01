@@ -69,6 +69,16 @@ function coordinate(messages) {
 function response({ messages, sessionId, tools, system }) {
   const coordinated = coordinate(messages)
   if (coordinated) return coordinated
+  const systemPrompt = systemText(system)
+  if (systemPrompt.includes('从已发布的对话、交付文档、工单回报和决定中筛选')) {
+    const sources = JSON.parse(said(messages[0]))
+    return text(JSON.stringify(sources.filter(row => row.kind === 'document' && row.text.startsWith('# 现场检查')).slice(0,1)
+      .map(row => ({id:row.id,title:row.title,excerpt:'首页可以进入已有资料和交付回报。',reason:'可复用为后续首页和工单核对依据。',tags:['现场验收','图文交付']}))))
+  }
+  if (systemPrompt.includes('为资料整理主题标签')) {
+    const sources = JSON.parse(said(messages[0]))
+    return text(JSON.stringify(sources.map(row => ({id:row.id,tags:row.text.includes('现场检查') ? ['现场验收'] : ['交接记录']}))))
+  }
   const history = messages.map(said).join('\n')
   if (typeof system === 'string' && system.startsWith('你负责整理其他助手对主人的了解。')) {
     const original = JSON.parse(messages[0].content[0].text).助手原始回答

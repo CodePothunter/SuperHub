@@ -12,7 +12,7 @@ import { useOpenDocument } from './workspace-document.tsx'
 import { ChatAvatar, chatAvatarStyle } from './workspace-chat-avatar.tsx'
 import { isSpeakerId, isSpeakerPortraits, registerSpeakers } from '../core/workspace-avatars.ts'
 import { isMaterialId } from '../core/workspace-materials.ts'
-import { MATERIAL_RECOMMENDATIONS, MaterialCandidates, MaterialRecord, useMaterials } from './workspace-materials.tsx'
+import { MATERIAL_RECOMMENDATIONS, MaterialCollection, MaterialRecord, useMaterials, type MaterialQuery } from './workspace-materials.tsx'
 
 const ROOT = '/v2/history'
 const names: Record<HistoryKind, string> = {
@@ -125,6 +125,9 @@ export function HistoryPanel({ itemId, openItem, back }: {
   const [kind, setKind] = useState<HistoryKind | ''>('')
   const [offset, setOffset] = useState(0)
   const [receipt, setReceipt] = useState<HistoryImport>()
+  const [savedQuery,setSavedQuery] = useState<MaterialQuery>({offset:0})
+  const [candidateQuery,setCandidateQuery] = useState<MaterialQuery>({offset:0})
+  const [fromCandidates,setFromCandidates] = useState(false)
   const materials = useMaterials()
   const pending = itemId === MATERIAL_RECOMMENDATIONS
   const limit = 30
@@ -132,6 +135,8 @@ export function HistoryPanel({ itemId, openItem, back }: {
   if (kind) params.set('kind', kind)
   const index = useV2Read(itemId && !pending ? undefined : ROOT + '?' + params, listOf, 15_000, materials?.revision)
   const write = useV2Write(receiptOf)
+  const openRecord = (id: string) => {setFromCandidates(pending);openItem(id)}
+  const selectKind = (next: HistoryKind | '') => {setKind(next);setOffset(0)}
   const importOld = async () => {
     const result = await write.post<HistoryImport>(ROOT + '/import', {})
     if (!result) return
@@ -140,7 +145,7 @@ export function HistoryPanel({ itemId, openItem, back }: {
     await index.refresh()
   }
   if (itemId?.startsWith('ticket:')) return <div className="v2-empty">这张工单已不可用。 <button className="v2-link" onClick={back}>返回资料库</button></div>
-  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} back={back}/>
+  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} back={fromCandidates ? () => openItem(MATERIAL_RECOMMENDATIONS) : back}/>
   if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem}/>
   const data = index.data
   return <section className="v2-history" aria-label="资料库"><style>{historyStyle}</style>
@@ -154,23 +159,26 @@ export function HistoryPanel({ itemId, openItem, back }: {
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
     {pending ? <>
       <nav className="v2-history-filter" aria-label="资料分类">
-        <button type="button" onClick={back}>全部 {data?.total ?? ''}</button>
+        <button type="button" onClick={() => {selectKind('');back()}}>全部 {data?.total ?? ''}</button>
+        {materials && <button type="button" onClick={() => {selectKind('material');back()}}>已保存 {data?.counts.material ?? ''}</button>}
         <button type="button" aria-pressed="true">待确认 {materials?.candidates ?? ''}</button>
       </nav>
-      <MaterialCandidates openItem={openItem}/>
+      <MaterialCollection key="candidate" state="candidate" query={candidateQuery} change={setCandidateQuery} openItem={openRecord}/>
     </> : !data && !index.error && <p className="v2-quiet" role="status">正在读取资料…</p>}
     {!pending && data && <>
       <nav className="v2-history-filter" aria-label="资料分类">
-        <button aria-pressed={!kind} onClick={() => {setKind('');setOffset(0)}}>全部 {data.total}</button>
-        {HISTORY_KINDS.filter(k => data.counts[k] || k === kind).map(k => <button key={k} aria-pressed={kind === k} onClick={() => {setKind(k);setOffset(0)}}>{names[k]} {data.counts[k] ?? 0}</button>)}
+        <button aria-pressed={!kind} onClick={() => selectKind('')}>全部 {data.total}</button>
+        {HISTORY_KINDS.filter(k => data.counts[k] || k === kind || k === 'material' && materials).map(k =>
+          <button key={k} aria-pressed={kind === k} onClick={() => selectKind(k)}>{names[k]} {data.counts[k] ?? 0}</button>)}
         {materials && <button type="button" aria-pressed="false" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates}</button>}
       </nav>
-      {data.total ? data.items.length ? kind === 'person' ? <PersonRows items={data.items} openItem={openItem}/> : <Rows items={data.items} openItem={openItem}/>
+      {kind === 'material' ? <MaterialCollection key="saved" state="saved" query={savedQuery} change={setSavedQuery} openItem={openRecord}/>
+        : data.total ? data.items.length ? kind === 'person' ? <PersonRows items={data.items} openItem={openItem}/> : <Rows items={data.items} openItem={openRecord}/>
         : <p className="v2-empty">这一页没有资料。</p>
         : <div className="v2-empty">{data.available
           ? <><strong>找到 {data.available} 项已有资料</strong><p>导入后可按类别查看群聊、人物和文档。</p></>
           : data.sourceIssue ? '暂时无法核对可导入的旧记录。' : '可从对话、工单或交付文档保存资料。'}</div>}
-      {(offset > 0 || data.nextOffset !== undefined) && <nav aria-label="资料翻页">
+      {kind !== 'material' && (offset > 0 || data.nextOffset !== undefined) && <nav aria-label="资料翻页">
         <button className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-limit))}>上一页</button>
         <span>第 {Math.floor(offset/limit)+1} 页</span>
         <button className="v2-link" disabled={data.nextOffset === undefined} onClick={() => data.nextOffset !== undefined && setOffset(data.nextOffset)}>下一页</button></nav>}

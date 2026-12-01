@@ -10,6 +10,13 @@ export type MaterialSource =
   | { kind: 'report'; workspaceId: string; orderId: string; reportId: string; version: string; sessionId: string; traceId?: string; messageId?: string }
 
 export const MATERIAL_VERSION = /^[0-9a-f]{64}$/
+export const MATERIAL_TITLE_MAX = 160
+export const MATERIAL_TAG_MAX = 24
+export const MATERIAL_TAGS_MAX = 8
+export const MATERIAL_QUERY_MAX = 160
+export const MATERIAL_SOURCE_LABELS: Record<MaterialSource['kind'], string> = {
+  document: '交付文档', report: '工单回报', decision: '工单决定', message: '群聊原话', liaison: '接口人私聊',
+}
 export const isMaterialId = (value: unknown): value is string => typeof value === 'string' && /^material:[0-9a-f]{64}$/.test(value)
 const sourceId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/.test(value)
 const optionalId = (value: unknown): value is string | undefined => value === undefined || sourceId(value)
@@ -50,6 +57,22 @@ export function materialSourceKey(source: MaterialSource): string {
 }
 
 export type MaterialSourceState = 'available' | 'archived' | 'deleted' | 'unavailable'
+
+export const materialTextKey = (text: string) => text.normalize('NFKC').trim().toLowerCase()
+
+export function materialTags(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > MATERIAL_TAGS_MAX) return
+  const tags = new Map<string, string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || /[\x00-\x1f\x7f,，]/.test(item)) return
+    const tag = item.trim()
+    if (!tag || tag.length > MATERIAL_TAG_MAX) return
+    const key = materialTextKey(tag)
+    if (!tags.has(key)) tags.set(key, tag)
+  }
+  return [...tags.values()]
+}
+
 export interface MaterialItem {
   id: string
   source: MaterialSource
@@ -60,6 +83,7 @@ export interface MaterialItem {
   at: string
   version: string
   state: 'saved' | 'candidate'
+  tags?: string[]
   savedAt?: string
   excerpt?: string
   reason?: string
@@ -74,6 +98,7 @@ export interface MaterialList {
   saved: number
   candidates: number
   nextOffset?: number
+  filters?: {tags:string[]; workspaces:{id:string;name:string}[]}
 }
 export type MaterialMarker = Pick<MaterialItem, 'id' | 'source' | 'state'>
 export interface MaterialMarkers {scope:string;items:MaterialMarker[];candidates:number}
@@ -92,5 +117,6 @@ export function isMaterialItem(value: unknown): value is MaterialItem {
     && ['available','archived','deleted','unavailable'].includes(row.sourceState ?? '')
     && (row.ownerOnly === undefined || row.ownerOnly === true)
     && (row.imageCount === undefined || Number.isSafeInteger(row.imageCount) && row.imageCount > 0)
+    && (row.tags === undefined || !!materialTags(row.tags))
     && [row.savedAt,row.excerpt,row.reason].every(field => field === undefined || typeof field === 'string')
 }

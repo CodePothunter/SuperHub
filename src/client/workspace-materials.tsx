@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
 import {
-  isMaterialItem, isMaterialMarker, MATERIAL_VERSION, materialSourceKey,
+  isMaterialItem, isMaterialMarker, MATERIAL_QUERY_MAX, MATERIAL_SOURCE_LABELS, MATERIAL_TITLE_MAX, MATERIAL_VERSION,
+  materialSourceKey, materialTextKey,
   type MaterialDetail, type MaterialItem, type MaterialList, type MaterialMarker, type MaterialMarkers, type MaterialSource,
 } from '../core/workspace-materials.ts'
 import { Markdown } from './markdown.tsx'
@@ -17,7 +18,9 @@ const number = (value: unknown) => typeof value === 'number' && Number.isSafeInt
 function listOf(value: Scoped): value is MaterialList {
   const row = value as Partial<MaterialList>
   return Array.isArray(row.items) && row.items.every(isMaterialItem) && number(row.saved) && number(row.candidates) &&
-    (row.nextOffset === undefined || number(row.nextOffset))
+    (row.nextOffset === undefined || number(row.nextOffset)) &&
+    (row.filters === undefined || !!row.filters && Array.isArray(row.filters.tags) && row.filters.tags.every(tag => typeof tag === 'string') &&
+      Array.isArray(row.filters.workspaces) && row.filters.workspaces.every(space => !!space && typeof space.id === 'string' && typeof space.name === 'string'))
 }
 function markersOf(value: Scoped): value is MaterialMarkers {
   const row = value as Partial<MaterialMarkers>
@@ -57,10 +60,20 @@ const style = `
 .wv2 .v2-material-picker-panel > .v2-section-head { padding:2px 8px; margin:0 0 5px; align-items:center; }
 .wv2 .v2-material-picker-panel > label { display:flex; align-items:center; min-height:36px; margin-inline:8px; }
 .wv2 .v2-material-picker-panel h3 { margin:0; font-size:14px; }
-.wv2 .v2-material-candidate { padding:14px; }
-.wv2 .v2-material-candidate p { overflow-wrap:anywhere; margin:7px 0; }
-.wv2 .v2-material-candidate + .v2-material-candidate { margin-top:8px; }
+.wv2 .v2-material-item { padding:12px 14px; }
+.wv2 .v2-material-item p { overflow-wrap:anywhere; margin:6px 0; }
+.wv2 .v2-material-item + .v2-material-item { margin-top:8px; }
+.wv2 :is(.v2-material-item,.v2-material-detail-actions,.v2-material-list-status) .v2-quiet { padding:0; }
+.wv2 .v2-material-tools { display:grid; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); gap:10px; }
+.wv2 :is(.v2-material-tools,.v2-material-edit)>label { display:grid; align-content:start; gap:4px; min-width:0; color:var(--v-muted); font-size:13px; }
+.wv2 .v2-material-tools :is(input,select) { min-height:42px; }
+.wv2 .v2-material-list-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+.wv2 .v2-material-edit { display:grid; gap:10px; max-width:640px; padding:14px; margin:10px 0; }
+.wv2 .v2-material-detail-actions { flex-wrap:wrap; }
+.wv2 .v2-material-picker-panel .v2-material-picker-search { margin-bottom:8px; }
 @container (max-width: 640px) {
+  .wv2 .v2-material-tools { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wv2 .v2-material-tools>.v2-people-search { grid-column:1/-1; }
   .wv2 .v2-material-save .v2-link { min-height:44px; }
 }
 `
@@ -139,49 +152,140 @@ function CandidateActions({item,changed}: {item:MaterialItem;changed:(hidden:boo
   </>
 }
 
-export function MaterialCandidates({openItem}: {openItem:(id:string)=>void}) {
+export interface MaterialQuery {q?:string; workspaceId?:string; tag?:string; sourceKind?:string; offset:number}
+const pageSize = 20
+
+function Tags({tags}: {tags?:string[]}) {
+  return tags?.length ? <ul className="v2-output-tags" aria-label="标签">{tags.map(tag =>
+    <li className="v2-output-tag" key={materialTextKey(tag)}>{tag}</li>)}</ul> : null
+}
+
+function useMaterialKeyword(text: string) {
+  const [keyword,setKeyword] = useState(text.trim())
+  useEffect(() => {
+    const timer = setTimeout(() => setKeyword(text.trim()),250)
+    return () => clearTimeout(timer)
+  },[text])
+  return keyword
+}
+
+export function MaterialCollection({state,query,change,openItem}: {
+  state:MaterialItem['state']; query:MaterialQuery; change:(query:MaterialQuery)=>void; openItem:(id:string)=>void
+}) {
   const revision = useMaterials()?.revision
-  const [offset,setOffset] = useState(0)
-  const list = useV2Read(ROOT + '?state=candidate&limit=20&offset=' + offset,listOf,15_000,revision)
+  const keyword = useMaterialKeyword(query.q ?? '')
+  const {offset,workspaceId,sourceKind,tag} = query
+  const params = new URLSearchParams({state,limit:String(pageSize),offset:String(offset)})
+  if (workspaceId !== undefined) params.set('workspaceId',workspaceId)
+  if (sourceKind) params.set('sourceKind',sourceKind)
+  if (tag) params.set('tag',tag)
+  if (keyword) params.set('q',keyword)
+  const list = useV2Read(resourceQuery(ROOT,params),listOf,15_000,revision)
   const data = list.data
-  return <section aria-label="待确认资料">
+  const [lastFilters,setLastFilters] = useState<MaterialList['filters']>()
+  useEffect(() => {if (data?.filters) setLastFilters(data.filters)},[data?.filters])
+  const filters = data?.filters ?? lastFilters
+  const tags = filters?.tags ?? []
+  const workspaces = filters?.workspaces ?? []
+  const pending = state === 'candidate'
+  const filtered = !!(query.q || tag || sourceKind || workspaceId !== undefined)
+  const narrow = (patch: Partial<MaterialQuery>) => change({...query,...patch,offset:0})
+  return <section aria-label={pending ? '待确认资料' : '已保存资料'}>
+    <div className="v2-material-tools">
+      <label className="v2-people-search"><span>搜索资料</span><span><V2Icon name="search"/>
+        <input type="search" value={query.q ?? ''} maxLength={MATERIAL_QUERY_MAX} placeholder="标题、标签或正文"
+          onChange={event => narrow({q:event.currentTarget.value})}/></span></label>
+      <label>标签<select value={tag ?? ''} onChange={event => narrow({tag:event.currentTarget.value || undefined})}>
+        <option value="">全部标签</option>
+        {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
+        {tags.map(value => <option key={value}>{value}</option>)}
+      </select></label>
+      <label>工作区<select value={workspaceId ?? '*'} onChange={event => narrow({workspaceId:event.currentTarget.value === '*' ? undefined : event.currentTarget.value})}>
+        <option value="*">全部工作区</option>
+        {workspaceId !== undefined && !workspaces.some(space => space.id === workspaceId) && <option value={workspaceId}>
+          {lastFilters?.workspaces.find(space => space.id === workspaceId)?.name ?? (workspaceId ? '所选工作区' : '接口人私聊')}</option>}
+        {workspaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
+      </select></label>
+      <label>来源类型<select value={sourceKind ?? ''} onChange={event => narrow({sourceKind:event.currentTarget.value || undefined})}>
+        <option value="">全部来源</option>
+        {Object.entries(MATERIAL_SOURCE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
+      </select></label>
+    </div>
+    <div className="v2-material-list-status">
+      {data && <span className="v2-quiet" role="status">{pending ? data.candidates : data.saved} 项</span>}
+      {filtered && <button type="button" className="v2-link" onClick={() => change({offset:0})}>清除筛选</button>}
+    </div>
     <Issue text={list.error} retry={list.refresh}/>
-    {!data && !list.error && <p role="status">正在读取推荐…</p>}
-    {data && !data.items.length && <p className="v2-empty">这一页没有待确认资料。</p>}
-    {data?.items.map(item => <article key={item.id} className="v2-card v2-material-candidate">
+    {!data && !list.error && <p role="status">正在读取资料…</p>}
+    {data && !data.items.length && <p className="v2-empty">{filtered ? '没有符合条件的资料。' : pending ? '这一页没有待确认资料。' : '还没有已保存的资料。'}</p>}
+    {data?.items.map(item => <article key={item.id} className="v2-card v2-material-item">
       <button className="v2-link" type="button" onClick={() => openItem(item.id)}><strong>{item.title}</strong><V2Icon name="next"/></button>
-      <p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p>
-      <p className="v2-quiet">{item.sourceLabel} · {item.author} · {readableTime(item.at)}</p>
-      <CandidateActions item={item} changed={() => void list.refresh()}/>
+      <p className="v2-quiet">{MATERIAL_SOURCE_LABELS[item.source.kind]} · {item.sourceLabel} · {item.author} · {readableTime(item.at)}</p>
+      <Tags tags={item.tags}/>
+      {pending && <><p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p>
+        <CandidateActions item={item} changed={() => {
+          if (offset && data.items.length === 1) change({...query,offset:Math.max(0,offset-pageSize)})
+          else void list.refresh()
+        }}/></>}
     </article>)}
-    {(offset > 0 || data?.nextOffset !== undefined) && <nav aria-label="推荐翻页">
-      <button type="button" className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-20))}>上一页</button>
-      <button type="button" className="v2-link" disabled={data?.nextOffset === undefined} onClick={() => data?.nextOffset !== undefined && setOffset(data.nextOffset)}>下一页</button>
+    {(offset > 0 || data?.nextOffset !== undefined) && <nav aria-label="资料翻页">
+      <button type="button" className="v2-link" disabled={!offset} onClick={() => change({...query,offset:Math.max(0,offset-pageSize)})}>上一页</button>
+      <button type="button" className="v2-link" disabled={data?.nextOffset === undefined} onClick={() => data?.nextOffset !== undefined && change({...query,offset:data.nextOffset})}>下一页</button>
     </nav>}
   </section>
 }
 
+function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>void;saved:(item:MaterialItem)=>void}) {
+  const write = useV2Write(receiptOf)
+  return <form className="v2-card v2-material-edit" onSubmit={async event => {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const title = String(form.get('title') ?? '').trim()
+    const tags = String(form.get('tags') ?? '').split(/[,，]/).map(tag => tag.trim()).filter(Boolean)
+    const result = await write.post<Receipt>(itemPath(item.id) + '/metadata',{title,tags})
+    if (result) saved(result.item)
+  }}>
+    <label>标题<input name="title" defaultValue={item.title} required maxLength={MATERIAL_TITLE_MAX} autoFocus/></label>
+    <label>标签<input name="tags" defaultValue={item.tags?.join('，')} placeholder="多个标签用逗号分隔"/></label>
+    <Issue text={write.error}/>
+    <div className="v2-actions">
+      <button type="submit" className="v2-button primary" disabled={write.busy}>{write.busy ? '正在保存…' : '保存修改'}</button>
+      <button type="button" className="v2-link" disabled={write.busy} onClick={close}>取消</button>
+    </div>
+  </form>
+}
+
 export function MaterialRecord({id,back}: {id:string;back:()=>void}) {
   const navigation = useMaterials()
-  const query = useV2Read(itemPath(id),detailOf,undefined,navigation?.revision)
+  const query = useV2Read(itemPath(id),detailOf,15_000,navigation?.revision)
   const openDocument = useOpenDocument()
+  const [editing,setEditing] = useState(false)
   const item = query.data?.item
   return <article className="v2-history" aria-label="资料详情">
     <button type="button" className="v2-link" onClick={back}><V2Icon name="back"/>返回资料列表</button>
     <Issue text={query.error} retry={query.refresh}/>
     {!item && !query.error && <p role="status">正在读取这份资料…</p>}
     {item && <>
-      <header className="v2-section-head"><div><h2>{item.title}</h2>
+      <header className="v2-section-head v2-material-detail-actions"><div><h2>{item.title}</h2>
         <p className="v2-quiet">{item.sourceLabel} · {item.author} · {readableTime(item.at)}</p>
-        {item.savedAt && <p className="v2-quiet">保存于 {readableTime(item.savedAt)}</p>}</div>
-        {item.sourceState !== 'deleted' && navigation && <button type="button" className="v2-link" onClick={() => navigation.openSource(item)}>打开出处</button>}
+        {item.savedAt && <p className="v2-quiet">保存于 {readableTime(item.savedAt)}</p>}
+        {!editing && <Tags tags={item.tags}/>}</div>
+        <div className="v2-actions">
+          {!editing && <button type="button" className="v2-link" onClick={() => setEditing(true)}>编辑资料</button>}
+          {item.sourceState !== 'deleted' && navigation && <button type="button" className="v2-link" onClick={() => navigation.openSource(item)}>打开出处</button>}
+        </div>
       </header>
+      {editing && <MaterialMetadataForm item={item} close={() => setEditing(false)} saved={updated => {
+        navigation?.changed(updated)
+        void query.refresh()
+        setEditing(false)
+      }}/>}
       {item.sourceState === 'deleted' && <p className="v2-quiet">原来源已删除，仍可阅读保存的版本。</p>}
       {item.sourceState === 'archived' && <p className="v2-quiet">来源工作区已归档。</p>}
       {item.ownerOnly && <p className="v2-quiet">此资料适用原来源的权限，只供主人查看。</p>}
       {item.state === 'candidate' && <><blockquote className="v2-material-review"><p>{item.excerpt}</p>
         <p className="v2-quiet">{item.reason}</p></blockquote>
-        <CandidateActions item={item} changed={hidden => hidden ? back() : void query.refresh()}/></>}
+        {!editing && <CandidateActions item={item} changed={hidden => hidden ? back() : void query.refresh()}/>}</>}
       {item.document && item.source.kind === 'document' && item.state === 'saved'
         ? <button type="button" className="v2-button" onClick={event => {
           const file = item.document!
@@ -198,11 +302,14 @@ export function MaterialPicker({target,disabled,add}: {target:ChatAttachmentTarg
   const navigation = useMaterials()
   const [open,setOpen] = useState(false)
   const [offset,setOffset] = useState(0)
+  const [search,setSearch] = useState('')
+  const keyword = useMaterialKeyword(search)
   const [includeImages,setIncludeImages] = useState(true)
   const [omitted,setOmitted] = useState(0)
   const trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLElement>(null)
-  const path = resourceQuery(ROOT,new URLSearchParams({state:'saved',workspaceId:target.workspaceId ?? '',limit:'20',offset:String(offset)}))
-  const list = useV2Read(open ? path : undefined,listOf,undefined,navigation?.revision)
+  const params = new URLSearchParams({state:'saved',workspaceId:target.workspaceId ?? '',limit:String(pageSize),offset:String(offset)})
+  if (keyword) params.set('q',keyword)
+  const list = useV2Read(open ? resourceQuery(ROOT,params) : undefined,listOf,undefined,navigation?.revision)
   const write = useV2Write(attachmentOf)
   const close = () => {setOpen(false);trigger.current?.focus({preventScroll:true})}
   useEffect(() => {if (open) panel.current?.focus({preventScroll:true})},[open])
@@ -217,9 +324,11 @@ export function MaterialPicker({target,disabled,add}: {target:ChatAttachmentTarg
     {!!omitted && <small className="v2-quiet" role="status">另有 {omitted} 张配图可在保存的资料中查看</small>}
     {open && <section className="v2-card v2-material-picker-panel" aria-label="选择引用的资料" tabIndex={-1} ref={panel}>
       <div className="v2-section-head"><h3>引用已有资料</h3><button type="button" className="v2-link" onClick={close}>关闭</button></div>
+      <label className="v2-material-picker-search"><input type="search" aria-label="搜索可引用的资料" placeholder="标题、标签或正文"
+        value={search} maxLength={MATERIAL_QUERY_MAX} onChange={event => {setSearch(event.currentTarget.value);setOffset(0)}}/></label>
       <Issue text={list.error} retry={list.refresh}/><Issue text={write.error}/>
       {!list.data && !list.error && <p role="status">正在读取资料…</p>}
-      {list.data && !list.data.items.length && <p className="v2-empty">这个范围还没有可选资料。</p>}
+      {list.data && !list.data.items.length && <p className="v2-empty">{keyword ? '没有符合条件的资料。' : '这个范围还没有可选资料。'}</p>}
       {list.data?.items.some(item => item.imageCount) && <label className="v2-link">
         <input type="checkbox" checked={includeImages} onChange={event => setIncludeImages(event.currentTarget.checked)}/>同时引用配图
       </label>}
@@ -229,7 +338,7 @@ export function MaterialPicker({target,disabled,add}: {target:ChatAttachmentTarg
           if (result) {add(result.attachments);setOmitted(result.omittedImages);close()}
         }}><strong>{item.title}</strong><small>{item.ownerOnly ? '仅主人阅读' : item.sourceLabel}</small></button>)}
       {(offset > 0 || list.data?.nextOffset !== undefined) && <div className="v2-actions">
-        <button type="button" className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-20))}>上一页</button>
+        <button type="button" className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-pageSize))}>上一页</button>
         <button type="button" className="v2-link" disabled={list.data?.nextOffset === undefined}
           onClick={() => list.data?.nextOffset !== undefined && setOffset(list.data.nextOffset)}>下一页</button>
       </div>}
