@@ -7,6 +7,7 @@ import { resourceQuery, scopedResource, segment, useV2Read, V2Client, V2_ROOT } 
 import { Issue, readableTime, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 import { isAttachmentView, isSessionView } from './workspace-v2-response.ts'
 import { type OrderResultNotice } from '../core/workspace-notices.ts'
+import { captureAnchor, restoreAnchor, scrollParent, type ScrollAnchor } from './scroll-anchor.ts'
 
 interface FileTarget { attachmentId: string; version?: string }
 interface WorkspaceTarget extends FileTarget {
@@ -138,7 +139,25 @@ export function sameDocumentTarget(first: DocumentTarget, second: DocumentTarget
 
 interface Origin {
   hash: string; request: DocumentRequest; kind?: 'conversation' | 'liaison'
-  trigger?: HTMLElement; pageScroll: number; liaisonScroll?: number
+  trigger?: HTMLElement; position: ReadingPosition
+}
+interface ReadingPosition {
+  scroll: {node: HTMLElement; top: number; left: number}[]
+  conversation?: {container: HTMLElement; rows: HTMLElement; anchor: ScrollAnchor}
+}
+
+/** Preserve the visible message when the conversation reflows while reading a document. */
+function readingPosition(trigger: HTMLElement | undefined, page: HTMLElement | null): ReadingPosition {
+  const nodes = new Set<HTMLElement>()
+  if (page) nodes.add(page)
+  for (let node = trigger?.parentElement; node && !node.matches('.wv2'); node = node.parentElement) {
+    if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth) nodes.add(node)
+  }
+  const rows = trigger?.closest<HTMLElement>('.v2-liaison-history,.v2-chat-history')
+  const container = rows && scrollParent(rows)
+  const anchor = container && captureAnchor(container, rows)
+  return {scroll:[...nodes].map(node => ({node,top:node.scrollTop,left:node.scrollLeft})),
+    conversation:container && anchor ? {container,rows,anchor} : undefined}
 }
 
 const LOCATION_KEY = 'chiefDocumentParent'
@@ -179,8 +198,7 @@ export function useDocumentNavigation(scope: string, page: RefObject<HTMLElement
       return
     }
     const from = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : undefined)
-    origin.current = {hash:location.hash, kind, request:next, trigger:from, pageScroll:page.current?.scrollTop ?? 0,
-      liaisonScroll:from?.closest('dialog')?.querySelector('.v2-liaison-history')?.scrollTop}
+    origin.current = {hash:location.hash, kind, request:next, trigger:from, position:readingPosition(from,page.current)}
     history.pushState({...history.state,[LOCATION_KEY]:{scope, hash:location.hash}}, '', hash)
     setCompare(false)
     set(next)
@@ -206,6 +224,7 @@ export function useDocumentNavigation(scope: string, page: RefObject<HTMLElement
   const abandon = useCallback(() => {
     if (current.current) set(undefined)
     origin.current = undefined
+    restore.current = undefined
     setCompare(false)
   }, [set])
   function back(fallback: () => void) {
@@ -215,11 +234,17 @@ export function useDocumentNavigation(scope: string, page: RefObject<HTMLElement
   }
   useLayoutEffect(() => {
     if (request || !restore.current) return
-    const {trigger,pageScroll,liaisonScroll} = restore.current
+    const {trigger,position} = restore.current
     restore.current = undefined
-    if (page.current) page.current.scrollTop = pageScroll
-    const liaisonHistory = trigger?.closest('dialog')?.querySelector('.v2-liaison-history')
-    if (liaisonHistory && liaisonScroll !== undefined) liaisonHistory.scrollTop = liaisonScroll
+    for (const {node,top,left} of position.scroll) {
+      if (!node.isConnected) continue
+      node.scrollTop = top
+      node.scrollLeft = left
+    }
+    const conversation = position.conversation
+    if (conversation?.container.isConnected && conversation.rows.isConnected) {
+      restoreAnchor(conversation.container,conversation.rows,conversation.anchor)
+    }
     trigger?.focus({preventScroll:true})
     if (document.activeElement !== trigger) {
       const fallback = page.current?.querySelector<HTMLElement>('[data-document-return]')
