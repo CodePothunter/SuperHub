@@ -407,7 +407,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
           <UnreadBadge count={unread}/></button>
       </div>
     </div></header>
-    <div className="v2-document-stage" ref={documents.frame} data-compare={documents.comparing}>
+    <div className="v2-document-stage" ref={documents.frame} data-reading={!!documentRequest} data-compare={documents.comparing}>
     <div className="v2-document-origin" hidden={!!documentRequest && !comparingConversation && !comparingLiaison}
       data-comparing={comparingConversation || comparingLiaison || undefined}>
     <main ref={page} hidden={comparingLiaison} className={'v2-page' + (reading ? ' reading' : '')} tabIndex={-1}><div className={'v2-bound' + (place.view === 'today' ? ' v2-home' : '')}>
@@ -560,6 +560,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       done={async () => { setPopup(undefined); setNotice(popup === 'narrow' ? '已记录新的执行范围。' : '工单已取消。'); await current.refresh() }}/>}
     </div>
     {documentRequest && <DocumentReader request={documentRequest} close={backFromDocument}
+      returnLabel={documents.originKind ? '返回对话' : '返回'}
       choose={openDocument} canCompare={documents.canCompare} comparing={documents.comparing}
       toggleComparison={documents.toggleComparison} openSource={openDocumentSource}>
       {documentRequest.target.kind === 'notice' ? <NoticeDocumentBody request={documentRequest}

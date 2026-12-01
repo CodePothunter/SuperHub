@@ -293,7 +293,7 @@ try {
   await liaisonCard.click()
   await reader.getByRole('heading',{name:'现场检查',exact:true}).waitFor()
   assert.equal(place(desktop).get('version'),first.attachment.version)
-  await button(reader,'返回').click()
+  await button(reader,'返回对话').click()
   await liaisonCard.waitFor()
   assert.equal(await liaisonCard.evaluate(el=>document.activeElement === el),true)
   assert.equal(await liaisonInput.inputValue(),'继续核对时的草稿')

@@ -353,19 +353,22 @@ export function DocumentBody({request, children}: {request: DocumentRequest; chi
   </>
 }
 
-export function DocumentReader({request, close, choose, canCompare, comparing, toggleComparison, openSource, children}: {
+export function DocumentReader({request, close, choose, canCompare, comparing, toggleComparison, openSource, returnLabel = '返回', children}: {
   request: DocumentRequest; close: () => void; choose: OpenDocument; canCompare: boolean; comparing: boolean
-  toggleComparison: () => void; openSource?: () => void; children: ReactNode
+  toggleComparison: () => void; openSource?: () => void; returnLabel?: string; children: ReactNode
 }) {
-  const pane = useRef<HTMLElement>(null)
+  const pane = useRef<HTMLDivElement>(null)
   const back = useRef<HTMLButtonElement>(null)
+  const [wide,setWide] = useState(true)
   useLayoutEffect(() => { back.current?.focus({preventScroll:true}) }, [])
   const key = documentHash('',request.target)
   useLayoutEffect(() => { if (pane.current) pane.current.scrollTop = 0 }, [key])
-  return <main ref={pane} className="v2-document-pane" aria-label="文档阅读页">
+  return <main className="v2-document-pane" aria-label="文档阅读页" data-wide={wide}>
     <header className="v2-document-toolbar"><div>
-      <button type="button" className="v2-link" ref={back} onClick={close}><V2Icon name="back"/>返回</button>
+      <button type="button" className="v2-link v2-document-back" ref={back} onClick={close}><V2Icon name="back"/>{returnLabel}</button>
       <div className="v2-document-tools">
+        <button type="button" className="v2-button v2-document-width" aria-pressed={wide}
+          onClick={() => setWide(value => !value)}>宽幅预览</button>
         {request.versions && <label>{request.target.kind === 'notice' ? '文档' : '交付版本'}
           <select value={key} onChange={event => {
             const next = request.versions?.find(row => documentHash('',row.request.target) === event.target.value)
@@ -377,10 +380,12 @@ export function DocumentReader({request, close, choose, canCompare, comparing, t
           onClick={toggleComparison}>{comparing ? '收起原话' : '对照原话'}</button>}
       </div>
     </div></header>
-    <article className="v2-document-article">
-      {request.context && <p className="v2-document-meta">{request.context}</p>}
-      {(request.sourceDeleted || request.target.kind === 'workspace' && request.target.retained) && <p className="v2-quiet">来源会话已删除</p>}
-      {children}
-    </article>
+    <div ref={pane} className="v2-document-content" tabIndex={0} role="region" aria-label="文档内容">
+      <article className="v2-document-article">
+        {request.context && <p className="v2-document-meta">{request.context}</p>}
+        {(request.sourceDeleted || request.target.kind === 'workspace' && request.target.retained) && <p className="v2-quiet">来源会话已删除</p>}
+        {children}
+      </article>
+    </div>
   </main>
 }
