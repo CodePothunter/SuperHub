@@ -34,9 +34,12 @@ export function clearV2PrivateCache(scope?: string) {
 }
 
 /** A failed transport can keep its last observation. A denied or missing object cannot. */
-export function useV2Read<T extends Scoped>(resource: string | undefined, valid: (value: Scoped, resource: string) => value is T, interval?: number, revision?: string | number) {
+export function useV2Read<T extends Scoped>(resource: string | undefined, valid: (value: Scoped, resource: string) => value is T,
+  interval?: number, revision?: string | number, invalidation?: number) {
   const { scope, revoke } = useContext(V2Client)
-  const key = resource && scopedResource(scope, resource)
+  const path = resource && scopedResource(scope, resource)
+  // A new invalidation discards the previous observation without changing the request path.
+  const key = path && invalidation !== undefined ? path + '\n' + invalidation : path
   const generation = useRef(0)
   const liveKey = useRef(key)
   const [state, setState] = useState<Observation<T>>()
@@ -45,10 +48,10 @@ export function useV2Read<T extends Scoped>(resource: string | undefined, valid:
     return () => { liveKey.current = undefined; generation.current++ }
   }, [key])
   const refresh = useCallback(async () => {
-    if (!key || !resource || key !== liveKey.current) return
+    if (!key || !path || !resource || key !== liveKey.current) return
     const version = ++generation.current
     try {
-      const data = await hubRead<Scoped>(scope, key)
+      const data = await hubRead<Scoped>(scope, path)
       if (!valid(data, resource)) throw new Error('工作区返回的内容不完整，请重新读取。')
       if (generation.current === version) setState({ key, data })
     } catch (error) {
@@ -60,7 +63,7 @@ export function useV2Read<T extends Scoped>(resource: string | undefined, valid:
       }
       setState(previous => ({ key, data: status !== 404 && status !== 410 && previous?.key === key ? previous.data : undefined, error: messageOf(error), status }))
     }
-  }, [scope, key, resource, valid, revoke])
+  }, [scope, key, path, resource, valid, revoke])
   useEffect(() => {
     if (!key) return
     let stopped = false

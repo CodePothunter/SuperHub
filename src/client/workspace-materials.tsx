@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
 import { LIBRARY_TYPE_LABELS } from '../core/workspace-history.ts'
 import {
@@ -6,9 +6,9 @@ import {
   materialSourceKey, materialTextKey,
   type MaterialDetail, type MaterialFilters, type MaterialItem, type MaterialList, type MaterialMarker, type MaterialMarkers, type MaterialSource,
 } from '../core/workspace-materials.ts'
-import { Markdown } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { useOpenDocument } from './workspace-document.tsx'
+import { DeleteLibraryItem, LibraryDetail, LibraryProse } from './workspace-library-detail.tsx'
 import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 
@@ -73,13 +73,13 @@ const style = `
 .wv2 .v2-library-list > article > .v2-output-tags { margin:0 17px 12px; }
 .wv2 .v2-library-review { padding:0 17px 12px; overflow-wrap:anywhere; }
 .wv2 .v2-library-review p { margin:0 0 6px; }
-.wv2 :is(.v2-library-review,.v2-material-detail-actions,.v2-material-list-status) .v2-quiet { padding:0; }
+.wv2 :is(.v2-library-review,.v2-material-list-status) .v2-quiet { padding:0; }
 .wv2 .v2-material-tools { display:grid; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
 .wv2 :is(.v2-material-tools,.v2-material-edit)>label { display:grid; align-content:start; gap:4px; min-width:0; color:var(--v-muted); font-size:13px; }
 .wv2 .v2-material-tools :is(input,select) { min-height:42px; min-width:0; }
 .wv2 .v2-material-list-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
-.wv2 .v2-material-edit { display:grid; gap:10px; max-width:640px; padding:14px; margin:10px 0; }
-.wv2 .v2-material-detail-actions { flex-wrap:wrap; }
+.wv2 .v2-material-edit { display:grid; gap:12px; max-width:640px; padding:clamp(16px,3cqw,24px); margin:0 0 22px; }
+.wv2 .v2-material-edit .v2-material-edit-hint { margin-top:-3px; color:var(--v-muted); font-size:13px; }
 .wv2 .v2-material-picker-panel .v2-material-picker-search { margin-bottom:8px; }
 @container (max-width: 640px) {
   .wv2 .v2-material-tools { grid-template-columns:repeat(3,minmax(0,1fr)); }
@@ -92,6 +92,7 @@ const style = `
 type Navigation = {
   revision: number
   candidates: number
+  byId: Map<string, MaterialMarker>
   bySource: Map<string, MaterialMarker>
   changed: (item?: MaterialItem, hiddenId?: string) => void
   openItem: (id: string) => void
@@ -102,25 +103,35 @@ export const useMaterials = () => useContext(Context)
 
 export function MaterialNavigation({openItem,openSource,children}: Pick<Navigation,'openItem'|'openSource'> & {children:ReactNode}) {
   const [revision,setRevision] = useState(0)
-  const [changes,setChanges] = useState(new Map<string,MaterialItem|undefined>())
+  const [changes,setChanges] = useState<{snapshot?:MaterialMarkers; rows:Map<string,MaterialMarker|undefined>}>()
   const index = useV2Read(ROOT + '/markers',markersOf,15_000)
-  const rows = new Map(index.data?.items.map(item => [item.id,item]))
+  const byId = new Map(index.data?.items.map(item => [item.id,item]))
   const bySource = new Map<string,MaterialMarker>()
-  let candidates = index.data?.candidates ?? 0
-  for (const [id,item] of changes) {
-    const previous = rows.get(id)
-    if (previous?.state === 'candidate' && item?.state !== 'candidate') candidates--
-    if (item) rows.set(id,item)
-    else rows.delete(id)
+  // A write receipt bridges the gap until the next successful markers read.
+  if (changes && changes.snapshot === index.data) {
+    for (const [id,item] of changes.rows) {
+      if (item) byId.set(id,item)
+      else byId.delete(id)
+    }
   }
-  for (const item of rows.values()) bySource.set(materialSourceKey(item.source),item)
+  let candidates = 0
+  for (const item of byId.values()) {
+    bySource.set(materialSourceKey(item.source),item)
+    if (item.state === 'candidate') candidates++
+  }
   const changed: Navigation['changed'] = (item,hiddenId) => {
     const id = item?.id ?? hiddenId
-    if (id) setChanges(previous => new Map(previous).set(id,item))
+    if (id) {
+      setChanges(previous => {
+        const rows = new Map(previous?.snapshot === index.data ? previous?.rows : undefined)
+        rows.set(id,item)
+        return {snapshot:index.data,rows}
+      })
+      void index.refresh()
+    }
     setRevision(value => value+1)
-    void index.refresh()
   }
-  return <Context.Provider value={{revision,bySource,candidates,changed,openItem,openSource}}><style>{style}</style>{children}</Context.Provider>
+  return <Context.Provider value={{revision,byId,bySource,candidates,changed,openItem,openSource}}><style>{style}</style>{children}</Context.Provider>
 }
 
 export function SaveMaterialButton({source,openItem}: {source:MaterialSource;openItem?:(id:string)=>void}) {
@@ -129,7 +140,8 @@ export function SaveMaterialButton({source,openItem}: {source:MaterialSource;ope
   const [saved,setSaved] = useState<{key:string;item:MaterialItem}>()
   const key = materialSourceKey(source)
   const resolved = navigation?.bySource.get(key)
-  const item = saved?.key === key ? saved.item : resolved
+  const confirmed = saved?.key === key ? navigation ? navigation.byId.get(saved.item.id) : saved.item : undefined
+  const item = confirmed ?? resolved
   const open = openItem ?? navigation?.openItem
   if (item?.state === 'saved') return <span className="v2-material-save">{open
     ? <button type="button" className="v2-link" onClick={() => open(item.id)}><V2Icon name="book"/>已保存 · 查看资料</button>
@@ -225,6 +237,13 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
   const filters = data?.filters ?? remembered
   const tags = filters?.tags ?? []
   const workspaces = filters?.workspaces ?? []
+  const matched = data?.matched
+  useEffect(() => {
+    if (offset > 0 && matched !== undefined && offset >= matched) {
+      const lastPage = Math.max(0,Math.floor((matched-1)/pageSize)*pageSize)
+      change({...query,offset:lastPage})
+    }
+  },[query,offset,matched,change])
   const filtered = !!(query.q?.trim() || tag || sourceKind || workspaceId !== undefined)
   const narrow = (patch: Partial<MaterialQuery>) => change({...query,...patch,offset:0})
   return <section aria-label={pending ? '待确认资料' : '全部资料'}>
@@ -286,6 +305,8 @@ export function MaterialRecommendations({query,change,openItem}: {
 
 function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>void;saved:(item:MaterialItem)=>void}) {
   const write = useV2Write(receiptOf)
+  const hintId = useId()
+  const showHint = item.sourceState === 'available' && !item.ownerOnly
   return <form className="v2-card v2-material-edit" onSubmit={async event => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -295,7 +316,9 @@ function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>v
     if (result) saved(result.item)
   }}>
     <label>标题<input name="title" defaultValue={item.title} required maxLength={MATERIAL_TITLE_MAX} autoFocus/></label>
-    <label>标签<input name="tags" defaultValue={item.tags?.join('，')} placeholder="多个标签用逗号分隔"/></label>
+    <label>标签<input name="tags" defaultValue={item.tags?.join('，')} placeholder="多个标签用逗号分隔"
+      aria-describedby={showHint ? hintId : undefined}/></label>
+    {showHint && <p className="v2-material-edit-hint" id={hintId}>你改过的标签会供{item.source.kind === 'liaison' ? '接口人私聊' : '本工作区'}后续的自动建议参考。</p>}
     <Issue text={write.error}/>
     <div className="v2-actions">
       <button type="submit" className="v2-button primary" disabled={write.busy}>{write.busy ? '正在保存…' : '保存修改'}</button>
@@ -304,47 +327,61 @@ function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>v
   </form>
 }
 
-export function MaterialRecord({id,back}: {id:string;back:()=>void}) {
+export function MaterialRecord({id,back,removed}: {id:string;back:()=>void;removed:(title:string)=>void}) {
   const navigation = useMaterials()
   const query = useV2Read(itemPath(id),detailOf,15_000,navigation?.revision)
   const openDocument = useOpenDocument()
   const [editing,setEditing] = useState(false)
+  const editButton = useRef<HTMLButtonElement>(null)
+  const restoreEditFocus = useRef(false)
+  useLayoutEffect(() => {
+    if (!editing && restoreEditFocus.current) {
+      restoreEditFocus.current = false
+      editButton.current?.focus({preventScroll:true})
+    }
+  },[editing])
   const item = query.data?.item
-  return <article className="v2-history" aria-label="资料详情">
-    <button type="button" className="v2-link" onClick={back}><V2Icon name="back"/>返回资料列表</button>
+  const file = item?.document
+  const source = item?.source.kind === 'document' ? item.source : undefined
+  return <LibraryDetail title={item?.title} back={back}
+    metadata={item && <>
+      <p>{item.sourceLabel}</p>
+      <p>{item.author} · <time dateTime={item.at}>{readableTime(item.at)}</time>
+        {item.savedAt && <> · 保存于 <time dateTime={item.savedAt}>{readableTime(item.savedAt)}</time></>}</p>
+    </>}
+    tags={item && !editing && <Tags tags={item.tags}/>}
+    actions={item && !editing && <>
+      {item.sourceState !== 'deleted' && navigation && <button type="button" className="v2-button" onClick={() => navigation.openSource(item)}>打开出处</button>}
+      <button ref={editButton} type="button" className="v2-link" onClick={() => {restoreEditFocus.current = true;setEditing(true)}}>
+        <V2Icon name="pencil"/>编辑资料
+      </button>
+      {item.state === 'saved' && <DeleteLibraryItem path={itemPath(id)} title={item.title} description="随消息发出的引用仍可查看。"
+        done={() => {navigation?.changed(undefined,id);removed(item.title)}}/>}
+    </>}>
     <Issue text={query.error} retry={query.refresh}/>
-    {!item && !query.error && <p role="status">正在读取这份资料…</p>}
+    {!item && !query.error && <p className="v2-quiet" role="status">正在读取这份资料…</p>}
     {item && <>
-      <header className="v2-section-head v2-material-detail-actions"><div><h2>{item.title}</h2>
-        <p className="v2-quiet">{item.sourceLabel} · {item.author} · {readableTime(item.at)}</p>
-        {item.savedAt && <p className="v2-quiet">保存于 {readableTime(item.savedAt)}</p>}
-        {!editing && <Tags tags={item.tags}/>}</div>
-        <div className="v2-actions">
-          {!editing && <button type="button" className="v2-link" onClick={() => setEditing(true)}>编辑资料</button>}
-          {item.sourceState !== 'deleted' && navigation && <button type="button" className="v2-link" onClick={() => navigation.openSource(item)}>打开出处</button>}
-        </div>
-      </header>
       {editing && <MaterialMetadataForm item={item} close={() => setEditing(false)} saved={updated => {
         navigation?.changed(updated)
         void query.refresh()
         setEditing(false)
       }}/>}
-      {item.sourceState === 'deleted' && <p className="v2-quiet">原来源已删除，仍可阅读保存的版本。</p>}
-      {item.sourceState === 'archived' && <p className="v2-quiet">来源工作区已归档。</p>}
-      {item.ownerOnly && <p className="v2-quiet">此资料适用原来源的权限，只供主人查看。</p>}
-      {item.state === 'candidate' && <><blockquote className="v2-material-review"><p>{item.excerpt}</p>
+      {item.sourceState === 'deleted' && <p className="v2-quiet v2-library-detail-note">原来源已删除，仍可阅读保存的版本。</p>}
+      {item.sourceState === 'archived' && <p className="v2-quiet v2-library-detail-note">来源工作区已归档。</p>}
+      {item.ownerOnly && <p className="v2-quiet v2-library-detail-note">此资料适用原来源的权限，只供主人查看。</p>}
+      {item.state === 'candidate' && <div className="v2-library-detail-note"><blockquote className="v2-material-review"><p>{item.excerpt}</p>
         <p className="v2-quiet">{item.reason}</p></blockquote>
-        {!editing && <CandidateActions item={item} changed={hidden => hidden ? back() : void query.refresh()}/>}</>}
-      {item.document && item.source.kind === 'document' && item.state === 'saved'
-        ? <button type="button" className="v2-button" onClick={event => {
-          const file = item.document!
-          const {workspaceId,sessionId,messageId,traceId,orderId} = item.source as Extract<MaterialSource,{kind:'document'}>
-          openDocument({target:{kind:'saved',itemId:id,attachmentId:file.id,version:file.version},label:file.label,context:item.sourceLabel,
-            sourceDeleted:item.sourceState === 'deleted',source:{kind:'workspace',workspaceId,sessionId,messageId,traceId,orderId}},event.currentTarget)
-        }}><V2Icon name="file"/>阅读保存的文档</button>
-        : <div className="v2-card v2-history-content"><Markdown className="v2-markdown" text={item.body}/></div>}
+        {!editing && <CandidateActions item={item} changed={hidden => hidden ? back() : void query.refresh()}/>}</div>}
+      {file && source && item.state === 'saved'
+        ? <button type="button" className="v2-library-file" data-document-return onClick={event => {
+          openDocument({target:{kind:'saved',itemId:id,attachmentId:file.id,version:file.version},label:file.label,
+            context:item.sourceLabel,sourceDeleted:item.sourceState === 'deleted',source:{...source,kind:'workspace'}},event.currentTarget)
+        }}>
+          <span className="v2-library-file-glyph"><V2Icon name="file"/></span>阅读保存的文档<V2Icon name="next"/>
+        </button>
+        : <LibraryProse text={item.body}/>}
     </>}
-  </article>
+  </LibraryDetail>
 }
 
 export function MaterialPicker({target,disabled,add}: {target:ChatAttachmentTarget;disabled?:boolean;add:(files:ChatInputAttachment[])=>void}) {
@@ -358,7 +395,7 @@ export function MaterialPicker({target,disabled,add}: {target:ChatAttachmentTarg
   const trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLElement>(null)
   const params = new URLSearchParams({state:'saved',workspaceId:target.workspaceId ?? '',limit:String(pageSize),offset:String(offset)})
   if (keyword) params.set('q',keyword)
-  const list = useV2Read(open ? resourceQuery(ROOT,params) : undefined,listOf,undefined,navigation?.revision)
+  const list = useV2Read(open ? resourceQuery(ROOT,params) : undefined,listOf,15_000,navigation?.revision)
   const write = useV2Write(attachmentOf)
   const close = () => {setOpen(false);trigger.current?.focus({preventScroll:true})}
   useEffect(() => {if (open) panel.current?.focus({preventScroll:true})},[open])

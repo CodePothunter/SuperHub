@@ -24,6 +24,11 @@ export interface HistoryCleanupState {
     pendingObjects: string[]
   }
 }
+interface HistoryDeletionState {
+  /** A deletion receipt also excludes its source ID from future bulk imports. */
+  receipts: Record<string, string>
+  pendingObjects: string[]
+}
 export interface HistoryIndex {
   schema: 1 | 2
   scope: string
@@ -31,6 +36,7 @@ export interface HistoryIndex {
   receipts: Record<string, HistoryImport>
   importedAt?: string
   cleanup?: HistoryCleanupState
+  deletions?: HistoryDeletionState
 }
 
 export const historyDigest = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -56,6 +62,12 @@ function validCleanup(state: HistoryCleanupState) {
     && plainRecord(state.last) && digest(state.last.previewId) && digest(state.last.requestDigest)
     && count(state.last.removedPeople) && count(state.last.editedDocuments) && count(state.last.objectsToPurge)
     && digests(state.last.pendingObjects) && state.last.pendingObjects.length <= state.last.objectsToPurge
+}
+function validDeletions(state: HistoryDeletionState) {
+  return plainRecord(state) && plainRecord(state.receipts) &&
+    Object.values(state.receipts).every(id => typeof id === 'string' && !!id) &&
+    Array.isArray(state.pendingObjects) &&
+    state.pendingObjects.every(digest => typeof digest === 'string' && historyDigestPattern.test(digest))
 }
 
 export function isLegacyAssistantImport(path: string, title: string): boolean {
@@ -98,7 +110,8 @@ export class WorkspaceHistoryStore {
       if (!st.isFile()) throw new Error()
       const doc: HistoryIndex = JSON.parse(readFileSync(this.indexFile,'utf8'))
       if (doc?.scope !== this.scope || (doc.schema !== 1 && doc.schema !== 2) || !plainRecord(doc.entries) || !plainRecord(doc.receipts)
-        || doc.cleanup !== undefined && !validCleanup(doc.cleanup)) throw new Error()
+        || doc.cleanup !== undefined && !validCleanup(doc.cleanup)
+        || doc.deletions !== undefined && !validDeletions(doc.deletions)) throw new Error()
       for (const [id,row] of Object.entries(doc.entries)) {
         if (row?.item?.id !== id || !historyDigestPattern.test(row.detail) || !Array.isArray(row.files)
           || row.files.some(file => !historyDigestPattern.test(file.digest))) throw new Error()
@@ -167,14 +180,26 @@ export class WorkspaceHistoryStore {
   finishCleanup(index: HistoryIndex) {
     const pending = index.cleanup?.last.pendingObjects
     if (!pending?.length) return
-    const retained = historyObjectReferences(Object.values(index.entries))
-    for (const doc of Object.values(index.cleanup!.documents)) retained.add(doc.detail)
-    this.removeObjects(pending.filter(digest => !retained.has(digest)))
+    this.removeObjects(this.unreferencedObjects(index,pending))
     index.cleanup!.last.pendingObjects = []
     this.save(index)
   }
 
-  private removeObjects(digests: Iterable<string>) {
+  finishDeletions(index: HistoryIndex) {
+    const deletion = index.deletions
+    if (!deletion?.pendingObjects.length) return
+    this.removeObjects(this.unreferencedObjects(index,deletion.pendingObjects),'资料副本回收尚未完成，请检查存储后重试')
+    deletion.pendingObjects = []
+    this.save(index)
+  }
+
+  private unreferencedObjects(index: HistoryIndex, pending: string[]) {
+    const retained = historyObjectReferences(Object.values(index.entries))
+    for (const doc of Object.values(index.cleanup?.documents ?? {})) retained.add(doc.detail)
+    return pending.filter(digest => !retained.has(digest))
+  }
+
+  private removeObjects(digests: Iterable<string>, error = '旧资料对象回收尚未完成，请检查存储后用原清单重试') {
     try {
       this.checkDir(this.dir,false)
       this.checkDir(this.objects,false)
@@ -185,7 +210,7 @@ export class WorkspaceHistoryStore {
         this.readObject(digest)
         unlinkSync(path)
       }
-    } catch { workspaceError(503,'旧资料对象回收尚未完成，请检查存储后用原清单重试') }
+    } catch { workspaceError(503,error) }
   }
 
   detail(row: HistorySnapshot): Material { return JSON.parse(this.readObject(row.detail)) as Material }

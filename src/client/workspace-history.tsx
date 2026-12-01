@@ -9,6 +9,7 @@ import type { Scoped } from './superhub-api.ts'
 import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { Issue, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 import { useOpenDocument } from './workspace-document.tsx'
+import { DeleteLibraryItem, LibraryDetail, LibraryProse } from './workspace-library-detail.tsx'
 import { ChatAvatar, chatAvatarStyle } from './workspace-chat-avatar.tsx'
 import { isSpeakerId, isSpeakerPortraits, registerSpeakers } from '../core/workspace-avatars.ts'
 import { isMaterialId, MATERIAL_SOURCE_LABELS, materialTags } from '../core/workspace-materials.ts'
@@ -43,7 +44,7 @@ function listOf(value: Scoped): value is HistoryList {
 }
 function detailOf(value: Scoped, path: string): value is HistoryDetail {
   return record(value) && isHistoryItem(value.item)
-    && (path === ROOT + '/' + segment(value.item.id)
+    && (path === ROOT + '/' + segment(value.item.id) && (value.origin === undefined || value.origin === 'import')
       || value.item.kind === 'person' && (value.origin === 'roster' || value.origin === 'import') && path === '/v2/people/' + segment(value.item.id))
     && optionalText(value.body) && optionalText(value.issue)
     && (value.portraits === undefined || isSpeakerPortraits(value.portraits))
@@ -127,6 +128,8 @@ export function HistoryPanel({ itemId, openItem, back }: {
 }) {
   const {scope} = useContext(V2Client)
   const [receipt, setReceipt] = useState<HistoryImport>()
+  const [removedTitle,setRemovedTitle] = useState<string>()
+  const [listInvalidation,invalidateList] = useState(0)
   const [libraryQuery,setLibraryQuery] = useState<MaterialQuery>({offset:0})
   const [candidateQuery,setCandidateQuery] = useState<MaterialQuery>({offset:0})
   const [fromCandidates,setFromCandidates] = useState(false)
@@ -134,7 +137,7 @@ export function HistoryPanel({ itemId, openItem, back }: {
   const materials = useMaterials()
   const pending = itemId === MATERIAL_RECOMMENDATIONS
   const params = useMaterialParams(libraryQuery)
-  const index = useV2Read(itemId && !pending ? undefined : resourceQuery(ROOT,params), listOf, 15_000, materials?.revision)
+  const index = useV2Read(itemId && !pending ? undefined : resourceQuery(ROOT,params), listOf, 15_000, materials?.revision, listInvalidation)
   const data = index.data
   useEffect(() => {
     if (!data) return
@@ -143,17 +146,27 @@ export function HistoryPanel({ itemId, openItem, back }: {
   },[data])
   const summary = data ?? (lastSummary?.scope === scope ? lastSummary : undefined)
   const write = useV2Write(receiptOf)
-  const openRecord = (id: string) => {setFromCandidates(pending);openItem(id)}
+  const openRecord = (id: string) => {setRemovedTitle(undefined);setFromCandidates(pending);openItem(id)}
   const importOld = async () => {
     const result = await write.post<HistoryImport>(ROOT + '/import', {})
     if (!result) return
+    setRemovedTitle(undefined)
     setReceipt(result)
     setLibraryQuery(query => ({...query,offset:0}))
     await index.refresh()
   }
+  const removed = (title: string) => {
+    invalidateList(value => value+1)
+    setLastSummary(undefined)
+    setReceipt(undefined)
+    setRemovedTitle(title)
+    setFromCandidates(false)
+    back()
+  }
   if (itemId?.startsWith('ticket:')) return <div className="v2-empty">这张工单已不可用。 <button className="v2-link" onClick={back}>返回资料库</button></div>
-  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} back={fromCandidates ? () => openItem(MATERIAL_RECOMMENDATIONS) : back}/>
-  if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem}/>
+  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} removed={removed}
+    back={fromCandidates ? () => openItem(MATERIAL_RECOMMENDATIONS) : back}/>
+  if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem} removed={removed}/>
   return <section className="v2-history" aria-label="资料库"><style>{historyStyle}</style>
     <div className="v2-library-head">
       <nav className="v2-history-filter" aria-label="资料库视图">
@@ -163,6 +176,7 @@ export function HistoryPanel({ itemId, openItem, back }: {
       {summary && <button type="button" className="v2-link v2-library-import"
         disabled={write.busy || (!summary.available && summary.total === (summary.counts.material ?? 0))}
         onClick={importOld}>{write.busy ? '正在导入…' : summary.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
+    {!pending && removedTitle && <p className="v2-feedback" role="status">已删除「{removedTitle}」。</p>}
     {receipt && <p className="v2-feedback" role="status">本次新增 {receipt.added} 项，更新 {receipt.updated} 项，已有 {receipt.unchanged} 项内容相同。已导入旧版资料共 {receipt.total} 项。
       {!!receipt.retained && ` 有 ${receipt.retained} 项来源已移走，保留上次导入的版本。`}
       {!!receipt.incomplete && ` 有 ${receipt.incomplete} 项来源尚待补全。`}</p>}
@@ -175,25 +189,30 @@ export function HistoryPanel({ itemId, openItem, back }: {
   </section>
 }
 
-export function HistoryRecord({ id, back, openItem, personDirectory = false }: {
-  id: string; back: () => void; openItem: (id: string) => void; personDirectory?: boolean
+export function HistoryRecord({ id, back, openItem, personDirectory = false, removed }: {
+  id: string; back: () => void; openItem: (id: string) => void; personDirectory?: boolean; removed?: (title: string) => void
 }) {
   const path = (personDirectory ? '/v2/people' : ROOT) + '/' + segment(id)
-  const query = useV2Read(path, detailOf, personDirectory ? 15000 : undefined)
+  const materials = useMaterials()
+  const query = useV2Read(path, detailOf, personDirectory ? 15000 : undefined, personDirectory ? undefined : materials?.revision)
   const openDocument = useOpenDocument()
   const data = query.data
   const messages = new Map(data?.messages.map(message => [message.id,message]))
   const portraits = data?.portraits ?? registerSpeakers({}, data?.messages.flatMap(m => m.speakerId ? [m.speakerId] : []) ?? [])
-  return <article className="v2-history" aria-label={personDirectory ? '人物档案' : '资料详情'}><style>{historyStyle + chatAvatarStyle}</style>
-    <button className="v2-link" onClick={back}><V2Icon name="back"/>{personDirectory ? '返回人物名册' : '返回资料列表'}</button>
+  const content = <>
     <Issue text={query.error} retry={query.refresh}/>
     {!data && !query.error && <p className="v2-quiet" role="status">正在读取原记录…</p>}
     {data && <>
-      <header className="v2-section-head v2-history-head"><div><p className="v2-eyebrow">{personDirectory ? (data.origin === 'roster' ? '当前花名册' : '已导入的人物档案') : names[data.item.kind]}{data.item.at && ' · ' + (personDirectory ? '最近联系 ' : '') + time(data.item.at)}</p>
-        <h2>{data.item.title}</h2>{data.item.subtitle && <p>{data.item.subtitle}</p>}</div>
-      </header>
+      {personDirectory && <header className="v2-section-head v2-history-head">
+        <div>
+          <p className="v2-eyebrow">{data.origin === 'roster' ? '当前花名册' : '已导入的人物档案'}{data.item.at && ' · 最近联系 ' + time(data.item.at)}</p>
+          <h2>{data.item.title}</h2>{data.item.subtitle && <p>{data.item.subtitle}</p>}
+        </div>
+      </header>}
       {data.issue && <p className="v2-source-status">{data.issue}</p>}
-      {data.body && <div className="v2-card v2-history-content"><Markdown text={data.body} className="v2-markdown"/></div>}
+      {data.body && (personDirectory
+        ? <div className="v2-card v2-history-content"><Markdown text={data.body} className="v2-markdown"/></div>
+        : <LibraryProse text={data.body}/>)}
       {personDirectory && !data.body && !data.links.length && !data.issue && <p className="v2-empty">这份档案还没有其他记录。</p>}
       {data.messages.length > 0 && <section><div className="v2-section-head"><h2>对话记录</h2></div>
         <ol className="v2-card v2-turns v2-history-messages" aria-label="历史发言">{data.messages.map(m => {
@@ -212,7 +231,20 @@ export function HistoryRecord({ id, back, openItem, personDirectory = false }: {
       {data.links.length > 0 && <section><div className="v2-section-head"><h2>关联资料</h2></div>
         {data.links.map(link => <button className="v2-link v2-history-link" key={link.id} onClick={() => openItem(link.id)}>{link.label}<V2Icon name="next"/></button>)}</section>}
     </>}
+  </>
+  if (personDirectory) return <article className="v2-history" aria-label="人物档案"><style>{historyStyle + chatAvatarStyle}</style>
+    <button className="v2-link" onClick={back}><V2Icon name="back"/>返回人物名册</button>
+    {content}
   </article>
+  return <LibraryDetail title={data?.item.title} back={back} metadata={data && <>
+    <p>{[names[data.item.kind],data.item.subtitle].filter(Boolean).join(' · ')}</p>
+    {data.item.at && <p><time dateTime={data.item.at}>{time(data.item.at)}</time></p>}
+  </>} actions={data?.origin === 'import' && removed
+    ? <DeleteLibraryItem path={path} title={data.item.title} description="重新导入时会跳过这项资料。"
+        done={() => {materials?.changed();removed(data.item.title)}}/>
+    : undefined}>
+    <style>{historyStyle + chatAvatarStyle}</style>{content}
+  </LibraryDetail>
 }
 
 export function TransferDialog({ mode, close, openLibrary, openProfile }: {

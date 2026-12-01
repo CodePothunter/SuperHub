@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +10,7 @@ import type { V2Attachment, V2DialogueSource, V2Message, V2Session, V2Workspace 
 import { privateBrainData, WORKSPACE_LIBRARY_FOLDER } from '../src/dsh/brain-private.ts'
 import type { MaterialAttachmentSource } from '../src/dsh/chat-attachments.ts'
 import { serveApi } from '../src/dsh/http.ts'
-import { workspaceError } from '../src/dsh/superhub-goals.ts'
+import { workspaceError, workspaceFingerprint } from '../src/dsh/superhub-goals.ts'
 import { readDocumentMedia, snapshotDocumentMedia } from '../src/dsh/workspace-document-media.ts'
 import { llmMaterialProposals, WorkspaceMaterials } from '../src/dsh/workspace-materials.ts'
 import { fileVersion } from '../src/dsh/workspace-notices.ts'
@@ -116,6 +116,79 @@ describe('从已发布的对话和文件保存资料', () => {
     expect(f.attach.mock.lastCall?.[1].text).toContain(a.ref.messageId)
     expect((await f.list('?workspaceId='+a.work.id)).saved).toBe(1)
     expect((await f.list('?workspaceId='+b.work.id)).saved).toBe(1)
+  })
+
+  it('删除所选资料后更新标记和引用，同版不会被后台重新推荐，原处可重新保存', async () => {
+    const f = fixture(), a = await f.workspace(), b = await f.workspace('同文的其他工作区')
+    const saved = (await f.save(a.ref,'save-first')).json().item
+    const shared = (await f.save(b.ref)).json().item
+    const path = '/library/' + encodeURIComponent(saved.id)
+    const sharedPath = '/library/' + encodeURIComponent(shared.id)
+    const snapshot = join(f.root,'ops',WORKSPACE_LIBRARY_FOLDER,'objects',workspaceFingerprint({body:original}) + '.json')
+    const target = {workspaceId:a.work.id,sessionId:a.session.id}
+    const reference = {target,version:saved.version}
+    expect((await f.call(path+'/attach',reference)).status).toBe(200)
+    const request = {requestId:'delete-first'}
+    expect((await f.call(path+'/delete',request,{owner:false})).status).toBe(403)
+    expect((await f.call(path+'/delete',request,{marker:false})).status).toBe(403)
+    expect((await f.call(path+'/delete',request,{brain:'other'})).status).toBe(409)
+    expect((await f.call(path+'/delete',{requestId:'../escape'})).status).toBe(400)
+    expect((await f.call(path+'/delete',{requestId:'save-first'})).status).toBe(409)
+    const removals = await Promise.all([f.call(path+'/delete',request),f.call(path+'/delete',request)])
+    for (const removal of removals) {
+      expect(removal.status).toBe(200)
+      expect(removal.json()).toEqual({scope,ok:true})
+    }
+    expect((await f.call(path)).status).toBe(404)
+    expect((await f.call(path+'/attach',reference)).status).toBe(404)
+    expect(f.attach).toHaveBeenCalledTimes(1)
+    expect((await f.call(sharedPath+'/delete',request)).status).toBe(409)
+    expect((await f.call<{item:MaterialDetail}>(sharedPath)).json().item.body).toBe(original)
+    expect((await f.call<MaterialMarkers>('/library/markers')).json().items.map(item => item.id)).toEqual([shared.id])
+    expect(f.read().historyItems().map(item => item.id)).toEqual([shared.id])
+    expect(await f.list('?state=saved&workspaceId='+a.work.id)).toMatchObject({saved:0,items:[]})
+    expect(f.messages.get(a.session.id)?.[0]?.text).toBe(original)
+    expect((await f.save(a.ref,'save-first')).status).toBe(404)
+    expect(existsSync(snapshot)).toBe(true)
+    expect((await f.call(sharedPath+'/delete',{requestId:'delete-shared'})).status).toBe(200)
+    expect(existsSync(snapshot)).toBe(false)
+
+    f.restart()
+    const other = await f.workspace('可推荐的新来源')
+    vi.useFakeTimers()
+    try {
+      f.read().observe([a.ref,other.ref])
+      await vi.advanceTimersByTimeAsync(1000)
+      const pending = (await f.list('?state=candidate')).items
+      expect(pending.map(item => item.source)).toEqual([other.ref])
+      expect((await f.call('/library/'+encodeURIComponent(pending[0]!.id)+'/delete',{requestId:'delete-candidate'})).status).toBe(409)
+    } finally { vi.useRealTimers() }
+
+    const restored = await f.save(a.ref)
+    expect(restored.status).toBe(200)
+    expect(restored.json().item.id).toBe(saved.id)
+    expect((await f.call(path+'/delete',request)).status).toBe(200)
+    expect((await f.call(path)).status).toBe(200)
+    expect((await f.call(path+'/attach',reference)).status).toBe(200)
+  })
+
+  it('发布删除后回收失败，重启后可用原请求续跑', async () => {
+    const f = fixture(), a = await f.workspace()
+    const saved = (await f.save(a.ref)).json().item
+    const path = '/library/' + encodeURIComponent(saved.id)
+    const snapshot = join(f.root,'ops',WORKSPACE_LIBRARY_FOLDER,'objects',workspaceFingerprint({body:original}) + '.json')
+    const backup = snapshot + '.bak'
+    renameSync(snapshot,backup)
+    mkdirSync(snapshot)
+    const request = {requestId:'delete-retry'}
+    expect((await f.call(path+'/delete',request)).status).toBe(503)
+    expect((await f.call(path)).status).toBe(404)
+    expect(existsSync(snapshot)).toBe(true)
+    rmdirSync(snapshot)
+    renameSync(backup,snapshot)
+    f.restart()
+    expect((await f.call(path+'/delete',request)).status).toBe(200)
+    expect(existsSync(snapshot)).toBe(false)
   })
 
   it('重启仍读到保存时的图文版本，原会话删除或配图工作副本移走后图片仍可核对', async () => {
