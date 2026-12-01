@@ -38,6 +38,8 @@ async function verifyTable(page, history, label, narrow, scheme) {
     const columns = Array.from(node.tHead.rows[0].cells, th => th.getBoundingClientRect().width)
     const bubble = node.closest('.v2-bubble')
     const viewport = node.closest('.v2-liaison-history, .v2-chat-history')
+    const proseWidths = Array.from(wrap.parentElement.children)
+      .filter(block => block !== wrap).map(block => block.getBoundingClientRect().width)
     wrap.scrollLeft = wrap.scrollWidth
     const horizontallyScrolled = wrap.scrollLeft > 0
     wrap.scrollLeft = 0
@@ -45,6 +47,7 @@ async function verifyTable(page, history, label, narrow, scheme) {
       radius: parseFloat(getComputedStyle(wrap).borderTopLeftRadius),
       headerColored: headerColors.some(color => color !== 'rgba(0, 0, 0, 0)'),
       theme: getComputedStyle(node.closest('.wv2')).colorScheme,
+      tableWidth: wrap.getBoundingClientRect().width, proseWidths,
       horizontallyScrolled, clipped: viewport.scrollWidth > viewport.clientWidth + 1 || bubble.scrollWidth > bubble.clientWidth + 1,
       pageOverflow: document.documentElement.scrollWidth > innerWidth + 1 }
   })
@@ -58,6 +61,21 @@ async function verifyTable(page, history, label, narrow, scheme) {
   assert.equal(shape.clipped || shape.pageOverflow, false, `${label} 的宽表只在本表格内滚动`)
   if (shots) await bubble.screenshot({ path: join(shots, `chat-table-${label}.png`) })
   console.log(`PASS chat table ${label}`, JSON.stringify(shape))
+  return shape
+}
+
+async function verifyConversationProse(history, label, table) {
+  assert.ok(table.proseWidths.length > 0, `${label} 有表格前后的正文`)
+  for (const width of table.proseWidths) near(width, table.tableWidth, `${label} 正文和对照表使用相同宽度`)
+
+  const messages = history.locator('.v2-turn.mine .v2-message')
+  const { width, available } = await messages.filter({ hasText: long }).evaluate(node => ({
+    width: node.getBoundingClientRect().width,
+    available: node.closest('.v2-turn').clientWidth - parseFloat(getComputedStyle(node).getPropertyValue('--v-message-gutter')),
+  }))
+  near(width, available, `${label} 纯文本长消息用满可用宽度`)
+  const shortWidth = await messages.filter({ hasText: MARKDOWN_REPLY_QUERY }).evaluate(node => node.getBoundingClientRect().width)
+  assert.ok(shortWidth < width, `${label} 短消息按内容取宽`)
 }
 
 let browser, host
@@ -148,7 +166,9 @@ try {
   const { workspace } = await api('/v2/workspaces', { name: '表格样式验收', goal: '比较不同工作场景的适用条件' })
   const group = `/v2/workspaces/${workspace.id}/sessions`
   const { session } = await api(group, { title: '场景比较' })
-  await api(group + '/' + session.id + '/messages', { text: MARKDOWN_REPLY_QUERY })
+  const messages = group + '/' + session.id + '/messages'
+  await api(messages, { text: MARKDOWN_REPLY_QUERY })
+  await api(messages, { text: long })
 
   for (const [width, height, scheme] of [[1440, 900, 'light'], [390, 844, 'dark']]) {
     const narrow = width < 700
@@ -170,7 +190,10 @@ try {
       await dialog.waitFor({state:'detached'})
       const hash = '#v2?' + new URLSearchParams({scope, view:'workspace', workspace:workspace.id, panel:'execution', session:session.id})
       await page.evaluate(hash => { location.hash = hash }, hash)
-      await verifyTable(page, page.locator('.v2-chat-history'), `workspace-${width}-${scheme}`, narrow, scheme)
+      const history = page.locator('.v2-chat-history')
+      const label = `workspace-${width}-${scheme}`
+      const table = await verifyTable(page, history, label, narrow, scheme)
+      await verifyConversationProse(history, label, table)
     } finally { await page.close() }
   }
   console.log('PASS liaison window regression')
