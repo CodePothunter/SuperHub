@@ -341,7 +341,8 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-issue { color:var(--v-alert); }
 .wv2 .v2-issue button { margin-inline-start:10px; }
 .wv2 .v2-feedback { border-color:var(--v-green); }
-.wv2 .v2-talk-board { display:grid; grid-template-columns:minmax(210px,.7fr) minmax(0,1.95fr); align-items:start; gap:clamp(22px,3.3cqw,46px); }
+.wv2 .v2-talk-board { --v-message-reading-width:100%; display:grid;
+  grid-template-columns:minmax(210px,.7fr) minmax(0,1.95fr); align-items:start; gap:clamp(22px,3.3cqw,46px); }
 .wv2 .v2-talk-board :is(.v2-directory,.v2-reader) { border:0; border-radius:0; background:transparent; }
 .wv2 .v2-talk-board[data-compact=true] { display:block; }
 .wv2 .v2-directory { position:sticky; top:8px; max-height:75dvh; overflow:auto; }
@@ -365,7 +366,8 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-turn.mine .v2-byline { justify-content:flex-end; }
 .wv2 .v2-speaker { width:32px; height:32px; background:var(--v-green); color:var(--v-on); font-size:13px; font-weight:650; }
 .wv2 .mine .v2-speaker { background:var(--v-surface); color:var(--v-green); }
-.wv2 .v2-message { --v-message-gutter:46px; min-width:0; max-width:min(calc(100% - var(--v-message-gutter)),55ch); }
+.wv2 .v2-message { --v-message-gutter:46px; min-width:0;
+  max-width:min(calc(100% - var(--v-message-gutter)),var(--v-message-reading-width,55ch)); }
 .wv2 .v2-byline { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; margin:0 2px 3px; font-size:13px; }
 .wv2 .v2-byline strong { min-width:0; overflow-wrap:anywhere; }
 .wv2 .v2-byline time { color:var(--v-muted); font-size:12px; font-variant-numeric:tabular-nums; }
@@ -389,12 +391,12 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-markdown code,.wv2 .v2-file { font:13px/1.6 "IBM Plex Mono",monospace; overflow-wrap:anywhere; }
 .wv2 .v2-markdown a { color:var(--v-green); text-decoration:underline; }
 
-/* Use the wider measure for a comparison table and the normal measure for its surrounding prose. */
+/* Give comparison tables more room within the history column. */
 .wv2 :where(.v2-chat-history,.v2-liaison-history) .v2-message:has(> .v2-bubble>.v2-markdown>.md-table[data-comparison]) {
   width:720px; max-width:calc(100% - var(--v-message-gutter));
 }
 ${chatMarkdown} > * { margin-block:0; }
-${chatMarkdown} > :not(.md-table) { max-inline-size:55ch; }
+${chatMarkdown} > :not(.md-table) { max-inline-size:var(--v-message-reading-width,55ch); }
 ${chatMarkdown} > *+* { margin-block-start:8px; }
 ${chatMarkdown} > *+:is(h1,h2,h3,h4,h5,h6) { margin-block-start:16px; }
 ${chatMarkdown} :is(h1,h2,h3,h4,h5,h6) { font-size:1em; font-weight:650; line-height:1.4; }
