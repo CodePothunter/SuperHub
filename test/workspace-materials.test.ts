@@ -24,7 +24,7 @@ const original = '客户确认导出报表按自然周计算，周一开始，�
 const cleanup: (() => void)[] = []
 afterEach(() => {for (const run of cleanup.splice(0).reverse()) run()})
 
-function fixture() {
+function fixture(autoTags = false) {
   const root = mkdtempSync(join(tmpdir(),'chief-materials-test-'))
   cleanup.push(() => rmSync(root,{recursive:true,force:true}))
   const store = new WorkspaceV2Store(root,scope)
@@ -41,17 +41,19 @@ function fixture() {
   const attach = vi.fn(async (_:ChatAttachmentTarget,file:MaterialAttachmentSource) => ({attachments:[{
     id:'65888868-8adc-44e0-95a2-3c02c93f1f90', kind:'file' as const,name:file.name,bytes:Buffer.byteLength(file.text),
   }],omittedImages:0}))
-  const propose = vi.fn(async (rows: readonly {id:string;text:string}[]) =>
-    rows.map(row => ({id:row.id,title:'报表按周计算的口径',excerpt:row.text.slice(0,27),reason:'以后出报表仍会用这条口径。'})))
+  const propose = vi.fn(async (rows: readonly {id:string;text:string;kind:MaterialSource['kind']}[]) =>
+    rows.slice(0,2).map(row => ({id:row.id,title:'报表按周计算的口径',excerpt:row.text.slice(0,27),reason:'以后出报表仍会用这条口径。',tags:['报表','自然周']})))
+  const tag = vi.fn(async (rows: readonly {id:string}[]) => rows.map(row => ({id:row.id,tags:['报表']})))
   const mount = () => new WorkspaceMaterials({
-    root,scope,now:() => new Date(at),state:ref => ref.kind === 'liaison' ? 'available' : workspaces.materialSourceState(ref),
+    root,scope,now:() => new Date(at),workspaces:() => store.list(),
+    state:ref => ref.kind === 'liaison' ? 'available' : workspaces.materialSourceState(ref),
     async resolve(ref) {
       if (ref.kind !== 'liaison') return workspaces.materialOriginal(ref)
       if (ref.sessionId !== 'liaison-current' || ref.traceId !== 'initial' || ref.messageId !== '33') return workspaceError(404,'没有这条私聊')
       return {source:ref,body:original,title:'对接口人的结论',author:'接口人',at,sourceLabel:'私人接口人对话'}
     },
     readMedia:(document,id) => readDocumentMedia(root,document,id),
-    attach,propose,
+    attach,propose,tag:autoTags ? tag : undefined,
   })
   let materials = mount()
   cleanup.push(() => {materials.dispose();workspaces.dispose();store.dispose()})
@@ -80,7 +82,7 @@ function fixture() {
   }
   const list = async (filter = '') => (await call<MaterialList>('/library'+filter)).json()
   const save = (source:MaterialSource,requestId='save-'+ ++counter) => call<{item:MaterialItem}>('/library/save',{source,requestId})
-  return {root,messages,documents,ownerOnly,call,workspace,list,save,attach,propose,read:() => materials,
+  return {root,messages,documents,ownerOnly,call,workspace,list,save,attach,propose,tag,read:() => materials,
     restart() {materials.dispose();materials=mount()}}
 }
 
@@ -156,7 +158,7 @@ describe('从已发布的对话和文件保存资料', () => {
   })
 
   it('使用受限经验的旧版回复和文档只能由主人阅读', async () => {
-    const f = fixture(), {work,session,ref} = await f.workspace()
+    const f = fixture(true), {work,session,ref} = await f.workspace()
     f.ownerOnly.add(ref.messageId)
     const document: V2Attachment = {id:'bound-report',label:'受限范围报告.md',format:'markdown',content:'# 核对结果'}
     const version = fileVersion(document)
@@ -174,6 +176,13 @@ describe('从已发布的对话和文件保存资料', () => {
       expect((await f.call(path+'/attach',{target:{workspaceId:work.id,sessionId:session.id},version:item.version})).status).toBe(404)
     }
     expect(f.attach).not.toHaveBeenCalled()
+    vi.useFakeTimers()
+    try {
+      f.read().observe([ref,{...ref,kind:'document',attachmentId:document.id,version}])
+      await vi.advanceTimersByTimeAsync(500)
+      expect(f.propose).not.toHaveBeenCalled()
+      expect(f.tag).not.toHaveBeenCalled()
+    } finally {vi.useRealTimers()}
   })
 
   it('工作区归档期间不生成新推荐，恢复后重新核对同一来源', async () => {
@@ -182,12 +191,12 @@ describe('从已发布的对话和文件保存资料', () => {
     expect((await f.call(path+'/archive',{requestId:'park-workspace'})).status).toBe(200)
     vi.useFakeTimers()
     try {
-      f.read().observe([{source:ref}])
+      f.read().observe([ref])
       await vi.advanceTimersByTimeAsync(500)
       expect(f.propose).not.toHaveBeenCalled()
       expect((await f.list()).candidates).toBe(0)
       expect((await f.call(path+'/restore',{requestId:'restore-workspace'})).status).toBe(200)
-      f.read().observe([{source:ref}])
+      f.read().observe([ref])
       await vi.advanceTimersByTimeAsync(500)
       expect(f.propose).toHaveBeenCalledOnce()
       expect((await f.list()).candidates).toBe(1)
@@ -198,28 +207,33 @@ describe('从已发布的对话和文件保存资料', () => {
 
   it('系统推荐须主人确认，手动保存和接受并发去重，忽略后同版不再出现', async () => {
     const f = fixture(), a = await f.workspace()
-    f.read().observe([{source:a.ref}])
+    f.read().observe([a.ref])
     await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
     const candidate = (await f.list('?state=candidate')).items[0]!
-    expect(candidate).toMatchObject({source:a.ref,title:'报表按周计算的口径',reason:'以后出报表仍会用这条口径。'})
+    expect(candidate).toMatchObject({source:a.ref,title:'报表按周计算的口径',reason:'以后出报表仍会用这条口径。',tags:['报表','自然周']})
     expect(original).toContain(candidate.excerpt)
     expect(f.read().historyItems()).toEqual([])
+    const edit = await f.call<{item:MaterialItem}>('/library/'+encodeURIComponent(candidate.id)+'/metadata',{
+      requestId:'candidate-metadata',title:'周报口径',tags:['项目约定'],
+    })
+    expect(edit.status).toBe(200)
     const [manual,approval] = await Promise.all([
       f.save(a.ref),f.call<{item:MaterialItem}>('/library/'+encodeURIComponent(candidate.id)+'/accept',{requestId:'confirmed'}),
     ])
     expect(manual.json().item.id).toBe(candidate.id)
     expect(approval.json().item.id).toBe(candidate.id)
+    expect(approval.json().item).toMatchObject({title:'周报口径',tags:['项目约定'],version:candidate.version})
     expect(await f.list()).toMatchObject({saved:1,candidates:0})
 
     const b = await f.workspace('第二个访谈')
-    f.read().observe([{source:b.ref,reason:'来自正式交付'}])
+    f.read().observe([b.ref])
     await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
     const ignored = (await f.list('?state=candidate')).items[0]!
     expect((await f.call('/library/'+encodeURIComponent(ignored.id)+'/dismiss',{requestId:'dismiss'})).status).toBe(200)
     f.restart()
-    f.read().observe([{source:b.ref,reason:'重复到达的同一回执'}])
+    f.read().observe([b.ref])
     const privateRef:MaterialSource = {kind:'liaison',sessionId:'liaison-current',traceId:'initial',messageId:'33'}
-    f.read().observe([{source:privateRef,reason:'来自私人对话'}])
+    f.read().observe([privateRef])
     await vi.waitFor(async () => expect((await f.list('?workspaceId=')).candidates).toBe(1),{timeout:2600})
     expect(await f.list('?workspaceId='+b.work.id)).toMatchObject({saved:0,candidates:0,items:[]})
     expect((await f.save(b.ref)).json().item.id).toBe(ignored.id)
@@ -233,13 +247,106 @@ describe('从已发布的对话和文件保存资料', () => {
   it('资料推荐只采纳当前批次中确实出现的原句', async () => {
     const runtime: Llm = {listProviders:() => [],listModels:async () => [],resolveModelInfo:async () => ({}),async *stream() {
       yield {type:'text-delta',text:JSON.stringify([
-        {id:'a',title:'可留存',excerpt:'原句',reason:'可供重查'},
-        {id:'b',title:'伪造',excerpt:'没有出现',reason:'这不应该通过'},
+        {id:'a',title:'可留存',excerpt:'原句',reason:'可供重查',tags:['API','ＡＰＩ','复盘']},
+        {id:'b',title:'伪造',excerpt:'没有出现',reason:'这不应该通过',tags:['伪造']},
       ])}
     }}
     const propose = llmMaterialProposals(() => runtime, () => ({provider:'fixture',model:'proposer'}))
-    expect(await propose([{id:'a',author:'甲',text:'这是原句中的一部分。'},{id:'b',author:'甲',text:'另一个句子。'}],new AbortController().signal))
-      .toEqual([{id:'a',title:'可留存',excerpt:'原句',reason:'可供重查'}])
+    expect(await propose([
+      {id:'a',kind:'message',title:'甲的结论',author:'甲',text:'这是原句中的一部分。'},
+      {id:'b',kind:'document',title:'乙的文件',author:'乙',text:'另一个句子。'},
+    ],new AbortController().signal)).toEqual([{id:'a',title:'可留存',excerpt:'原句',reason:'可供重查',tags:['API','复盘']}])
+  })
+
+  it('短交付文档也由模型筛选，空结果与模型故障都不会生成推荐', async () => {
+    const f = fixture(), a = await f.workspace()
+    const document: V2Attachment = {id:'one-off',label:'临时核对.md',format:'markdown',content:'# 临时检查\n\n值为 3。'}
+    const version = fileVersion(document)
+    f.documents.set(document.id,document)
+    f.messages.get(a.session.id)![0]!.attachments = [{id:document.id,label:document.label,version}]
+    const ref = {...a.ref,kind:'document' as const,attachmentId:document.id,version}
+    f.propose.mockRejectedValueOnce(Error('模型暂不可用')).mockResolvedValueOnce([])
+    vi.useFakeTimers()
+    try {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        f.read().observe([ref])
+        await vi.advanceTimersByTimeAsync(500)
+        expect(f.propose).toHaveBeenCalledTimes(attempt)
+        expect(f.propose.mock.lastCall?.[0]).toMatchObject([{kind:'document',text:document.content}])
+        expect((await f.list()).candidates).toBe(0)
+      }
+      f.restart()
+      f.read().observe([ref])
+      await vi.advanceTimersByTimeAsync(500)
+      expect(f.propose).toHaveBeenCalledTimes(2)
+    } finally {vi.useRealTimers()}
+  })
+
+  it('升级时把旧规则推荐撤出待确认并交回模型核对', async () => {
+    const f = fixture(), a = await f.workspace(), b = await f.workspace()
+    const saved = (await f.save(b.ref)).json().item
+    f.read().observe([a.ref])
+    await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
+    const legacy = (await f.list('?state=candidate')).items[0]!
+    const filename = join(f.root,'ops',WORKSPACE_LIBRARY_FOLDER,'index.json')
+    const data = JSON.parse(readFileSync(filename,'utf8'))
+    delete data.rows[legacy.id].tags
+    data.rows[legacy.id].reason = '这份文档在对话中正式交付，可以按原版继续使用。'
+    writeFileSync(filename,JSON.stringify(data))
+    f.propose.mockResolvedValueOnce([])
+    f.restart()
+    expect(await f.list()).toMatchObject({candidates:0,saved:1,items:[{id:saved.id}]})
+    await vi.waitFor(() => expect(f.propose).toHaveBeenCalledTimes(2),{timeout:2200})
+    expect((await f.list()).candidates).toBe(0)
+  })
+
+  it('手动保存立即完成，后台补标签，迟到的模型结果尊重手动清空', async () => {
+    const f = fixture(true), a = await f.workspace(), b = await f.workspace('另一个访谈')
+    const delayed = Promise.withResolvers<{id:string;tags:string[]}[]>()
+    f.tag.mockImplementationOnce(() => delayed.promise)
+    const saved = (await f.save(a.ref)).json().item
+    expect(saved.tags).toBeUndefined()
+    await vi.waitFor(() => expect(f.tag).toHaveBeenCalledOnce())
+    const path = '/library/' + encodeURIComponent(saved.id)
+    const edit = await f.call<{item:MaterialItem}>(path+'/metadata',{requestId:'keep-empty',title:'我的报表口径',tags:[]})
+    expect(edit.json().item).toMatchObject({title:'我的报表口径',tags:[],version:saved.version})
+    delayed.resolve([{id:saved.id,tags:['迟到标签']}])
+    const second = (await f.save(b.ref)).json().item
+    await vi.waitFor(async () => expect((await f.list()).items.find(row => row.id === second.id)?.tags).toEqual(['报表']),{timeout:2500})
+    f.restart()
+    const detail = (await f.call<{item:MaterialDetail}>(path)).json().item
+    expect(detail).toMatchObject({title:'我的报表口径',tags:[],body:original,version:saved.version,source:saved.source})
+  })
+
+  it('重启后已有的无标签资料会补齐标签', async () => {
+    const f = fixture(true), {ref} = await f.workspace()
+    const saved = (await f.save(ref)).json().item
+    f.restart()
+    expect(f.tag).not.toHaveBeenCalled()
+    await vi.waitFor(async () => expect((await f.list()).items[0]).toMatchObject({id:saved.id,tags:['报表']}),{timeout:2200})
+  })
+
+  it('按标题、标签和正文搜索，与工作区和来源交叉筛选后再分页', async () => {
+    const f = fixture(), a = await f.workspace(), b = await f.workspace('另一工作区')
+    const first = f.messages.get(a.session.id)![0]!
+    first.text += '\n' + '正文填充'.repeat(100) + '\n核对标记 ALPHA-064'
+    const [saved, other] = (await Promise.all([f.save(a.ref),f.save(b.ref)])).map(result => result.json().item)
+    const path = '/library/' + encodeURIComponent(saved!.id) + '/metadata'
+    const metadata = {requestId:'rename-a',title:'周报验收规范',tags:['规范','API','ａｐｉ']}
+    expect((await f.call(path,metadata,{owner:false})).status).toBe(403)
+    expect((await f.call(path,metadata,{brain:'other-brain'})).status).toBe(409)
+    expect((await f.call(path,{...metadata,title:'  '})).status).toBe(400)
+    expect((await f.call<{item:MaterialItem}>(path,metadata)).json().item)
+      .toMatchObject({id:saved!.id,version:saved!.version,title:'周报验收规范',tags:['规范','API']})
+    expect((await f.call(path,metadata)).status).toBe(200)
+    expect((await f.call(path,{...metadata,title:'不同修改'})).status).toBe(409)
+    expect((await f.call('/library/'+encodeURIComponent(other!.id)+'/metadata',{requestId:'rename-b',title:'另一份规范',tags:['规范']})).status).toBe(200)
+    const filtered = (query: Record<string,string>) => f.list('?'+new URLSearchParams({state:'saved',...query}))
+    expect(await filtered({tag:'规范',limit:'1'})).toMatchObject({saved:2,nextOffset:1})
+    expect(await filtered({workspaceId:a.work.id,sourceKind:'message',q:'周报 alpha-064 api',tag:'api'}))
+      .toMatchObject({saved:1,items:[{id:saved!.id}],filters:{workspaces:expect.arrayContaining([{id:a.work.id,name:a.work.name}]),tags:expect.arrayContaining(['API'])}})
+    expect(await filtered({q:'ALPHA-064',sourceKind:'document'})).toMatchObject({saved:0,items:[]})
+    expect(await filtered({q:'ALPHA-064',workspaceId:b.work.id})).toMatchObject({saved:0,items:[]})
   })
 
   it('最近一页装不下的资料仍能在原消息上显示保存状态', async () => {

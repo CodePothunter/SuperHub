@@ -52,7 +52,7 @@ import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { workspaceCalendarRoutes } from './workspace-calendar.ts'
 import { workspaceHistoryRoutes } from './workspace-history.ts'
-import { llmMaterialProposals, materialTitle, WorkspaceMaterials } from './workspace-materials.ts'
+import { llmMaterialProposals, llmMaterialTags, materialTitle, WorkspaceMaterials } from './workspace-materials.ts'
 import { readDocumentMedia } from './workspace-document-media.ts'
 import { createV2DialogueSource } from './workspace-v2-dialogue.ts'
 import { executable } from './workspace-v2-coding.ts'
@@ -960,7 +960,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const calendarRoutes = workspaceCalendarRoutes({root,scope:brainScope,timeZone,roster,workspaces:workspaceStore,tools:ctx.tools})
     releases.push(() => calendarRoutes.dispose())
     const materials = new WorkspaceMaterials({
-      root,scope:brainScope,
+      root,scope:brainScope,workspaces:() => workspaceStore.list(),
       async resolve(source) {
         if (source.kind !== 'liaison') return v2Routes.materialOriginal(source)
         const {message,traceId} = await chat.materialMessage(source.sessionId,source.traceId,source.messageId)
@@ -970,12 +970,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       state: source => source.kind === 'liaison' ? (source.sessionId === baseId() ? 'available' : 'unavailable') : v2Routes.materialSourceState(source),
       async scan() {
         const privateSources = hqAgent?.id === hqSession() ? await chat.recentMaterialMessages().catch(() => []) : []
-        return [...v2Routes.recentMaterialSources(),...privateSources.map(source => ({source}))]
+        return [...v2Routes.recentMaterialSources(),...privateSources]
       },
       propose:llmMaterialProposals(() => ctx.get('llm'),liaisonModel),
+      tag:llmMaterialTags(() => ctx.get('llm'),liaisonModel),
       readMedia:(document,id) => readDocumentMedia(root,document,id),
       attach:(target,file,signal) => inputAttachments.attachMaterial(target,file,signal),
-      problem:() => ctx.logger.warn('资料推荐暂未完成，下次检查会重新核对原记录。'),
+      problem:() => ctx.logger.warn('资料后台整理暂未完成，下次检查会重试。'),
     })
     releases.push(() => materials.dispose())
     const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope}, () => materials.historyItems())
