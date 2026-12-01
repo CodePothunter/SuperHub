@@ -979,7 +979,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       problem:() => ctx.logger.warn('资料后台整理暂未完成，下次检查会重试。'),
     })
     releases.push(() => materials.dispose())
-    const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope}, () => materials.historyItems())
+    const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope}, materials)
     releases.push(() => historyRoutes.dispose())
     const dialogue = createV2DialogueSource({ ctx, root, scope: brainScope, codex: opts.codex, gate, internalDirectories: [chiefHome], experience,
       onCodingResult(result) {

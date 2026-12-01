@@ -6,7 +6,7 @@ import { redactSecrets } from '../core/redact.ts'
 import {
   isMaterialId, isMaterialItem, MATERIAL_QUERY_MAX, MATERIAL_SOURCE_LABELS, MATERIAL_TAG_MAX, MATERIAL_TAGS_MAX, MATERIAL_TITLE_MAX, MATERIAL_VERSION,
   materialSource, materialSourceKey, materialTags, materialTextKey,
-  type MaterialDetail, type MaterialItem, type MaterialList, type MaterialMarkers, type MaterialSource, type MaterialSourceState,
+  type MaterialDetail, type MaterialFilters, type MaterialItem, type MaterialList, type MaterialMarkers, type MaterialSource, type MaterialSourceState,
 } from '../core/workspace-materials.ts'
 import type { V2Attachment } from '../core/workspace-v2.ts'
 import type { Route } from './http.ts'
@@ -86,6 +86,25 @@ export function materialTitle(text: string, fallback: string) {
 function forModel(id: string, source: Pick<MaterialOriginal, 'source' | 'title' | 'author' | 'body'>): ModelMaterial {
   return {id,kind:source.source.kind,title:redactSecrets(preview(source.title,MATERIAL_TITLE_MAX)),author:redactSecrets(source.author),
     text:redactSecrets(preview(source.body,5000))}
+}
+
+export function materialSearch(params: URLSearchParams, kinds: Record<string, string>) {
+  const sourceKind = params.get('sourceKind'), tag = params.get('tag')?.trim() ?? '', q = params.get('q') ?? ''
+  if ((sourceKind && !Object.hasOwn(kinds,sourceKind)) || tag.length > MATERIAL_TAG_MAX || q.length > MATERIAL_QUERY_MAX) {
+    return workspaceError(400,'资料搜索或筛选参数无效')
+  }
+  return {sourceKind,workspaceId:params.get('workspaceId'),tag:materialTextKey(tag),terms:materialTextKey(q).split(/\s+/).filter(Boolean)}
+}
+
+export function matchesMaterialText(terms: readonly string[], summary: string, body: () => string) {
+  if (!terms.length) return true
+  const meta = materialTextKey(summary)
+  const remaining = terms.filter(term => !meta.includes(term))
+  if (!remaining.length) return true
+  try {
+    const text = materialTextKey(body())
+    return remaining.every(term => text.includes(term))
+  } catch {return false}
 }
 
 /** One authenticated brain, one serialized index. Immutable bodies precede any visible index entry. */
@@ -209,7 +228,23 @@ export class WorkspaceMaterials {
 
   historyItems(): HistoryItem[] {
     return this.listed().filter(row => row.state === 'saved').map(row => ({id:row.id,kind:'material',sourceId:row.id.slice('material:'.length),
-      title:row.title, subtitle:[row.sourceLabel,row.author].filter(Boolean).join(' · '),at:row.savedAt ?? row.at}))
+      title:row.title, subtitle:[row.sourceLabel,row.author].filter(Boolean).join(' · '),at:row.savedAt ?? row.at,
+      material:{kind:row.source.kind,workspaceId:workspaceOf(row.source),tags:row.tags}}))
+  }
+  historyMatches(id: string, terms: readonly string[]) {
+    const row = this.index().rows[id]
+    const item = row?.state === 'saved' && this.describe(row)
+    return !!item && this.matchesSearch(item,terms)
+  }
+  filterOptions(items: readonly {workspaceId:string; tags?:string[]}[]): MaterialFilters {
+    const workspaceIds = new Set<string>(), tags = new Map<string,string>()
+    for (const row of items) {
+      workspaceIds.add(row.workspaceId)
+      for (const value of row.tags ?? []) if (!tags.has(materialTextKey(value))) tags.set(materialTextKey(value),value)
+    }
+    const workspaces = (this.options.workspaces?.() ?? []).filter(row => workspaceIds.has(row.id)).map(({id,name}) => ({id,name}))
+    if (workspaceIds.has('')) workspaces.unshift({id:'',name:'接口人私聊'})
+    return {tags:[...tags.values()].sort((a,b) => a.localeCompare(b,'zh-CN')),workspaces}
   }
   private listed(): MaterialItem[] {
     return Object.values(this.index().rows).flatMap(row => this.describe(row) ?? []).sort((a,b) =>
@@ -223,41 +258,24 @@ export class WorkspaceMaterials {
     return {scope:this.options.scope,items,candidates:items.filter(item => item.state === 'candidate').length}
   }
   list(params: URLSearchParams): MaterialList {
-    const category = params.get('state'), target = params.get('workspaceId')
+    const category = params.get('state')
     if (category !== null && category !== 'saved' && category !== 'candidate') return workspaceError(400,'请选择有效的资料状态')
-    const kind = params.get('sourceKind'), tagText = params.get('tag')?.trim() ?? '', q = params.get('q') ?? ''
-    if ((kind && !Object.hasOwn(MATERIAL_SOURCE_LABELS,kind)) || tagText.length > MATERIAL_TAG_MAX || q.length > MATERIAL_QUERY_MAX) {
-      return workspaceError(400,'资料搜索或筛选参数无效')
-    }
-    const tag = materialTextKey(tagText)
+    const {sourceKind,workspaceId,tag,terms} = materialSearch(params,MATERIAL_SOURCE_LABELS)
     const offset = Number(params.get('offset') ?? '0'), limit = Number(params.get('limit') ?? '50')
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) return workspaceError(400,'资料分页参数无效')
-    const all = this.listed(), workspaceIds = new Set<string>(), tags = new Map<string,string>()
-    for (const row of all) {
-      if (category && row.state !== category) continue
-      workspaceIds.add(workspaceOf(row.source))
-      for (const value of row.tags ?? []) if (!tags.has(materialTextKey(value))) tags.set(materialTextKey(value),value)
-    }
-    const workspaces = (this.options.workspaces?.() ?? []).filter(row => workspaceIds.has(row.id)).map(({id,name}) => ({id,name}))
-    if (workspaceIds.has('')) workspaces.unshift({id:'',name:'接口人私聊'})
-    const terms = materialTextKey(q).split(/\s+/).filter(Boolean)
-    const items = all.filter(row => (target === null || target === workspaceOf(row.source)) && (!kind || row.source.kind === kind) &&
+    const all = this.listed()
+    const facets = all.filter(row => !category || row.state === category).map(row => ({workspaceId:workspaceOf(row.source),tags:row.tags}))
+    const items = all.filter(row => (workspaceId === null || workspaceId === workspaceOf(row.source)) && (!sourceKind || row.source.kind === sourceKind) &&
       (!tag || row.tags?.some(value => materialTextKey(value) === tag)) && this.matchesSearch(row,terms))
     const matches = category ? items.filter(row => row.state === category) : items
     const saved = items.filter(row => row.state === 'saved').length
     return {scope:this.options.scope,items:matches.slice(offset,offset+limit),saved,candidates:items.length-saved,
-      filters:{tags:[...tags.values()].sort((a,b) => a.localeCompare(b,'zh-CN')),workspaces},
+      filters:this.filterOptions(facets),
       ...offset+limit < matches.length && {nextOffset:offset+limit}}
   }
   private matchesSearch(row: MaterialItem, terms: readonly string[]) {
-    if (!terms.length) return true
-    const meta = materialTextKey([row.title,row.sourceLabel,row.author,...row.tags ?? []].join('\n'))
-    const remaining = terms.filter(term => !meta.includes(term))
-    if (!remaining.length) return true
-    try {
-      const body = materialTextKey(this.snapshot(this.index().rows[row.id]!).body)
-      return remaining.every(term => body.includes(term))
-    } catch {return false}
+    return matchesMaterialText(terms,[row.title,row.sourceLabel,row.author,...row.tags ?? []].join('\n'),
+      () => this.snapshot(this.index().rows[row.id]!).body)
   }
   private detail(row: Row): MaterialDetail {
     const {body, document} = this.snapshot(row)

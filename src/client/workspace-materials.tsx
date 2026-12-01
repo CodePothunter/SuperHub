@@ -1,26 +1,32 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
+import { LIBRARY_TYPE_LABELS } from '../core/workspace-history.ts'
 import {
   isMaterialItem, isMaterialMarker, MATERIAL_QUERY_MAX, MATERIAL_SOURCE_LABELS, MATERIAL_TITLE_MAX, MATERIAL_VERSION,
   materialSourceKey, materialTextKey,
-  type MaterialDetail, type MaterialItem, type MaterialList, type MaterialMarker, type MaterialMarkers, type MaterialSource,
+  type MaterialDetail, type MaterialFilters, type MaterialItem, type MaterialList, type MaterialMarker, type MaterialMarkers, type MaterialSource,
 } from '../core/workspace-materials.ts'
 import { Markdown } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { useOpenDocument } from './workspace-document.tsx'
-import { resourceQuery, segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
+import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 
 const ROOT = '/v2/library'
 export const MATERIAL_RECOMMENDATIONS = 'recommendations'
 const itemPath = (id: string) => ROOT + '/' + segment(id)
 const number = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+export function isMaterialFilters(value: unknown): value is MaterialFilters {
+  if (!value || typeof value !== 'object') return false
+  const row = value as Partial<MaterialFilters>
+  return Array.isArray(row.tags) && row.tags.every(tag => typeof tag === 'string') &&
+    Array.isArray(row.workspaces) && row.workspaces.every(space => !!space && typeof space.id === 'string' && typeof space.name === 'string')
+}
 function listOf(value: Scoped): value is MaterialList {
   const row = value as Partial<MaterialList>
   return Array.isArray(row.items) && row.items.every(isMaterialItem) && number(row.saved) && number(row.candidates) &&
     (row.nextOffset === undefined || number(row.nextOffset)) &&
-    (row.filters === undefined || !!row.filters && Array.isArray(row.filters.tags) && row.filters.tags.every(tag => typeof tag === 'string') &&
-      Array.isArray(row.filters.workspaces) && row.filters.workspaces.every(space => !!space && typeof space.id === 'string' && typeof space.name === 'string'))
+    (row.filters === undefined || isMaterialFilters(row.filters))
 }
 function markersOf(value: Scoped): value is MaterialMarkers {
   const row = value as Partial<MaterialMarkers>
@@ -60,20 +66,25 @@ const style = `
 .wv2 .v2-material-picker-panel > .v2-section-head { padding:2px 8px; margin:0 0 5px; align-items:center; }
 .wv2 .v2-material-picker-panel > label { display:flex; align-items:center; min-height:36px; margin-inline:8px; }
 .wv2 .v2-material-picker-panel h3 { margin:0; font-size:14px; }
-.wv2 .v2-material-item { padding:12px 14px; }
-.wv2 .v2-material-item p { overflow-wrap:anywhere; margin:6px 0; }
-.wv2 .v2-material-item + .v2-material-item { margin-top:8px; }
-.wv2 :is(.v2-material-item,.v2-material-detail-actions,.v2-material-list-status) .v2-quiet { padding:0; }
-.wv2 .v2-material-tools { display:grid; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); gap:10px; }
+.wv2 .v2-library-list > article + article { border-top:1px solid var(--v-soft); }
+.wv2 .v2-library-list .v2-row { min-height:44px; }
+.wv2 .v2-home .v2-history .v2-library-list .v2-row { border-bottom:0; }
+.wv2 .v2-library-date { white-space:nowrap; }
+.wv2 .v2-library-list > article > .v2-output-tags { margin:0 17px 12px; }
+.wv2 .v2-library-review { padding:0 17px 12px; overflow-wrap:anywhere; }
+.wv2 .v2-library-review p { margin:0 0 6px; }
+.wv2 :is(.v2-library-review,.v2-material-detail-actions,.v2-material-list-status) .v2-quiet { padding:0; }
+.wv2 .v2-material-tools { display:grid; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
 .wv2 :is(.v2-material-tools,.v2-material-edit)>label { display:grid; align-content:start; gap:4px; min-width:0; color:var(--v-muted); font-size:13px; }
-.wv2 .v2-material-tools :is(input,select) { min-height:42px; }
+.wv2 .v2-material-tools :is(input,select) { min-height:42px; min-width:0; }
 .wv2 .v2-material-list-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
 .wv2 .v2-material-edit { display:grid; gap:10px; max-width:640px; padding:14px; margin:10px 0; }
 .wv2 .v2-material-detail-actions { flex-wrap:wrap; }
 .wv2 .v2-material-picker-panel .v2-material-picker-search { margin-bottom:8px; }
 @container (max-width: 640px) {
-  .wv2 .v2-material-tools { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wv2 .v2-material-tools { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .wv2 .v2-material-tools>.v2-people-search { grid-column:1/-1; }
+  .wv2 .v2-material-tools select { padding-inline:6px; }
   .wv2 .v2-material-save .v2-link { min-height:44px; }
 }
 `
@@ -154,6 +165,7 @@ function CandidateActions({item,changed}: {item:MaterialItem;changed:(hidden:boo
 
 export interface MaterialQuery {q?:string; workspaceId?:string; tag?:string; sourceKind?:string; offset:number}
 const pageSize = 20
+const candidateTypes = {...MATERIAL_SOURCE_LABELS,document:LIBRARY_TYPE_LABELS.document}
 
 function Tags({tags}: {tags?:string[]}) {
   return tags?.length ? <ul className="v2-output-tags" aria-label="标签">{tags.map(tag =>
@@ -169,28 +181,53 @@ function useMaterialKeyword(text: string) {
   return keyword
 }
 
-export function MaterialCollection({state,query,change,openItem}: {
-  state:MaterialItem['state']; query:MaterialQuery; change:(query:MaterialQuery)=>void; openItem:(id:string)=>void
-}) {
-  const revision = useMaterials()?.revision
+export function useMaterialParams(query: MaterialQuery) {
   const keyword = useMaterialKeyword(query.q ?? '')
   const {offset,workspaceId,sourceKind,tag} = query
-  const params = new URLSearchParams({state,limit:String(pageSize),offset:String(offset)})
+  const params = new URLSearchParams({limit:String(pageSize),offset:String(offset)})
   if (workspaceId !== undefined) params.set('workspaceId',workspaceId)
   if (sourceKind) params.set('sourceKind',sourceKind)
   if (tag) params.set('tag',tag)
   if (keyword) params.set('q',keyword)
-  const list = useV2Read(resourceQuery(ROOT,params),listOf,15_000,revision)
-  const data = list.data
-  const [lastFilters,setLastFilters] = useState<MaterialList['filters']>()
-  useEffect(() => {if (data?.filters) setLastFilters(data.filters)},[data?.filters])
-  const filters = data?.filters ?? lastFilters
+  return params
+}
+
+export interface LibraryRowData {id:string; title:string; description:string; at?:string; tags?:string[]; review?:ReactNode}
+
+export function LibraryRows({items,openItem}: {items:readonly LibraryRowData[]; openItem:(id:string)=>void}) {
+  const descriptionId = useId()
+  return <div className="v2-card v2-library-list">{items.map((item,index) => {
+    const id = descriptionId + '-' + index
+    const at = item.at && !/^\d{4}-\d{2}-\d{2}$/.test(item.at) && Number.isFinite(Date.parse(item.at)) ? readableTime(item.at) : item.at
+    const described = !!(item.description || at)
+    return <article key={item.id}>
+      <button type="button" className="v2-row" aria-label={item.title} aria-describedby={described ? id : undefined} onClick={() => openItem(item.id)}>
+        <span className="v2-row-title"><strong>{item.title}</strong><V2Icon name="next"/></span>
+        {described && <small id={id}>{item.description}{at && <span className="v2-library-date">{item.description && ' · '}{at}</span>}</small>}
+      </button>
+      <Tags tags={item.tags}/>
+      {item.review && <div className="v2-library-review">{item.review}</div>}
+    </article>
+  })}</div>
+}
+
+interface LibraryBrowseData {items:LibraryRowData[]; matched:number; filters?:MaterialFilters; nextOffset?:number}
+
+export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=false,empty}: {
+  query:MaterialQuery; change:(query:MaterialQuery)=>void; data?:LibraryBrowseData; error?:string; refresh:()=>void;
+  openItem:(id:string)=>void; pending?:boolean; empty?:ReactNode;
+}) {
+  const {scope} = useContext(V2Client)
+  const {offset,workspaceId,sourceKind,tag} = query
+  const [lastFilters,setLastFilters] = useState<{scope:string;facets:MaterialFilters}>()
+  useEffect(() => {if (data?.filters) setLastFilters({scope,facets:data.filters})},[scope,data?.filters])
+  const remembered = lastFilters?.scope === scope ? lastFilters.facets : undefined
+  const filters = data?.filters ?? remembered
   const tags = filters?.tags ?? []
   const workspaces = filters?.workspaces ?? []
-  const pending = state === 'candidate'
-  const filtered = !!(query.q || tag || sourceKind || workspaceId !== undefined)
+  const filtered = !!(query.q?.trim() || tag || sourceKind || workspaceId !== undefined)
   const narrow = (patch: Partial<MaterialQuery>) => change({...query,...patch,offset:0})
-  return <section aria-label={pending ? '待确认资料' : '已保存资料'}>
+  return <section aria-label={pending ? '待确认资料' : '全部资料'}>
     <div className="v2-material-tools">
       <label className="v2-people-search"><span>搜索资料</span><span><V2Icon name="search"/>
         <input type="search" value={query.q ?? ''} maxLength={MATERIAL_QUERY_MAX} placeholder="标题、标签或正文"
@@ -203,36 +240,48 @@ export function MaterialCollection({state,query,change,openItem}: {
       <label>工作区<select value={workspaceId ?? '*'} onChange={event => narrow({workspaceId:event.currentTarget.value === '*' ? undefined : event.currentTarget.value})}>
         <option value="*">全部工作区</option>
         {workspaceId !== undefined && !workspaces.some(space => space.id === workspaceId) && <option value={workspaceId}>
-          {lastFilters?.workspaces.find(space => space.id === workspaceId)?.name ?? (workspaceId ? '所选工作区' : '接口人私聊')}</option>}
+          {remembered?.workspaces.find(space => space.id === workspaceId)?.name ?? (workspaceId ? '所选工作区' : '接口人私聊')}</option>}
         {workspaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
       </select></label>
-      <label>来源类型<select value={sourceKind ?? ''} onChange={event => narrow({sourceKind:event.currentTarget.value || undefined})}>
-        <option value="">全部来源</option>
-        {Object.entries(MATERIAL_SOURCE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
+      <label>类型<select value={sourceKind ?? ''} onChange={event => narrow({sourceKind:event.currentTarget.value || undefined})}>
+        <option value="">全部类型</option>
+        {Object.entries(pending ? candidateTypes : LIBRARY_TYPE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
       </select></label>
     </div>
-    <div className="v2-material-list-status">
-      {data && <span className="v2-quiet" role="status">{pending ? data.candidates : data.saved} 项</span>}
-      {filtered && <button type="button" className="v2-link" onClick={() => change({offset:0})}>清除筛选</button>}
-    </div>
-    <Issue text={list.error} retry={list.refresh}/>
-    {!data && !list.error && <p role="status">正在读取资料…</p>}
-    {data && !data.items.length && <p className="v2-empty">{filtered ? '没有符合条件的资料。' : pending ? '这一页没有待确认资料。' : '还没有已保存的资料。'}</p>}
-    {data?.items.map(item => <article key={item.id} className="v2-card v2-material-item">
-      <button className="v2-link" type="button" onClick={() => openItem(item.id)}><strong>{item.title}</strong><V2Icon name="next"/></button>
-      <p className="v2-quiet">{MATERIAL_SOURCE_LABELS[item.source.kind]} · {item.sourceLabel} · {item.author} · {readableTime(item.at)}</p>
-      <Tags tags={item.tags}/>
-      {pending && <><p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p>
-        <CandidateActions item={item} changed={() => {
-          if (offset && data.items.length === 1) change({...query,offset:Math.max(0,offset-pageSize)})
-          else void list.refresh()
-        }}/></>}
-    </article>)}
+    {filtered && <div className="v2-material-list-status">
+      {data && <span className="v2-quiet" role="status">{data.matched} 项</span>}
+      <button type="button" className="v2-link" onClick={() => change({offset:0})}>清除筛选</button>
+    </div>}
+    <Issue text={error} retry={refresh}/>
+    {!data && !error && <p role="status">正在读取资料…</p>}
+    {data && !data.items.length && <div className="v2-empty">{filtered ? '没有符合条件的资料。' : offset ? '这一页没有资料。'
+      : pending ? '暂无待确认的推荐。' : empty ?? '可从对话、工单或交付文档保存资料。'}</div>}
+    {!!data?.items.length && <LibraryRows items={data.items} openItem={openItem}/>}
     {(offset > 0 || data?.nextOffset !== undefined) && <nav aria-label="资料翻页">
       <button type="button" className="v2-link" disabled={!offset} onClick={() => change({...query,offset:Math.max(0,offset-pageSize)})}>上一页</button>
       <button type="button" className="v2-link" disabled={data?.nextOffset === undefined} onClick={() => data?.nextOffset !== undefined && change({...query,offset:data.nextOffset})}>下一页</button>
     </nav>}
   </section>
+}
+
+export function MaterialRecommendations({query,change,openItem}: {
+  query:MaterialQuery; change:(query:MaterialQuery)=>void; openItem:(id:string)=>void;
+}) {
+  const revision = useMaterials()?.revision
+  const params = useMaterialParams(query)
+  params.set('state','candidate')
+  const list = useV2Read(resourceQuery(ROOT,params),listOf,15_000,revision)
+  const data = list.data
+  const {offset} = query
+  const items = data ? data.items.map(item => ({id:item.id,title:item.title,at:item.at,tags:item.tags,
+    description:[MATERIAL_SOURCE_LABELS[item.source.kind],item.sourceLabel,item.author].filter(Boolean).join(' · '),
+    review:<><p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p><CandidateActions item={item} changed={() => {
+      if (offset && data.items.length === 1) change({...query,offset:Math.max(0,offset-pageSize)})
+      else void list.refresh()
+    }}/></>,
+  })) : []
+  return <LibraryBrowse pending query={query} change={change} openItem={openItem} error={list.error} refresh={list.refresh}
+    data={data && {items,matched:data.candidates,filters:data.filters,nextOffset:data.nextOffset}}/>
 }
 
 function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>void;saved:(item:MaterialItem)=>void}) {

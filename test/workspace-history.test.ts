@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine } from '../src/core/engine.ts'
 import type { Ticket } from '../src/core/model.ts'
 import { FileStore } from '../src/core/store.ts'
-import { historyItemId, type HistoryDetail, type HistoryImport, type HistoryList, type PeopleList } from '../src/core/workspace-history.ts'
+import { historyItemId, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryList, type PeopleList } from '../src/core/workspace-history.ts'
 import { BrainRepo } from '../src/dsh/brain.ts'
 import { serveApi } from '../src/dsh/http.ts'
 import type { Agent, HostContext, SessionEventLike } from '../src/dsh/ports.ts'
@@ -21,7 +21,7 @@ import { WorkspaceHistoryStore, type HistoryIndex } from '../src/dsh/workspace-h
 const clean: (() => void)[] = []
 afterEach(() => { for (const dispose of clean.splice(0).reverse()) dispose() })
 const at = '2026-11-20T03:00:00.000Z'
-function fixture() {
+function fixture(materials?: Parameters<typeof workspaceHistoryRoutes>[1]) {
   const directory = mkdtempSync(join(tmpdir(),'chief-import-history-')), root = join(directory,'brain')
   clean.push(() => rmSync(directory,{recursive:true,force:true}))
   const file = (p: string, content: string) => { mkdirSync(dirname(join(root,p)),{recursive:true}); writeFileSync(join(root,p),content) }
@@ -43,9 +43,9 @@ function fixture() {
   const rooms = new NativeRooms(host,root,() => [])
   clean.push(() => { rooms.dispose(); engine.stop() })
   const deps = { scope,engine,brain,rooms,roster,goals }
-  let routes = workspaceHistoryRoutes(deps)
+  let routes = workspaceHistoryRoutes(deps,materials)
   clean.push(() => routes.dispose())
-  function restart() { routes.dispose(); routes = workspaceHistoryRoutes(deps) }
+  function restart() { routes.dispose(); routes = workspaceHistoryRoutes(deps,materials) }
   async function call<T = {error:string}>(path = '', body?: Record<string,unknown>, options: {scope?:string;owner?:boolean;marker?:boolean;resource?:'history'|'people'} = {}) {
     const url = new URL('/chief/api/v2/' + (options.resource ?? 'history') + path,'http://local')
     url.searchParams.set('scope',options.scope ?? scope)
@@ -104,6 +104,33 @@ function cleanupFixture() {
 }
 
 describe('历史资料导入与跨端读取', () => {
+  it('统一浏览导入文档与保存的交付，组合条件先筛选再分页', async () => {
+    const saved: HistoryItem = {id:'material:' + 'a'.repeat(64),kind:'material',sourceId:'a'.repeat(64),title:'巡检交付',at,
+      material:{kind:'document',workspaceId:'research',tags:['验收']}}
+    const t = fixture({
+      historyItems:() => [saved],
+      historyMatches:(id,terms) => id === saved.id && terms.every(term => '巡检交付 交接需核对照片'.includes(term)),
+      filterOptions:() => ({tags:['验收'],workspaces:[{id:'research',name:'研发'}]}),
+    })
+    const path = 'inbox/基本约定.md'
+    const original = historyItemId('document',path)
+    t.file(path,'# 基本约定\n\n交接需预留二十分钟。')
+    expect((await t.importWith('old-document')).code).toBe(200)
+
+    const first = (await t.call<HistoryList>('?sourceKind=document&limit=1')).result
+    const next = (await t.call<HistoryList>('?sourceKind=document&limit=1&offset=1')).result
+    expect(first).toMatchObject({matched:2,nextOffset:1,counts:{document:1,material:1}})
+    expect(next).toMatchObject({matched:2,total:first.total})
+    expect([...first.items,...next.items].map(item => item.id).sort()).toEqual([original,saved.id].sort())
+
+    const find = async (values: Record<string,string>) => (await t.call<HistoryList>('?' + new URLSearchParams(values))).result
+    expect((await find({q:'预留二十分钟',sourceKind:'document'})).items.map(item => item.id)).toEqual([original])
+    const filtered = await find({q:'核对照片',sourceKind:'document',workspaceId:'research',tag:'验收'})
+    expect(filtered).toMatchObject({matched:1,total:first.total,items:[saved],filters:{tags:['验收']}})
+    expect((await find({workspaceId:'research',q:'预留二十分钟'})).matched).toBe(0)
+    expect((await find({kind:'document'})).items.map(item => item.id)).toEqual([original])
+    expect((await t.call('?sourceKind=__proto__')).code).toBe(400)
+  })
   it('旧工单快照和外部助手原文不进入资料目录，旧回执也不能恢复它们', async () => {
     const t = fixture()
     const ticket = t.ticket('T-0018')

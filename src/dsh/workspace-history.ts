@@ -1,10 +1,12 @@
-import { HISTORY_KINDS, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
+import { HISTORY_KINDS, LIBRARY_TYPE_LABELS, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
+import { materialTextKey, type MaterialFilters } from '../core/workspace-materials.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { currentPeopleSources, historySources, type HistoryDependencies, type HistorySource } from './workspace-history-sources.ts'
 import { historyDigest, materialize, visibleHistorySnapshot, WorkspaceHistoryStore, type HistoryIndex, type HistorySnapshot } from './workspace-history-store.ts'
 import { cleanupHistory, historyPersonExcluded } from './workspace-history-cleanup.ts'
 import { registerSpeakers } from '../core/workspace-avatars.ts'
+import { matchesMaterialText, materialSearch, type WorkspaceMaterials } from './workspace-materials.ts'
 
 function numberOption(params: URLSearchParams, name: string, fallback: number, min: number, max: number) {
   const raw = params.get(name)
@@ -22,7 +24,7 @@ function personOrder(a: HistoryItem, b: HistoryItem) {
   return (left ?? '').localeCompare(right ?? '','zh-CN') || importance(a) - importance(b)
 }
 
-export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: () => HistoryItem[]): Route & {
+export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pick<WorkspaceMaterials,'historyItems'|'historyMatches'|'filterOptions'>): Route & {
   personName(id:string):string|undefined; personDetail(id:string):Promise<HistoryDetail>; dispose(): void
 } {
   const { scope } = deps
@@ -90,20 +92,37 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: ()
   function list(index: HistoryIndex, params: URLSearchParams): HistoryList {
     const kind = params.get('kind')
     if (kind !== null && !HISTORY_KINDS.includes(kind as HistoryKind)) workspaceError(400,'资料类型无效')
+    const {sourceKind,workspaceId,tag,terms} = materialSearch(params,LIBRARY_TYPE_LABELS)
     const offset = numberOption(params,'offset',0,0,Number.MAX_SAFE_INTEGER)
     const limit = numberOption(params,'limit',50,1,100)
     const counts: Record<HistoryKind,number> = { room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0,material:0 }
     const items = Object.values(index.entries).filter(visibleHistorySnapshot).map(row => row.item)
     let materialIssue: string | undefined
-    try { items.push(...(materials?.() ?? [])) }
-    catch { materialIssue = '暂时无法读取已保存的资料，旧版资料及导入仍可使用。' }
+    let filters: MaterialFilters | undefined
+    try {
+      const saved = materials?.historyItems() ?? []
+      items.push(...saved)
+      filters = materials?.filterOptions(saved.flatMap(row => row.material ? [row.material] : []))
+    }
+    catch { materialIssue = '暂时无法完整读取已保存的资料或筛选选项。' }
     for (const row of items) counts[row.kind]++
-    const matches = items.filter(row => !kind || row.kind === kind)
+    const matches = items.filter(row => {
+      if (kind && row.kind !== kind || sourceKind && (row.material?.kind ?? row.kind) !== sourceKind) return false
+      if (workspaceId !== null && row.material?.workspaceId !== workspaceId) return false
+      if (tag && !row.material?.tags?.some(value => materialTextKey(value) === tag)) return false
+      if (!terms.length) return true
+      if (row.material) return !!materials?.historyMatches(row.id,terms)
+      const snapshot = index.entries[row.id]
+      return visibleHistorySnapshot(snapshot) && matchesMaterialText(terms,[row.title,row.subtitle].join('\n'),() => {
+        const detail = store.detail(snapshot)
+        return [detail.body,...detail.messages.map(message => message.text)].join('\n')
+      })
+    })
       .sort((a,b) => (kind === 'person' ? personOrder(a,b) : (b.at ?? '').localeCompare(a.at ?? ''))
         || a.title.localeCompare(b.title,'zh-CN') || a.id.localeCompare(b.id))
     let available = 0, sourceIssue: string | undefined
     try { available = importableSources(index).size } catch { sourceIssue = '暂时无法核对原资料。已导入的内容仍可打开。' }
-    return { scope,available,total:items.length,counts,items:matches.slice(offset,offset+limit),importedAt:index.importedAt,
+    return { scope,available,total:items.length,counts,items:matches.slice(offset,offset+limit),matched:matches.length,filters,importedAt:index.importedAt,
       sourceIssue:[materialIssue,sourceIssue].filter(Boolean).join(' ') || undefined,
       ...offset+limit < matches.length ? { nextOffset:offset+limit } : {} }
   }
