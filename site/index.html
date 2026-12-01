@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
+<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#library-demo">资料库</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
 <main>
 <section class="hero bound">
  <div class="hero-copy"><div class="eyebrow">让 AI 分头忙，让你专心做主。</div><h1>从一句交办，<br>到一份<em>交付。</em></h1><p>把事情交出去，继续你眼前的主线。<br>过程留在工作区，汇报集中回来，何时接回由你决定。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 <span>↗</span></a><a class="button" href="#story-sequence">滚动看一次完整协作 <span>↓</span></a></div><div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div></div>
@@ -54,7 +54,71 @@
   </div>
  </div>
  <p class="workspace-preview-hint">在「产物」打开示例报告。切换到「客户访谈」查看自动采纳与更正，或到「研究周报」查看到期记录。演示采用虚构样例。</p>
- <div class="workspace-benefits"><article><h3>管理工作区</h3><p>在「今天 → 我的工作区 → 管理」调整顺序。点「编辑工作区」修改名称、当前目标和头像，或恢复自动推荐。</p></article><article><h3>阅读图文交付</h3><p>文档在独立页打开，正文可嵌入有助理解的截图、照片和数据图表。点图片可放大，宽屏可对照原话。</p></article><article><h3>保存和引用资料</h3><p>从对话、工单和文档选择「存为资料」，也可确认系统推荐。后续同工作区的对话和工单可引用已存内容。</p></article></div>
+ <div class="workspace-benefits"><article><h3>管理工作区</h3><p>在「今天 → 我的工作区 → 管理」调整顺序。点「编辑工作区」修改名称、当前目标和头像，或恢复自动推荐。</p></article><article><h3>阅读图文交付</h3><p>文档在独立页打开，正文可嵌入有助理解的截图、照片和数据图表。点图片可放大，宽屏可对照原话。</p></article><article><h3>保存和引用资料</h3><p>从对话、工单和文档选择「存为资料」，下次在同一工作区引用原件。<a class="library-demo-link" href="#library-demo">试用资料库 ↗</a></p></article></div>
+</section>
+<section class="section bound library-demo" id="library-demo" aria-labelledby="library-demo-title">
+ <div class="section-title">
+  <div><h2 id="library-demo-title">把有用的原件，<br>留给下次工作。</h2></div>
+  <p>把关键原话、工单决定和报告的指定版本存进资料库。往后按主题或正文找到它，核对出处，再随当前消息引用。</p>
+ </div>
+ <noscript><p>启用 JavaScript 可试用资料库演示。</p></noscript>
+ <div class="library-demo-frame" id="library-demo-frame" hidden>
+  <div class="library-demo-main">
+   <header class="library-demo-head"><div><h3>资料库</h3><span>产品研发</span></div><span>虚构样例</span></header>
+   <section class="library-demo-content" id="library-demo-list" aria-label="资料列表">
+    <nav class="library-demo-tabs" aria-label="资料库视图">
+     <button type="button" data-material-tab="saved" aria-pressed="true">全部资料</button>
+     <button type="button" data-material-tab="candidate" aria-pressed="false">待确认</button>
+    </nav>
+    <label class="library-demo-field">搜索资料 <input id="library-demo-search" type="search" placeholder="标题、标签或正文"></label>
+    <ul class="library-demo-rows" id="library-demo-items"></ul>
+   </section>
+   <article class="library-demo-content" id="library-demo-record" aria-labelledby="library-demo-record-title" hidden>
+    <button class="library-demo-text-button" id="library-demo-back" type="button">← 返回资料列表</button>
+    <header class="library-demo-record-head">
+     <h4 id="library-demo-record-title" tabindex="-1"></h4>
+     <p class="library-demo-source" id="library-demo-record-source"></p>
+     <ul class="library-demo-tags" id="library-demo-record-tags" aria-label="资料标签"></ul>
+    </header>
+    <p class="library-demo-prose" id="library-demo-record-body"></p>
+    <div class="library-demo-actions" id="library-demo-record-actions">
+     <button class="stage-button" id="library-demo-edit" type="button">编辑资料</button>
+     <button class="stage-button primary" id="library-demo-save" type="button">存为资料</button>
+     <button class="library-demo-text-button library-demo-danger" id="library-demo-delete" type="button" aria-haspopup="dialog">删除资料</button>
+    </div>
+    <form id="library-demo-editor" hidden>
+     <label class="library-demo-field">标签 <input id="library-demo-tags" maxlength="80" placeholder="多个标签用逗号分隔"></label>
+     <div class="library-demo-actions">
+      <button class="stage-button primary" type="submit">保存修改</button>
+      <button class="stage-button" id="library-demo-edit-cancel" type="button">取消</button>
+     </div>
+    </form>
+   </article>
+   <p class="library-demo-status" id="library-demo-status" role="status"></p>
+  </div>
+  <aside class="library-demo-aside">
+   <div>
+    <h3>让标签逐渐贴近你的习惯</h3>
+    <p>试着把《接入排查与验证方案》的「接口排查」改成「验收」，再看同一工作区的下一条推荐。</p>
+    <button class="stage-button" id="library-demo-suggest" type="button">生成下一条示例推荐</button>
+   </div>
+   <div class="library-demo-compose">
+    <h3>上线前的复核</h3>
+    <p>参考上次的方案，继续核对通过条件。</p>
+    <div class="library-demo-cite" id="library-demo-citation" aria-live="polite" hidden></div>
+    <button class="stage-button" id="library-demo-attach" type="button" aria-expanded="false" aria-controls="library-demo-picker">引用已有资料</button>
+    <ul class="library-demo-rows" id="library-demo-picker" aria-label="可引用的资料" hidden></ul>
+   </div>
+  </aside>
+ </div>
+ <dialog class="library-demo-dialog" id="library-demo-confirm" aria-labelledby="library-demo-confirm-title">
+  <h3 id="library-demo-confirm-title">删除资料</h3>
+  <p id="library-demo-confirm-copy"></p>
+  <form method="dialog" class="library-demo-actions">
+   <button class="stage-button" value="cancel" autofocus>取消</button>
+   <button class="stage-button primary" value="delete">确认删除</button>
+  </form>
+ </dialog>
 </section>
 <section class="section bound team-section" id="team">
  <div class="team-copy"><div class="kicker">YOUR TEAM, YOUR WAY</div><h2>你的团队，<br>由你来组。</h2><p>从已有幕僚中邀请成员，也可以为项目创建专属角色。需要怎样的帮手，就给他相应的职责。</p>
@@ -96,7 +160,7 @@
     <p><strong>注意力管理，让你少为跟进切换项目。</strong> 方案交回时，你还在访谈里写提纲。「一句话交办」的红点留住未读汇报。你可以先写完这一段，再看接口人归纳的结论和待确认项。要决定是否改配置，从汇报进原工单核对依据。需要盘点几条主线时，回「今天」一起看各项目的交付。</p>
     <p><a href="#story-sequence">在在线演示里走一遍这个用例 ↗</a></p>
   </details>
-  <details><summary>怎么找回保存的交付和会话结论？</summary><p>在「今天 → 已有资料」打开资料库。「全部资料」收录已保存和已导入的内容，选择「类型」中的「文档」可一起查看导入文档和保存的交付文档。按关键词搜索，或组合筛选标签、工作区和类型。保存的资料可编辑标题和标签，模型推荐集中在「待确认」。</p></details>
+  <details><summary>怎么找回保存的交付和会话结论？</summary><p>在「今天 → 已有资料」打开资料库。可以按标题、标签或正文搜索。打开详情可查看出处、编辑标签或删除资料。同一工作区的后续自动建议会参考你调整过的标签。<a href="#library-demo">打开资料库演示 ↗</a></p></details>
   <details id="team-faq"><summary>幕僚是固定的几个角色吗？</summary><p>你可以创建全局幕僚、邀请它加入工作区并设定本区职责，也可以创建工作区专属幕僚。专属幕僚可选由 DSH 模型（含具体模型与思考深度）、Codex 或 Claude Code 执行，也可以在群里直接让接口人加人或换执行方式。名称、职责和头像可调整，经验可以采纳、共享、撤回或重置。</p></details><details id="experience-faq"><summary>待采纳的经验如果一直不点，会怎样？</summary><p>整理模型会继续判断。每周经验整理会重读候选依据的原始记录，依据足够就采纳，还不够就写明缺什么；重复或一次性的条目会被合并或停用。每次决定都附有模型写的理由，你可以在「经验」或「成长记录」核对来源，也可以随时手动采纳，或恢复被系统停用的条目。</p></details><details><summary>工作区的上下文边界是什么？</summary><p>工作区分别组织对话、项目职责与本区经验。通用做法可以复用，跨区经验可由你选择文字、接收人、用途与有效期。这里描述的是应用中的上下文组织和授权，不是独立账号或文件系统沙箱。</p></details><details id="schedule-faq"><summary>定时提醒会发到哪里？</summary><p>对接口人说「工作日 9 点提醒我未关闭的工单」，它会建立一条定时安排，回执写明下一次时间和提醒位置。到点后提醒出现在「一句话交办」的对话里，配置推送地址时同时推送到手机。所有安排集中在「设置 → 定时安排」，可以查看、停用或删除。早报和晚报默认关闭，需要时再打开。</p></details><details><summary>红点会只提醒必须立即处理的事吗？</summary><p>目前红点表示接口人的未读回复、讨论回报和提醒。它提供集中回看的入口，不是紧急度分类，也不表示每项都要立刻处理。</p></details><details><summary>怎样把已有 AI 经验带进来、再带出去？</summary><p>把导入提示词发给常用助手，贴回它对你的了解，在 SuperHub 逐条核对、修改或采纳。导出时可以生成给 ChatGPT、Claude 的文字，或用于 Codex、Claude Code 的指令文件区块与会话背景。本机同步需由你配置；导出采用已确认的本人资料、协作约定与有效目标，标记为机密的内容会被过滤。</p></details><details><summary>可以接入哪些执行工具？</summary><p>DSH 模型成员可以与使用 Codex 或 Claude Code 的成员在工作区协作，工作区专属幕僚也能单独指定执行方式和模型。具体可用工具、模型和账号取决于你的运行环境与成员配置。</p></details><details><summary>资料存在哪里？</summary><p>工作资料保存在运行 SuperHub 的主机及你选择的资料目录中。调用模型时，相关内容按所用模型服务处理，不能把本地保存理解成全程离线。</p></details><details><summary>能完全不干预地持续工作吗？</summary><p>SuperHub 提供分工、进展、跟进和交付入口。实际推进取决于模型、工具与任务情况；缺少信息或需要决定时，仍要由你接话和确认。</p></details></div></section>
 <section class="closing bound"><img src="assets/hub-small.svg" alt=""><h2>把下一件事，交给 SuperHub。</h2><p>让 AI 分头忙，让你专心做主。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 ↗</a><a class="button" href="https://github.com/CodePothunter/SuperHub">查看项目源码 ↗</a></div></section>
 </main>
@@ -134,5 +198,6 @@
 <script src="story.js"></script>
 <script src="workspace-preview.js"></script>
 <script src="document-preview.js"></script>
+<script src="library-preview.js"></script>
 </body>
 </html>

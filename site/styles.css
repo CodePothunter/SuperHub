@@ -946,6 +946,53 @@ to{opacity:1;transform:none}}
 
 .workspace-section{padding-top:65px}
 .workspace-section .section-title>p{max-width:350px}
+.library-demo-link{display:inline-block;margin-inline-start:7px;color:var(--blue-text);text-decoration:underline;text-underline-offset:3px}
+.library-demo [hidden]{display:none}
+.library-demo-frame{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);border:1px solid var(--line);border-radius:19px;overflow:hidden;min-height:370px}
+.library-demo-main,.library-demo-aside{min-width:0;overflow-wrap:anywhere}
+.library-demo-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:18px 24px;border-bottom:1px solid var(--soft)}
+.library-demo-head>div{display:flex;align-items:baseline;gap:12px}
+.library-demo-head h3{font-size:18px}
+.library-demo-head span,.library-demo-source,.library-demo-rows small,.library-demo-status{font-size:12px;color:var(--muted)}
+.library-demo-content{padding:20px 24px}
+.library-demo-tabs{display:flex;gap:8px;margin-bottom:15px}
+.library-demo-tabs button,.library-demo-text-button{border:0;background:transparent;color:var(--muted);padding:8px 11px;min-height:44px;font-size:13px;font-weight:600}
+.library-demo-tabs button[aria-pressed=true]{background:var(--own);color:var(--blue-text);border-radius:9px}
+.library-demo-field{font-size:12px;color:var(--muted);display:grid;gap:6px}
+.library-demo-field input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);color:var(--ink);font:inherit;font-size:16px}
+.library-demo-field input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.library-demo-rows,.library-demo-tags{list-style:none;margin:0;padding:0}
+.library-demo-rows{margin-top:12px}
+.library-demo-rows>li{border-bottom:1px solid var(--soft);padding:6px 0;color:var(--muted);font-size:13px}
+.library-demo-rows>li:last-child{border-bottom:0}
+.library-demo-rows button{display:block;width:100%;text-align:start;background:none;border:0;color:var(--ink);min-height:44px;padding:8px 0}
+.library-demo-rows button:hover{color:var(--blue-text)}
+.library-demo-rows small{display:block;margin-top:2px}
+.library-demo-tags{display:flex;flex-wrap:wrap;gap:5px;padding-bottom:8px}
+.library-demo-tags li{padding:1px 8px;border:1px solid var(--soft);border-radius:20px;color:var(--muted);font-size:11px}
+.library-demo-record-head{margin:9px 0 13px}
+.library-demo-record-head h4{font-size:23px;line-height:1.4;margin:0 0 4px}
+.library-demo-record-head .library-demo-tags{margin-top:9px}
+.library-demo-text-button{padding-inline:0}
+.library-demo-danger{color:#a13a34}
+.library-demo-prose{max-width:42ch;font-size:15px;line-height:1.9;margin-bottom:20px}
+.library-demo-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:14px}
+.library-demo-status{padding:0 24px 14px}
+.library-demo-status:empty{display:none}
+.library-demo-aside{padding:24px;display:grid;gap:22px;align-content:start;background:#f8f9fc;border-inline-start:1px solid var(--soft)}
+.library-demo-aside h3{font-size:16px}
+.library-demo-aside p,.library-demo-dialog p{font-size:13px;line-height:1.85;color:var(--muted);margin:7px 0 12px}
+.library-demo-compose{border-top:1px solid var(--line);padding-top:19px}
+.library-demo-cite{border-radius:7px;background:var(--own);color:var(--blue-text);padding:8px 10px;font-size:12px;margin-bottom:9px}
+.library-demo .stage-button{min-height:44px}
+.library-demo-dialog{margin:auto;width:min(410px,calc(100% - 36px));padding:22px;border:1px solid var(--line);border-radius:15px;color:var(--ink)}
+.library-demo-dialog::backdrop{background:#171a2860}
+@media(max-width:740px){
+  .library-demo-frame{grid-template-columns:minmax(0,1fr)}
+  .library-demo-head,.library-demo-content,.library-demo-aside{padding-inline:16px}
+  .library-demo-status{padding-inline:16px}
+  .library-demo-aside{border-inline-start:0;border-top:1px solid var(--soft)}
+}
 .workspace-preview{border:1px solid var(--line);border-radius:18px;overflow:hidden;background:#fff;box-shadow:0 20px 55px -35px #28396333}
 .workspace-preview-bar{display:flex;align-items:center;gap:23px;padding:0 27px;min-height:59px;border-bottom:1px solid var(--soft);font-size:11px}
 .workspace-preview-bar .brand{font-size:18px;gap:7px;letter-spacing:-.6px}
