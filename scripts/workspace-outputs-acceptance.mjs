@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
@@ -29,6 +29,10 @@ const documentPage = page => page.getByRole('main',{name:'文档阅读页'})
 
 try {
   codexStaff(host.brain)
+  const importedTitle = '旧版上线核对'
+  const importedBody = '交接窗口需预留二十分钟'
+  mkdirSync(join(host.brain,'inbox'),{recursive:true})
+  writeFileSync(join(host.brain,'inbox','旧版上线核对.md'),`# ${importedTitle}\n\n${importedBody}。\n`)
   await host.start()
   const password = randomUUID()
   await host.api('/settings/password', {password})
@@ -324,15 +328,43 @@ try {
 
   const libraryUrl = host.base + '/#v2?' + new URLSearchParams({scope,view:'history'})
   await desktop.goto(libraryUrl)
-  const savedTab = page => page.getByRole('navigation',{name:'资料分类'}).getByRole('button',{name:/^已保存 \d+$/})
-  await savedTab(desktop).click()
-  const collection = page => page.getByRole('region',{name:'已保存资料'})
+  const views = page => page.getByRole('navigation',{name:'资料库视图'})
+  const collection = page => page.getByRole('region',{name:'全部资料',exact:true})
+  const tools = section => ({keyword:section.getByRole('searchbox',{name:'搜索资料'}), type:section.getByRole('combobox',{name:'类型',exact:true}),
+    workspace:section.getByRole('combobox',{name:'工作区',exact:true}), tag:section.getByRole('combobox',{name:'标签',exact:true})})
+  await button(desktop,'导入旧版资料').click()
+  await button(desktop,'重新导入旧版资料').waitFor()
+  const total = (await get('/v2/history')).total
+  const allTab = button(views(desktop),'全部资料 ' + total)
+  await desktop.reload()
+  await allTab.waitFor()
+  assert.equal(await desktop.getByRole('heading',{name:'资料库',exact:true}).count(),1)
+  assert.equal(await views(desktop).getByRole('button').count(),2)
   const savedList = collection(desktop)
-  await savedList.getByRole('searchbox',{name:'搜索资料'}).fill('工作区中的工单')
-  await savedList.getByLabel('来源类型').selectOption('document')
-  await savedList.getByLabel('工作区').selectOption(workspace)
-  const tagFilter = page => collection(page).getByRole('combobox',{name:'标签',exact:true})
-  await tagFilter(desktop).selectOption('现场验收')
+  const search = tools(savedList)
+  await search.type.selectOption({label:'文档'})
+  for (const title of [importedTitle,'现场检查报告']) {
+    const row = button(savedList,title)
+    await row.waitFor()
+    assert.ok(await row.evaluate(control=>!!control.closest('.v2-library-list > article')))
+  }
+  await picture(desktop,'library-unified-desktop')
+  await search.keyword.fill(importedBody)
+  await until(async () => await button(savedList,importedTitle).count() && !await button(savedList,'现场检查报告').count(), '搜索导入文档正文')
+  await views(desktop).getByRole('button',{name:/^待确认 \d+$/}).click()
+  const review = desktop.getByRole('region',{name:'待确认资料',exact:true})
+  for (const control of Object.values(tools(review))) await control.waitFor()
+  assert.equal(await views(desktop).getByRole('button').count(),2)
+  assert.equal(await allTab.getAttribute('aria-pressed'),'false')
+  await allTab.click()
+  await button(savedList,importedTitle).waitFor()
+  assert.equal(await search.keyword.inputValue(),importedBody)
+  assert.equal(await search.type.inputValue(),'document')
+  passed('资料库两页的入口和筛选栏一致，文档筛选同时包含导入文档与保存的交付，按正文搜索后切回会保留条件')
+
+  await search.keyword.fill('工作区中的工单')
+  await search.workspace.selectOption(workspace)
+  await search.tag.selectOption('现场验收')
   await button(savedList,'现场检查报告').click()
   const detail = desktop.getByRole('article',{name:'资料详情'})
   await button(detail,'编辑资料').click()
@@ -345,7 +377,7 @@ try {
   assert.deepEqual(edited.tags,['现场验收','团队交接'])
   await button(detail,'返回资料列表').click()
   await button(savedList,'每次上线前的巡检办法').waitFor()
-  assert.equal(await savedList.getByRole('searchbox',{name:'搜索资料'}).inputValue(),'工作区中的工单')
+  assert.equal(await search.keyword.inputValue(),'工作区中的工单')
   await picture(desktop,'library-search-desktop')
 
   const mobile = await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true,colorScheme:'dark'})
@@ -355,10 +387,11 @@ try {
   await button(mobile,'进入').click()
   await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
   await mobile.goto(host.mobileBase + new URL(libraryUrl).hash)
-  await savedTab(mobile).click()
   const mobileList = collection(mobile)
-  await tagFilter(mobile).selectOption('团队交接')
-  await mobileList.getByRole('searchbox',{name:'搜索资料'}).fill('每次上线')
+  await button(views(mobile),'全部资料 ' + total).waitFor()
+  assert.equal(await views(mobile).getByRole('button').count(),2)
+  await tools(mobileList).tag.selectOption('团队交接')
+  await tools(mobileList).keyword.fill('每次上线')
   await button(mobileList,'每次上线前的巡检办法').waitFor()
   await picture(mobile,'library-search-mobile')
   passed('模型筛选交付并提供标签。桌面可按正文、标签、工作区、来源组合定位，修改标题和标签后手机可按新标签与标题找回同一版本')

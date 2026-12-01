@@ -339,7 +339,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         <div className={workspaceHeading ? 'v2-workspace-title' : undefined}>
           {workspaceHeading && <WorkspaceIcon icon={workspaceHeading.icon ?? recommendWorkspaceIcon(workspaceHeading.name, workspaceHeading.goal)}/>}
           <h1 data-page-title tabIndex={-1}>{place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
-            : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料'
+            : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
             : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label}</h1>
         </div>
         {workspaceHeading && workspaceHeading.goal && <p>{workspaceHeading.goal}</p>}

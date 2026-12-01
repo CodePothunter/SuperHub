@@ -1,23 +1,22 @@
-import { useState } from 'react'
-import { HISTORY_KINDS, historyItemId, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
+import { useContext, useEffect, useState } from 'react'
+import { HISTORY_KINDS, LIBRARY_TYPE_LABELS, historyItemId, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
 import type { V2AttachmentRef } from '../core/workspace-v2.ts'
 import { ExportDrawer } from './export.tsx'
 import { Markdown } from './markdown.tsx'
 import { groupPeople } from './people.ts'
 import { CSS } from './style.ts'
 import type { Scoped } from './superhub-api.ts'
-import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
+import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { Issue, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 import { useOpenDocument } from './workspace-document.tsx'
 import { ChatAvatar, chatAvatarStyle } from './workspace-chat-avatar.tsx'
 import { isSpeakerId, isSpeakerPortraits, registerSpeakers } from '../core/workspace-avatars.ts'
-import { isMaterialId } from '../core/workspace-materials.ts'
-import { MATERIAL_RECOMMENDATIONS, MaterialCollection, MaterialRecord, useMaterials, type MaterialQuery } from './workspace-materials.tsx'
+import { isMaterialId, MATERIAL_SOURCE_LABELS, materialTags } from '../core/workspace-materials.ts'
+import { MATERIAL_RECOMMENDATIONS, isMaterialFilters, LibraryBrowse, LibraryRows, MaterialRecommendations, MaterialRecord,
+  useMaterialParams, useMaterials, type LibraryRowData, type MaterialQuery } from './workspace-materials.tsx'
 
 const ROOT = '/v2/history'
-const names: Record<HistoryKind, string> = {
-  room: '群聊', person: '人物', commitment: '承诺', line: '工作线', meeting: '会议', project: '项目', goal: '目标', document: '文档', material: '已保存',
-}
+const names: Record<HistoryKind, string> = {...LIBRARY_TYPE_LABELS,room:'群聊',material:'资料'}
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const optionalText = (value: unknown) => value === undefined || typeof value === 'string'
@@ -27,6 +26,9 @@ export const personImportance = { high:'高', mid:'中', low:'低' }
 export function isHistoryItem(value: unknown): value is HistoryItem {
   return record(value) && kindOf(value.kind) && typeof value.sourceId === 'string' && value.id === historyItemId(value.kind, value.sourceId)
     && typeof value.title === 'string' && optionalText(value.subtitle) && optionalText(value.at)
+    && (value.material === undefined || value.kind === 'material' && record(value.material) && typeof value.material.kind === 'string'
+      && Object.hasOwn(MATERIAL_SOURCE_LABELS,value.material.kind) && typeof value.material.workspaceId === 'string'
+      && (value.material.tags === undefined || !!materialTags(value.material.tags)))
     && (value.person === undefined || record(value.person) && optionalText(value.person.organization) && optionalText(value.person.team)
       && optionalText(value.person.role) && (value.person.influence === undefined || value.person.influence === 'high' || value.person.influence === 'mid' || value.person.influence === 'low')
       && (value.person.groups === undefined || Array.isArray(value.person.groups) && value.person.groups.every(s => typeof s === 'string')))
@@ -36,6 +38,7 @@ function listOf(value: Scoped): value is HistoryList {
   const counts = value.counts
   return count(value.available) && count(value.total) && HISTORY_KINDS.every(k => k === 'material' && counts[k] === undefined || count(counts[k]))
     && Array.isArray(value.items) && value.items.every(isHistoryItem)
+    && (value.matched === undefined || count(value.matched)) && (value.filters === undefined || isMaterialFilters(value.filters))
     && (value.nextOffset === undefined || count(value.nextOffset)) && optionalText(value.importedAt) && optionalText(value.sourceIssue)
 }
 function detailOf(value: Scoped, path: string): value is HistoryDetail {
@@ -55,9 +58,11 @@ function receiptOf(value: Scoped): value is HistoryImport {
 const historyStyle = `
 .wv2 .v2-history { margin-block:22px; min-width:0; }
 .wv2 .v2-history-head { flex-wrap:wrap; }
-.wv2 .v2-history-filter { display:flex; flex-wrap:wrap; gap:7px; margin-block:14px; }
-.wv2 .v2-history-filter button { padding:4px 11px; min-height:36px; border:1px solid var(--v-line); border-radius:6px; font-size:14px; }
+.wv2 .v2-library-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:14px; }
+.wv2 .v2-history-filter { display:flex; flex-wrap:wrap; gap:7px; }
+.wv2 .v2-history-filter button { padding:4px 12px; min-height:44px; border:1px solid var(--v-line); border-radius:6px; font-size:14px; }
 .wv2 .v2-history-filter button[aria-pressed=true] { background:var(--v-leaf); color:var(--v-green); border-color:var(--v-green); }
+.wv2 .v2-library-head .v2-library-import { min-height:44px; color:var(--v-muted); }
 .wv2 .v2-history .v2-card { overflow-wrap:anywhere; }
 .wv2 .v2-history .v2-history-time { flex:none; color:var(--v-muted); font-size:12px; }
 .wv2 .v2-history .v2-history-content { padding:clamp(14px,3cqw,28px); margin-block:10px 18px; }
@@ -76,12 +81,10 @@ const time = (value: string) => {
   return Number.isFinite(date.valueOf()) ? date.toLocaleString('zh-CN', {year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : value
 }
 
-function Rows({ items, openItem }: { items: HistoryItem[]; openItem: (id: string) => void }) {
-  return <div className="v2-card">{items.map(item => <button type="button" className="v2-row" key={item.id}
-    onClick={() => openItem(item.id)}>
-    <span className="v2-row-title"><strong>{item.title}</strong><V2Icon name="next"/></span>
-    <small>{[names[item.kind],item.subtitle,item.at ? time(item.at) : undefined].filter(Boolean).join(' · ')}</small>
-  </button>)}</div>
+function libraryRows(items: readonly HistoryItem[]): LibraryRowData[] {
+  return items.map(({id,title,kind,subtitle,at,material}) => ({id,title,at,tags:material?.tags,
+    description:[material ? MATERIAL_SOURCE_LABELS[material.kind] : names[kind],subtitle].filter(Boolean).join(' · '),
+  }))
 }
 
 export function PersonRows({ items, openItem }: { items: HistoryItem[]; openItem: (id: string) => void }) {
@@ -110,7 +113,7 @@ export function HistoryHome({ openLibrary, openItem }: { openLibrary: () => void
     {!!materials?.candidates && <button type="button" className="v2-link" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates} 项</button>}
     <Issue text={index.error} retry={index.refresh}/>
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
-    {data?.total ? <Rows items={data.items} openItem={openItem}/>
+    {data?.total ? <LibraryRows items={libraryRows(data.items)} openItem={openItem}/>
       : data ? <div className="v2-empty">{data.available
         ? <><p>找到 {data.available} 项可导入的资料。</p>
           <button type="button" className="v2-link" onClick={openLibrary}>查看可导入的资料</button></>
@@ -122,67 +125,53 @@ export function HistoryHome({ openLibrary, openItem }: { openLibrary: () => void
 export function HistoryPanel({ itemId, openItem, back }: {
   itemId?: string; openItem: (id: string) => void; back: () => void
 }) {
-  const [kind, setKind] = useState<HistoryKind | ''>('')
-  const [offset, setOffset] = useState(0)
+  const {scope} = useContext(V2Client)
   const [receipt, setReceipt] = useState<HistoryImport>()
-  const [savedQuery,setSavedQuery] = useState<MaterialQuery>({offset:0})
+  const [libraryQuery,setLibraryQuery] = useState<MaterialQuery>({offset:0})
   const [candidateQuery,setCandidateQuery] = useState<MaterialQuery>({offset:0})
   const [fromCandidates,setFromCandidates] = useState(false)
+  const [lastSummary,setLastSummary] = useState<Pick<HistoryList,'scope'|'available'|'total'|'counts'|'importedAt'|'sourceIssue'>>()
   const materials = useMaterials()
   const pending = itemId === MATERIAL_RECOMMENDATIONS
-  const limit = 30
-  const params = new URLSearchParams({limit:String(limit),offset:String(offset)})
-  if (kind) params.set('kind', kind)
-  const index = useV2Read(itemId && !pending ? undefined : ROOT + '?' + params, listOf, 15_000, materials?.revision)
+  const params = useMaterialParams(libraryQuery)
+  const index = useV2Read(itemId && !pending ? undefined : resourceQuery(ROOT,params), listOf, 15_000, materials?.revision)
+  const data = index.data
+  useEffect(() => {
+    if (!data) return
+    const {scope,available,total,counts,importedAt,sourceIssue} = data
+    setLastSummary({scope,available,total,counts,importedAt,sourceIssue})
+  },[data])
+  const summary = data ?? (lastSummary?.scope === scope ? lastSummary : undefined)
   const write = useV2Write(receiptOf)
   const openRecord = (id: string) => {setFromCandidates(pending);openItem(id)}
-  const selectKind = (next: HistoryKind | '') => {setKind(next);setOffset(0)}
   const importOld = async () => {
     const result = await write.post<HistoryImport>(ROOT + '/import', {})
     if (!result) return
     setReceipt(result)
-    setOffset(0)
+    setLibraryQuery(query => ({...query,offset:0}))
     await index.refresh()
   }
   if (itemId?.startsWith('ticket:')) return <div className="v2-empty">这张工单已不可用。 <button className="v2-link" onClick={back}>返回资料库</button></div>
   if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} back={fromCandidates ? () => openItem(MATERIAL_RECOMMENDATIONS) : back}/>
   if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem}/>
-  const data = index.data
   return <section className="v2-history" aria-label="资料库"><style>{historyStyle}</style>
-    <div className="v2-section-head v2-history-head"><h2><V2Icon name="book"/>资料库</h2>
-      {data && <button className="v2-button" disabled={write.busy || (!data.available && data.total === (data.counts.material ?? 0))} onClick={importOld}>{write.busy ? '正在导入…' : data.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
+    <div className="v2-library-head">
+      <nav className="v2-history-filter" aria-label="资料库视图">
+        <button type="button" aria-pressed={!pending} onClick={() => {if (pending) back()}}>全部资料{summary ? ` ${summary.total}` : ''}</button>
+        <button type="button" aria-pressed={pending} onClick={() => {if (!pending) openItem(MATERIAL_RECOMMENDATIONS)}}>待确认{materials ? ` ${materials.candidates}` : ''}</button>
+      </nav>
+      {summary && <button type="button" className="v2-link v2-library-import"
+        disabled={write.busy || (!summary.available && summary.total === (summary.counts.material ?? 0))}
+        onClick={importOld}>{write.busy ? '正在导入…' : summary.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
     {receipt && <p className="v2-feedback" role="status">本次新增 {receipt.added} 项，更新 {receipt.updated} 项，已有 {receipt.unchanged} 项内容相同。已导入旧版资料共 {receipt.total} 项。
       {!!receipt.retained && ` 有 ${receipt.retained} 项来源已移走，保留上次导入的版本。`}
       {!!receipt.incomplete && ` 有 ${receipt.incomplete} 项来源尚待补全。`}</p>}
     <Issue text={write.error}/>
-    <Issue text={index.error} retry={index.refresh}/>
-    <Issue text={data?.sourceIssue} retry={index.refresh}/>
-    {pending ? <>
-      <nav className="v2-history-filter" aria-label="资料分类">
-        <button type="button" onClick={() => {selectKind('');back()}}>全部 {data?.total ?? ''}</button>
-        {materials && <button type="button" onClick={() => {selectKind('material');back()}}>已保存 {data?.counts.material ?? ''}</button>}
-        <button type="button" aria-pressed="true">待确认 {materials?.candidates ?? ''}</button>
-      </nav>
-      <MaterialCollection key="candidate" state="candidate" query={candidateQuery} change={setCandidateQuery} openItem={openRecord}/>
-    </> : !data && !index.error && <p className="v2-quiet" role="status">正在读取资料…</p>}
-    {!pending && data && <>
-      <nav className="v2-history-filter" aria-label="资料分类">
-        <button aria-pressed={!kind} onClick={() => selectKind('')}>全部 {data.total}</button>
-        {HISTORY_KINDS.filter(k => data.counts[k] || k === kind || k === 'material' && materials).map(k =>
-          <button key={k} aria-pressed={kind === k} onClick={() => selectKind(k)}>{names[k]} {data.counts[k] ?? 0}</button>)}
-        {materials && <button type="button" aria-pressed="false" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates}</button>}
-      </nav>
-      {kind === 'material' ? <MaterialCollection key="saved" state="saved" query={savedQuery} change={setSavedQuery} openItem={openRecord}/>
-        : data.total ? data.items.length ? kind === 'person' ? <PersonRows items={data.items} openItem={openItem}/> : <Rows items={data.items} openItem={openRecord}/>
-        : <p className="v2-empty">这一页没有资料。</p>
-        : <div className="v2-empty">{data.available
-          ? <><strong>找到 {data.available} 项已有资料</strong><p>导入后可按类别查看群聊、人物和文档。</p></>
-          : data.sourceIssue ? '暂时无法核对可导入的旧记录。' : '可从对话、工单或交付文档保存资料。'}</div>}
-      {kind !== 'material' && (offset > 0 || data.nextOffset !== undefined) && <nav aria-label="资料翻页">
-        <button className="v2-link" disabled={!offset} onClick={() => setOffset(Math.max(0,offset-limit))}>上一页</button>
-        <span>第 {Math.floor(offset/limit)+1} 页</span>
-        <button className="v2-link" disabled={data.nextOffset === undefined} onClick={() => data.nextOffset !== undefined && setOffset(data.nextOffset)}>下一页</button></nav>}
-    </>}
+    <Issue text={summary?.sourceIssue ?? (pending ? index.error : undefined)} retry={index.refresh}/>
+    {pending ? <MaterialRecommendations query={candidateQuery} change={setCandidateQuery} openItem={openRecord}/>
+      : <LibraryBrowse query={libraryQuery} change={setLibraryQuery} openItem={openRecord} error={index.error} refresh={index.refresh}
+        data={data && {items:libraryRows(data.items),matched:data.matched ?? data.total,filters:data.filters,nextOffset:data.nextOffset}}
+        empty={data?.available ? `有 ${data.available} 项旧版资料可导入。` : undefined}/>}
   </section>
 }
 

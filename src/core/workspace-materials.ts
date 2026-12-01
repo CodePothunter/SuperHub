@@ -92,13 +92,14 @@ export interface MaterialItem {
   ownerOnly?: true
 }
 export interface MaterialDetail extends MaterialItem { body: string; document?: Omit<V2Attachment, 'content' | 'media'> }
+export interface MaterialFilters {tags:string[]; workspaces:{id:string;name:string}[]}
 export interface MaterialList {
   scope: string
   items: MaterialItem[]
   saved: number
   candidates: number
   nextOffset?: number
-  filters?: {tags:string[]; workspaces:{id:string;name:string}[]}
+  filters?: MaterialFilters
 }
 export type MaterialMarker = Pick<MaterialItem, 'id' | 'source' | 'state'>
 export interface MaterialMarkers {scope:string;items:MaterialMarker[];candidates:number}
