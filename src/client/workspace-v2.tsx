@@ -39,7 +39,7 @@ import { DocumentBody, DocumentReader, requestSource, SourceComparison, useDocum
   type DocumentRequest } from './workspace-document.tsx'
 import { WORKSPACE_DOCUMENT_STYLE } from './workspace-document-style.ts'
 import { materialSource, type MaterialItem } from '../core/workspace-materials.ts'
-import { MaterialNavigation, SaveMaterialButton } from './workspace-materials.tsx'
+import { MATERIAL_RECOMMENDATIONS, MaterialNavigation, SaveMaterialButton } from './workspace-materials.tsx'
 
 interface Props { scope: string; native?: () => void; configure: boolean; version?: string; reloadBrain: () => Promise<void> }
 type Place = { view: SuperhubSurface | 'profile'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'; delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string }
@@ -276,6 +276,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const selecting = place.view === 'workspace' && !!workspace
   const workspaceHeading = selecting && !panel && !place.delegation && shown
   const reading = selecting && panel && !!place.session
+  const libraryDetail = place.view === 'history' && !!place.item && place.item !== MATERIAL_RECOMMENDATIONS && !place.item.startsWith('ticket:')
   const liaisonSession = selecting && view?.sessions.find(s => s.id === (panel ? visibleSession : delegation?.sessionId))
   const liaisonOrder = liaisonSession && (delegation?.sessionId === liaisonSession.id ? delegation.id
     : !place.delegation && liaisonSession.delegationIds.length === 1 ? liaisonSession.delegationIds[0] : undefined)
@@ -326,7 +327,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     <div className="v2-document-origin" hidden={!!documentRequest && !comparingConversation && !comparingLiaison}
       data-comparing={comparingConversation || comparingLiaison || undefined}>
     <main ref={page} hidden={comparingLiaison} className={'v2-page' + (reading ? ' reading' : '')} tabIndex={-1}><div className={'v2-bound' + (place.view === 'today' ? ' v2-home' : '')}>
-      <div className={'v2-hero' + (place.view === 'workspace' ? ' v2-work-hero' : '')}><div>{place.view === 'today' && <div className="v2-eyebrow">
+      {!libraryDetail && <div className={'v2-hero' + (place.view === 'workspace' ? ' v2-work-hero' : '')}><div>{place.view === 'today' && <div className="v2-eyebrow">
         {new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}</div>}
         {place.view === 'history' && <button className="v2-link" onClick={() => go({ view: 'today' })}><V2Icon name="back"/>返回今天</button>}
         {place.view === 'profile' && <button className="v2-link" onClick={backFromProfile}><V2Icon name="back"/>{place.item ? '返回导入记录' : '返回'}</button>}
@@ -352,7 +353,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
           <button className="v2-link" onClick={() => setPopup('export')}>导出</button>
         </div>}
         {place.view === 'profile' && <button className="v2-link" onClick={() => setPopup('export')}>导出</button>}
-      </div>
+      </div>}
       {pendingList(place.view === 'today')}
       <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})} revision={noticeRevision}/>
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">

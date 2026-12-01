@@ -3,10 +3,12 @@ import { materialTextKey, type MaterialFilters } from '../core/workspace-materia
 import { json, type Route } from './http.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { currentPeopleSources, historySources, type HistoryDependencies, type HistorySource } from './workspace-history-sources.ts'
-import { historyDigest, materialize, visibleHistorySnapshot, WorkspaceHistoryStore, type HistoryIndex, type HistorySnapshot } from './workspace-history-store.ts'
+import { historyDigest, historyObjectReferences, materialize, visibleHistorySnapshot, WorkspaceHistoryStore, type HistoryIndex, type HistorySnapshot } from './workspace-history-store.ts'
 import { cleanupHistory, historyPersonExcluded } from './workspace-history-cleanup.ts'
 import { registerSpeakers } from '../core/workspace-avatars.ts'
 import { matchesMaterialText, materialSearch, type WorkspaceMaterials } from './workspace-materials.ts'
+
+const requestIdPattern = /^[A-Za-z0-9_-]{1,128}$/
 
 function numberOption(params: URLSearchParams, name: string, fallback: number, min: number, max: number) {
   const raw = params.get(name)
@@ -41,13 +43,16 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
 
   function importableSources(index: HistoryIndex) {
     const sources = historySources(deps)
-    for (const sourceId of sources.keys()) if (historyPersonExcluded(index,sourceId)) sources.delete(sourceId)
+    const deleted = new Set(Object.values(index.deletions?.receipts ?? {}))
+    for (const sourceId of sources.keys()) if (deleted.has(sourceId) || historyPersonExcluded(index,sourceId)) sources.delete(sourceId)
     return sources
   }
 
   async function capture(id: string) {
     const index = store.load(), key = 'req-' + id
+    if (index.deletions?.receipts[key]) return workspaceError(409,'本次请求标识已用于删除资料')
     store.finishCleanup(index)
+    store.finishDeletions(index)
     // Receipts produced with the old catalog counted a different set of sources.
     if (index.schema === 1) {
       index.schema = 2
@@ -86,8 +91,29 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
     return receipt
   }
   function importHistory(id: unknown) {
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return workspaceError(400,'请提供有效的导入请求标识')
+    if (typeof id !== 'string' || !requestIdPattern.test(id)) return workspaceError(400,'请提供有效的导入请求标识')
     return update(() => capture(id))
+  }
+  function deleteHistory(id: string, requestId: unknown) {
+    if (typeof requestId !== 'string' || !requestIdPattern.test(requestId)) return workspaceError(400,'请提供有效的资料删除请求标识')
+    return update(() => {
+      const index = store.load(), deletion = index.deletions, key = 'req-' + requestId
+      const previous = deletion?.receipts[key]
+      if (index.receipts[key] || (previous && previous !== id)) return workspaceError(409,'本次请求标识已用于另一项资料操作')
+      if (!previous) {
+        const row = Object.hasOwn(index.entries,id) ? index.entries[id] : undefined
+        if (!visibleHistorySnapshot(row)) return workspaceError(404,'当前资料库没有这条已导入记录')
+        delete index.entries[id]
+        if (index.cleanup) delete index.cleanup.documents[id]
+        index.deletions = {
+          receipts:{...deletion?.receipts,[key]:id},
+          pendingObjects:[...new Set([...(deletion?.pendingObjects ?? []),...historyObjectReferences([row])])],
+        }
+        store.save(index)
+      }
+      store.finishDeletions(index)
+      return {scope,ok:true}
+    })
   }
   function list(index: HistoryIndex, params: URLSearchParams): HistoryList {
     const kind = params.get('kind')
@@ -181,6 +207,7 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
     if (method === 'POST' && seg.length === 3 && seg[2] === 'import') return send(await importHistory(body.requestId))
     if (method === 'POST' && seg.length === 4 && seg[2] === 'cleanup' && (seg[3] === 'preview' || seg[3] === 'apply'))
       return send(await update(() => cleanupHistory(store,body,seg[3] === 'apply')))
+    if (method === 'POST' && seg.length === 4 && seg[3] === 'delete') return send(await deleteHistory(seg[2]!,body.requestId))
     if (method !== 'GET') return workspaceError(404,'没有这个历史资料操作')
     const index = store.load()
     if (seg.length === 2) return send(list(index,url.searchParams))
@@ -196,7 +223,7 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
       const detail = archived ? store.detail(archived) : materialize(await live!.detail())
       const speakers = detail.messages.flatMap(m=>m.speakerId ? [m.speakerId] : [])
       const portraits = item.kind === 'room' ? {...registerSpeakers(detail.portraits ?? {},speakers),...deps.rooms.knownPortraits?.(speakers)} : undefined
-      return send({ scope,item,...detail,...portraits && {portraits},links:detail.links.filter(link =>
+      return send({ scope,item,...detail,origin:archived ? 'import' : undefined,...portraits && {portraits},links:detail.links.filter(link =>
         visibleHistorySnapshot(index.entries[link.id]) || link.id.startsWith('room:')) })
     }
     if (seg.length === 5 && seg[3] === 'attachments') {

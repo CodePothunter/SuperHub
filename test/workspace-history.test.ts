@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine } from '../src/core/engine.ts'
 import type { Ticket } from '../src/core/model.ts'
 import { FileStore } from '../src/core/store.ts'
-import { historyItemId, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryList, type PeopleList } from '../src/core/workspace-history.ts'
+import { historyItemId, type HistoryAttachment, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryList, type PeopleList } from '../src/core/workspace-history.ts'
 import { BrainRepo } from '../src/dsh/brain.ts'
 import { serveApi } from '../src/dsh/http.ts'
 import type { Agent, HostContext, SessionEventLike } from '../src/dsh/ports.ts'
@@ -270,6 +270,79 @@ describe('历史资料导入与跨端读取', () => {
     expect(off.sourceIssue).toBeTruthy()
     expect((await t.call<HistoryDetail>(room)).result.messages).toEqual(continued)
     expect(t.run).not.toHaveBeenCalled(); expect(t.dispatch).not.toHaveBeenCalled()
+  })
+
+  it('删除已导入的资料并在重启后跳过原来源，保留同内容附件和群聊原始回执', async () => {
+    const t = fixture()
+    const source = 'projects/一组/docs/核对.md', otherSource = 'projects/二组/docs/核对.md'
+    const body = '# 复核流程\n\n记录接入时间。'
+    t.file(source,body)
+    t.file(otherSource,body)
+    const path = t.detail('project','一组'), other = t.detail('project','二组'), room = t.detail('room','weekly')
+    const request = {requestId:'delete-project'}
+    expect((await t.call<HistoryDetail>(room)).result.origin).toBeUndefined()
+    expect((await t.call(room+'/delete',request)).code).toBe(404)
+    expect((await t.importWith('import-before-delete')).result).toMatchObject({added:3,total:3})
+    const item = (await t.call<HistoryDetail>(path)).result
+    expect(item.origin).toBe('import')
+    expect((await t.call<HistoryDetail>(room)).result.origin).toBe('import')
+    const attachment = path+'/attachments/'+encodeURIComponent(item.attachments[0]!.id)
+    const otherFile = (await t.call<HistoryDetail>(other)).result.attachments[0]!.id
+    const otherAttachment = other+'/attachments/'+encodeURIComponent(otherFile)
+    const storage = new WorkspaceHistoryStore(t.root,t.scope)
+    const before = storage.load(), saved = before.entries[item.item.id]!
+    const ownObject = join(t.root,'ops','superhub-history-' + workspaceFingerprint(t.scope),'objects',saved.detail)
+    expect(saved.files[0]?.digest).toBe(before.entries['project:二组']?.files[0]?.digest)
+    expect((await t.call(path+'/delete',request,{owner:false})).code).toBe(403)
+    expect((await t.call(path+'/delete',request,{marker:false})).code).toBe(403)
+    expect((await t.call(path+'/delete',request,{scope:'other'})).code).toBe(409)
+    expect((await t.call(path+'/delete',{requestId:'../escape'})).code).toBe(400)
+    expect((await t.call(path+'/delete',{requestId:'import-before-delete'})).code).toBe(409)
+    const removed = await t.call(path+'/delete',request)
+    expect(removed).toEqual({code:200,result:{scope:t.scope,ok:true}})
+    expect((await t.call<HistoryList>('?q=一组')).result).toMatchObject({total:2,available:2,matched:0})
+    expect((await t.call(path)).code).toBe(404)
+    expect((await t.call(attachment)).code).toBe(404)
+    expect((await t.call<HistoryAttachment>(otherAttachment)).result.attachment.content).toBe(body)
+    expect(existsSync(ownObject)).toBe(false)
+    expect(readFileSync(join(t.root,source),'utf8')).toBe(body)
+    expect((await t.call(room+'/delete',request)).code).toBe(409)
+    expect((await t.importWith(request.requestId)).code).toBe(409)
+    expect((await t.call(room+'/delete',{requestId:'delete-room'})).code).toBe(200)
+    expect((await t.call<HistoryDetail>(room)).result.origin).toBeUndefined()
+    expect((await t.call(room+'/delete',{requestId:'delete-live-room'})).code).toBe(404)
+
+    t.restart()
+    expect((await t.call(path+'/delete',request))).toEqual(removed)
+    expect((await t.importWith('import-after-delete')).result).toMatchObject({added:0,unchanged:1,total:1})
+    expect((await t.call<HistoryList>()).result.items.map(row => row.id)).toEqual(['project:二组'])
+    expect((await t.call<HistoryAttachment>(otherAttachment)).result.attachment.content).toBe(body)
+  })
+
+  it('可删除已经过章节清理的导入文档，回收失败后重放删除请求', async () => {
+    const t = cleanupFixture()
+    await t.importWith('before-delete-cleaned')
+    const preview = (await t.preview()).result
+    expect((await t.apply(preview.previewId)).code).toBe(200)
+    const cleaned = t.index().entries[t.input.document.id]!.detail
+    const path = t.detail('document',t.documentPath)
+    expect((await t.call<HistoryDetail>(path)).result.body).toBe(t.retained)
+    const interrupt = vi.spyOn(WorkspaceHistoryStore.prototype,'finishDeletions')
+      .mockImplementationOnce(() => workspaceError(503,'模拟发布后中断'))
+    const request = {requestId:'delete-cleaned'}
+    try { expect((await t.call(path+'/delete',request)).code).toBe(503) }
+    finally { interrupt.mockRestore() }
+    expect(existsSync(t.object(cleaned))).toBe(true)
+    expect((await t.call(path)).code).toBe(404)
+    expect(t.index().cleanup?.documents[t.input.document.id]).toBeUndefined()
+    t.restart()
+    expect((await t.call(path+'/delete',request)).code).toBe(200)
+    expect(existsSync(t.object(cleaned))).toBe(false)
+    expect((await t.apply(preview.previewId)).code).toBe(200)
+    expect((await t.importWith('after-delete-cleaned')).code).toBe(200)
+    expect((await t.call(path)).code).toBe(404)
+    expect((await t.call(t.detail('person','刘老师'))).code).toBe(404)
+    expect(readFileSync(join(t.root,t.documentPath),'utf8')).toBe(t.original)
   })
 
   it('只收公开资料、区分人物和组织、按组织和重要性分页并保留已移走的原文', async () => {

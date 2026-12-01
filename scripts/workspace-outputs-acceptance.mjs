@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
@@ -31,8 +31,15 @@ try {
   codexStaff(host.brain)
   const importedTitle = '旧版上线核对'
   const importedBody = '交接窗口需预留二十分钟'
+  const importedFile = join(host.brain,'inbox','旧版上线核对.md')
+  const importedMarkdown = [
+    importedBody + '。', '', '## 验收条件', '',
+    '| 核对项目 | 实际结果 |', '| --- | --- |', '| 接入版本 | 显示历史记录中的原始版本 |', '',
+    '```text', 'release-acceptance-'.repeat(18), '```', '',
+  ].join('\n')
   mkdirSync(join(host.brain,'inbox'),{recursive:true})
-  writeFileSync(join(host.brain,'inbox','旧版上线核对.md'),`# ${importedTitle}\n\n${importedBody}。\n`)
+  writeFileSync(importedFile,importedMarkdown)
+  writeFileSync(join(host.brain,'inbox','旧版发布约定.md'),'发布后在工单记录版本与复核结果。\n')
   await host.start()
   const password = randomUUID()
   await host.api('/settings/password', {password})
@@ -321,8 +328,11 @@ try {
   assert.equal(omittedImages,0)
   assert.equal(attachments.length,3)
   await say(desktop,'用刚引用的资料继续核对首页入口。')
-  const laterGroup = (await get(base + '/orders/' + place(desktop).get('order'))).order.sessionId
-  const laterTurn = (await get(base + '/sessions/' + laterGroup)).messages.find(message => message.text.includes('用刚引用的资料继续核对首页入口'))
+  const laterHash = new URL(desktop.url()).hash
+  const laterOrder = place(desktop).get('order')
+  const laterGroup = (await get(base + '/orders/' + laterOrder)).order.sessionId
+  const laterDialogue = await get(base + '/sessions/' + laterGroup)
+  const laterTurn = laterDialogue.messages.find(message => message.text.includes('用刚引用的资料继续核对首页入口'))
   assert.deepEqual(laterTurn.inputAttachments.map(attachment => attachment.id),attachments.map(attachment => attachment.id))
   passed('对话原话可直接保存。交付推荐经主人确认后入库，重启后从资料库打开原版，后续同工作区工单能引用正文和两张配图')
 
@@ -369,13 +379,17 @@ try {
   const detail = desktop.getByRole('article',{name:'资料详情'})
   await button(detail,'编辑资料').click()
   await detail.getByLabel('标题',{exact:true}).fill('每次上线前的巡检办法')
-  await detail.getByLabel('标签',{exact:true}).fill('现场验收，团队交接')
+  await detail.getByLabel('标签',{exact:true}).fill('验收，团队交接')
   await button(detail,'保存修改').click()
   await detail.getByRole('heading',{name:'每次上线前的巡检办法',exact:true}).waitFor()
   const edited = (await get('/v2/library/'+encodeURIComponent(saved.id))).item
   assert.equal(edited.version,first.attachment.version)
-  assert.deepEqual(edited.tags,['现场验收','团队交接'])
+  assert.deepEqual(edited.tags,['验收','团队交接'])
+  assert.equal(await desktop.getByRole('heading',{name:'资料库',exact:true}).count(),0)
+  assert.equal(await detail.getByRole('heading',{name:edited.title,level:1}).count(),1)
+  await picture(desktop,'library-detail-desktop')
   await button(detail,'返回资料列表').click()
+  await search.tag.selectOption('验收')
   await button(savedList,'每次上线前的巡检办法').waitFor()
   assert.equal(await search.keyword.inputValue(),'工作区中的工单')
   await picture(desktop,'library-search-desktop')
@@ -395,6 +409,68 @@ try {
   await button(mobileList,'每次上线前的巡检办法').waitFor()
   await picture(mobile,'library-search-mobile')
   passed('模型筛选交付并提供标签。桌面可按正文、标签、工作区、来源组合定位，修改标题和标签后手机可按新标签与标题找回同一版本')
+
+  const learned = (await host.api('/v2/library/save?' + new URLSearchParams({scope}),{
+    requestId:randomUUID(),source:{kind:'message',workspaceId:workspace,sessionId:laterGroup,
+      traceId:laterTurn.traceId ?? laterDialogue.traceId,messageId:laterTurn.id},
+  })).item
+  await until(async () => (await get('/v2/library/' + encodeURIComponent(learned.id))).item.tags?.includes('验收'),'下一条资料收到用户修正的主题标签')
+  passed('修正「现场验收」为「验收」后，同工作区新保存的资料收到按修正生成的标签')
+
+  await button(mobileList,'清除筛选').click()
+  await tools(mobileList).keyword.fill(importedBody)
+  await button(mobileList,importedTitle).click()
+  const mobileDetail = mobile.getByRole('article',{name:'资料详情'})
+  await mobileDetail.getByRole('heading',{name:importedTitle,level:1}).waitFor()
+  await mobileDetail.getByRole('heading',{name:'验收条件',exact:true}).waitFor()
+  const mobileProse = mobileDetail.locator('.v2-library-prose')
+  assert.ok((await mobileProse.boundingBox()).width < 390)
+  await picture(mobile,'library-detail-mobile')
+  await button(mobileDetail,'删除资料').click()
+  const mobileConfirm = mobile.getByRole('dialog',{name:'删除资料'})
+  await mobileConfirm.getByText(importedTitle,{exact:false}).waitFor()
+  await picture(mobile,'library-delete-mobile')
+  await button(mobileConfirm,'确认删除').click()
+  await mobileList.getByText('没有符合条件的资料。',{exact:true}).waitFor()
+  assert.equal(await tools(mobileList).keyword.inputValue(),importedBody)
+  await button(mobile,'重新导入旧版资料').click()
+  await mobile.getByText(/本次新增/).waitFor()
+  const afterImport = (await get('/v2/history')).items
+  assert.equal(afterImport.some(item => item.title === importedTitle),false)
+  assert.ok(afterImport.some(item => item.title === '旧版发布约定'))
+  assert.equal(readFileSync(importedFile,'utf8'),importedMarkdown)
+  passed('窄屏详情可读长代码和表格，删除导入项后保留搜索和原文件，重新导入跳过该项')
+
+  await button(savedList,edited.title).click()
+  const deleteSaved = button(detail,'删除资料')
+  await deleteSaved.click()
+  const confirm = desktop.getByRole('dialog',{name:'删除资料'})
+  await confirm.getByText(edited.title,{exact:false}).waitFor()
+  await desktop.keyboard.press('Escape')
+  await confirm.waitFor({state:'hidden'})
+  assert.equal(await deleteSaved.evaluate(element => document.activeElement === element),true)
+  await button(detail,'阅读保存的文档').waitFor()
+  await deleteSaved.click()
+  await button(confirm,'确认删除').click()
+  await savedList.waitFor()
+  await button(savedList,edited.title).waitFor({state:'hidden'})
+  assert.equal(await search.keyword.inputValue(),'工作区中的工单')
+  assert.equal((await get('/v2/history')).total,total-1)
+  assert.equal((await get('/v2/library')).items.some(item => item.id === saved.id),false)
+  assert.equal(await assetDigest(first,firstFile.media[0].id),firstFile.media[0].id)
+
+  await desktop.goto(host.base + '/' + laterHash)
+  await button(desktop,'引用已有资料').click()
+  await picker.getByRole('searchbox',{name:'搜索可引用的资料'}).fill(edited.title)
+  await picker.getByText('没有符合条件的资料。',{exact:true}).waitFor()
+  const sentCitation = await host.api('/input-attachments/' + attachments[0].id + '?' + new URLSearchParams({
+    scope,workspaceId:workspace,sessionId:laterGroup,workOrderId:laterOrder,
+  }),undefined,{raw:true})
+  assert.equal(sentCitation.status,200)
+  assert.match(await sentCitation.text(),/首页可以进入已有资料/)
+  await desktop.goto(host.base + '/' + firstHash)
+  await button(reader,'存为资料').waitFor()
+  passed('桌面可以取消或确认删除，书本列表和计数更新，原交付与已发送的引用仍然可读')
   assert.deepEqual(errors,[])
 } finally {
   await browser?.close()
