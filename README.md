@@ -25,14 +25,14 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## 快速开始
 
-需要 **Node.js 24+** 和 **DSH Web**。当前源码构建固定使用 DSH `0.2.2-rc.5`，建议同时安装 Git。[DSH rc.5 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
+需要 **Node.js 24+** 和 **DSH Web 0.2.2-rc.5**，建议同时安装 Git。[DSH rc.5 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `.tgz` 安装包，并按该版本的发行说明选择 DSH 版本。在运行 DSH 的机器上，将示例中的路径换成实际包路径。从当前源码体验链接器可按下方步骤打包。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.6.0.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-version.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.6.0.tgz
 dsh web
 ```
 
