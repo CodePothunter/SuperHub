@@ -196,6 +196,13 @@ describe('接口挂载方式', () => {
       await serveApi(fakeReq('GET', `/chief/api${path}`), res, 'public', [echo])
       expect(out.status, path).toBe(403)
     }
+    // 空段、编码斜杠和编码字母：路由按分段匹配（如 seg[0]==='settings' && seg[1]==='connectors'），这些写法也要拦
+    for (const [method, path] of <[string, string][]>[['POST', '//settings/connectors/configure'], ['POST', '/settings%2Fconnectors/configure'], ['POST', '/settings//password'],
+      ['POST', '/tickets/T-1//execution-plan'], ['POST', '//tickets/T-1/execution-plan'], ['POST', '//setup'], ['GET', '//settings'], ['GET', '/%73ettings']]) {
+      const { res, out } = fakeRes()
+      await serveApi(fakeReq(method, `/chief/api${path}`, { 'x-chief-request': '1' }, '{}'), res, 'public', [echo])
+      expect(out.status, `${method} ${path}`).toBe(403)
+    }
     const { res, out } = fakeRes()
     await serveApi(fakeReq('GET', '/chief/api/state'), res, 'public', [echo])
     expect(JSON.parse(out.body)).toEqual({ path: '/state', via: 'public' })
