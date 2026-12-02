@@ -136,11 +136,12 @@ try {
   await check('A2 已归档页只读：横幅与恢复可见，写入口不在', async () => {
     const banner = desktop.getByRole('region', {name: '工作区已归档'})
     await banner.waitFor({timeout: 8_000})
+    const directory = desktop.getByRole('region', {name: '项目目录', exact: true})
+    await directory.getByText(project, {exact: true}).waitFor({timeout: 8_000})
     assert.ok(await banner.getByRole('button', {name: '恢复', exact: true}).isVisible())
     for (const name of ['新建工单', '新建会话', '归档工作区', '绑定目录', '修改', '解除', '编辑工作区']) {
       assert.equal(await desktop.getByRole('button', {name, exact: true}).count(), 0, '不应出现「' + name + '」')
     }
-    assert.ok(await desktop.getByText(project).first().isVisible(), '项目目录照常显示')
     await picture(desktop, 'a2-archived-page')
   })
   await check('A3 写已归档工作区的接口返回 409', async () => {
