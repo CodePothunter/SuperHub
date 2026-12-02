@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { SessionEventLike } from './ports.ts'
+import { teamMessageSender, type TeamMessageSource } from './native-teams.ts'
 
 export interface DiscussionReceipt { id: string; title: string; requestId?: string }
 export type RoomResultStatus = 'partial' | 'ready'
@@ -20,7 +21,7 @@ export const roomResultId = (session: string, requestId: string, status: Discuss
 
 interface NativeInput {
   id?: string
-  source?: { kind?: string; rpcId?: string; senderSessionId?: string }
+  source?: TeamMessageSource
   content?: unknown
 }
 
@@ -66,7 +67,8 @@ export function historicalRoomResult(events: readonly SessionEventLike[], room: 
         if (source.rpcId !== room.id) return started ? result() : undefined
         started = true
       }
-      if (started && source?.kind === 'agent-message' && teammateIds.has(source.senderSessionId ?? '') && roomText(input?.content).trim()) {
+      const sender = teamMessageSender(source, room.session)
+      if (started && sender && teammateIds.has(sender) && roomText(input?.content).trim()) {
         hasReport = true
         reply = undefined
       }

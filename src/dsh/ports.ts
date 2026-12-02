@@ -1,7 +1,7 @@
 /**
  * 本插件用到的 DSH 服务的最小结构类型。
  *
- * 只声明实际调用的那一小部分，签名对照 dsh 0.2.2-rc.1 的 .d.ts 核对过。这样插件不在编译期
+ * 只声明实际调用的那一小部分，签名参照 DSH 0.2.2-rc.5。这样插件不在编译期
  * 绑定几十个 @deepseek-ai 包；DSH 升级时，需要检查的接口全在这一个文件里。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -16,7 +16,7 @@ export interface SessionEventLike { readonly type: string; readonly seq: number;
 /** A DSH step can admit host-provided context alongside claimed inbox input. */
 export interface StepInput {
   readonly content?: unknown
-  readonly source?: { readonly kind?: string; readonly rpcId?: string; readonly senderSessionId?: string }
+  readonly source?: { readonly kind?: string; readonly rpcId?: string; readonly senderSessionId?: string; readonly callId?: string }
 }
 export type StepDecision = {kind: 'reject'} | {kind: 'enter'; messages: StepInput[]; startsRequestSeries?: true}
 
@@ -64,21 +64,34 @@ export interface SubagentResult {
   readonly stopReason: string
 }
 
+export interface NativeSubagentRequest {
+  parent: Agent
+  prompt: ContentBlock[]
+  cwd?: string
+  outputSchema?: object
+  agentOptions?: Partial<ModelSelection>
+}
+interface NativeSubagentStart { provider: string; childId?: string; label: string; name?: string; signal: AbortSignal; delivery: 'parent' | 'caller' }
+interface NativeSubagentActivation { readonly childId: string; readonly result: Promise<SubagentResult>; dispose(): Promise<void> }
+type NativeSubagentDescendant = { readonly id: string; readonly path?: string; readonly parentId: string } & (
+  { readonly kind: 'child'; readonly mode: 'one-shot' | 'continuable' | 'external' } |
+  { readonly kind: 'diagnostic'; readonly reason: 'corrupt' | 'unavailable' | 'unsupported' }
+)
+
 /** dsh-subagent：SubagentRuntime */
 export interface Subagents {
-  prompt?(request: { requestId: string; parentSessionId: string; childSessionId: string; mode: 'continuable'; delivery: 'queue' | 'steer'; content: readonly TextBlock[] }, signal: AbortSignal): Promise<{ messageId: string }>
+  prompt?(request: { requestId: string; childSessionId: string; delivery: 'queue' | 'steer'; content: readonly TextBlock[];
+    parentSessionId?: string; mode?: 'continuable' }, signal: AbortSignal): Promise<{ messageId: string }>
+  rootOf?(agent: Agent): Agent
+  namesOf?(agent: Agent): { readonly self: string; readonly parent?: string }
+  listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly NativeSubagentDescendant[]>
+  interrupt?(childSessionId: string, authority: { kind: 'ancestor'; agent: Agent }): void
 
   list(): string[]
   getProvider(name: string): { readonly capabilities: { readonly outputSchema: boolean; readonly agentOptions: boolean } } | undefined
   registerProvider?(provider: SubagentProvider): () => void
-  startActivation(spec: {
-    provider: string
-    childId?: string
-    label: string
-    request: { prompt: ContentBlock[]; parent: Agent; cwd?: string; outputSchema?: object; agentOptions?: { provider?: string; model?: string; reasoningEffort?: string } }
-    signal: AbortSignal
-    delivery: 'parent' | 'caller'
-  }): Promise<{ readonly childId: string; readonly result: Promise<SubagentResult>; dispose(): Promise<void> }>
+  startActivation(spec: NativeSubagentStart & NativeSubagentRequest): Promise<NativeSubagentActivation>
+  startActivation(spec: NativeSubagentStart & { request: NativeSubagentRequest }): Promise<NativeSubagentActivation>
 }
 
 export interface SubagentProvider {
@@ -147,7 +160,7 @@ export interface NativeToolCall {
 }
 
 /** dsh-tools */
-export interface ToolExecution { readonly signal: AbortSignal }
+export interface ToolExecution { readonly signal: AbortSignal; readonly agent?: Agent; readonly callId?: string }
 export interface Tools {
   /** 某个视角（不传是全局，传 Agent 是它限制之后的视角）下能看到的工具定义。 */
   get?(name: string, scope?: unknown): object | undefined
@@ -194,6 +207,19 @@ export interface AgentScope {
   get(name: 'agentPresets'): { composeFrom(ctx: AgentScope, parent: unknown): string | undefined } | undefined
 }
 
+export interface StudioAgentPresets {
+  register(definition: { id: string; name: string; plugins: readonly { name: string; config: object }[] }): Promise<() => Promise<void>>
+}
+
+export interface StudioUserQuestions {
+  answer(agent: Agent, callId: string, payload: { answers: {id: string; selected: string[]; custom?: string}[] }): boolean
+}
+
+export interface StudioMcpManager {
+  list(): readonly {name: string; configured: boolean; status: {state: string; connectedAt?: number}}[]
+  readonly config?: {servers: {get(): Readonly<Record<string,{transport:string; url?:string; headers?:Record<string,string>}>>}}
+}
+
 /** dsh-agent 的 Agent 注册表：查会话的父会话（工具调用方的祖先链），以及建工单桌（只读工单执行者的父会话）。 */
 export interface Agents {
   list?(): Agent[]
@@ -228,6 +254,10 @@ export interface HostContext {
   readonly logger: Logger
   get(name: 'attachments'): NativeAttachmentStore | undefined
   get(name: 'fileUploads'): NativeFileUploads | undefined
+  get(name: 'agentPresets'): StudioAgentPresets | undefined
+  get(name: 'credentials'): import('./connector-studio-store.ts').ConnectorCredentials | undefined
+  get(name: 'userQuestions'): StudioUserQuestions | undefined
+  get(name: 'mcpManager'): StudioMcpManager | undefined
   get(name: 'sessionQuery'): { observeSession(id: string, options?: { signal?: AbortSignal; projectionMode?: 'none' }): Promise<{
     events: readonly SessionEventLike[]
     header?: { readonly id: string; readonly origin?: 'subagent' }
@@ -248,7 +278,8 @@ export interface HostContext {
   on?(name: 'session/event', listener: (session: { readonly id: string }, event: SessionEventLike) => void): () => void
   on?(name: 'tools/change', listener: () => void): () => void
   on?(name: 'agent/created', listener: (event: { readonly agent: Agent }) => void): () => void
-  on?(name: 'agent/pre-step', listener: (event: {readonly agent: Agent}, next: () => Promise<StepDecision>) => Promise<StepDecision>, options?: {prepend?: boolean}): () => void
+  on?(name: 'subagent/start', listener: (event: { readonly id: string; readonly local: boolean }) => void): () => void
+  on?(name: 'agent/pre-step', listener: (event: {readonly agent: Agent; readonly messages: StepInput[]}, next: () => Promise<StepDecision>) => Promise<StepDecision>, options?: {prepend?: boolean}): () => void
   on?(name: 'llm/stream', listener: (options: LlmToolRequest, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>, options?: {prepend?: boolean}): () => void
   on?(name: 'tools/execute', listener: (call: NativeToolCall, next: () => Promise<unknown>) => Promise<unknown>): () => void
   /** 工具执行前的策略瀑布（dsh-tools pipeline）：可等待；`deny` 的理由给模型看，之后不再执行 guard 与工具体。 */
@@ -283,11 +314,14 @@ export interface NativeFileUploads {
   uploadImageStream(input: FileStreamInput & {sessionId: string; mediaType: NativeImageType}): Promise<{receiptId: string; image: NativeImageRef}>
 }
 
-/** DSH 0.2.2-rc.1 native TeamService. The kernel owns roster, inboxes and task lifecycle. */
+/** SuperHub's discussion projection of the native roster and task board. */
 export interface NativeTeamMember { id: string; name: string; role: 'lead' | 'teammate'; status: 'running' | 'inactive' | 'provisioning' | 'failed'; diagnostics: string[] }
+export interface NativeTeamMembership { root: Agent; id: string; role: string; name: string }
 export interface NativeTeams {
-  listMembers(agent: Agent): NativeTeamMember[]
-  listTasks(agent: Agent): { id: string; subject: string; status: string; revision: number; ownerName?: string }[]
-  tryMembership(agent: Agent): { root: Agent; id: string; role: string; name: string } | undefined
-  interrupt(agent: Agent, name: string): { previousStatus: string }
+  listTasks(agent: Agent): { id: string; subject: string; status: string; revision: number; ownerId?: string; ownerName?: string }[]
+  isEnabled?(agent: Agent): boolean
+  setEnabled?(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
+  listMembers?(agent: Agent): NativeTeamMember[]
+  tryMembership?(agent: Agent): NativeTeamMembership | undefined
+  interrupt?(agent: Agent, name: string): { previousStatus: string }
 }

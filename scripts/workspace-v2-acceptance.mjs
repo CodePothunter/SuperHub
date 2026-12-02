@@ -159,7 +159,7 @@ async function checkContinuity(page, scope, list) {
   await page.getByRole('button', {name:/试点联系人林老师/}).click()
   await page.getByRole('heading', {name:'试点联系人林老师'}).waitFor()
   await page.getByText(/是试点的资料对接人/).first().waitFor()
-  await button(page, '返回今天').click()
+  await button(page, 'SuperHub 首页').click()
 
   await button(page, '导出').click()
   const exp = page.getByRole('dialog', {name:'导出给常用的助手'})
@@ -312,7 +312,7 @@ try {
   await button(mobile,'查看全部资料').click()
   await mobile.getByRole('button',{name:/试点联系人林老师/}).click()
   await mobile.getByText(/是试点的资料对接人/).first().waitFor()
-  await button(mobile,'返回今天').click()
+  await button(mobile,'SuperHub 首页').click()
   await mobile.getByRole('button',{name:/产品研发.*交付可在手机/}).click()
   await button(mobile,'执行').click()
   await mobile.getByRole('button',{name:/^产品讨论/}).click()

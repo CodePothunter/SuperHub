@@ -530,7 +530,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         })
         try {
           stillCurrent()
-          await groups.run(group.lead, group.teams, input.id, words, [instruction,behavior,ownerContext].filter(Boolean).join('\n\n'), signal, (rows, members) => {
+          await groups.run(group.lead, input.id, words, [instruction,behavior,ownerContext].filter(Boolean).join('\n\n'), signal, (rows, members) => {
             const changed = publish(journal, rows, location.work, true, false, true)
             if (changed || JSON.stringify(members) !== JSON.stringify(journal.members)) {
               journal.members = members
@@ -738,15 +738,17 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       workspaceId:session.workspaceId, task:stored.groupExperienceTask ?? '',
     }), stored.groupExperience)
     if (!authorized()) return
-    const idle = groups.idleMembers(lead, location.work)
+    const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(2000)])
+    const idle = await groups.idleMembers(lead, location.work, signal)
     const members = idle || stored.members
-    const {messages,events} = await groups.observe(lead, members, AbortSignal.any([shutdown.signal, AbortSignal.timeout(2000)]), groupOrders(stored), canonical)
+    const {messages,events} = await groups.observe(lead, members, signal, groupOrders(stored), canonical)
+    const idleIsCurrent = idle && JSON.stringify(idle) === JSON.stringify(await groups.idleMembers(lead, location.work, signal))
     shutdown.signal.throwIfAborted()
     if (pending.has(location.journal) || !authorized()) return
     const current = load(location.journal)
     if (stored.groupLead !== current.groupLead) return
     let changed = publish(current, messages, location.work, true)
-    if (idle && JSON.stringify(idle) === JSON.stringify(groups.idleMembers(lead, location.work))) {
+    if (idle && idleIsCurrent) {
       if (JSON.stringify(current.members) !== JSON.stringify(idle)) { current.members = idle; changed = true }
       for (const turn of current.turns) {
         if (turn.state !== 'done' && groupOutcome(events, turn.id) === 'done') { turn.state = 'done'; changed = true }

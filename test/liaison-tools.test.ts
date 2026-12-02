@@ -19,7 +19,7 @@ import { jsonSafe, losslessViolations } from '../src/dsh/json-safe.ts'
 import type { Agent, HostContext, SessionEventLike, Tools } from '../src/dsh/ports.ts'
 import { FileRemoteQueue } from '../src/dsh/remote.ts'
 import { roomExecution } from '../src/dsh/room-execution.ts'
-import { inTurnOwnerMessages, NativeRooms, roomTools } from '../src/dsh/rooms.ts'
+import { inTurnOwnerMessages, NativeRooms } from '../src/dsh/rooms.ts'
 import { Roster } from '../src/dsh/roster.ts'
 import { publicSettings, type Settings } from '../src/dsh/settings.ts'
 import { SuperhubIntake } from '../src/dsh/superhub.ts'
@@ -1287,7 +1287,7 @@ describe('讨论里的只读调查与派工', () => {
     await f.call('chief_inbox', { text: '修复构建脚本', operation: 'write' }, f.liaison(f.ownerTurn('帮我修复构建脚本')))
     const room = await f.rooms.create('why-failing', '工程师失败')
     const lead = f.leadOf(room.session)
-    for (const name of ['chief_ticket', 'chief_brief', 'chief_lookup']) expect(roomTools.has(name)).toBe(true)
+    for (const name of ['chief_ticket', 'chief_brief', 'chief_lookup']) expect(f.rooms.allowsTool(name)).toBe(true)
     const ticket = plain(await f.call('chief_ticket', { id: 'T-0001', action: 'view' }, lead))
     expect(ticket).toMatchObject({ id: 'T-0001', staff: 'engineer', rounds: [] })
     plain(await f.call('chief_brief', {}, lead))

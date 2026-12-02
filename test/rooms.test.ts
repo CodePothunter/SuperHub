@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { NativeRooms, projectRoomMessages } from '../src/dsh/rooms.ts'
 import { Connectors } from '../src/dsh/connectors.ts'
 import { historicalRoomResult } from '../src/dsh/room-results.ts'
+import { NativeTeam } from '../src/dsh/native-teams.ts'
 import type { HostContext, Agent, SessionEventLike } from '../src/dsh/ports.ts'
 
 const temporary = () => mkdtempSync(join(tmpdir(), 'chief-room-test-'))
@@ -50,6 +51,28 @@ describe('原生讨论投影和边界', () => {
     ], new Map([['e', 'engineer']]))
     expect(rows[0]).toMatchObject({ author: 'engineer', to: 'researcher', text: '〔回复原话 "recipient:0"〕\n42' })
     expect(rows[1]).toMatchObject({ author: 'you', text: 'Team message from engineer:\n我并非工程师' })
+  })
+  it('从 rc.5 子代理目录读回旧成员会话和名字，原生发言保留真实发送者', async () => {
+    const peer = {id:'old-engineer'}
+    const rosterEvent = (seq: number, teamId: string, id: string) => event(seq, 'team/member', {version:2, teamId, member:{id,name:'engineer',phase:'active'}})
+    const lead = {id:'room', session:{snapshotEvents:() => [rosterEvent(1,'room',peer.id),rosterEvent(2,'other-room','outsider')]}}
+    const team = new NativeTeam({agents:{get:(id:string) => id === lead.id ? lead : peer}, subagents:{
+      rootOf:() => lead, namesOf:() => ({self:peer.id}),
+      listDescendants:async () => [{id:peer.id, parentId:lead.id, kind:'child', mode:'continuable'}],
+    }} as unknown as HostContext)
+    const members = await team.members(lead, new AbortController().signal)
+    expect(members.map(({id,name}) => [id,name])).toEqual([['room','lead'],[peer.id,'engineer']])
+    expect(team.membership(peer)).toMatchObject({root:lead, name:'engineer'})
+    const message = (seq: number, source: object, ...blocks: string[]) => event(seq,'user/message',{
+      source,content:blocks.map(text => ({type:'text',text})),
+    })
+    const rows = projectRoomMessages(lead.id,'lead',[
+      message(3,{kind:'team-message',teamId:lead.id,senderId:peer.id},'Team message from engineer:\n旧会议'),
+      message(4,{kind:'team-message',teamId:'other-room',senderId:peer.id},'跨讨论旧消息'),
+      message(5,{kind:'agent-message',senderSessionId:peer.id},`Agent ${peer.id} sent a message: `,'续上原会话'),
+    ], new Map(members.map(({id,name}) => [id,name])),lead.id)
+    expect(rows.map(({author,text}) => [author,text])).toEqual([['engineer','旧会议'],['engineer','续上原会话']])
+    expect(rows[0]?.speakerId).toBe(rows[1]?.speakerId)
   })
   it('原生收件箱已接收但尚未进入回合的消息立即可见，处理后不会重复', () => {
     const input = { id: 'native-message-1', source: { kind: 'agent-message', senderSessionId: 'a' }, content: [{ type: 'text', text: '后台模型运行时的定向消息' }] }

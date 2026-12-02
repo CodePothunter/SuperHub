@@ -1,7 +1,7 @@
 /**
  * 核心链路回归：对话 → 交办 / 讨论 → 讨论内只读调查与派工 → 命令审批通知、等你决定、过期转受阻。
  *
- * 在真实 DSH 0.2.2-rc.1 宿主上安装隔离候选包运行。模型回合由 liaison-core-probe.mjs 按 2026-11-19
+ * 在真实 DSH 0.2.2-rc.5 宿主上安装隔离候选包运行。模型回合由 liaison-core-probe.mjs 按 2026-11-19
  * 主人原话与接口人实际工具参数脚本化；每一次工具调用都经过 DSH 自己的工具管道（参数校验、守卫、
  * 无损 JSON 快照），所以返回值里的 undefined 等问题会像当天一样以 "invalid output" 暴露。
  * Codex 执行器由一个本地 App Server 夹具代替，审批与过期走插件的真实通道。
@@ -23,6 +23,7 @@
  * 每一项独立判定并继续执行，最后列出全部 PASS / FAIL；任一 FAIL 时退出码为 1。
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -34,6 +35,8 @@ import { signIn } from './workspace-browser-fixture.mjs'
 import { INTRO_ANSWERS, INTRO_LIMIT, INTRO_REQUEST, INTRO_TITLE, leadScript, liaisonScript, PERSON_RENAME, ROOM_MEMBERS, SELF_REPORT, T0020_BRIEF } from './liaison-core-probe.mjs'
 
 const argv = process.argv.slice(2)
+const dshVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),'utf8')).engines.dsh
+assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),dshVersion)
 const liveIndex = argv.indexOf('--live-model')
 const live = liveIndex >= 0
 const liveModel = live && argv[liveIndex + 1] && !argv[liveIndex + 1].startsWith('--') ? argv[liveIndex + 1] : 'deepseek-official/deepseek-flash'
@@ -95,7 +98,7 @@ const codexRows = ticket => {
   return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(row => JSON.parse(row)) : []
 }
 if (!live) {
-  host.install('@deepseek-ai/dsh-subagent-codex@0.2.2-rc.1')
+  host.install(`@deepseek-ai/dsh-subagent-codex@${dshVersion}`)
   const executable = join(host.work, 'codex-fixture.cjs')
   // A Codex 0.170 App Server stand-in. The first command is denied by the owner; the second offers
   // only accept or cancel (as 0.170 does for escalations) and is left to expire.
@@ -384,7 +387,7 @@ try {
     }, '各成员回答', 90_000))
     await check('讨论成员', 'Codex、远程幕僚不由讨论成员冒充：拉起被拒并说明只能经工单运行', async () => {
       assert.ok(external.length >= 2, `夹具里应有 Codex 与远程幕僚：${external}`)
-      const spawned = (await records()).filter(row => row.session === everyoneRoom.session && row.name === 'spawn_teammate')
+      const spawned = (await records()).filter(row => row.session === everyoneRoom.session && row.name === 'subagent')
       for (const id of external) {
         const row = spawned.find(item => parse(item.arguments)?.name === id)
         assert.ok(row?.isError, `${id} 的拉起没有被拒绝：${row?.text?.slice(0, 160)}`)
@@ -753,7 +756,7 @@ console.log(`\n核心链路回归（${live ? `真实模型 ${liveModel}` : '确�
 for (const row of results.filter(row => !row.ok)) console.log(`  ${row.soft ? 'INFO' : 'FAIL'} [${row.scenario}] ${row.name}：${row.detail}`)
 if (process.env.CHIEF_CORE_EVIDENCE) {
   mkdirSync(dirname(process.env.CHIEF_CORE_EVIDENCE), { recursive: true })
-  writeFileSync(process.env.CHIEF_CORE_EVIDENCE, JSON.stringify({ checkedAt: new Date().toISOString(), host: 'DSH 0.2.2-rc.1', model: live ? liveModel : 'deterministic fixture',
+  writeFileSync(process.env.CHIEF_CORE_EVIDENCE, JSON.stringify({ checkedAt: new Date().toISOString(), host: `DSH ${dshVersion}`, model: live ? liveModel : 'deterministic fixture',
     candidate: process.env.CHIEF_ACCEPTANCE_PACKAGE, results, calls }, null, 2))
 }
 if (failed.length) {

@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent, type RefObject } from 'react'
 import {
   calendarDate, DETAIL, mondayOf, overlapsDays, shiftDate,
   type AgendaEntry, type AppResource, type CalendarConnections, type CalendarWeek, type RemoteCalendar,
@@ -57,15 +57,20 @@ function timeLabel(row:AgendaEntry,day:string) {
   if (!row.end || row.end === row.start) return from
   return from + ' – ' + (row.end.slice(0,10) > day ? '24:00' : row.end.slice(11))
 }
-export function WorkspaceCalendar({openDelegation,selectedDate,selectDate}:{openDelegation:(workspaceId:string,delegationId:string)=>void; selectedDate?:string; selectDate?:(day:string)=>void}) {
+export function WorkspaceCalendar({openDelegation,selectedDate,selectDate,sourcesOpen,changeSources,openConnectors}:{
+  openDelegation:(workspaceId:string,delegationId:string)=>void; selectedDate?:string; selectDate?:(day:string)=>void;
+  sourcesOpen?:boolean; changeSources?:(open:boolean,date?:string)=>void; openConnectors?:(date?:string)=>void
+}) {
   const [fallback,setFallback] = useState<string>()
   const [manage,setManage] = useState(false)
+  const sourcesButton = useRef<HTMLButtonElement>(null)
   const chosen = selectedDate ?? fallback
   const day = calendarDate(chosen) && chosen >= '1901-01-01' && chosen <= '9998-12-31' ? chosen : undefined
   const observation = useV2Read('/v2/calendar' + (day ? '?week=' + mondayOf(day) : ''),validWeek,60_000)
   const {data} = observation
   const selected = day ?? data?.today
   const choose = selectDate ?? setFallback
+  const showSources = (open:boolean) => changeSources ? changeSources(open,selected) : setManage(open)
   const rows = data && selected ? data.entries.filter(row => overlapsDays(row,selected,shiftDate(selected,1))) : []
   return <section aria-label="个人日历"><style>{styles}</style>
     <div className="v2-cal-controls"><div className="v2-cal-range">
@@ -73,7 +78,7 @@ export function WorkspaceCalendar({openDelegation,selectedDate,selectDate}:{open
       <button type="button" className="v2-button" disabled={!data} onClick={() => data && choose(data.today)}>今天</button>
       <button type="button" className="v2-icon-btn" disabled={!selected} aria-label="下一周" onClick={() => selected && choose(shiftDate(selected,7))}><V2Icon name="next"/></button>
       <input type="date" aria-label="跳转到日期" min="1901-01-01" max="9998-12-31" value={selected ?? ''} onChange={event => {if (calendarDate(event.target.value)) choose(event.target.value)}}/></div>
-      <button type="button" className="v2-button" onClick={() => setManage(true)}>管理日历来源</button></div>
+      <button type="button" className="v2-button" ref={sourcesButton} onClick={() => showSources(true)}>管理日历来源</button></div>
     <Issue text={observation.error} retry={observation.refresh}/>
     {!data && !observation.error && <p className="v2-quiet" role="status">正在读取日程…</p>}
     {data && selected && <>
@@ -92,11 +97,14 @@ export function WorkspaceCalendar({openDelegation,selectedDate,selectDate}:{open
           {row.kind === 'checkpoint' && row.workspaceId && row.delegationId && <button type="button" className="v2-link" onClick={() => openDelegation(row.workspaceId!,row.delegationId!)}>打开工单</button>}</article>
       }) : <p className="v2-cal-empty">{data.issues.length ? '可读取的来源在这一天没有日程。' : '这一天没有日程。'}</p>}</div>
       {!data.sources.length && <p className="v2-cal-bottom">尚未添加外部日历。可在「管理日历来源」连接账号或导入日历文件。</p>}</>}
-    {manage && <CalendarSources close={() => setManage(false)} changed={observation.refresh}/>}
+    {(sourcesOpen ?? manage) && <CalendarSources close={() => showSources(false)} changed={observation.refresh} fallbackFocus={sourcesButton}
+      openConnectors={openConnectors && (() => openConnectors(selected))}/>}
   </section>
 }
 
-function CalendarSources({close,changed}:{close:()=>void;changed:()=>Promise<void>}) {
+function CalendarSources({close,changed,fallbackFocus,openConnectors}:{
+  close:()=>void;changed:()=>Promise<void>;fallbackFocus:RefObject<HTMLButtonElement|null>;openConnectors?:()=>void
+}) {
   const list = useV2Read(root,validConnections)
   const action = useV2Write(receipt,false)
   const [mode,setMode] = useState<'file'|'mcp'>()
@@ -131,7 +139,10 @@ function CalendarSources({close,changed}:{close:()=>void;changed:()=>Promise<voi
     } catch { setProblem('无法读取日历文件，请重新选择。') }
     finally { sending.current = false }
   }
-  return <V2Dialog title="管理日历来源" close={close}><div className="v2-cal-connect">
+  return <V2Dialog title="管理日历来源" close={close} fallbackFocus={fallbackFocus}><div className="v2-cal-connect">
+    {!mode && openConnectors && <><h3>通过链接器添加</h3>
+      <p className="v2-cal-muted">告诉 DSH 要从哪个服务读取日程和任务。</p>
+      <button type="button" className="v2-button" data-focus="calendar-connectors" onClick={openConnectors}><V2Icon name="link"/>使用链接器</button></>}
     <Issue text={list.error} retry={list.refresh}/>{!list.data && !list.error && <p role="status">正在读取来源…</p>}
     {!mode && list.data && <>
       {list.data.resources.filter(r => r.kind === 'calendar').map(resource => <div className="v2-cal-source" key={resource.id}>

@@ -123,7 +123,8 @@ try {
     await Promise.all([call('/rooms/native-smoke-room', input), call('/rooms/native-smoke-room', input)])
     const projected = await call('/rooms/native-smoke-room')
     check(projected.value.messages?.filter(m => m.text === input.text).length === 1, '   依据原生已接受消息去重，重复主人请求只投递一次')
-    check(projected.value.messages?.some(m => m.author === 'researcher' && m.to === 'engineer' && m.text.includes('native-a2a-acceptance-message')), '   幕僚室从真实 DSH 子会话日志投影同一条定向消息', JSON.stringify(projected.value).slice(0, 300))
+    check(projected.value.messages?.some(m => m.author === 'researcher' && m.to === 'engineer' && m.text === 'native-a2a-acceptance-message'), '   幕僚室从真实 DSH 子会话日志投影同一条定向消息', JSON.stringify(projected.value).slice(0, 300))
+    check(projected.value.tasks?.some(task => task.id === transport.taskId && task.subject === '原生共享任务'), '   幕僚室读取原生共享任务')
   }
 
   step('同名工单的独立对话')

@@ -6,6 +6,7 @@ import { dirname, isAbsolute } from 'node:path'
 import { Transform } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { pathToFileURL } from 'node:url'
+import superhubManifest from '../../package.json' with { type: 'json' }
 import { approvalEnding, commandSummary, type AssignmentTarget, type commandApprovals } from './approvals.ts'
 import type { CommandApprovalDetail, CommandApprovalStatus } from '../core/model.ts'
 import type { HostContext, SubagentProvider, Subprocess } from './ports.ts'
@@ -231,7 +232,7 @@ export async function registerCodexApprovals(ctx: HostContext, config: CodexAppr
   const requireFromProfile = createRequire(dirname(profilePatch) + '/package.json')
   const packageName = '@deepseek-ai/dsh-subagent-codex'
   const manifest = JSON.parse(readFileSync(requireFromProfile.resolve(packageName + '/package.json'), 'utf8')) as { version: string }
-  if (!/^0\.2\.2-rc\.[1-4]$/.test(manifest.version)) throw Error(`请先核对 Codex 官方适配器 ${manifest.version} 的审批协议兼容性`)
+  if (manifest.version !== superhubManifest.engines.dsh) throw Error(`请安装与 DSH ${superhubManifest.engines.dsh} 同版本的 Codex 官方审批适配器`)
   const official = await import(pathToFileURL(requireFromProfile.resolve(packageName)).href) as {
     apply(ctx: { logger: HostContext['logger']; subagents: { registerProvider(provider: SubagentProvider): void }; subprocess: Subprocess }, config: object): void
   }

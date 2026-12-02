@@ -47,7 +47,9 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
     chunks.push(chunk)
   }
   if (!size) return {}
-  const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
+  let value: unknown
+  try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  catch { throw Object.assign(new Error('请求体不是有效的 JSON。'), { status: 400 }) }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Object.assign(new Error('请求体应为 JSON 对象'), { status: 400 })
   return value as Record<string, unknown>
 }

@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#library-demo">资料库</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
+<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks" aria-label="站点导航"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#library-demo">资料库</a><a class="connector-demo-nav" href="#connector-demo">链接器</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
 <main>
 <section class="hero bound">
  <div class="hero-copy"><div class="eyebrow">让 AI 分头忙，让你专心做主。</div><h1>从一句交办，<br>到一份<em>交付。</em></h1><p>把事情交出去，继续你眼前的主线。<br>过程留在工作区，汇报集中回来，何时接回由你决定。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 <span>↗</span></a><a class="button" href="#story-sequence">滚动看一次完整协作 <span>↓</span></a></div><div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div></div>
@@ -31,7 +31,7 @@
  <div class="zoom-out"><img src="assets/hub-small.svg" alt=""><div><h3>深入一件事，也留一个看全局的入口。</h3><p>从「今天」选择关注，进入工作区做具体的事，再回到「今天」查看项目与交付、重新决定下一步。</p></div></div>
  <a class="zoom-out design-guide-link" href="superhub-design.html">
   <img src="assets/report.svg" alt="">
-  <div><h3>看八张 SuperHub 机制图</h3><p>看接口人如何找项目、开对话或工单，项目经验如何维护，以及成员的写入权限。</p></div>
+  <div><h3>看 SuperHub 机制图解</h3><p>看接口人如何找项目、开对话或工单，项目经验如何维护，以及链接器怎样使用密钥。</p></div>
   <span aria-hidden="true">↗</span>
  </a>
  <details class="design-references" id="research"><summary>为什么这样设计？注意力残留、目标记忆与局势感知。</summary><div class="reference-grid">
@@ -120,6 +120,107 @@
   </form>
  </dialog>
 </section>
+<section class="section bound connector-demo" id="connector-demo" aria-labelledby="connector-demo-title">
+ <div class="section-title">
+  <h2 id="connector-demo-title">链你所需</h2>
+  <p>说清要接入什么，再确认范围。用一份虚构清单，体验怎样授权、试运行和解除绑定。</p>
+ </div>
+ <noscript><p>启用 JavaScript 可操作链接器演示。</p></noscript>
+ <div class="connector-demo-frame" id="connector-demo-frame" hidden>
+  <header class="connector-demo-bar">
+   <span class="brand"><img src="assets/hub-small.svg" alt="">SuperHub</span>
+   <span class="connector-demo-breadcrumb">设置 <span aria-hidden="true">›</span> <b>链接器</b></span>
+   <button class="stage-button" id="connector-demo-keys" type="button" aria-haspopup="dialog">密钥区</button>
+  </header>
+  <div class="connector-demo-workbench">
+   <aside class="connector-demo-rail" aria-label="制作进度">
+    <h3>制作进度</h3>
+    <ol class="connector-demo-steps">
+     <li aria-current="step">描述目标</li><li>确认范围</li><li>绑定密钥</li><li>试运行</li>
+    </ol>
+   </aside>
+   <div class="connector-demo-stage">
+    <div id="connector-demo-welcome">
+     <div class="connector-demo-banner">
+      <div><h3>你想连接什么？</h3><p>从一句需求开始，让 DSH 准备一次接入。</p></div>
+      <img src="assets/hub-fold.webp" alt="" width="145" height="145" loading="lazy">
+     </div>
+     <form class="connector-demo-create" id="connector-demo-create" autocomplete="off">
+      <label for="connector-demo-goal">接入目标</label>
+      <div class="connector-demo-composer">
+       <textarea id="connector-demo-goal" rows="3" maxlength="300" required aria-describedby="connector-demo-hint" placeholder="例如，读取清单上的任务标题和日期。"></textarea>
+       <div class="connector-demo-actions">
+        <button class="stage-button connector-demo-example" id="connector-demo-fill" type="button">填入示例</button>
+        <button class="stage-button primary" type="submit">开始创建 <span aria-hidden="true">→</span></button>
+       </div>
+      </div>
+      <p class="connector-demo-muted" id="connector-demo-hint">请用虚构内容。密钥区提供示例密钥，操作只保留在当前页面。</p>
+     </form>
+    </div>
+    <div class="connector-demo-thread" id="connector-demo-thread" hidden>
+     <div id="connector-demo-messages" class="connector-demo-messages" role="log" aria-label="制作对话"></div>
+     <div class="connector-demo-actions" id="connector-demo-choices" aria-label="回复选项" role="group">
+      <button class="stage-button" type="button" data-connector-scope="work">只读工作清单</button>
+      <button class="stage-button" type="button" data-connector-scope="personal">只读个人清单</button>
+     </div>
+     <section class="connector-demo-card" id="connector-demo-authorization" aria-labelledby="connector-demo-action-title" hidden>
+      <h3 id="connector-demo-action-title">核对这次授权</h3>
+      <dl class="connector-demo-facts">
+       <dt>服务</dt><dd>示例清单</dd>
+       <dt>资源</dt><dd id="connector-demo-scope"></dd>
+       <dt>操作</dt><dd>读取任务标题和日期</dd>
+       <dt>密钥</dt><dd id="connector-demo-binding">待绑定</dd>
+      </dl>
+      <div class="connector-demo-actions">
+       <button class="stage-button primary" id="connector-demo-choose" type="button" aria-haspopup="dialog">选择示例密钥</button>
+       <button class="stage-button" id="connector-demo-run" type="button" hidden>开始试运行</button>
+       <button class="stage-button" id="connector-demo-manage" type="button" aria-haspopup="dialog" hidden>管理授权</button>
+      </div>
+      <p class="connector-demo-muted" id="connector-demo-status" role="status"></p>
+     </section>
+     <section class="connector-demo-card connector-demo-receipt" id="connector-demo-receipt" aria-labelledby="connector-demo-receipt-title" hidden>
+      <h3 id="connector-demo-receipt-title" tabindex="-1">试运行成功</h3>
+      <p class="connector-demo-muted" id="connector-demo-run-summary"></p>
+      <ul class="connector-demo-result" id="connector-demo-result" aria-label="返回的任务"></ul>
+     </section>
+    </div>
+   </div>
+  </div>
+  <div class="connector-demo-footer">
+   <span>交互演示 · 无需登录</span>
+   <button class="stage-button" id="connector-demo-reset" type="button">重置演示</button>
+  </div>
+ </div>
+ <p class="connector-demo-links">
+  <a href="superhub-design.html#connector-security">查看密钥与业务数据去向 ↗</a>
+  <a href="https://github.com/CodePothunter/SuperHub/blob/main/docs/connectors.md">阅读《链你所需 · 链接器的工作机制与安全边界》 ↗</a>
+ </p>
+ <dialog class="connector-demo-drawer" id="connector-demo-vault" aria-labelledby="connector-demo-vault-title">
+  <header>
+   <h3 id="connector-demo-vault-title">密钥区</h3>
+   <button class="stage-button" id="connector-demo-close" type="button">关闭<span class="connector-demo-sr">密钥区</span></button>
+  </header>
+  <div class="connector-demo-drawer-body">
+   <p>在这个演示里，使用下方的示例密钥。</p>
+   <div class="connector-demo-card" id="connector-demo-vault-grant" hidden>
+    <h4>本次授权范围</h4>
+    <dl class="connector-demo-facts">
+     <dt>服务</dt><dd>示例清单</dd>
+     <dt>资源</dt><dd id="connector-demo-vault-scope"></dd>
+     <dt>操作</dt><dd>读取任务标题和日期</dd>
+    </dl>
+   </div>
+   <div class="connector-demo-card connector-demo-saved-key">
+    <h4>示例清单账号</h4>
+    <p class="connector-demo-muted" id="connector-demo-key-status">尚未绑定</p>
+    <form class="connector-demo-actions" method="dialog">
+     <button class="stage-button primary" id="connector-demo-bind" type="submit" value="bind" hidden>绑定示例密钥</button>
+     <button class="stage-button" id="connector-demo-unbind" type="submit" value="unbind" hidden>解除绑定</button>
+    </form>
+   </div>
+  </div>
+ </dialog>
+</section>
 <section class="section bound team-section" id="team">
  <div class="team-copy"><div class="kicker">YOUR TEAM, YOUR WAY</div><h2>你的团队，<br>由你来组。</h2><p>从已有幕僚中邀请成员，也可以为项目创建专属角色。需要怎样的帮手，就给他相应的职责。</p>
   <div class="team-feature"><h3>用熟悉的成员，接新的工作。</h3><p>从全局名册邀请，在工作区说明这次需要他负责什么。</p></div>
@@ -199,5 +300,6 @@
 <script src="workspace-preview.js"></script>
 <script src="document-preview.js"></script>
 <script src="library-preview.js"></script>
+<script src="connector-preview.js"></script>
 </body>
 </html>

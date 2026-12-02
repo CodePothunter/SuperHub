@@ -12,6 +12,7 @@
   <a href="#使用工作区">工作区</a> ·
   <a href="#图文交付">图文交付</a> ·
   <a href="#保存和引用已有资料">已有资料</a> ·
+  <a href="#链你所需">链你所需</a> ·
   <a href="#经验怎样积累和使用">经验</a> ·
   <a href="#导入与导出">导入与导出</a>
 </p>
@@ -24,14 +25,14 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## 快速开始
 
-需要 **Node.js 24+** 和 **DSH Web**。仓库以 DSH `0.2.2-rc.1` 作为打包安装与宿主回归的基准，建议同时安装 Git。
+需要 **Node.js 24+** 和 **DSH Web 0.2.2-rc.5**，建议同时安装 Git。[DSH rc.5 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `.tgz` 安装包。在运行 DSH 的机器上，将示例中的路径换成实际下载的文件路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.6.0.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.8.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.6.0.tgz
 dsh web
 ```
 
@@ -41,7 +42,7 @@ GitHub Release 的安装包已包含桌面与手机端构建产物，可直接�
 <summary>安装 DSH Web</summary>
 
 ```sh
-npm install --global @deepseek-ai/dsh@0.2.2-rc.1
+npm install --global @deepseek-ai/dsh@0.2.2-rc.5
 dsh --version
 ```
 
@@ -182,6 +183,14 @@ npm pack
 
 [在在线演示里试用标签纠正、引用和删除](https://codepothunter.github.io/SuperHub/#library-demo)
 
+## 链你所需
+
+打开「设置 → 链接器 → 打开链接器」，告诉 DSH 想接入的服务和用途。例如「从我的工作清单读取任务标题和到期日期，只在链接器里显示」，再附上服务的公开 API 文档。需要时在原对话回答追问，核对方案里的目标、资源和操作后试运行。从「密钥区」添加或选择命名密钥，公开读取可以直接确认操作。验证成功后可再次调用，也可以在原对话修改方案或解除绑定。
+
+当前可创建声明式 HTTPS JSON 操作，也可复用 DSH 已连通的 MCP 工具。日历可从试通后的 HTTPS 读取操作持续读回获准数据。
+
+浏览器演示使用虚构清单与示例密钥，可直接体验创建、试运行和解绑。[链你所需 · 链接器的工作机制与安全边界](docs/connectors.md) · [在线演示](https://codepothunter.github.io/SuperHub/#connector-demo) · [密钥流向图解](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
+
 ## 导入与导出
 
 换个工具，默契不用从零开始。在「今天 → 导入 → 从别的助手导入」复制提示词，发给你常用的助手，再把它对你的了解贴回来。在「核对资料」逐条查看原话和依据，选择采纳、修改后采纳或跳过。也可以把回答交给接口人，从回执进入核对页。
@@ -216,13 +225,15 @@ npm pack
 
 用滚轮或左右方向键推进协作场景。也可以在工作区预览点击「一句话交办」，发送示例消息，从回执打开普通对话。切换「产品研发」「客户访谈」「研究周报」可查看各项目的工单、材料、共同经验与幕僚成长记录。点示例报告进入阅读页，点「返回」继续原场景。[打开 SuperHub 演示](https://codepothunter.github.io/SuperHub/)
 
-[查看 SuperHub 机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html)。八张图说明跨工作区开聊、交办、注意力管理、工单、工作区边界、经验记忆和权限。
+图解涵盖跨工作区对话、工单、注意力、经验、权限和链接器的密钥流向。[SuperHub 机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html) · [链接器的密钥与业务数据流向](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 
 从源码预览时，在仓库根目录运行 `python3 -m http.server 8080 --bind 127.0.0.1 --directory site`，再打开 [本地演示](http://127.0.0.1:8080/)。
 
 ## 数据存放
 
 业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，定时安排位于 `ops/superhub-schedules.json`。已存资料及图文交付的配图分别位于 `ops/superhub-library/` 与 `ops/superhub-v2-document-media/`，备份第二大脑时一并保留。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
+
+链接器的方案、绑定和回执保存在第二大脑的 `ops/superhub-connector-studio/`。密钥原文由 DSH 主机的凭据服务保存，默认使用 `$DSH_HOME/.credentials.yaml`。备份该文件时应按凭据文件保护。[链接器的数据流向与安全边界](docs/connectors.md)
 
 ## 开发
 

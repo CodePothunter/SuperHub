@@ -7,11 +7,12 @@ import { FileStore } from '../src/core/store.ts'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 
 const endpoint = '/settings/approvals'
+const dshVersion = JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).engines.dsh
 const host = await acceptanceHost()
 const executable = join(host.work, 'codex-fixture')
 let browser
 try {
-  host.install('@deepseek-ai/dsh-subagent-codex@0.2.2-rc.1')
+  host.install(`@deepseek-ai/dsh-subagent-codex@${dshVersion}`)
   writeFileSync(executable, `#!/usr/bin/env node
 const { createInterface } = require('node:readline')
 const { appendFileSync } = require('node:fs')
