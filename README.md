@@ -31,7 +31,7 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 从发布页下载 `.tgz` 安装包。在运行 DSH 的机器上，将示例中的路径换成实际下载的文件路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.7.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.5.8.tgz
 dsh web
 ```
 
