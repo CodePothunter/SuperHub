@@ -72,9 +72,10 @@ const shell = page => page.locator('.wv2').evaluate(root => ({
   theme:getComputedStyle(root).colorScheme,
 }))
 async function saveSettings(page, trigger, scope, path = '/settings') {
-  const pending = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/chief/api' + path)
-  await trigger.click()
-  const response = await pending
+  const [response] = await Promise.all([
+    page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/chief/api' + path),
+    trigger.click(),
+  ])
   assert.equal(response.status(),200)
   assert.equal(new URL(response.url()).searchParams.get('scope'),scope)
   return response.request().postDataJSON()
@@ -291,7 +292,7 @@ try {
     assert.equal(await button(mobile,'切换第二大脑').count(),0)
 
     await chooseSettingsSection(mobile,'接口人与团队')
-    const nextConcurrency = width === 390 ? 4 : 5
+    const nextConcurrency = before.concurrency === 6 ? 1 : before.concurrency + 1
     await concurrent.fill(String(nextConcurrency))
     assert.deepEqual(await saveSettings(mobile,button(mobile,'保存团队设置'),scope),{concurrency:nextConcurrency})
     await mobile.getByText('接口人与团队设置已保存。',{exact:true}).waitFor()
