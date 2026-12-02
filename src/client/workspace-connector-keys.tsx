@@ -92,7 +92,7 @@ function KeyForm({ keyInfo, transfer, busy, cancel, save }: {
 
 export function ConnectorKeyPanel({ target, targetChanged, transfer, startAdd, authorityBusy, authorityError, bind, unbind }: {
   target?: {id: string; version: ConnectorVersion}; targetChanged?: boolean; transfer: RefObject<string[]>; startAdd: boolean;
-  authorityBusy: boolean; authorityError?: string; bind: (version: ConnectorVersion, keyId: string) => Promise<boolean>; unbind: (id: string, keyId: string) => Promise<boolean>
+  authorityBusy: boolean; authorityError?: string; bind?: (version: ConnectorVersion, keyId: string) => Promise<boolean>; unbind: (id: string, keyId: string) => Promise<boolean>
 }) {
   const {scope,revoke} = useContext(V2Client)
   const list = useV2Read(CONNECTOR_KEYS,isConnectorKeys)
@@ -193,7 +193,7 @@ export function ConnectorKeyPanel({ target, targetChanged, transfer, startAdd, a
         return <li key={item.id} className="connector-key-card" data-key-id={item.id}>
           <div className="connector-key-row"><div className="connector-key-name"><span className="connector-symbol mint"><V2Icon name="key"/></span>
             <div><strong>{item.label}</strong><small>{item.configured ? '已保存' : '凭据不可用'} · {item.bindings.length ? `${item.bindings.length} 处绑定` : '尚未绑定'}</small></div></div>
-            {target && (bound ? <span className="connector-muted">已用于此版本</span>
+            {target && bind && (bound ? <span className="connector-muted">已用于此版本</span>
               : <button type="button" className="v2-button primary" data-bind-key disabled={updating || !item.configured || !!list.error}
                 onClick={() => void bind(target.version,item.id)}>绑定到此链接器</button>)}</div>
           <details className="connector-manage"><summary>管理密钥 <V2Icon name="down"/></summary>

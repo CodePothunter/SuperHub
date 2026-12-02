@@ -32,6 +32,7 @@ import type { StaffMember } from '../core/workspace-staff.ts'
 import { StaffBoard } from './workspace-staff.tsx'
 import { isStaffView, staffPath } from './workspace-staff-response.ts'
 import { WorkspaceSettings } from './workspace-settings.tsx'
+import { DEFAULT_SETTINGS_SECTION, isSettingsSection, type SettingsSection } from './workspace-settings-sections.ts'
 import { WorkspaceConnectors, type ConnectorDrawerName } from './workspace-connectors.tsx'
 import { WORKSPACE_V2_STYLE } from './workspace-v2-style.ts'
 import { DeleteWorkspaceTarget } from './workspace-conversation-actions.tsx'
@@ -58,7 +59,10 @@ export function readPlace(scope: string): Place {
   const id = (key: string) => params.get(key) || undefined
   const view = params.get('view')
   const staffPanel = params.get('panel') === 'staff' ? 'staff' : undefined
-  if (view === 'settings') return {view,panel:staffPanel,item:staffPanel ? id('item') : id('item') === 'schedules' ? 'schedules' : undefined}
+  if (view === 'settings') {
+    const item = id('item')
+    return {view,panel:staffPanel,item:staffPanel || isSettingsSection(item) ? item : undefined}
+  }
   if (view === 'calendar') return {view,date:id('date'),calendarSources:params.get('sources') === '1'}
   if (view === 'connectors') {
     const drawer = params.get('drawer')
@@ -89,6 +93,10 @@ function placeHash(scope: string, next: Place) {
   if (next.connectorDrawer) search.set('drawer', next.connectorDrawer)
   if (next.calendarSources) search.set('sources', '1')
   return '#v2?' + search
+}
+
+function settingsTopicPlace(place: Place) {
+  return place.view === 'settings' && !place.panel && isSettingsSection(place.item)
 }
 
 export function WorkspaceV2(props: Props) { return <BrainWorkspace key={props.scope} {...props}/> }
@@ -136,9 +144,9 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const {abandon:abandonDocument,follow:followDocument} = documents
   const settingsButton = useRef<HTMLButtonElement>(null)
   const liaisonButton = useRef<HTMLButtonElement>(null)
-  const currentView = useRef(place.view)
-  useLayoutEffect(() => { currentView.current = place.view },[place.view])
-  const returnFocus = useRef<string | undefined>(undefined)
+  const currentPlace = useRef(place)
+  useLayoutEffect(() => { currentPlace.current = place }, [place])
+  const returnFocus = useRef<string | undefined>(settingsTopicPlace(place) ? 'settings-topic' : undefined)
   const connectorOriginScroll = useRef<number>(undefined)
   const afterConnectorDrawer = useRef<{hash:string;place:Place}>(undefined)
   const profileParent = useRef<{place:Place; scrollTop:number; fromLiaison:boolean}>(undefined)
@@ -188,11 +196,17 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       const after = afterConnectorDrawer.current
       afterConnectorDrawer.current = undefined
       if (after && location.hash === after.hash) { navigate(after.place,true); return }
-      if (currentView.current === 'settings' && next.view !== 'settings' && next.view !== 'connectors') returnFocus.current = 'settings-button'
-      if (currentView.current === 'connectors' && (next.view === 'calendar' || next.view === 'settings')) {
+      const previous = currentPlace.current
+      if (previous.view === 'settings' && next.view !== 'settings' && next.view !== 'connectors') returnFocus.current = 'settings-button'
+      if (previous.view === 'settings' && previous.panel === 'staff' && next.view === 'settings' &&
+        !next.panel && (next.item ?? DEFAULT_SETTINGS_SECTION) === DEFAULT_SETTINGS_SECTION) returnFocus.current = 'settings-staff'
+      if (previous.view === 'connectors' && (next.view === 'calendar' || next.view === 'settings')) {
         returnScroll.current = connectorOriginScroll.current
-        returnFocus.current = next.view === 'calendar' ? 'calendar-connectors' : 'open-connectors'
+        returnFocus.current = next.view === 'calendar' ? 'calendar-connectors'
+          : next.item === 'connectors' ? 'open-connectors' : 'settings-topic'
       }
+      if (settingsTopicPlace(next) && !returnFocus.current &&
+        (previous.view !== next.view || previous.panel !== next.panel || previous.item !== next.item)) returnFocus.current = 'settings-topic'
       setPlace(next); setPopup(undefined); setLiaisonSource(undefined); setNotice('')
     }
     window.addEventListener('popstate', follow); window.addEventListener('hashchange', follow)
@@ -213,7 +227,8 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       returnFocus.current = undefined
       return
     }
-    const target = key && Array.from(page.current?.querySelectorAll<HTMLButtonElement>('[data-focus]') ?? []).find(el => el.dataset.focus === key)
+    const target = key && Array.from(page.current?.querySelectorAll<HTMLElement>('[data-focus]') ?? [])
+      .find(el => el.dataset.focus === key && !el.closest('[hidden]'))
     if (target) { target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest' }); returnFocus.current = undefined }
     else if (key === '') {
       const heading = place.session ? page.current?.querySelector<HTMLElement>('[data-conversation-title]') : page.current?.querySelector<HTMLElement>('[data-page-title]')
@@ -221,6 +236,12 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     }
   }, [place, view?.workspace.id, entering])
   function go(next: Place, focus = '') { returnFocus.current = focus; navigate(next) }
+  const settingsSection = isSettingsSection(place.item) ? place.item : DEFAULT_SETTINGS_SECTION
+  function selectSettingsSection(section: SettingsSection) {
+    if (settingsSection === section) return
+    returnFocus.current = 'settings-topic'
+    navigate({view:'settings',item:section === DEFAULT_SETTINGS_SECTION ? undefined : section},true)
+  }
   function openConnectors(connectorContext?: 'calendar', date?: string) {
     connectorOriginScroll.current = page.current?.scrollTop
     if (connectorContext && date && place.date !== date) navigate({view:'calendar',date,calendarSources:true},true)
@@ -231,7 +252,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     returnScroll.current = connectorOriginScroll.current
     const calendar = place.connectorContext === 'calendar'
     returnFocus.current = calendar ? 'calendar-connectors' : 'open-connectors'
-    navigate(calendar ? {view:'calendar',date:place.date,calendarSources:true} : {view:'settings'},true)
+    navigate(calendar ? {view:'calendar',date:place.date,calendarSources:true} : {view:'settings',item:'connectors'},true)
   }
   function changeConnectorDrawer(drawer?: ConnectorDrawerName) {
     if (!drawer && history.state?.chiefConnectorDrawer === scope) history.back()
@@ -305,7 +326,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     })
   }
   /** 「设置 → 定时安排」：从接口人的定时提醒或「经验」面板进入，落在这一节。 */
-  const openSchedules = () => go({ view: 'settings', item: 'schedules' })
+  const openSchedules = () => go({ view: 'settings', item: 'schedules' },'settings-topic')
   const openProfile = (item?: string) => {
     const scrollTop = page.current?.scrollTop ?? 0
     if (place.view !== 'profile') profileParent.current = {place,scrollTop,fromLiaison:popup === 'liaison'}
@@ -396,7 +417,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         {place.view === 'profile' && <button className="v2-link" onClick={backFromProfile}><V2Icon name="back"/>{place.item ? '返回导入记录' : '返回'}</button>}
         {place.view === 'settings' && <button className="v2-link" onClick={() => {
           if (history.state?.chiefSettingsParent === scope) history.back()
-          else if (staffPanel) go({view:'settings'})
+          else if (staffPanel) go({view:'settings'},'settings-staff')
           else go({view:'today'},'settings-button')
         }}><V2Icon name="back"/>返回</button>}
         {selecting && (panel || delegation) && <div className="v2-eyebrow">{shown?.name}</div>}
@@ -429,8 +450,8 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       {selecting && archived && shown && <ArchivedBanner workspace={shown} restored={async () => { await reread(); setNotice('已恢复「' + shown.name + '」。') }}/>}
       {place.view === 'history' && <HistoryPanel itemId={place.item} openItem={openHistory} back={() => openHistory()}/>}
       {place.view === 'profile' && <WorkspaceProfileImports selected={place.item} open={openProfile}/>}
-      {place.view === 'settings' && !staffPanel && <WorkspaceSettings key={place.item ?? 'settings'} configure={configure} reloadBrain={reloadBrain}
-        focusSchedules={place.item === 'schedules'}
+      {place.view === 'settings' && !staffPanel && <WorkspaceSettings configure={configure} reloadBrain={reloadBrain}
+        section={settingsSection} selectSection={selectSettingsSection}
         openConnectors={() => openConnectors()}
         openStaff={() => go({view:'settings',panel:'staff'})}/>}
       {place.view === 'settings' && staffPanel && <StaffBoard key={place.item ?? 'list'} spaces={spaces} selected={place.item}

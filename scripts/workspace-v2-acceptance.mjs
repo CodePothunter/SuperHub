@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { button, backToOrder, CLAUDE_STAFF, CODEX_STAFF, codexStaff, createOrder, createSession, joinStaff, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
+import { button, backToOrder, CLAUDE_STAFF, CODEX_STAFF, chooseSettingsSection, codexStaff, createOrder, createSession, joinStaff, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 import { checkCalendarConnection, checkLiaisonWorkspaceActions, connectTestCalendar, openCreatedWorkspace, readCalendar, readPeople } from './workspace-daily-acceptance.mjs'
 import { checkWorkspaceDesign } from './workspace-design-acceptance.mjs'
@@ -326,6 +326,7 @@ try {
   await button(mobilePreview,'返回').click()
   await button(mobile,'设置').click()
   await mobile.getByRole('heading',{name:'设置',exact:true}).waitFor()
+  await chooseSettingsSection(mobile,'手机访问')
   await mobile.getByRole('link',{name:'退出本机登录'}).waitFor()
   await button(mobile,'返回').click()
   await button(mobile,'打开报名表').waitFor()

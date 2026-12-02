@@ -1,11 +1,16 @@
-import { useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
 import { api, ApiError, type SettingsView } from './api.ts'
-import { ModelPicker } from './model-select.tsx'
+import { ModelPicker, type ModelValue } from './model-select.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
-import { clearV2PrivateCache, scopedResource, useV2Read, V2Client } from './workspace-v2-api.ts'
-import { Issue, V2Icon } from './workspace-v2-elements.tsx'
+import { ConnectorDrawer, ConnectorKeyPanel } from './workspace-connector-keys.tsx'
+import { CONNECTORS, isConnectorList, isConnectorMutation } from './workspace-connectors-api.ts'
+import { CONNECTOR_STYLE } from './workspace-connectors-style.ts'
 import { SCHEDULE_STYLE, ScheduleSettings } from './workspace-schedules.tsx'
+import { SETTINGS_SECTIONS, type SettingsSection } from './workspace-settings-sections.ts'
+import { SETTINGS_STYLE } from './workspace-settings-style.ts'
+import { clearV2PrivateCache, scopedResource, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
+import { executorName, Issue, V2Icon } from './workspace-v2-elements.tsx'
 
 type StaffEntry = {id:string; name:string; executor:string; brief:string}
 /** 主人在任一入口（DSH 或手机密码入口）都能看和改的设置，对应服务端的 REMOTE_SETTINGS_FIELDS 与诊断。 */
@@ -18,145 +23,538 @@ interface SettingsPage extends Scoped, Editable {
 const object = (v:unknown): v is Record<string,unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const texts = (v:unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
 const optionalTexts = (o:Record<string,unknown>, keys:string[]) => keys.every(key => o[key] === undefined || typeof o[key] === 'string')
-const validTools = (tools:unknown) => tools === undefined || object(tools) && Array.isArray(tools.sessions) && tools.sessions.every(row => object(row) &&
-  typeof row.sessionId === 'string' && texts(row.maskedGlobal) && texts(row.maskFailed) &&
-  ['registeredDenied','requestDenied','historyDenied'].every(key => row[key] == null || texts(row[key])))
+const validTools = (tools:unknown) => tools === undefined || object(tools) && typeof tools.guardInstalled === 'boolean' &&
+  (tools.requestAudit === 'available' || tools.requestAudit === 'unavailable') && tools.boundary === 'llm/stream-before-adapter' &&
+  Array.isArray(tools.sessions) && tools.sessions.every(row => object(row) && typeof row.sessionId === 'string' &&
+    texts(row.maskedGlobal) && texts(row.maskFailed) &&
+    ['registeredDenied','requestDenied','historyDenied'].every(key => row[key] == null || texts(row[key])))
+function isEditableSettings(value: Record<string,unknown>): value is Record<string,unknown> & Editable {
+  return typeof value.timeZone === 'string' && !!value.timeZone &&
+    typeof value.concurrency === 'number' && Number.isInteger(value.concurrency) && value.concurrency >= 1 && value.concurrency <= 6 &&
+    optionalTexts(value, ['notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(value.liaisonTools)
+}
+function isHostSettings(value: unknown): value is SettingsView {
+  if (!object(value) || !isEditableSettings(value)) return false
+  const {mobile} = value
+  return typeof value.git === 'boolean' && typeof value.dev === 'boolean' && optionalTexts(value,['brain']) &&
+    object(mobile) && typeof mobile.host === 'string' && typeof mobile.enabled === 'boolean' &&
+    typeof mobile.running === 'boolean' && typeof mobile.hasPassword === 'boolean' && Number.isInteger(mobile.port) &&
+    texts(mobile.addresses) && optionalTexts(mobile,['problem'])
+}
 export function isWorkspaceSettings(value: unknown): value is SettingsPage {
-  if (!object(value) || typeof value.scope !== 'string' || !value.scope || typeof value.timeZone !== 'string' || !value.timeZone ||
-    !Number.isInteger(value.concurrency) || typeof value.concurrency !== 'number' || value.concurrency < 1 || value.concurrency > 6 ||
-    !optionalTexts(value, ['activeModel','notifyUrl','liaisonModel','liaisonReasoningEffort']) || !validTools(value.liaisonTools)) return false
+  if (!object(value) || typeof value.scope !== 'string' || !value.scope || !isEditableSettings(value) ||
+    !optionalTexts(value,['activeModel'])) return false
   if (value.admin === undefined) return true
-  if (!object(value.admin) || !object(value.admin.settings) || !Array.isArray(value.admin.staff)) return false
-  const s = value.admin.settings, m = s.mobile
-  return s.timeZone === value.timeZone && s.concurrency === value.concurrency && object(m) &&
-    typeof m.enabled === 'boolean' && typeof m.running === 'boolean' && typeof m.hasPassword === 'boolean' && Number.isInteger(m.port) && texts(m.addresses) &&
-    optionalTexts(s, ['brain','notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(s.liaisonTools) &&
+  if (!object(value.admin) || !isHostSettings(value.admin.settings) || !Array.isArray(value.admin.staff)) return false
+  return value.admin.settings.timeZone === value.timeZone && value.admin.settings.concurrency === value.concurrency &&
     value.admin.staff.every(member => object(member) && ['id','name','executor','brief'].every(key => typeof member[key] === 'string'))
 }
 
-type Save = (path:string, data:Record<string,unknown>, message:string) => Promise<boolean>
-function Section({ title, children }: { title:string; children:ReactNode }) {
-  return <section aria-label={title} className="v2-settings-section"><h2>{title}</h2><div>{children}</div></section>
-}
-function submit(event:FormEvent<HTMLFormElement>) { event.preventDefault(); return new FormData(event.currentTarget) }
-const value = (form: FormData, name: string) => String(form.get(name) ?? '').trim()
+type SettingsChange =
+  | {name:'team'; data:Partial<Pick<Editable,'liaisonModel'|'liaisonReasoningEffort'|'concurrency'>>}
+  | {name:'time'; data:Partial<Pick<Editable,'timeZone'|'notifyUrl'>>}
+  | {name:'mobile'; data:{mobile:Partial<Pick<SettingsView['mobile'],'port'|'enabled'>>}}
+  | {name:'password'; data:{password:string}}
+  | {name:'brain'; data:{dir:string}}
+type Change = SettingsChange['name']
+type DraftChange = Exclude<Change,'password'|'brain'>
+type Save = (change:SettingsChange, message:string, onSaved?:() => void) => Promise<boolean>
+type Feedback = { message?:string; problem?:string }
+type SaveState = { busy:boolean; saving:boolean; feedback?:Feedback }
+type DraftState = SaveState & { edited:() => void; discard:() => void }
+type Drawer = 'sections' | 'password' | 'brain' | 'diagnostics' | 'keys'
+type OpenDrawer = (drawer:Drawer, opener:HTMLElement) => void
 
-export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConnectors, focusSchedules }: {
-  configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; openConnectors?:()=>void; focusSchedules?:boolean
+function settingsAfterSave(page:SettingsPage, change:Exclude<SettingsChange,{name:'brain'}>, receipt:unknown): SettingsPage {
+  const editable = change.name === 'team' || change.name === 'time' ? change.data : {}
+  const {admin} = page
+  let next = {...page,...editable}
+  if (admin) {
+    let settings = {...admin.settings,...editable}
+    if (isHostSettings(receipt)) settings = receipt
+    else if (change.name === 'mobile') settings.mobile = {...settings.mobile,...change.data.mobile}
+    else if (change.name === 'password') settings.mobile = {...settings.mobile,hasPassword:true}
+    const {timeZone,concurrency,notifyUrl,liaisonModel,liaisonReasoningEffort,liaisonTools} = settings
+    next = {...next,timeZone,concurrency,notifyUrl,liaisonModel:liaisonModel ?? '',
+      liaisonReasoningEffort:liaisonReasoningEffort ?? '',liaisonTools,admin:{...admin,settings}}
+  }
+  return next.liaisonModel === page.liaisonModel ? next : {...next,activeModel:undefined}
+}
+
+/** Follow the latest saved value until this field has a different draft. */
+function useSettingsField<T>(saved:T, equal:(left:T,right:T) => boolean = Object.is) {
+  const [field,setField] = useState({saved,value:saved})
+  if (!equal(field.saved,saved)) {
+    const value = equal(field.value,field.saved) || equal(field.value,saved) ? saved : field.value
+    setField({saved,value})
+  }
+  return [
+    field.value,
+    (value:T) => setField({saved,value}),
+    () => setField(current => ({...current,value:current.saved})),
+  ] as const
+}
+const equalModel = (left:ModelValue,right:ModelValue) => left.model === right.model && left.effort === right.effort
+const equalText = (left:string,right:string) => left.trim() === right.trim()
+const equalNumber = (left:string,right:string) => Number(left) === Number(right)
+
+function SettingsNav({ section, select }: { section:SettingsSection; select:(section:SettingsSection) => void }) {
+  return <nav className="v2-settings-nav" aria-label="设置分区">
+    {[{ title:'工作区', entries:SETTINGS_SECTIONS.slice(0,3) }, { title:'连接与维护', entries:SETTINGS_SECTIONS.slice(3) }].map(group =>
+      <div key={group.title}><p>{group.title}</p>
+        <ul>{group.entries.map(entry => <li key={entry.id}>
+          <button type="button" onClick={() => select(entry.id)} aria-current={section === entry.id ? 'page' : undefined}>
+            <span className="v2-settings-icon"><V2Icon name={entry.icon}/></span>
+            <span>{entry.title}</span><V2Icon name="next"/>
+          </button>
+        </li>)}</ul>
+      </div>)}
+  </nav>
+}
+
+function CardHeading({ icon, title, description, mint }: {
+  icon:ComponentProps<typeof V2Icon>['name']; title:string; description?:string; mint?:boolean
 }) {
-  const {scope, revoke} = useContext(V2Client)
-  const query = useV2Read('/v2/settings', isWorkspaceSettings)
-  const [saving,setSaving] = useState(false)
-  const [feedback,setFeedback] = useState('')
-  const [problem,setProblem] = useState('')
+  return <div className="v2-settings-card-head">
+    <span className="v2-settings-icon" data-mint={mint || undefined}><V2Icon name={icon}/></span>
+    <div><h3>{title}</h3>{description && <p>{description}</p>}</div>
+  </div>
+}
+
+function SaveFeedback({ state, dirty }: { state:SaveState; dirty?:boolean }) {
+  const text = state.saving ? '正在保存…' : dirty ? '有未保存的更改。' : state.feedback?.message
+  return <>{state.feedback?.problem ? <Issue text={state.feedback.problem}/> : text && <p role="status">{text}</p>}</>
+}
+
+function SaveBar({ form, label, state, dirty }: { form:string; label:string; state:DraftState; dirty:boolean }) {
+  return <div className="v2-settings-savebar">
+    <div><SaveFeedback state={state} dirty={dirty}/></div>
+    <div className="v2-actions">
+      {dirty && <button type="button" className="v2-link" onClick={state.discard} disabled={state.saving}>撤销更改</button>}
+      <button form={form} type="submit" className="v2-button primary" disabled={state.busy || !dirty}>{label}</button>
+    </div>
+  </div>
+}
+
+export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConnectors, section, selectSection }: {
+  configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; openConnectors?:()=>void;
+  section:SettingsSection; selectSection:(section:SettingsSection) => void
+}) {
+  const {scope,revoke} = useContext(V2Client)
+  const query = useV2Read('/v2/settings',isWorkspaceSettings)
+  const [saving,setSaving] = useState<Change>()
+  const [feedback,setFeedback] = useState<Partial<Record<Change,Feedback>>>({})
+  const [draftRevision,setDraftRevision] = useState<Partial<Record<DraftChange,number>>>({})
+  const [drawer,setDrawer] = useState<{name:Drawer; section:SettingsSection}>()
+  const topic = useRef<HTMLHeadingElement>(null)
+  const activeSection = useRef(section)
   const live = useRef(true)
   const pending = useRef(false)
-  useEffect(() => { live.current = true; return () => { live.current = false } },[])
-  const save: Save = async (path,data,message) => {
-    // 模型、并发、时区、推送在任一入口都能改；手机访问、密码、第二大脑只在电脑上的 DSH 里
-    const hostOnly = path !== '/settings' || 'mobile' in data
+  useLayoutEffect(() => { live.current = true; return () => { live.current = false } },[])
+  useLayoutEffect(() => { activeSection.current = section },[section])
+  useEffect(() => {
+    setDrawer(current => current?.section === section ? current : undefined)
+  },[section])
+
+  const save: Save = async (change,message,onSaved) => {
+    const {name,data} = change
+    const hostOnly = name !== 'team' && name !== 'time'
     if ((hostOnly && !configure) || pending.current) return false
+    const path = name === 'brain' ? '/settings/brain' : name === 'password' ? '/settings/password' : '/settings'
     pending.current = true
-    setSaving(true); setFeedback(''); setProblem('')
+    setSaving(name)
+    setFeedback(previous => ({...previous,[name]:undefined}))
     try {
-      const reply = await api<{ok:boolean}>(scopedResource(scope,path),data)
-      if (!reply?.ok) throw new Error('主机没有确认设置已保存。')
-      if (path === '/settings/brain') { clearV2PrivateCache(scope); await reloadBrain() }
-      else { await query.refresh(); if (live.current) setFeedback(message) }
+      const reply = await api<unknown>(scopedResource(scope,path),data)
+      if (!object(reply) || reply.ok !== true) throw new Error('主机没有确认设置已保存。')
+      if (change.name === 'brain') {
+        clearV2PrivateCache(scope)
+        await reloadBrain()
+      } else if (live.current) {
+        onSaved?.()
+        void query.refresh(page => settingsAfterSave(page,change,reply.settings))
+      }
+      if (live.current) setFeedback(previous => ({...previous,[name]:{message}}))
       return true
     } catch (error) {
       if (live.current) {
         if (error instanceof ApiError && [401,403,409].includes(error.status)) revoke(error.message)
-        else setProblem(error instanceof Error ? error.message : '保存失败，请重试。')
+        else {
+          const problem = error instanceof Error ? error.message : '保存失败，请重试。'
+          setFeedback(previous => ({...previous,[name]:{problem}}))
+        }
       }
       return false
     } finally {
       pending.current = false
-      if (live.current) setSaving(false)
+      if (live.current) setSaving(undefined)
     }
   }
+  const saveState = (change:Change): SaveState => ({busy:!!saving,saving:saving === change,feedback:feedback[change]})
+  const draftState = (change:DraftChange): DraftState => ({
+    ...saveState(change),
+    edited:() => setFeedback(previous => previous[change]?.message ? {...previous,[change]:undefined} : previous),
+    discard:() => {
+      setDraftRevision(previous => ({...previous,[change]:(previous[change] ?? 0) + 1}))
+      setFeedback(previous => previous[change]?.problem ? {...previous,[change]:undefined} : previous)
+      topic.current?.focus({preventScroll:true})
+    },
+  })
+  const openDrawer: OpenDrawer = (name,opener) => {
+    opener.focus({preventScroll:true})
+    setDrawer({name,section})
+  }
+  const shownDrawer = drawer?.section === section ? drawer : undefined
+  const close = () => setDrawer(current => current === shownDrawer ? undefined : current)
+  function restore(opener: Element | null) {
+    if (section !== activeSection.current) return
+    if (opener instanceof HTMLElement && opener.isConnected) {
+      opener.focus({preventScroll:true})
+      if (document.activeElement === opener) return
+    }
+    topic.current?.focus({preventScroll:true})
+  }
+
   const page = query.data
   const admin = configure ? page?.admin : undefined
-  return <div className="v2-settings"><style>{SCHEDULE_STYLE}</style>
-    {openConnectors && <Section title="链接器">
-      <p>让 DSH 接入需要的工具和服务，管理已经授权的链接器。</p>
-      <button type="button" className="v2-button" data-focus="open-connectors" onClick={openConnectors}><V2Icon name="link"/>打开链接器</button>
-    </Section>}
-    <Issue text={query.error} retry={query.refresh}/>
-    {!page && !query.error && <p className="v2-quiet" role="status">正在读取设置…</p>}
-    {page && <><Section title="接口人与团队">
-      {!page.liaisonModel && page.activeModel && <p><small>当前接口人模型 · {page.activeModel}</small></p>}
-      <TeamForm key={JSON.stringify([page.liaisonModel,page.liaisonReasoningEffort,page.concurrency])} settings={page} save={save} busy={saving}/>
-      <button className="v2-button" onClick={openStaff}>我的幕僚</button>
-    </Section>
-    <Section title="时间与提醒"><TimeForm key={JSON.stringify([page.timeZone,page.notifyUrl])} settings={page} save={save} busy={saving}/></Section>
-    <ScheduleSettings focus={focusSchedules}/>
-    <Section title="手机访问">{admin ? <MobileForm key={admin.settings.mobile.port + '/' + admin.settings.mobile.enabled}
-      mobile={admin.settings.mobile} save={save} busy={saving}/> : <><p>已通过手机密码入口登录。端口和登录密码请在电脑上的 DSH 里修改。</p>
-        <a className="v2-button" href="/logout" onClick={() => clearV2PrivateCache(scope)}>退出本机登录</a></>}</Section>
-    <Section title="资料与诊断">{admin ? <BrainForm settings={admin.settings} save={save} busy={saving}/> : <p>切换第二大脑请在电脑上的 DSH 里操作。</p>}
-      {page.liaisonTools && <SettingsDiagnostics tools={page.liaisonTools} className="v2-settings-fold"/>}</Section>
-    </>}
-    <div className="v2-settings-feedback"><Issue text={problem}/>{feedback && <p role="status">{feedback}</p>}</div>
+  const mobile = admin?.settings.mobile
+  const tools = page?.liaisonTools
+  const entry = SETTINGS_SECTIONS.find(item => item.id === section) ?? SETTINGS_SECTIONS[0]
+  const titleId = section === 'schedules' ? 'v2-schedules-title' : 'v2-settings-title'
+  const needsSettings = section !== 'connectors' && section !== 'schedules'
+  return <div className="v2-settings"><style>{CONNECTOR_STYLE + SCHEDULE_STYLE + SETTINGS_STYLE}</style>
+    <div className="v2-settings-rail"><SettingsNav section={section} select={selectSection}/></div>
+    <button type="button" className="v2-button v2-settings-menu" aria-haspopup="dialog" onClick={event => openDrawer('sections',event.currentTarget)}>
+      <V2Icon name="list"/>设置分区
+    </button>
+    <section className="v2-settings-stage" aria-labelledby={titleId}>
+      <header className="v2-settings-heading">
+        <span className="v2-settings-icon"><V2Icon name={entry.icon}/></span>
+        <div><h2 id={titleId} ref={topic} data-focus="settings-topic" tabIndex={-1}>{entry.title}</h2><p>{entry.summary}</p></div>
+      </header>
+      {needsSettings && <Issue text={query.error} retry={query.refresh}/>}
+      {needsSettings && !page && !query.error && <p className="v2-quiet" role="status">正在读取设置…</p>}
+      <div hidden={section !== 'team'}>
+        <div className="v2-settings-panels">
+          {page && <TeamForm key={draftRevision.team}
+            settings={page} save={save} state={draftState('team')}/>}
+          <StaffCard staff={admin?.staff} open={openStaff}/>
+        </div>
+      </div>
+      <div hidden={section !== 'time'}>
+        {page && <TimeSettings key={draftRevision.time} settings={page} active={section === 'time'}
+          save={save} state={draftState('time')} openSchedules={() => selectSection('schedules')}/>}
+      </div>
+      <div hidden={section !== 'schedules'}>
+        <ScheduleSettings active={section === 'schedules'} openTime={() => selectSection('time')}/>
+      </div>
+      <div hidden={section !== 'mobile'}>
+        {mobile ? <MobileSettings key={draftRevision.mobile} mobile={mobile} save={save}
+          state={draftState('mobile')} passwordState={saveState('password')} openDrawer={openDrawer}/>
+          : !configure ? <div className="v2-settings-panels">
+            <div className="v2-settings-card emphasis">
+              <CardHeading icon="phone" title="手机入口" description="已通过手机密码入口登录。端口和登录密码请在电脑上的 DSH 里修改。"/>
+              <a className="v2-button" href="/logout" onClick={() => clearV2PrivateCache(scope)}>退出本机登录</a>
+            </div>
+          </div> : page && <p className="v2-quiet">当前连接无法管理手机入口。</p>}
+      </div>
+      <div hidden={section !== 'connectors'}>
+        <ConnectorSettings active={section === 'connectors'} open={openConnectors} openDrawer={openDrawer}/>
+      </div>
+      <div hidden={section !== 'data'} className="v2-settings-panels">
+        <div className="v2-settings-card emphasis">
+          <CardHeading icon="work" title="第二大脑" description="工作区、交付和资料保存在第二大脑中。"/>
+          {admin ? <>
+            <div className="v2-settings-well"><p>当前目录</p><code>{admin.settings.brain ?? '未找到当前目录'}</code></div>
+            <div className="v2-actions"><button type="button" className="v2-button" aria-haspopup="dialog"
+              onClick={event => openDrawer('brain',event.currentTarget)}>切换第二大脑<V2Icon name="forward"/></button></div>
+            {!admin.settings.git && <p className="v2-settings-hint">本机未安装 Git，资料修改历史暂时不可用。</p>}
+          </> : !configure ? <p>切换第二大脑请在电脑上的 DSH 里操作。</p>
+            : page && <p>当前连接无法切换第二大脑。</p>}
+        </div>
+        <div className="v2-settings-card">
+          <CardHeading icon="shield" title="工具诊断" description="核对接口人的工具范围和请求守卫。" mint/>
+          {tools ? <div className="v2-settings-card-row">
+            <span className="v2-settings-status" data-tone={tools.guardInstalled ? 'ok' : 'warn'}>{tools.guardInstalled ? '执行守卫已启用' : '执行守卫未启用'}</span>
+            <button type="button" className="v2-button" aria-haspopup="dialog" onClick={event => openDrawer('diagnostics',event.currentTarget)}>查看诊断</button>
+          </div> : page && <p className="v2-settings-hint">当前没有可用的工具诊断。</p>}
+        </div>
+      </div>
+    </section>
+    {shownDrawer?.name === 'sections' && <ConnectorDrawer title="设置分区" side="left" close={close} restore={restore}>
+      <SettingsNav section={section} select={next => { close(); selectSection(next) }}/>
+    </ConnectorDrawer>}
+    {shownDrawer?.name === 'password' && mobile && <ConnectorDrawer title={passwordTitle(mobile.hasPassword)} side="right" close={close} restore={restore}>
+      <PasswordForm save={save} state={saveState('password')} close={close}/>
+    </ConnectorDrawer>}
+    {shownDrawer?.name === 'brain' && admin && <ConnectorDrawer title="切换第二大脑" side="right" close={close} restore={restore}>
+      <BrainForm brain={admin.settings.brain} save={save} state={saveState('brain')} close={close}/>
+    </ConnectorDrawer>}
+    {shownDrawer?.name === 'diagnostics' && tools && <ConnectorDrawer title="工具诊断" side="right" close={close} restore={restore}>
+      <SettingsDiagnostics tools={tools} disclosure={false} className="v2-settings-diagnostics"/>
+    </ConnectorDrawer>}
+    {shownDrawer?.name === 'keys' && <ConnectorDrawer title="密钥区" caption="凭据与授权" side="right" close={close} restore={restore}>
+      <SettingsKeys/>
+    </ConnectorDrawer>}
   </div>
 }
 
-function TeamForm({settings,save,busy}:{settings:Editable;save:Save;busy:boolean}) {
-  const [model,setModel] = useState({model:settings.liaisonModel ?? '',effort:settings.liaisonReasoningEffort ?? ''})
-  return <form onSubmit={event => {
-    const form = submit(event)
-    const concurrency = Number(form.get('concurrency'))
-    const data = { ...(concurrency !== settings.concurrency && {concurrency}), ...(model.model !== (settings.liaisonModel ?? '') && {liaisonModel:model.model}),
-      ...(model.effort !== (settings.liaisonReasoningEffort ?? '') && {liaisonReasoningEffort:model.effort}) }
-    void save('/settings',data,'接口人与团队设置已保存。')
-  }}>
-    <ModelPicker layout="form" label="接口人模型" effortLabel="思考深度" value={model} onChange={setModel} disabled={busy}/>
-    <label>同时工作的幕僚<input name="concurrency" type="number" min={1} max={6} defaultValue={settings.concurrency} required/></label>
-    <button className="v2-button" disabled={busy}>保存团队设置</button>
-  </form>
-}
-
-function TimeForm({settings,save,busy}:{settings:Editable;save:Save;busy:boolean}) {
-  return <form onSubmit={event => {
-    const form = submit(event), timeZone = value(form,'timeZone'), notifyUrl = value(form,'notifyUrl')
-    void save('/settings',{...(timeZone !== settings.timeZone && {timeZone}), ...(notifyUrl !== (settings.notifyUrl ?? '') && {notifyUrl})},'时间与提醒已保存。')
-  }}><label>时区<input name="timeZone" required defaultValue={settings.timeZone} spellCheck={false}/></label>
-    <details className="v2-settings-fold" open={!!settings.notifyUrl || undefined}><summary>额外推送地址（选填）</summary>
-      <label>推送地址<input name="notifyUrl" type="url" defaultValue={settings.notifyUrl} placeholder="https://" autoComplete="off"/></label>
-      <small>留空时，提醒只在 SuperHub 中显示。</small></details>
-    <button className="v2-button" disabled={busy}>保存时间与提醒</button></form>
-}
-
-function MobileForm({mobile,save,busy}:{mobile:SettingsView['mobile'];save:Save;busy:boolean}) {
-  const [password,setPassword] = useState('')
-  return <><p>{mobile.enabled ? mobile.running ? '入口已开启' : mobile.problem ?? '等待入口启动' : '入口已关闭'}
-    {mobile.enabled && !mobile.hasPassword && ' · 请设置登录密码'}</p>
-    {mobile.enabled && mobile.addresses.length > 0 && <ul className="v2-addresses">{mobile.addresses.map(address => <li key={address}>{address}</li>)}</ul>}
-    <form onSubmit={event => {
-      const port = Number(submit(event).get('port'))
-      void save('/settings',{mobile:{port,...!mobile.enabled && {enabled:true}}},mobile.enabled ? '手机端口已保存。' : '手机访问已开启。')
-    }}><label>端口<input name="port" type="number" min={1024} max={65535} required defaultValue={mobile.port}/></label>
-      <div className="v2-actions"><button className="v2-button" disabled={busy}>{mobile.enabled ? '保存端口' : '开启手机访问'}</button>
-        {mobile.enabled && <button type="button" className="v2-link" disabled={busy} onClick={() => { void save('/settings',{mobile:{enabled:false}},'手机访问已关闭。') }}>关闭手机访问</button>}</div>
+function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save; state:DraftState }) {
+  const form = useId()
+  const savedModel = {model:settings.liaisonModel ?? '',effort:settings.liaisonReasoningEffort ?? ''}
+  const [model,setModel,resetModel] = useSettingsField(savedModel,equalModel)
+  const [concurrency,setConcurrency,resetConcurrency] = useSettingsField(String(settings.concurrency),equalNumber)
+  const number = Number(concurrency)
+  const valid = Number.isInteger(number) && number >= 1 && number <= 6
+  const modelChanged = model.model !== savedModel.model
+  const changes = {
+    ...(number !== settings.concurrency && {concurrency:number}),
+    ...(modelChanged && {liaisonModel:model.model}),
+    ...((modelChanged || model.effort !== savedModel.effort) && {liaisonReasoningEffort:model.effort}),
+  }
+  const dirty = Object.keys(changes).length > 0
+  function step(by: number) {
+    setConcurrency(String(number + by))
+    state.edited()
+  }
+  return <>
+    <form id={form} className="v2-settings-card emphasis" onChange={state.edited} onSubmit={event => {
+      event.preventDefault()
+      if (dirty && valid) void save({name:'team',data:changes},'接口人与团队设置已保存。',() => {
+        resetModel()
+        resetConcurrency()
+      })
+    }}>
+      <CardHeading icon="terminal" title="接口人配置" description="接收交办、追问和汇报时使用。"/>
+      {!settings.liaisonModel && settings.activeModel && <p className="v2-settings-hint">当前接口人模型 · {settings.activeModel}</p>}
+      <div className="v2-settings-fields">
+        <ModelPicker layout="form" label="接口人模型" effortLabel="思考深度" value={model} savedValue={savedModel} onChange={setModel} disabled={state.saving}/>
+      </div>
+      <div className="v2-settings-card-row v2-settings-rule">
+        <div><label htmlFor="v2-settings-concurrency">同时工作的幕僚</label>
+          <small id="v2-settings-concurrency-hint">根据主机资源选择 1–6 位。</small></div>
+        <div className="v2-settings-counter">
+          <button type="button" className="v2-button" aria-label="减少并发" disabled={state.saving || !valid || number <= 1}
+            onClick={() => step(-1)}><V2Icon name="minus"/></button>
+          <input id="v2-settings-concurrency" name="concurrency" type="number" min={1} max={6} required aria-describedby="v2-settings-concurrency-hint"
+            value={concurrency} onChange={event => setConcurrency(event.target.value)} readOnly={state.saving}/>
+          <button type="button" className="v2-button" aria-label="增加并发" disabled={state.saving || !valid || number >= 6}
+            onClick={() => step(1)}><V2Icon name="plus"/></button>
+        </div>
+      </div>
     </form>
-    <details className="v2-settings-fold"><summary>{mobile.hasPassword ? '更换手机密码' : '设置手机密码'}</summary>
-      <form onSubmit={async event => {
-        event.preventDefault()
-        if (await save('/settings/password',{password},'手机密码已保存。')) setPassword('')
-      }}><label>新密码<input type="password" minLength={8} autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)}/>
-        <small>至少 8 位。更换后，手机需要重新登录。</small></label>
-        <button className="v2-button" disabled={busy || password.length < 8}>保存密码</button></form></details>
+    <SaveBar form={form} label="保存团队设置" state={state} dirty={dirty}/>
   </>
 }
 
-function BrainForm({settings,save,busy}:{settings:SettingsView;save:Save;busy:boolean}) {
-  const [brain,setBrain] = useState(settings.brain ?? '')
-  return <><dl className="v2-ledger"><div><dt>资料位置</dt><dd>{settings.brain}</dd></div></dl>
-    <details className="v2-settings-fold"><summary>切换第二大脑</summary><form onSubmit={event => {
-      event.preventDefault()
-      if (window.confirm('切换到「' + brain.trim() + '」并打开它的资料？')) void save('/settings/brain',{dir:brain.trim()},'已切换第二大脑。')
-    }}><label>目标目录<input name="brain" value={brain} onChange={event => setBrain(event.target.value)} spellCheck={false} required/>
-      <small>可选择已有的第二大脑，或用空目录开始。</small></label>
-      <button className="v2-button" disabled={busy || !brain.trim() || brain.trim() === settings.brain}>切换目录</button>
-    </form></details>{!settings.git && <p>本机未安装 Git，资料修改历史暂时不可用。</p>}</>
+function StaffCard({ staff, open }: { staff?:StaffEntry[]; open:()=>void }) {
+  return <div className="v2-settings-card">
+    <CardHeading icon="group" title="幕僚名册" description="查看可在各工作区复用的角色。" mint/>
+    {staff && staff.length > 0 && <ul className="v2-settings-staff">{staff.slice(0,3).map(member => <li key={member.id}>
+      <span className="v2-settings-icon" data-mint><V2Icon name="group"/></span>
+      <span><strong>{member.name}</strong><small>{member.brief}</small></span>
+      <small>{member.executor === 'dsh' || member.executor === 'codex' || member.executor === 'claude-code' ? executorName[member.executor] : member.executor}</small>
+    </li>)}</ul>}
+    <button type="button" className="v2-button" data-focus="settings-staff" onClick={open}>我的幕僚<V2Icon name="forward"/></button>
+  </div>
+}
+
+function TimeSettings({ settings, active, save, state, openSchedules }: {
+  settings:Editable; active:boolean; save:Save; state:DraftState; openSchedules:()=>void
+}) {
+  const form = useId()
+  const [zone,setZone,resetZone] = useSettingsField(settings.timeZone,equalText)
+  const [url,setUrl,resetUrl] = useSettingsField(settings.notifyUrl ?? '',equalText)
+  const timeZone = zone.trim(), notifyUrl = url.trim()
+  const changes = {
+    ...(timeZone !== settings.timeZone && {timeZone}),
+    ...(notifyUrl !== (settings.notifyUrl ?? '') && {notifyUrl}),
+  }
+  const dirty = Object.keys(changes).length > 0
+  return <>
+    <div className="v2-settings-panels">
+      <form id={form} className="v2-settings-card emphasis" onChange={state.edited} onSubmit={event => {
+        event.preventDefault()
+        if (dirty) void save({name:'time',data:changes},'时间与提醒已保存。',() => {
+          resetZone()
+          resetUrl()
+        })
+      }}>
+        <CardHeading icon="clock" title="工作区时区" description="日历和定时安排按这里的时区显示。"/>
+        <div className="v2-settings-field"><label htmlFor="v2-settings-zone">时区</label>
+          <input id="v2-settings-zone" name="timeZone" required value={zone} onChange={event => setZone(event.target.value)}
+            readOnly={state.saving} spellCheck={false} autoCapitalize="none" aria-describedby="v2-settings-zone-hint"/>
+          <small id="v2-settings-zone-hint">IANA 时区，例如 Asia/Shanghai 或 Etc/UTC。</small>
+        </div>
+        <details className="v2-settings-rule v2-settings-fold" open={!!settings.notifyUrl || undefined}
+          onInvalidCapture={event => { event.currentTarget.open = true }}>
+          <summary>额外推送地址（选填）</summary>
+          <div className="v2-settings-field"><label htmlFor="v2-settings-notify">推送地址</label>
+            <input id="v2-settings-notify" name="notifyUrl" type="url" value={url} onChange={event => setUrl(event.target.value)}
+              readOnly={state.saving} placeholder="https://" autoComplete="off" aria-describedby="v2-settings-notify-hint"/>
+            <small id="v2-settings-notify-hint">留空时，提醒只在 SuperHub 中显示。</small>
+          </div>
+        </details>
+      </form>
+      <div className="v2-settings-card">
+        <CardHeading icon="calendar" title="提醒预览" description="查看定时安排所使用的时间。" mint/>
+        {active && <TimePreview timeZone={timeZone}/>}
+        <div className="v2-actions"><button type="button" className="v2-button" onClick={openSchedules}>查看定时安排<V2Icon name="forward"/></button></div>
+      </div>
+    </div>
+    <SaveBar form={form} label="保存时间与提醒" state={state} dirty={dirty}/>
+  </>
+}
+
+function TimePreview({ timeZone }: { timeZone:string }) {
+  const [now,setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()),15_000)
+    return () => clearInterval(timer)
+  },[])
+  let display: string
+  try {
+    display = new Intl.DateTimeFormat('zh-CN',{timeZone,dateStyle:'medium',timeStyle:'short'}).format(now)
+  } catch {
+    display = '输入有效的 IANA 时区以预览时间。'
+  }
+  return <div className="v2-settings-well"><p>所选时区的当前时间</p><strong>{display}</strong></div>
+}
+
+function MobileSettings({ mobile, save, state, passwordState, openDrawer }: {
+  mobile:SettingsView['mobile']; save:Save; state:DraftState; passwordState:SaveState; openDrawer:OpenDrawer
+}) {
+  const form = useId()
+  const [port,setPort,resetPort] = useSettingsField(String(mobile.port),equalNumber)
+  const [enabled,setEnabled,resetEnabled] = useSettingsField(mobile.enabled)
+  const portChanged = Number(port) !== mobile.port
+  const enabledChanged = enabled !== mobile.enabled
+  const dirty = portChanged || enabledChanged
+  const mobileStatus = !mobile.enabled ? '入口已关闭' : mobile.running ? '入口已开启' : '等待入口启动'
+  const message = !enabledChanged ? '手机端口已保存。' : enabled ? '手机访问已开启。' : '手机访问已关闭。'
+  return <>
+    <div className="v2-settings-panels">
+      <form id={form} className="v2-settings-card emphasis" onChange={state.edited} onSubmit={event => {
+        event.preventDefault()
+        const changes = {...(portChanged && {port:Number(port)}),...(enabledChanged && {enabled})}
+        if (dirty) void save({name:'mobile',data:{mobile:changes}},message,() => {
+          resetPort()
+          resetEnabled()
+        })
+      }}>
+        <CardHeading icon="phone" title="手机入口" description="在同一网络内通过密码访问工作区。"/>
+        <label className="v2-settings-card-row v2-settings-switch">
+          <span>允许手机访问</span><input type="checkbox" role="switch" name="enabled" checked={enabled}
+            onChange={event => setEnabled(event.target.checked)} disabled={state.saving}/>
+        </label>
+        <label className="v2-settings-field v2-settings-rule">端口<input name="port" type="number" min={1024} max={65535} required
+          value={port} onChange={event => setPort(event.target.value)} readOnly={state.saving}/></label>
+        <p><span className="v2-settings-status" data-tone={mobile.running ? 'ok' : undefined}>{mobileStatus}</span></p>
+        {mobile.enabled && mobile.problem && <Issue text={mobile.problem}/>}
+        {mobile.enabled && mobile.addresses.length > 0 && <MobileAddresses addresses={mobile.addresses}/>}
+      </form>
+      <div className="v2-settings-card">
+        <CardHeading icon="shield" title="登录密码" description="更换后，手机需要重新登录。" mint/>
+        <div className="v2-settings-card-row">
+          <span className="v2-settings-status" data-tone={mobile.hasPassword ? 'ok' : 'warn'}>{mobile.hasPassword ? '已设置' : '尚未设置'}</span>
+          <button type="button" className="v2-button" aria-haspopup="dialog" onClick={event => openDrawer('password',event.currentTarget)}>
+            {passwordTitle(mobile.hasPassword)}
+          </button>
+        </div>
+        {passwordState.feedback?.message && <div className="v2-settings-result"><SaveFeedback state={passwordState}/></div>}
+      </div>
+    </div>
+    <SaveBar form={form} label="保存手机访问" state={state} dirty={dirty}/>
+  </>
+}
+
+function MobileAddresses({ addresses }: { addresses:string[] }) {
+  const [copy,setCopy] = useState<Feedback>()
+  async function copyAddress(address: string) {
+    try {
+      await navigator.clipboard.writeText(address)
+      setCopy({message:'已复制访问地址。'})
+    } catch {
+      setCopy({problem:'无法复制，请选中访问地址后手动复制。'})
+    }
+  }
+  return <div className="v2-settings-well">
+    <p>访问地址</p>
+    <ul className="v2-settings-addresses">{addresses.map(address => <li key={address}>
+      <code>{address}</code>
+      <button type="button" className="v2-link" aria-label={`复制访问地址 ${address}`} onClick={() => void copyAddress(address)}>复制</button>
+    </li>)}</ul>
+    {copy?.message && <p role="status">{copy.message}</p>}
+    <Issue text={copy?.problem}/>
+  </div>
+}
+
+const passwordTitle = (hasPassword:boolean) => hasPassword ? '更换手机密码' : '设置手机密码'
+
+function PasswordForm({ save, state, close }: { save:Save; state:SaveState; close:()=>void }) {
+  const [password,setPassword] = useState('')
+  return <form className="v2-settings-drawer-form" onSubmit={async event => {
+    event.preventDefault()
+    if (password.length >= 8 && await save({name:'password',data:{password}},'手机密码已保存。')) close()
+  }}>
+    <div className="v2-settings-field"><label htmlFor="v2-settings-password">新密码</label>
+      <input id="v2-settings-password" type="password" minLength={8} autoComplete="new-password" required
+        value={password} onChange={event => setPassword(event.target.value)} readOnly={state.saving} aria-describedby="v2-settings-password-hint"/>
+      <small id="v2-settings-password-hint">至少 8 位。更换后，手机需要重新登录。</small>
+    </div>
+    <SaveFeedback state={state}/>
+    <div className="v2-actions"><button type="submit" className="v2-button primary" disabled={state.busy || password.length < 8}>保存密码</button>
+      <button type="button" className="v2-button" onClick={close}>取消</button></div>
+  </form>
+}
+
+function BrainForm({ brain, save, state, close }: { brain?:string; save:Save; state:SaveState; close:()=>void }) {
+  const [directory,setDirectory] = useState(brain ?? '')
+  const dir = directory.trim()
+  return <form className="v2-settings-drawer-form" onSubmit={async event => {
+    event.preventDefault()
+    if (dir && dir !== brain && await save({name:'brain',data:{dir}},'已切换第二大脑。')) close()
+  }}>
+    <p>确认后，SuperHub 会重新打开所填目录中的工作区和资料。</p>
+    <div className="v2-settings-field"><label htmlFor="v2-settings-brain">目标目录</label>
+      <input id="v2-settings-brain" name="brain" value={directory} onChange={event => setDirectory(event.target.value)}
+        spellCheck={false} autoCapitalize="none" required readOnly={state.saving} aria-describedby="v2-settings-brain-hint"/>
+      <small id="v2-settings-brain-hint">可选择已有的第二大脑，或用空目录开始。</small>
+    </div>
+    <SaveFeedback state={state}/>
+    <div className="v2-actions"><button type="submit" className="v2-button primary" disabled={state.busy || !dir || dir === brain}>确认切换目录</button>
+      <button type="button" className="v2-button" onClick={close}>取消</button></div>
+  </form>
+}
+
+function ConnectorSettings({ active, open, openDrawer }: { active:boolean; open?:()=>void; openDrawer:OpenDrawer }) {
+  const query = useV2Read(active ? CONNECTORS : undefined,isConnectorList)
+  const total = query.data?.connectors.length
+  return <div className="v2-settings-panels">
+    <div className="v2-settings-card emphasis">
+      <CardHeading icon="link" title="链你所需" description="在链接器对话里交代接入目标和操作范围。"/>
+      <Issue text={query.error} retry={query.refresh}/>
+      {!query.error && <div className="v2-settings-well">
+        {!query.data ? <p role="status">正在读取链接器…</p>
+          : <p>{!query.data.available ? '链接器服务暂时不可用。'
+            : total ? `已有 ${total} 个链接器。` : '还没有链接器。打开工作台，从一句接入需求开始。'}</p>}
+      </div>}
+      {open && <div className="v2-actions"><button type="button" className="v2-button primary" data-focus="open-connectors" onClick={open}>
+        打开链接器<V2Icon name="forward"/>
+      </button></div>}
+    </div>
+    <div className="v2-settings-card">
+      <CardHeading icon="key" title="密钥与授权" description="查看命名密钥和它允许的操作。" mint/>
+      <button type="button" className="v2-button" aria-haspopup="dialog" onClick={event => openDrawer('keys',event.currentTarget)}>
+        打开密钥区<V2Icon name="forward"/>
+      </button>
+    </div>
+  </div>
+}
+
+function SettingsKeys() {
+  const transfer = useRef<string[]>([])
+  const authority = useV2Write(isConnectorMutation)
+  return <ConnectorKeyPanel transfer={transfer} startAdd={false} authorityBusy={authority.busy} authorityError={authority.error}
+    unbind={async (id,keyId) => !!await authority.post(`${CONNECTORS}/${segment(id)}/unbind`,{keyId})}/>
 }
