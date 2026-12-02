@@ -12,7 +12,7 @@ import { CustomStore } from '../src/dsh/custom-store.ts'
 import { runtimeRoutes, serveApi, type Route } from '../src/dsh/http.ts'
 import { Gatekeeper, revokeSessions, startMobileServer } from '../src/dsh/mobile-server.ts'
 import { classify, ensureDevStaff, resolveBrainDir, scaffoldBrain, templatesDir } from '../src/dsh/scaffold.ts'
-import { hashPassword, publicSettings, SettingsStore, verifyPassword } from '../src/dsh/settings.ts'
+import { hashPassword, publicSettings, remoteSettingsRejection, SettingsStore, verifyPassword } from '../src/dsh/settings.ts'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'chief-setup-'))
 
@@ -191,10 +191,15 @@ describe('接口挂载方式', () => {
   const echo: Route = async ({ path, via }, res) => { res.writeHead(200); res.end(JSON.stringify({ path, via })); return true }
 
   it('手机端口拿不到设置类接口', async () => {
-    for (const path of ['/setup', '/settings', '/settings/password', '/settings/brain']) {
+    for (const path of ['/setup', '/settings', '/settings/password', '/settings/brain', '/settings/approvals', '/settings/connectors']) {
       const { res, out } = fakeRes()
       await serveApi(fakeReq('GET', `/chief/api${path}`), res, 'public', [echo])
       expect(out.status, path).toBe(403)
+    }
+    for (const path of ['/setup', '/settings/password', '/settings/brain', '/settings/approvals']) {
+      const { res, out } = fakeRes()
+      await serveApi(fakeReq('POST', `/chief/api${path}`, { 'x-chief-request': '1' }, '{}'), res, 'public', [echo])
+      expect(out.status, `POST ${path}`).toBe(403)
     }
     // 空段、编码斜杠和编码字母：路由按分段匹配（如 seg[0]==='settings' && seg[1]==='connectors'），这些写法也要拦
     for (const [method, path] of <[string, string][]>[['POST', '//settings/connectors/configure'], ['POST', '/settings%2Fconnectors/configure'], ['POST', '/settings//password'],
@@ -203,9 +208,21 @@ describe('接口挂载方式', () => {
       await serveApi(fakeReq(method, `/chief/api${path}`, { 'x-chief-request': '1' }, '{}'), res, 'public', [echo])
       expect(out.status, `${method} ${path}`).toBe(403)
     }
+    // 手机密码入口只把 POST /settings 交给路由，字段白名单见 remoteSettingsRejection
+    const post = fakeRes()
+    await serveApi(fakeReq('POST', '/chief/api/settings', { 'x-chief-request': '1' }, '{"timeZone":"Asia/Tokyo"}'), post.res, 'public', [echo])
+    expect(JSON.parse(post.out.body)).toEqual({ path: '/settings', via: 'public' })
     const { res, out } = fakeRes()
     await serveApi(fakeReq('GET', '/chief/api/state'), res, 'public', [echo])
     expect(JSON.parse(out.body)).toEqual({ path: '/state', via: 'public' })
+  })
+
+  it('手机密码入口改设置只认白名单字段，带入口或目录字段整单拒绝', () => {
+    expect(remoteSettingsRejection({})).toBeUndefined()
+    expect(remoteSettingsRejection({ timeZone: 'Asia/Tokyo', concurrency: 3, notifyUrl: '', liaisonModel: 'a/b', liaisonReasoningEffort: 'high' })).toBeUndefined()
+    for (const body of [{ mobile: { enabled: false } }, { timeZone: 'Asia/Tokyo', mobile: { port: 30000 } }, { password: '12345678' }, { dir: '/tmp/x' }, { brain: '/tmp/x' }]) {
+      expect(remoteSettingsRejection(body), JSON.stringify(body)).toMatch(/电脑上的 DSH/)
+    }
   })
 
   it('写操作要带请求标记', async () => {

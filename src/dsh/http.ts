@@ -62,8 +62,12 @@ export interface ApiCall { method: string; path: string; seg: string[]; url: URL
 /** 一组路由：处理了返回 true，不认识返回 false。 */
 export type Route = (call: ApiCall, res: ServerResponse) => Promise<boolean>
 
-/** 手机访问端口拿不到的接口：选数据目录、改配置（包括手机访问自己的密码）。 */
-const PUBLIC_DENY = [/^\/setup(\/|$)/, /^\/settings(\/|$)/, /^\/tickets\/T-\d+\/execution-plan$/]
+/**
+ * 手机访问端口拿不到的接口：选数据目录、执行计划审批、读完整配置和 /settings 下的子接口（密码、第二大脑、审批、连接器）。
+ * 只放行 POST /settings，可改字段由 controlRoute 按 REMOTE_SETTINGS_FIELDS 再筛一遍（src/index.ts）。
+ */
+const PUBLIC_DENY = [/^\/setup(\/|$)/, /^\/settings\//, /^\/tickets\/T-\d+\/execution-plan$/]
+const publicDenied = (method: string, path: string) => PUBLIC_DENY.some(r => r.test(path)) || path === '/settings' && method !== 'POST'
 
 /** 认证之后的统一入口：解析路径和请求体，依次交给路由。 */
 export async function serveApi(req: IncomingMessage, res: ServerResponse, via: Via, routes: readonly Route[], owner = via === 'public'): Promise<void> {
@@ -72,7 +76,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
   try {
     const seg = path.split('/').filter(Boolean).map(s => decodeURIComponent(s))
     // 既按解码后的原路径查，也按路由实际使用的分段查：`//settings/connectors`、`/tickets/T-1//execution-plan` 这类空段写法同样拦下
-    if (via === 'public' && [decodeURIComponent(path), `/${seg.join('/')}`].some(p => PUBLIC_DENY.some(r => r.test(p)))) return json(res, 403, { error: '这个操作只能在电脑上的 DSH 里做' })
+    if (via === 'public' && [decodeURIComponent(path), `/${seg.join('/')}`].some(p => publicDenied(req.method ?? 'GET', p))) return json(res, 403, { error: '这个操作只能在电脑上的 DSH 里做' })
     const method = req.method ?? 'GET'
     let body: Record<string, unknown> = {}
     if (method === 'POST') {

@@ -8,25 +8,29 @@ import { Issue } from './workspace-v2-elements.tsx'
 import { SCHEDULE_STYLE, ScheduleSettings } from './workspace-schedules.tsx'
 
 type StaffEntry = {id:string; name:string; executor:string; brief:string}
-interface SettingsPage extends Scoped {
-  timeZone:string; concurrency:number; activeModel?:string
+/** 主人在任一入口（DSH 或手机密码入口）都能看和改的设置，对应服务端的 REMOTE_SETTINGS_FIELDS 与诊断。 */
+type Editable = Pick<SettingsView,'timeZone'|'concurrency'|'notifyUrl'|'liaisonModel'|'liaisonReasoningEffort'|'liaisonTools'>
+interface SettingsPage extends Scoped, Editable {
+  activeModel?:string
+  /** 入口自身（手机访问端口、密码）和主机目录：只在电脑上的 DSH 里给。 */
   admin?:{settings:SettingsView; staff:StaffEntry[]}
 }
 const object = (v:unknown): v is Record<string,unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const texts = (v:unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
+const optionalTexts = (o:Record<string,unknown>, keys:string[]) => keys.every(key => o[key] === undefined || typeof o[key] === 'string')
+const validTools = (tools:unknown) => tools === undefined || object(tools) && Array.isArray(tools.sessions) && tools.sessions.every(row => object(row) &&
+  typeof row.sessionId === 'string' && texts(row.maskedGlobal) && texts(row.maskFailed) &&
+  ['registeredDenied','requestDenied','historyDenied'].every(key => row[key] == null || texts(row[key])))
 export function isWorkspaceSettings(value: unknown): value is SettingsPage {
   if (!object(value) || typeof value.scope !== 'string' || !value.scope || typeof value.timeZone !== 'string' || !value.timeZone ||
     !Number.isInteger(value.concurrency) || typeof value.concurrency !== 'number' || value.concurrency < 1 || value.concurrency > 6 ||
-    (value.activeModel !== undefined && typeof value.activeModel !== 'string')) return false
+    !optionalTexts(value, ['activeModel','notifyUrl','liaisonModel','liaisonReasoningEffort']) || !validTools(value.liaisonTools)) return false
   if (value.admin === undefined) return true
   if (!object(value.admin) || !object(value.admin.settings) || !Array.isArray(value.admin.staff)) return false
-  const s = value.admin.settings, m = s.mobile, tools = s.liaisonTools
+  const s = value.admin.settings, m = s.mobile
   return s.timeZone === value.timeZone && s.concurrency === value.concurrency && object(m) &&
     typeof m.enabled === 'boolean' && typeof m.running === 'boolean' && typeof m.hasPassword === 'boolean' && Number.isInteger(m.port) && texts(m.addresses) &&
-    ['brain','notifyUrl','liaisonModel','liaisonReasoningEffort'].every(key => s[key] === undefined || typeof s[key] === 'string') &&
-    (tools === undefined || object(tools) && Array.isArray(tools.sessions) && tools.sessions.every(row => object(row) &&
-      typeof row.sessionId === 'string' && texts(row.maskedGlobal) && texts(row.maskFailed) &&
-      ['registeredDenied','requestDenied','historyDenied'].every(key => row[key] == null || texts(row[key])))) &&
+    optionalTexts(s, ['brain','notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(s.liaisonTools) &&
     value.admin.staff.every(member => object(member) && ['id','name','executor','brief'].every(key => typeof member[key] === 'string'))
 }
 
@@ -47,7 +51,9 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, focusSche
   const pending = useRef(false)
   useEffect(() => { live.current = true; return () => { live.current = false } },[])
   const save: Save = async (path,data,message) => {
-    if (!configure || pending.current) return false
+    // 模型、并发、时区、推送在任一入口都能改；手机访问、密码、第二大脑只在电脑上的 DSH 里
+    const hostOnly = path !== '/settings' || 'mobile' in data
+    if ((hostOnly && !configure) || pending.current) return false
     pending.current = true
     setSaving(true); setFeedback(''); setProblem('')
     try {
@@ -73,28 +79,23 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, focusSche
     <Issue text={query.error} retry={query.refresh}/>
     {!page && !query.error && <p className="v2-quiet" role="status">正在读取设置…</p>}
     {page && <><Section title="接口人与团队">
-      {admin ? <>{!admin.settings.liaisonModel && page.activeModel && <p><small>当前接口人模型 · {page.activeModel}</small></p>}
-        <TeamForm key={JSON.stringify([admin.settings.liaisonModel,admin.settings.liaisonReasoningEffort,admin.settings.concurrency])}
-        settings={admin.settings} save={save} busy={saving}/>
-        </>
-        : <dl className="v2-ledger"><div><dt>接口人模型</dt><dd>{page.activeModel ?? '跟随 DSH 默认'}</dd></div>
-          <div><dt>同时工作的幕僚</dt><dd>{page.concurrency} 位</dd></div></dl>}
+      {!page.liaisonModel && page.activeModel && <p><small>当前接口人模型 · {page.activeModel}</small></p>}
+      <TeamForm key={JSON.stringify([page.liaisonModel,page.liaisonReasoningEffort,page.concurrency])} settings={page} save={save} busy={saving}/>
       <button className="v2-button" onClick={openStaff}>我的幕僚</button>
     </Section>
-    <Section title="时间与提醒">{admin ? <TimeForm key={JSON.stringify([page.timeZone,admin.settings.notifyUrl])}
-      settings={admin.settings} save={save} busy={saving}/> : <dl className="v2-ledger"><div><dt>时区</dt><dd>{page.timeZone}</dd></div></dl>}</Section>
+    <Section title="时间与提醒"><TimeForm key={JSON.stringify([page.timeZone,page.notifyUrl])} settings={page} save={save} busy={saving}/></Section>
     <ScheduleSettings focus={focusSchedules}/>
     <Section title="手机访问">{admin ? <MobileForm key={admin.settings.mobile.port + '/' + admin.settings.mobile.enabled}
-      mobile={admin.settings.mobile} save={save} busy={saving}/> : <><p>已通过手机密码入口登录。</p>
+      mobile={admin.settings.mobile} save={save} busy={saving}/> : <><p>已通过手机密码入口登录。端口和登录密码请在电脑上的 DSH 里修改。</p>
         <a className="v2-button" href="/logout" onClick={() => clearV2PrivateCache(scope)}>退出本机登录</a></>}</Section>
-    {admin && <Section title="资料与诊断"><BrainForm settings={admin.settings} save={save} busy={saving}/>
-      {admin.settings.liaisonTools && <SettingsDiagnostics tools={admin.settings.liaisonTools} className="v2-settings-fold"/>}</Section>}
+    <Section title="资料与诊断">{admin ? <BrainForm settings={admin.settings} save={save} busy={saving}/> : <p>切换第二大脑请在电脑上的 DSH 里操作。</p>}
+      {page.liaisonTools && <SettingsDiagnostics tools={page.liaisonTools} className="v2-settings-fold"/>}</Section>
     </>}
     <div className="v2-settings-feedback"><Issue text={problem}/>{feedback && <p role="status">{feedback}</p>}</div>
   </div>
 }
 
-function TeamForm({settings,save,busy}:{settings:SettingsView;save:Save;busy:boolean}) {
+function TeamForm({settings,save,busy}:{settings:Editable;save:Save;busy:boolean}) {
   const [model,setModel] = useState({model:settings.liaisonModel ?? '',effort:settings.liaisonReasoningEffort ?? ''})
   return <form onSubmit={event => {
     const form = submit(event)
@@ -109,7 +110,7 @@ function TeamForm({settings,save,busy}:{settings:SettingsView;save:Save;busy:boo
   </form>
 }
 
-function TimeForm({settings,save,busy}:{settings:SettingsView;save:Save;busy:boolean}) {
+function TimeForm({settings,save,busy}:{settings:Editable;save:Save;busy:boolean}) {
   return <form onSubmit={event => {
     const form = submit(event), timeZone = value(form,'timeZone'), notifyUrl = value(form,'notifyUrl')
     void save('/settings',{...(timeZone !== settings.timeZone && {timeZone}), ...(notifyUrl !== (settings.notifyUrl ?? '') && {notifyUrl})},'时间与提醒已保存。')
