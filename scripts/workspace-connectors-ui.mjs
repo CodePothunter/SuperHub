@@ -69,7 +69,7 @@ const server = createServer(async (req,res) => {
     const key = {id:data.keys.length ? randomUUID() : keyId,label:payload.label,configured:true,bindings:[]}
     data.keys.push(key)
     data.keyCreates.set(payload.requestId,key)
-    if (data.keyCreates.size === 1) return res.destroy()
+    if (data.keyCreates.size === 1) return send(res,{error:'宿主已保存，回执暂不可用'},503)
     return send(res,{key})
   }
   if (api === `/v2/connector-keys/${keyId}/replace`) {
@@ -235,7 +235,7 @@ try {
       assert.ok((await value.inputValue()) === secret,'move must preserve the credential for the password control')
       await label.fill('测试工作账号')
       await button(vault,'保存密钥').press('Enter')
-      await vault.getByText('无法确认密钥是否已保存，请重新读取密钥列表。',{exact:true}).waitFor()
+      await vault.getByText('DSH 凭据服务暂时不可用。',{exact:true}).waitFor()
       assert.equal(await value.inputValue(),'')
       assert.equal(data.keys.length,1)
       await value.fill(secret)
