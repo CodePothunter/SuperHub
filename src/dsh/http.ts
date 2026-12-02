@@ -70,8 +70,9 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
   const url = new URL(req.url ?? '/', 'http://local')
   const path = url.pathname.slice(API_PREFIX.length).replace(/\/+$/, '') || '/'
   try {
-    if (via === 'public' && PUBLIC_DENY.some(r => r.test(decodeURIComponent(path)))) return json(res, 403, { error: '这个操作只能在电脑上的 DSH 里做' })
     const seg = path.split('/').filter(Boolean).map(s => decodeURIComponent(s))
+    // 既按解码后的原路径查，也按路由实际使用的分段查：`//settings/connectors`、`/tickets/T-1//execution-plan` 这类空段写法同样拦下
+    if (via === 'public' && [decodeURIComponent(path), `/${seg.join('/')}`].some(p => PUBLIC_DENY.some(r => r.test(p)))) return json(res, 403, { error: '这个操作只能在电脑上的 DSH 里做' })
     const method = req.method ?? 'GET'
     let body: Record<string, unknown> = {}
     if (method === 'POST') {
