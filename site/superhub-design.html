@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SuperHub 设计图解</title>
-<meta name="description" content="用八张图了解 SuperHub 的跨工作区对话、交办流程、注意力管理、经验和权限。">
+<meta name="description" content="用图解了解 SuperHub 的跨工作区对话、交办流程、注意力管理、经验、权限和链接器的密钥流向。">
 <link rel="icon" href="assets/hub-small.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -63,6 +63,7 @@ body {
 }
 
 header { display: grid; gap: 18px; }
+.design-nav, .connector-flow-links { display: flex; flex-wrap: wrap; gap: 6px 22px; }
 .demo-back { color: var(--accent); font-weight: 500; }
 .demo-back:focus-visible, .scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .eyebrow {
@@ -114,7 +115,26 @@ figcaption { font-size: 14.5px; line-height: 1.7; max-width: 46em; }
 }
 .src::before { content: "代码出处  "; font-family: var(--sans); letter-spacing: .04em; }
 .src a { color: var(--accent); }
-#workspace-routing { scroll-margin-top: 22px; }
+#workspace-routing, #connector-security { scroll-margin-top: 22px; }
+
+.connector-flow {
+  background: var(--band); border-radius: 10px; padding: clamp(11px, 3vw, 28px);
+  display: grid; gap: 10px; text-align: center;
+}
+.connector-flow-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(8px, 3vw, 22px); }
+.connector-flow-lane { min-width: 0; display: grid; grid-template-rows: 1fr auto 1fr auto; }
+.connector-flow-node {
+  border: 1px solid var(--line); border-radius: 9px; background: var(--surface);
+  display: grid; align-content: center; gap: 3px; min-width: 0; padding: 10px 7px;
+}
+.connector-flow-node b { line-height: 1.45; }
+.connector-flow-node span, .connector-flow-edge { color: var(--dim); font-size: 12.5px; line-height: 1.5; }
+.connector-flow-edge { padding: 4px 2px; }
+.connector-flow-edge i { font-style: normal; font-size: 16px; margin-inline-end: 4px; }
+.connector-flow-run { border-color: var(--accent); background: var(--accent-soft); }
+.connector-flow-result { border-color: var(--ok); background: var(--ok-soft); }
+.connector-flow-bottom { display: grid; grid-template-rows: auto 1fr; }
+.connector-flow-links { font-size: 14px; }
 
 .refs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .refs li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 8px; font-size: 14px; line-height: 1.65; }
@@ -165,10 +185,13 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 <div class="page">
 
 <header>
-  <nav aria-label="返回 SuperHub 演示"><a class="demo-back" href="index.html#after-demo">← 返回在线演示</a></nav>
+  <nav class="design-nav" aria-label="设计图解导航">
+    <a class="demo-back" href="index.html#after-demo">← 返回在线演示</a>
+    <a class="demo-back" href="#connector-security">跳到链接器的密钥流向 ↓</a>
+  </nav>
   <div class="eyebrow"><span class="pip" aria-hidden="true"></span>SuperHub 当前 main · DeepSeek Harness 插件</div>
   <h1>SuperHub 设计图解</h1>
-  <p class="lead">跟接口人说一句话，事情就落到对应项目里推进。你可以继续手头的事，有空再从红点接回汇报。下面八张图画出整体结构、注意力节奏、工单流程、项目边界、写入权限、经验、命令护栏和跨工作区对话。</p>
+  <p class="lead">跟接口人说一句话，事情就落到对应项目里推进。你可以继续手头的事，有空再从红点接回汇报。图解涵盖注意力节奏、工单、工作区、经验、权限和链接器的密钥流向。</p>
   <ul class="principles">
     <li><b>交办有落点</b><span>接口人把你的问题或交办送到对应工作区，回执带你找到原对话或工单。</span></li>
     <li><b>过程有归属</b><span>一个项目的对话、材料、决定和成果，都留在它自己的工作区。</span></li>
@@ -769,6 +792,47 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
       <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/tools.ts">src/dsh/tools.ts</a> ·
       <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/workspace-v2.ts">src/dsh/workspace-v2.ts</a> ·
       <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/chat.ts">src/dsh/chat.ts</a>
+    </div>
+  </figure>
+</section>
+
+<!-- 图 9 -->
+<section id="connector-security" aria-labelledby="connector-security-title">
+  <h2 id="connector-security-title"><span class="no">图 9</span>链接器的密钥与业务数据流向</h2>
+  <p class="intro">以「读取工作清单的标题和日期」为例。你在对话里给出需求，在密钥区核对服务、资源和操作范围。</p>
+  <figure aria-labelledby="connector-security-title" aria-describedby="connector-security-caption">
+    <div class="connector-flow">
+      <div class="connector-flow-pair">
+        <div class="connector-flow-lane">
+          <div class="connector-flow-node"><b>链接器对话</b><span>目标、补充说明、服务文档</span></div>
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 发送会话内容</div>
+          <div class="connector-flow-node"><b>DSH 模型</b><span>澄清需求，准备操作草稿</span></div>
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 主人确认的操作</div>
+        </div>
+        <div class="connector-flow-lane">
+          <div class="connector-flow-node"><b>独立密钥区</b><span>填写凭据，查看授权范围</span></div>
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 提交密钥原文</div>
+          <div class="connector-flow-node"><b>DSH 凭据服务</b><span>在主机上保存密钥</span></div>
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 运行时按授权取用</div>
+        </div>
+      </div>
+      <div class="connector-flow-node connector-flow-run"><b>SuperHub 受托执行端</b><span>核对第二大脑、版本、目标和操作，筛选业务响应</span></div>
+      <div class="connector-flow-pair">
+        <div class="connector-flow-bottom">
+          <div class="connector-flow-edge"><i aria-hidden="true">↕</i> 受限请求与业务响应</div>
+          <div class="connector-flow-node"><b>获准的服务</b><span>接收本次请求所需的凭据</span></div>
+        </div>
+        <div class="connector-flow-bottom">
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 返回允许的字段</div>
+          <div class="connector-flow-node connector-flow-result"><b>链接器回执</b><span>任务标题和日期可供主人和制作会话核对</span></div>
+        </div>
+      </div>
+    </div>
+    <figcaption id="connector-security-caption">图中展示命名密钥的 HTTP 路径。DSH 的默认凭据文件由本机用户权限保护。同一系统用户下有文件权限的进程仍可读它。获准写入回执或交给模型的任务标题和日期仍可能是私密业务数据。</figcaption>
+    <div class="connector-flow-links">
+      <a class="demo-back" href="index.html#connector-demo">← 返回「链你所需」演示</a>
+      <a class="demo-back" href="https://github.com/CodePothunter/SuperHub/blob/main/docs/connectors.md">阅读《链你所需 · 链接器的工作机制与安全边界》 ↗</a>
+      <a class="demo-back" href="https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/credentials-local/README.md#who-can-read-the-file">DSH rc.5 凭据存储 ↗</a>
     </div>
   </figure>
 </section>
