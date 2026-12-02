@@ -176,6 +176,18 @@ export async function verifyPasswordAsync(password: string, stored: string | und
   return actual.length === expected.length && timingSafeEqual(actual, expected)
 }
 
+/**
+ * 手机密码入口（独立端口）能改的设置。接口人在对话里本来就能改这些；
+ * 入口自身的开关、端口、密码和第二大脑目录只在电脑上的 DSH 里改。
+ */
+export const REMOTE_SETTINGS_FIELDS: readonly string[] = ['timeZone', 'concurrency', 'notifyUrl', 'liaisonModel', 'liaisonReasoningEffort']
+
+/** 手机密码入口的 POST /settings：带了白名单外的字段就整单拒绝，返回原因；全部允许时返回 undefined。 */
+export function remoteSettingsRejection(body: Record<string, unknown>): string | undefined {
+  const extra = Object.keys(body).filter(key => !REMOTE_SETTINGS_FIELDS.includes(key))
+  return extra.length ? `手机访问、密码和第二大脑只能在电脑上的 DSH 里改（${extra.join('、')}）` : undefined
+}
+
 /** 给界面和接口人看的配置：不含密码哈希，推送地址脱敏。完整推送地址只在电脑上的设置页给（见 src/index.ts）。 */
 export function publicSettings(s: Settings) {
   return {

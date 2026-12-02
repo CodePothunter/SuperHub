@@ -21,7 +21,7 @@ import type { HostContext } from './dsh/ports.ts'
 import { createRuntime, type Runtime } from './dsh/runtime.ts'
 import { canonicalSelection } from './dsh/models.ts'
 import { classify, devCheckout, hasGit, resolveBrainDir, scaffoldBrain, SUGGESTED_BRAIN } from './dsh/scaffold.ts'
-import { chiefHomeOf, expandHome, hashPassword, publicSettings, SettingsStore, type Settings, type SettingsPatch } from './dsh/settings.ts'
+import { chiefHomeOf, expandHome, hashPassword, publicSettings, remoteSettingsRejection, SettingsStore, type Settings, type SettingsPatch } from './dsh/settings.ts'
 import type { ChiefControl } from './dsh/tools.ts'
 import type { CodexApprovalConfig } from './dsh/codex-approvals.ts'
 
@@ -212,12 +212,20 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (!runtime || stale()) return changedScope(), true
       const s = settings.get()
       const activeModel = runtime.settingsLiaisonModel()
+      // 顶层：主人在任一入口都能看和改的（REMOTE_SETTINGS_FIELDS）；admin：入口自身与主机目录，只在 DSH 里给。
       return json(res, 200, { scope:runtime.scope, timeZone:s.timeZone, concurrency:s.concurrency,
         ...(activeModel && {activeModel}),
+        liaisonModel:s.liaisonModel ?? '', liaisonReasoningEffort:s.liaisonReasoningEffort ?? '',
+        ...(s.notifyUrl && {notifyUrl:s.notifyUrl}), liaisonTools:runtime.liaisonToolStatus(),
         ...(via === 'dsh' && {admin:{settings:showSettings(true), staff:runtime.settingsStaff()}}) }), true
     }
     if (path === '/settings' || path.startsWith('/settings/')) {
-      if (!owner || via !== 'dsh') return json(res, 403, { error:'请在主人的 DSH 中管理设置。' }), true
+      if (!owner) return json(res, 403, { error:'请在主人的 DSH 中管理设置。' }), true
+      if (via !== 'dsh') {
+        // 手机密码入口只能 POST /settings 改白名单里的字段（http.ts 的 publicDenied 已先挡一层）
+        const rejection = method === 'POST' && path === '/settings' ? remoteSettingsRejection(body) : '请在主人的 DSH 中管理设置。'
+        if (rejection) return json(res, 403, { error:rejection }), true
+      }
       if (requestedScope !== null && stale()) return changedScope(), true
     }
     if (method === 'GET' && path === '/state') {
@@ -247,7 +255,8 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       })
       await queue
       if (requestedScope !== null && stale()) return changedScope(), true
-      return json(res, 200, { ok: true, settings: showSettings(true) }), true
+      // 手机密码入口不回完整配置（第二大脑路径、手机端口等），页面会重读 /v2/settings
+      return json(res, 200, via === 'dsh' ? { ok: true, settings: showSettings(true) } : { ok: true }), true
     }
     if (path === '/settings/password') {
       const password = typeof body.password === 'string' ? body.password : ''
