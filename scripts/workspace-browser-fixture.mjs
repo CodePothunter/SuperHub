@@ -22,6 +22,15 @@ export function providerBinaries({documentImages = false} = {}) {
 }
 
 export const button = (page, name) => page.getByRole('button', {name, exact:true})
+export async function assertWorkspaceMark(container, color, shape, title) {
+  assert.ok(color, '工作区应已分配颜色')
+  const mark = container.locator(`.v2-workspace-color[data-shape="${shape}"]`)
+  await mark.waitFor()
+  assert.equal(await mark.getAttribute('data-workspace-color'),color)
+  if (title !== undefined) assert.equal(await mark.getAttribute('title'),title)
+  return mark
+}
+
 export async function newSpace(page, name, goal) {
   await button(page, '工作区').click()
   const create = button(page, '创建工作区'), choose = button(page, '切换工作区')

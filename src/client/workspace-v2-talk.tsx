@@ -16,6 +16,7 @@ import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { DeleteWorkspaceTarget, MessageByline, MessageEditor } from './workspace-conversation-actions.tsx'
 import { MaterialPicker, SaveMaterialButton } from './workspace-materials.tsx'
 import { useOpenDocument, workspaceDocument } from './workspace-document.tsx'
+import { WorkspaceColorMark } from './workspace-color.tsx'
 
 interface BoardProps {
   base: string; view: V2WorkspaceView; selected?: string; origin?: string; sourceMessage?: string; trace?: string
@@ -51,7 +52,9 @@ export function ConversationBoard({ base, view, selected, origin, sourceMessage,
       {view.sessions.length ? view.sessions.map(s =>
         <button key={s.id} data-focus={'session-' + s.id} className="v2-thread" aria-current={s.id === session?.id ? 'true' : undefined} onClick={() => open(s.id)}>
           <span className="v2-symbol"><V2Icon name={s.kind === 'group' ? 'group' : 'chat'}/></span>
-          <span><strong>{s.title}</strong><small>{sessionKind(s)}{s.closed && ' · 已关闭'}</small></span>
+          <span><strong className="v2-workspace-marked-title">
+            <WorkspaceColorMark color={view.workspace.color} shape="line" title={view.workspace.name}/><span>{s.title}</span></strong>
+            <small>{sessionKind(s)}{s.closed && ' · 已关闭'}</small></span>
         </button>) : <p className="v2-quiet">这个工作区还没有会话。</p>}
     </nav>
     {session ? <Transcript key={JSON.stringify([session.id, origin ?? (session.delegationIds.length === 1 ? session.delegationIds[0] : ''), trace, sourceMessage])}
@@ -300,8 +303,9 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
       {compact && !embedded && <button className="v2-link v2-conversation-back" onClick={back}><V2Icon name="back"/>返回会话列表</button>}
       {hadOrigin && !embedded && <button className="v2-link v2-conversation-back" onClick={() => openDelegation(hadOrigin.id)}>返回工单</button>}
       {historical && currentTrace && <button type="button" className="v2-link" onClick={currentTrace}>返回当前对话</button>}
-    </div><h2 data-conversation-title tabIndex={-1}>{session.title}</h2>
-      <div className="v2-chat-meta">{sessionKind(session)}{group ? ' · 你和 ' + group.members.length + ' 位成员'
+    </div><h2 data-conversation-title tabIndex={-1} className="v2-workspace-marked-title">
+      <WorkspaceColorMark color={view.workspace.color} shape="line" title={view.workspace.name}/><span>{session.title}</span></h2>
+      <div className="v2-chat-meta">{compact && !embedded && view.workspace.name + ' · '}{sessionKind(session)}{group ? ' · 你和 ' + group.members.length + ' 位成员'
         : session.kind === 'group' && session.engine !== 'roster' && authors.length > 0 && ' · ' + authors.join('、')}{closed && ' · 已关闭'}</div>
       {job?.status === 'waiting' && job.reason && <p className="v2-order-wait-reason" role="status">{job.reason}</p>}
       {group && <GroupRoster members={group.members} portraits={result?.portraits}/>}</header>

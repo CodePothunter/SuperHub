@@ -8,6 +8,7 @@ import type { FollowupView } from '../core/workspace-followup.ts'
 import type { V2OrderOriginal } from '../core/workspace-v2.ts'
 import { isSpeakerId, isSpeakerPortraits } from '../core/workspace-avatars.ts'
 import { isWorkspaceIcon } from '../core/workspace-icons.ts'
+import { isWorkspaceColor } from '../core/workspace-colors.ts'
 import { isV2DocumentMedia } from '../core/workspace-document-media.ts'
 import { CODING_PERMISSIONS, DIRECTORY_SOURCE_LABEL, V2_DELIVERIES, V2_HELD, type V2DirectorySuggestions, type V2MessageAction, type V2WorkDirectory } from '../core/workspace-v2.ts'
 
@@ -23,6 +24,7 @@ function workspace(value: unknown): value is V2Workspace {
   return record(value) && strings(value, 'id', 'name', 'goal', 'owner', 'createdAt')
     && (value.icon === undefined || isWorkspaceIcon(value.icon))
     && (value.iconMode === undefined || value.iconMode === 'auto' || value.iconMode === 'manual')
+    && (value.color === undefined || isWorkspaceColor(value.color))
     && optionalText(value.projectDirectory) && optionalText(value.projectDirectoryChangedAt) && optionalText(value.archivedAt)
 }
 export function workDirectory(value: unknown): value is V2WorkDirectory {

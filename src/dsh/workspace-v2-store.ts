@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
 import { CODING_PERMISSIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
+import { isWorkspaceColor, WORKSPACE_COLORS, type WorkspaceColor } from '../core/workspace-colors.ts'
 import { nextSlot } from '../core/clock.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
@@ -599,9 +600,22 @@ function recommendIcon(space: V2Workspace) {
   space.iconMode = 'auto'
 }
 
-function newWorkspace(name: string, goal: string, owner: string, projectDirectory?: string, icon?: WorkspaceIcon): V2Workspace {
+function workspaceColorAllocator(workspaces: readonly V2Workspace[]) {
+  const counts = new Map<WorkspaceColor, number>()
+  const uses = (color: WorkspaceColor) => counts.get(color) ?? 0
+  for (const {color} of workspaces) if (isWorkspaceColor(color)) counts.set(color, uses(color) + 1)
+  return () => {
+    const color = WORKSPACE_COLORS.reduce((least, candidate) => uses(candidate) < uses(least) ? candidate : least)
+    counts.set(color, uses(color) + 1)
+    return color
+  }
+}
+
+function newWorkspace(workspaces: readonly V2Workspace[], name: string, goal: string, owner: string,
+  projectDirectory?: string, icon?: WorkspaceIcon): V2Workspace {
   const id = randomUUID(), at = now()
-  return { id, name, goal, owner, createdAt: at, icon: icon ?? recommendWorkspaceIcon(name, goal), iconMode: icon ? 'manual' : 'auto',
+  const allocateColor = workspaceColorAllocator(workspaces)
+  return { id, name, goal, owner, createdAt: at, color: allocateColor(), icon: icon ?? recommendWorkspaceIcon(name, goal), iconMode: icon ? 'manual' : 'auto',
     ...(projectDirectory && {projectDirectory, projectDirectoryChangedAt: at}) }
 }
 const CODING_ONLY = '项目目录只用于 Codex 或 Claude Code 的编程工单'
@@ -715,13 +729,23 @@ export class WorkspaceV2Store {
     this.rules = {brainRoot: root, internal: options.internal ?? [], ...options.directoryRules}
     this.file = join(root, workspaceBoardFile(scope))
     this.board = existsSync(this.file) ? parseBoard(readFileSync(this.file, 'utf8')) : newBoard()
-    // An artwork-only write must not persist the filtered view of legacy orders.
-    if (this.board.workspaces.some(needsWorkspaceIcon)) this.commit(board => {
-      for (const space of board.workspaces) if (needsWorkspaceIcon(space)) recommendIcon(space)
-      for (const receipt of Object.values(board.receipts)) {
-        if (receipt.kind === 'mutation' && 'workspace' in receipt.result) {
-          const snapshot = receipt.result.workspace
-          if (typeof snapshot.name === 'string' && typeof snapshot.goal === 'string' && needsWorkspaceIcon(snapshot)) recommendIcon(snapshot)
+    const repairIcons = this.board.workspaces.some(needsWorkspaceIcon)
+    const fillColors = this.board.workspaces.some(space => !isWorkspaceColor(space.color))
+    // Persist appearance metadata from the original board including legacy orders.
+    if (repairIcons || fillColors) this.commit(board => {
+      if (fillColors) {
+        const allocateColor = workspaceColorAllocator(board.workspaces)
+        const missing = board.workspaces.filter(space => !isWorkspaceColor(space.color)).sort((a,b) =>
+          Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id))
+        for (const space of missing) space.color = allocateColor()
+      }
+      if (repairIcons) {
+        for (const space of board.workspaces) if (needsWorkspaceIcon(space)) recommendIcon(space)
+        for (const receipt of Object.values(board.receipts)) {
+          if (receipt.kind === 'mutation' && 'workspace' in receipt.result) {
+            const snapshot = receipt.result.workspace
+            if (typeof snapshot.name === 'string' && typeof snapshot.goal === 'string' && needsWorkspaceIcon(snapshot)) recommendIcon(snapshot)
+          }
         }
       }
     })
@@ -1842,7 +1866,7 @@ export class WorkspaceV2Store {
       }
       const goal = body.goal === '' || body.goal === undefined ? '' : field(body.goal, '工作区目标', 4000)
       const requested = directoryInput(body.directory)
-      const workspace = newWorkspace(name, goal, field(body.owner, '负责人', 160, '工作区负责人'),
+      const workspace = newWorkspace(board.workspaces, name, goal, field(body.owner, '负责人', 160, '工作区负责人'),
         requested === undefined ? undefined : this.checkDirectory(requested), icon)
       if (workspace.projectDirectory) (board.directoryChanges ??= []).push({workspaceId: workspace.id, at: workspace.createdAt, to: workspace.projectDirectory})
       board.workspaces.push(workspace)
@@ -1855,12 +1879,13 @@ export class WorkspaceV2Store {
     this.writable(workspaceId)
     return this.write(mutation, board => {
       const workspace = board.workspaces.find(row => row.id === workspaceId)!
-      if (body.name === undefined && body.goal === undefined && body.icon === undefined) return workspaceError(400, '请选择要更新的工作区名称、目标或头像')
+      const fields = ['name', 'goal', 'icon', 'color'] as const
+      if (fields.every(key => body[key] === undefined)) return workspaceError(400, '请选择要更新的工作区名称、目标、头像或颜色')
       if (body.expected !== undefined && (!body.expected || typeof body.expected !== 'object' || Array.isArray(body.expected))) {
         return workspaceError(400, '请提供已读取的工作区信息')
       }
       const expected = body.expected as Body | undefined
-      if (requireExpected && ['name', 'goal', 'icon'].some(key => body[key] !== undefined && expected?.[key] === undefined)) {
+      if (requireExpected && fields.some(key => body[key] !== undefined && expected?.[key] === undefined)) {
         return workspaceError(400, '请重新读取工作区后提交要修改字段的原值')
       }
       if (body.name !== undefined) {
@@ -1873,6 +1898,14 @@ export class WorkspaceV2Store {
         if (expected?.goal !== undefined && workspace.goal !== expected.goal) return workspaceError(409, '工作区目标刚刚已变更，请核对当前目标')
         workspace.goal = body.goal === '' ? '' : field(body.goal, '工作区目标', 4000)
       }
+      if (body.color !== undefined) {
+        const previous = expected?.color
+        if (!isWorkspaceColor(body.color) || (previous !== undefined && !isWorkspaceColor(previous))) {
+          return workspaceError(400, '请选择可用的工作区颜色')
+        }
+        if (previous !== undefined && workspace.color !== previous) return workspaceError(409, '工作区颜色刚刚已变更，请核对当前颜色')
+        workspace.color = body.color
+      }
       if (body.icon !== undefined) {
         const icon = body.icon
         const previous = expected?.icon
@@ -1883,7 +1916,7 @@ export class WorkspaceV2Store {
         if (previous !== undefined && previous !== selection) return workspaceError(409, '工作区头像刚刚已变更，请核对当前头像')
         if (icon === null) recommendIcon(workspace)
         else { workspace.icon = icon; workspace.iconMode = 'manual' }
-      } else if (workspace.iconMode !== 'manual') recommendIcon(workspace)
+      } else if (workspace.iconMode !== 'manual' && (body.name !== undefined || body.goal !== undefined)) recommendIcon(workspace)
       return { workspace }
     })
   }
@@ -2068,7 +2101,7 @@ export class WorkspaceV2Store {
       let workspace = board.workspaces.find(w => w.id === (selected ?? board.personalWorkspaceId))
       if (!workspace) {
         if (selected || board.personalWorkspaceId) return workspaceError(404, '找不到这项交办所在的工作区')
-        workspace = newWorkspace('我的交办', '', '我')
+        workspace = newWorkspace(board.workspaces, '我的交办', '', '我')
         board.workspaces.push(workspace)
         board.personalWorkspaceId = workspace.id
       }
@@ -2111,7 +2144,7 @@ export class WorkspaceV2Store {
     let workspace = board.workspaces.find(w => w.id === (selected ?? board.personalWorkspaceId))
     if (!workspace) {
       if (selected || board.personalWorkspaceId) return workspaceError(404, '找不到这项交办所在的工作区')
-      workspace = newWorkspace('我的交办', '', '我')
+      workspace = newWorkspace(board.workspaces, '我的交办', '', '我')
       board.workspaces.push(workspace)
       board.personalWorkspaceId = workspace.id
     }

@@ -83,7 +83,7 @@ const time = (value: string) => {
 }
 
 function libraryRows(items: readonly HistoryItem[]): LibraryRowData[] {
-  return items.map(({id,title,kind,subtitle,at,material}) => ({id,title,at,tags:material?.tags,
+  return items.map(({id,title,kind,subtitle,at,material}) => ({id,title,at,tags:material?.tags,workspaceId:material?.workspaceId,
     description:[material ? MATERIAL_SOURCE_LABELS[material.kind] : names[kind],subtitle].filter(Boolean).join(' · '),
   }))
 }
@@ -114,7 +114,7 @@ export function HistoryHome({ openLibrary, openItem }: { openLibrary: () => void
     {!!materials?.candidates && <button type="button" className="v2-link" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates} 项</button>}
     <Issue text={index.error} retry={index.refresh}/>
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
-    {data?.total ? <LibraryRows items={libraryRows(data.items)} openItem={openItem}/>
+    {data?.total ? <LibraryRows items={libraryRows(data.items)} workspaces={data.filters?.workspaces} openItem={openItem}/>
       : data ? <div className="v2-empty">{data.available
         ? <><p>找到 {data.available} 项可导入的资料。</p>
           <button type="button" className="v2-link" onClick={openLibrary}>查看可导入的资料</button></>

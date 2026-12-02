@@ -1,4 +1,4 @@
-import type { V2Attachment } from './workspace-v2.ts'
+import type { V2Attachment, V2Workspace } from './workspace-v2.ts'
 
 type WorkspaceSource = { workspaceId: string; orderId?: string }
 type ConversationSource = { sessionId: string; traceId?: string; messageId: string }
@@ -92,7 +92,7 @@ export interface MaterialItem {
   ownerOnly?: true
 }
 export interface MaterialDetail extends MaterialItem { body: string; document?: Omit<V2Attachment, 'content' | 'media'> }
-export interface MaterialFilters {tags:string[]; workspaces:{id:string;name:string}[]}
+export interface MaterialFilters {tags:string[]; workspaces:Pick<V2Workspace, 'id' | 'name' | 'color'>[]}
 export interface MaterialList {
   scope: string
   items: MaterialItem[]
