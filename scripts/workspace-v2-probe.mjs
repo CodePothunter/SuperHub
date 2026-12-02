@@ -248,14 +248,14 @@ function response({ messages, sessionId, tools, system }) {
     if (history.includes('核对一下试点的联系人')) return text('我已经核对了试点联系人，可以在这张工单里查看结果。')
     const agreed = '我已整理本轮讨论，报名表只需要姓名和邮箱。'
     if (messages.some(m => m.role === 'assistant' && m.content?.some(b => b.type === 'text' && b.text === agreed))) return text('')
-    if (history.includes('请同事一起核对报名表') && !done('invite-reviewer')) return call('invite-reviewer', 'spawn_teammate', {
+    if (history.includes('请同事一起核对报名表') && !done('invite-reviewer')) return call('invite-reviewer', 'subagent', {
       name: 'reviewer', description: '核对报名表字段', prompt: '核对报名字段后向 lead 发送群消息。',
     })
     if (!history.includes('我核对了报名字段，姓名和邮箱足够。')) return text('我已请负责核对的同事看看这两个字段。')
     return text(agreed)
   }
   if (history.includes('核对报名字段后向 lead 发送群消息') && !done('send-review')) {
-    return call('send-review', 'send_message', { target: 'lead', message: '我核对了报名字段，姓名和邮箱足够。' })
+    return call('send-review', 'send_message', { agent: 'lead', message: '我核对了报名字段，姓名和邮箱足够。' })
   }
   return text('已完成本轮核对。')
 }

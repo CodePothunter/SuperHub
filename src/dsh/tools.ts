@@ -183,7 +183,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   }
   const guard = (execution: ToolExecution, write = true) => {
     const agent = (execution as ToolExecution & { agent?: Agent }).agent
-    if (deps.rooms && agent && ctx.get('agentTeams')?.tryMembership(agent)?.root.id.startsWith('chief-room-')) throw new Error('讨论成员不能代主人改变授权或设置。查看可用 chief_ticket（action=view）、chief_brief、chief_lookup；需要主人决定时用 chief_room_note 的 ask_owner，需要执行时由讨论接口人用 request_execution 提交工单。')
+    if (agent && deps.rooms?.containsAgent(agent.id)) throw new Error('讨论成员不能代主人改变授权或设置。查看可用 chief_ticket（action=view）、chief_brief、chief_lookup；需要主人决定时用 chief_room_note 的 ask_owner，需要执行时由讨论接口人用 request_execution 提交工单。')
     if (isStaffDescendant(execution as ToolExecution & { agent?: { id: string } }, deps.isLiaison, deps.lookup))
       throw new Error('幕僚团的执行者不能以主人身份执行这个操作。')
     if (write) attachmentWriteGuard(agent)
@@ -891,9 +891,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       output: { schema: OBJECT, render: (_a, v) => textOut(v) },
       execute: async (args, execution) => {
         const agent = (execution as ToolExecution & { agent?: import('./ports.ts').Agent }).agent
-        const membership = agent && ctx.get('agentTeams')?.tryMembership(agent)
-        const rooms = deps.rooms, roomId = agent && rooms?.roomIdForAgent(agent)
-        if (!agent || !membership || !roomId || !rooms) throw new Error('需要当前原生讨论身份')
+        const rooms = deps.rooms, membership = agent && rooms?.membership(agent)
+        if (!agent || !membership || !rooms) throw new Error('需要当前原生讨论身份')
+        const {roomId} = membership
         if (args.action === 'report_result') {
           if (membership.role !== 'lead') throw Error('请由讨论接口人汇总并交回结果')
           return rooms.reportResult(roomId, agent, String(args.source ?? ''), String(args.text ?? ''), args.status)
@@ -948,6 +948,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('续读位置无效')
         const liaisonRequests = rooms.returnSources(roomId, agent).reverse()
         return { notes: [...new Map(view.notes.map(n => [n.id, n])).values()], messages: view.messages.slice(-12).map(m => ({ id: m.id, author: m.author, to: m.to, excerpt: m.text.slice(0, 120) })), work: rooms.workBrief(roomId),
+          members: view.members.map(({id, name, status}) => ({id, name, status})),
           liaisonRequests: liaisonRequests.slice(offset, offset + 12), ...(offset + 12 < liaisonRequests.length && { nextLiaisonOffset: offset + 12 }) }
       },
     }),
@@ -958,12 +959,11 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       output: { schema: OBJECT, render: (_a, v) => textOut(v) },
       execute: async (args, execution) => {
         const agent = (execution as ToolExecution & { agent?: import('./ports.ts').Agent }).agent
-        const membership = agent && ctx.get('agentTeams')?.tryMembership(agent)
-        const room = deps.rooms?.list().find(r => r.session === membership?.root.id)
-        if (!membership || !room || !deps.connectors) throw new Error('需要原生讨论成员身份')
-        if (args.action === 'request') return deps.connectors.request(room.id, membership.name, String(args.repository ?? ''), String(args.purpose ?? ''), String(args.path ?? ''), String(args.ref ?? ''))
+        const membership = agent && deps.rooms?.membership(agent)
+        if (!membership || !deps.connectors) throw new Error('需要原生讨论成员身份')
+        if (args.action === 'request') return deps.connectors.request(membership.roomId, membership.name, String(args.repository ?? ''), String(args.purpose ?? ''), String(args.path ?? ''), String(args.ref ?? ''))
         if (args.action !== 'read') throw new Error('未知连接器动作')
-        return deps.connectors.read(String(args.request_id ?? ''), room.id, membership.name, String(args.path ?? ''), String(args.ref ?? ''))
+        return deps.connectors.read(String(args.request_id ?? ''), membership.roomId, membership.name, String(args.path ?? ''), String(args.ref ?? ''))
       },
     }),
     register({

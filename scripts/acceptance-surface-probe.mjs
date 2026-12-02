@@ -62,21 +62,28 @@ export function apply(ctx) {
       if (body.action === 'policy') return json(200, {
         visible: !!ctx.tools.get(body.name, lead), guard: ctx.tools.checkGuards({ agent: lead, name: body.name }),
       })
-      const member = name => {
-        const found = ctx.agentTeams.listMembers(lead).find(m => m.name === name)
+      const modern = typeof ctx.subagents.listDescendants === 'function'
+      const members = async () => {
+        if (!modern) return ctx.agentTeams.listMembers(lead)
+        const rows = await ctx.subagents.listDescendants(lead.id, signal)
+        const descendants = rows.filter(m => m.kind === 'child' && m.mode === 'continuable').map(m => ({id: m.id, name: m.path ?? m.id, role: 'teammate', status: ctx.agents.get(m.id)?.status ?? 'inactive'}))
+        return [{id: lead.id, name: 'lead', role: 'lead', status: lead.status}, ...descendants]
+      }
+      const member = async name => {
+        const found = (await members()).find(m => m.name === name)
         if (!found) throw Error('native test member unavailable')
         return found
       }
       async function hold(name) {
         if (!name || name === 'lead') return lead
-        const row = member(name)
+        const row = await member(name)
         if (!ctx.agents.get(row.id)) {
           if (!active.has(row.id)) {
             let release
             const promise = new Promise(resolve => { release = resolve })
             active.set(row.id, { release, promise })
-            await ctx.subagents.prompt({ requestId: 'fixture-' + randomUUID(), parentSessionId: lead.id, childSessionId: row.id,
-              mode: 'continuable', delivery: 'queue', content: [{ type: 'text', text: '验收控制回合' }] }, signal)
+            await ctx.subagents.prompt({ requestId: 'fixture-' + randomUUID(), childSessionId: row.id,
+              ...(!modern && {parentSessionId:lead.id, mode:'continuable'}), delivery: 'queue', content: [{ type: 'text', text: '验收控制回合' }] }, signal)
           }
           for (let i = 0; i < 150 && !active.get(row.id)?.started; i++) await new Promise(resolve => setTimeout(resolve, 25))
         }
@@ -87,7 +94,7 @@ export function apply(ctx) {
       if (body.action === 'arm') {
         let release
         const promise = new Promise(resolve => { release = resolve })
-        active.set(member(body.actor ?? 'lead').id, { release, promise })
+        active.set((await member(body.actor ?? 'lead')).id, { release, promise })
         return json(200, { armed: true })
       }
       if (body.action === 'flush') {
@@ -100,20 +107,25 @@ export function apply(ctx) {
         return json(200, result)
       }
       if (body.action === 'spawn') {
-        for (const name of body.names) await ctx.agentTeams.spawnTeammate(lead, { name, description: '隔离验收成员',
-          prompt: [{ type: 'text', text: '验收用启动，保持原生会话。' }], context: 'fresh', provider: 'spawn', signal })
-        return json(200, { members: ctx.agentTeams.listMembers(lead) })
+        for (const name of body.names) {
+          const prompt = [{ type: 'text', text: '验收用启动，保持原生会话。' }]
+          if (modern) await ctx.subagents.startActivation({parent: lead, name, label:'隔离验收成员', prompt, provider:'spawn', delivery:'parent', signal})
+          else await ctx.agentTeams.spawnTeammate(lead, { name, description: '隔离验收成员', prompt, context: 'fresh', provider: 'spawn', signal })
+        }
+        return json(200, { members: await members() })
       }
       if (body.action === 'release') {
         for (const name of body.names) {
-          const id = member(name).id
+          const id = (await member(name)).id
           active.get(id)?.release(); active.delete(id)
         }
         return json(200, { released: true })
       }
       if (body.action === 'send') {
         const sender = await hold(body.actor)
-        await ctx.agentTeams.sendMessage(sender, { target: body.target, content: [{ type: 'text', text: body.text }], signal })
+        const content = [{ type:'text', text:body.text }]
+        if (modern) await ctx.subagents.sendMessage(sender, (await member(body.target)).id, content, {signal})
+        else await ctx.agentTeams.sendMessage(sender, { target: body.target, content, signal })
         return json(200, { from: sender.id })
       }
       if (body.action === 'seed') {
@@ -133,7 +145,7 @@ export function apply(ctx) {
       }
       if (body.action === 'snapshot') {
         const rows = []
-        for (const member of ctx.agentTeams.listMembers(lead)) {
+        for (const member of await members()) {
           const observation = await ctx.sessionQuery.observeSession(member.id, { projectionMode: 'none', signal })
           try {
             const snapshot = observation.events

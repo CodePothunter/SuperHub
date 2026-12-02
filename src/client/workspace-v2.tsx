@@ -4,7 +4,7 @@ import { recommendWorkspaceIcon } from '../core/workspace-icons.ts'
 import { historyItemId } from '../core/workspace-history.ts'
 import { SUPERHUB_SURFACES, type SuperhubSurface } from '../core/workspace-product.ts'
 import type { Scoped } from './superhub-api.ts'
-import { WorkspaceMark } from './workspace-brand.tsx'
+import { V2Brand } from './workspace-brand.tsx'
 import { WorkspaceIcon } from './workspace-icon.tsx'
 import { WorkspaceColorMark, WORKSPACE_COLOR_STYLE } from './workspace-color.tsx'
 import { CreateSpace, EditSpace, ManageWorkspaces } from './workspace-management.tsx'
@@ -32,6 +32,7 @@ import type { StaffMember } from '../core/workspace-staff.ts'
 import { StaffBoard } from './workspace-staff.tsx'
 import { isStaffView, staffPath } from './workspace-staff-response.ts'
 import { WorkspaceSettings } from './workspace-settings.tsx'
+import { WorkspaceConnectors, type ConnectorDrawerName } from './workspace-connectors.tsx'
 import { WORKSPACE_V2_STYLE } from './workspace-v2-style.ts'
 import { DeleteWorkspaceTarget } from './workspace-conversation-actions.tsx'
 import type { CommitmentSource } from '../core/workspace-followup.ts'
@@ -43,7 +44,11 @@ import { materialSource, type MaterialItem } from '../core/workspace-materials.t
 import { MATERIAL_RECOMMENDATIONS, MaterialNavigation, SaveMaterialButton } from './workspace-materials.tsx'
 
 interface Props { scope: string; native?: () => void; configure: boolean; version?: string; reloadBrain: () => Promise<void> }
-type Place = { view: SuperhubSurface | 'profile'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'; delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string }
+type Place = {
+  view: SuperhubSurface | 'profile' | 'connectors'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'
+  delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string
+  connectorContext?: 'calendar'; connectorDrawer?: ConnectorDrawerName; calendarSources?: boolean
+}
 type Popup = 'new-space' | 'switch-space' | 'manage-spaces' | 'edit-space' | 'delegate' | 'new-session' | 'narrow' | 'cancel' | 'liaison' | 'import' | 'export'
 
 export function readPlace(scope: string): Place {
@@ -54,7 +59,13 @@ export function readPlace(scope: string): Place {
   const view = params.get('view')
   const staffPanel = params.get('panel') === 'staff' ? 'staff' : undefined
   if (view === 'settings') return {view,panel:staffPanel,item:staffPanel ? id('item') : id('item') === 'schedules' ? 'schedules' : undefined}
-  if (view === 'calendar') return {view,date:id('date')}
+  if (view === 'calendar') return {view,date:id('date'),calendarSources:params.get('sources') === '1'}
+  if (view === 'connectors') {
+    const drawer = params.get('drawer')
+    const fromCalendar = params.get('context') === 'calendar'
+    return {view,item:id('item'),connectorContext:fromCalendar ? 'calendar' : undefined,date:fromCalendar ? id('date') : undefined,
+      connectorDrawer:drawer === 'keys' || drawer === 'records' ? drawer : undefined}
+  }
   if (view === 'people' || view === 'history' || view === 'profile') return {view,item:id('item')}
   const panel = params.get('panel')
   const workPanel = panel === 'execution' || panel === 'outputs' || panel === 'experience' ? panel : staffPanel
@@ -62,6 +73,22 @@ export function readPlace(scope: string): Place {
   if (view === 'workspace') return {view,workspace:id('workspace'),panel:workPanel,item:staffPanel && id('item'),
     delegation:id('order') ?? id('delegation'),session:id('session'),message:id('message'),trace:id('trace')}
   return {view:'today',workspace:id('workspace')}
+}
+
+function placeHash(scope: string, next: Place) {
+  const search = new URLSearchParams({scope,view:next.view})
+  if (next.workspace) search.set('workspace', next.workspace)
+  if (next.panel) search.set('panel', next.panel)
+  if (next.session) search.set('session', next.session)
+  if (next.message) search.set('message', next.message)
+  if (next.trace) search.set('trace', next.trace)
+  if (next.delegation) search.set('order', next.delegation)
+  if (next.item) search.set('item', next.item)
+  if (next.date) search.set('date', next.date)
+  if (next.connectorContext) search.set('context', next.connectorContext)
+  if (next.connectorDrawer) search.set('drawer', next.connectorDrawer)
+  if (next.calendarSources) search.set('sources', '1')
+  return '#v2?' + search
 }
 
 export function WorkspaceV2(props: Props) { return <BrainWorkspace key={props.scope} {...props}/> }
@@ -112,6 +139,8 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const currentView = useRef(place.view)
   useLayoutEffect(() => { currentView.current = place.view },[place.view])
   const returnFocus = useRef<string | undefined>(undefined)
+  const connectorOriginScroll = useRef<number>(undefined)
+  const afterConnectorDrawer = useRef<{hash:string;place:Place}>(undefined)
   const profileParent = useRef<{place:Place; scrollTop:number; fromLiaison:boolean}>(undefined)
   const profileListScroll = useRef(0)
   const returnScroll = useRef<number>(undefined)
@@ -141,18 +170,14 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const delegation = view?.orders.find(row => row.id === place.delegation)
   const panel = place.panel === 'execution'
   const entering = place === opening
-  const navigate = useCallback((next: Place) => {
-    const search = new URLSearchParams({ scope, view: next.view })
-    if (next.workspace) search.set('workspace', next.workspace)
-    if (next.panel) search.set('panel', next.panel)
-    if (next.session) search.set('session', next.session)
-    if (next.message) search.set('message', next.message)
-    if (next.trace) search.set('trace', next.trace)
-    if (next.delegation) search.set('order', next.delegation)
-    if (next.item) search.set('item', next.item)
-    if (next.date) search.set('date', next.date)
-    const hash = '#v2?' + search
-    if (location.hash !== hash) history.pushState({...history.state, chiefDocumentParent:undefined, chiefSettingsParent:next.view === 'settings' ? scope : undefined}, '', hash)
+  const navigate = useCallback((next: Place, replace = false) => {
+    const hash = placeHash(scope,next)
+    const state = history.state
+    const from = readPlace(scope).view
+    if (location.hash !== hash) history[replace ? 'replaceState' : 'pushState']({...state, chiefDocumentParent:undefined,
+      chiefSettingsParent:next.view === 'settings' ? replace ? state?.chiefSettingsParent : scope : undefined,
+      chiefConnectorParent:next.view === 'connectors' ? from === 'connectors' ? state?.chiefConnectorParent : scope : undefined,
+      chiefConnectorDrawer:next.connectorDrawer ? scope : undefined}, '', hash)
     abandonDocument()
     setPlace(next); setPopup(undefined); setLiaisonSource(undefined); setNotice('')
   }, [scope,abandonDocument])
@@ -160,12 +185,19 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     const follow = () => {
       if (followDocument()) return
       const next = readPlace(scope)
-      if (currentView.current === 'settings' && next.view !== 'settings') returnFocus.current = 'settings-button'
+      const after = afterConnectorDrawer.current
+      afterConnectorDrawer.current = undefined
+      if (after && location.hash === after.hash) { navigate(after.place,true); return }
+      if (currentView.current === 'settings' && next.view !== 'settings' && next.view !== 'connectors') returnFocus.current = 'settings-button'
+      if (currentView.current === 'connectors' && (next.view === 'calendar' || next.view === 'settings')) {
+        returnScroll.current = connectorOriginScroll.current
+        returnFocus.current = next.view === 'calendar' ? 'calendar-connectors' : 'open-connectors'
+      }
       setPlace(next); setPopup(undefined); setLiaisonSource(undefined); setNotice('')
     }
     window.addEventListener('popstate', follow); window.addEventListener('hashchange', follow)
     return () => { window.removeEventListener('popstate', follow); window.removeEventListener('hashchange', follow) }
-  }, [scope,followDocument])
+  }, [scope,followDocument,navigate])
   useLayoutEffect(() => {
     if (page.current) page.current.scrollTop = returnScroll.current ?? 0
     returnScroll.current = undefined
@@ -189,6 +221,30 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     }
   }, [place, view?.workspace.id, entering])
   function go(next: Place, focus = '') { returnFocus.current = focus; navigate(next) }
+  function openConnectors(connectorContext?: 'calendar', date?: string) {
+    connectorOriginScroll.current = page.current?.scrollTop
+    if (connectorContext && date && place.date !== date) navigate({view:'calendar',date,calendarSources:true},true)
+    go({view:'connectors',connectorContext,date})
+  }
+  function backFromConnectors() {
+    if (history.state?.chiefConnectorParent === scope) { history.back(); return }
+    returnScroll.current = connectorOriginScroll.current
+    const calendar = place.connectorContext === 'calendar'
+    returnFocus.current = calendar ? 'calendar-connectors' : 'open-connectors'
+    navigate(calendar ? {view:'calendar',date:place.date,calendarSources:true} : {view:'settings'},true)
+  }
+  function changeConnectorDrawer(drawer?: ConnectorDrawerName) {
+    if (!drawer && history.state?.chiefConnectorDrawer === scope) history.back()
+    else navigate({...place,connectorDrawer:drawer},!drawer)
+  }
+  function chooseConnector(item?: string) {
+    const next = {...place,item,connectorDrawer:undefined}
+    if (place.connectorDrawer && history.state?.chiefConnectorDrawer === scope) {
+      // Replace the conversation URL on the window's own entry after closing the list overlay.
+      afterConnectorDrawer.current = {hash:placeHash(scope,{...place,connectorDrawer:undefined}),place:next}
+      history.back()
+    } else navigate(next,true)
+  }
   async function enterCreated(next: Place, refresh: () => Promise<void>) {
     setOpening(next)
     go(next)
@@ -277,9 +333,6 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const selecting = place.view === 'workspace' && !!workspace
   const workspaceHeading = selecting && !panel && !place.delegation && shown
   const titleWorkspace = workspaceHeading || (selecting && !panel && delegation && shown)
-  const pageTitle = place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
-    : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
-    : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label
   const reading = selecting && panel && !!place.session
   const libraryDetail = place.view === 'history' && !!place.item && place.item !== MATERIAL_RECOMMENDATIONS && !place.item.startsWith('ticket:')
   const liaisonSession = selecting && view?.sessions.find(s => s.id === (panel ? visibleSession : delegation?.sessionId))
@@ -307,6 +360,11 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     openOrder={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId})}/>
   const lostOrder = !panel && place.delegation && (index.data && !workspace || view && !delegation)
   const reread = useCallback(async () => { await Promise.all([index.refresh(), current.refresh()]) }, [index.refresh, current.refresh])
+  if (place.view === 'connectors') return <WorkspaceConnectors selected={place.item} context={place.connectorContext} drawer={place.connectorDrawer}
+    choose={chooseConnector} showDrawer={changeConnectorDrawer} back={backFromConnectors} home={() => go({view:'today'})}/>
+  const pageTitle = place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
+    : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
+    : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label
   return <ArchivedWorkspace.Provider value={archived}><OwnerActions.Provider value={{ items:pending, refresh:ownerActions.refresh }}>
     <MaterialNavigation openItem={openHistory} openSource={openMaterialSource}>
     <WorkspaceDocumentNavigation.Provider value={openDocument}>
@@ -373,6 +431,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       {place.view === 'profile' && <WorkspaceProfileImports selected={place.item} open={openProfile}/>}
       {place.view === 'settings' && !staffPanel && <WorkspaceSettings key={place.item ?? 'settings'} configure={configure} reloadBrain={reloadBrain}
         focusSchedules={place.item === 'schedules'}
+        openConnectors={() => openConnectors()}
         openStaff={() => go({view:'settings',panel:'staff'})}/>}
       {place.view === 'settings' && staffPanel && <StaffBoard key={place.item ?? 'list'} spaces={spaces} selected={place.item}
         select={item => go({view:'settings',panel:'staff',item})} openOrder={(workspace,delegation) => go({view:'workspace',workspace,delegation})}
@@ -381,6 +440,10 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       {place.view === 'people' && <WorkspacePeople selected={place.item} open={item => go({view:'people',item})}
         back={() => go({view:'people'},place.item)}/>}
       {place.view === 'calendar' && <WorkspaceCalendar selectedDate={place.date} selectDate={date => navigate({view:'calendar',date})}
+        sourcesOpen={place.calendarSources} changeSources={(calendarSources,date) => {
+          returnScroll.current = page.current?.scrollTop
+          navigate({...place,calendarSources,date:date ?? place.date},true)
+        }} openConnectors={date => openConnectors('calendar',date)}
         openDelegation={(workspace, delegation) => go({view:'workspace',workspace,delegation})}/>}
       {place.view === 'today' && <>
         <img className="v2-home-emblem" src={hubEmblem} width={420} height={420} alt="" aria-hidden="true"/>
@@ -508,10 +571,7 @@ function MissingOrder({base, id, back}: {base?: string; id: string; back: () => 
   </div>
 }
 
-/** The SuperHub mark in the header: a button back to the plain 「今天」 home (Enter and Space work as on any button). */
-export function V2Brand({home}: {home: () => void}) {
-  return <button type="button" className="v2-brand" aria-label="SuperHub 首页" onClick={home}><WorkspaceMark size={29}/>SuperHub</button>
-}
+export { V2Brand } from './workspace-brand.tsx'
 
 function WorkspaceRow({space, open}: {space: V2Workspace; open: (id: string) => void}) {
   return <button type="button" className="v2-space-card" data-workspace-id={space.id} onClick={() => open(space.id)}>

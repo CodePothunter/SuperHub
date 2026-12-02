@@ -73,8 +73,8 @@ describe('T04/T05/T08/T11 讨论完整性验收',()=>{
    const missing=()=>Object.assign(new Error('原生会话尚不存在'),{code:'SESSION_QUERY_SESSION_NOT_FOUND'})
    Object.assign(f.ctx,{get:(service:string)=>{
     if(service==='agentTeams')return {...native,
-     tryMembership:(agent:Agent)=>foreign ? {root:{id:'another-room'}} : native.tryMembership(agent),
-     listMembers:(lead:Agent)=>[...native.listMembers(lead),{id:peer,name:'reviewer',role:'teammate',status,diagnostics:[]}]}
+     tryMembership:(agent:Agent)=>foreign ? {root:{id:'another-room'}} : native.tryMembership!(agent),
+     listMembers:(lead:Agent)=>[...native.listMembers!(lead),{id:peer,name:'reviewer',role:'teammate',status,diagnostics:[]}]}
     if(service==='sessionQuery')return useQuery ? {observeSession:async(id:string)=>{
      if(id===room.session && missingLead)throw missing()
      if(id===peer && corrupt)throw Object.assign(new Error('日志读盘出错'),{code:'SESSION_QUERY_STORAGE_ERROR'})

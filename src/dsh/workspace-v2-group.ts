@@ -1,7 +1,8 @@
 import { realpathSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { V2Message } from '../core/workspace-v2.ts'
-import type { Agent, HostContext, NativeTeamMember, NativeTeams, SessionEventLike } from './ports.ts'
+import type { Agent, HostContext, SessionEventLike } from './ports.ts'
+import { NativeTeam, teamMessageSender, teamMessageText, type TeamMessageSource } from './native-teams.ts'
 import { beforeDispatch } from './workspace-v2-coding.ts'
 import { dialogueKey, groupPrefix, groupLeadId, workspaceSpeakerId } from './workspace-speaker-id.ts'
 
@@ -9,11 +10,11 @@ export { dialogueKey } from './workspace-speaker-id.ts'
 export const ownerMessageId = (session: string, requestId: string) => 'u-' + dialogueKey(session, requestId).slice(0, 32)
 export interface GroupMember { id: string; name: string }
 type Event = SessionEventLike
-type Input = { id?: string; content?: unknown; source?: { kind?: string; rpcId?: string; senderSessionId?: string } }
+type Input = { id?: string; content?: unknown; source?: TeamMessageSource }
 type Source = { id: string; name: string; events: readonly Event[] }
 const obj = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
 const speech = (v: unknown) => Array.isArray(v) ? v.map(obj).filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
-const teamTools = ['spawn_teammate', 'send_message', 'list_agents', 'wait_agent', 'interrupt_agent']
+const teamTools = ['send_message', 'list_agents', 'wait_agent', 'interrupt_agent']
 
 /** Match an owner RPC actually claimed by the loop to the end of that same native turn. */
 export function groupOutcome(events: readonly Event[], request: string): 'done' | 'incomplete' | undefined {
@@ -50,9 +51,10 @@ export function groupSpeech(lead: string, sources: Source[], orders?: ReadonlyMa
       if (!msg || !msg.source) return
       const text = speech(msg.content), meta = msg.source
       if (meta.kind === 'user' && meta.rpcId && source.id === lead) add(event, suffix, text, lead, meta.rpcId)
-      else if (meta.kind === 'agent-message' && meta.senderSessionId && names.has(meta.senderSessionId)) {
-        const frame = 'Team message from ' + names.get(meta.senderSessionId) + ':\n'
-        add(event, suffix, text.startsWith(frame) ? text.slice(frame.length) : text, meta.senderSessionId, undefined, msg.id)
+      else {
+        const sender = teamMessageSender(meta, lead)
+        const name = sender && names.get(sender)
+        if (sender && name) add(event, suffix, teamMessageText(text, name, sender), sender, undefined, msg.id)
       }
     }
     for (const event of source.events) {
@@ -91,7 +93,7 @@ interface ExperienceTurn {
   validate(): void
   confirmed(memberId: string): void
 }
-type LiveTurn = { request: string; text: string; instructions: string; limit: number; allowed: Map<string, string>; signal: AbortSignal;
+type LiveTurn = { request: string; text: string; instructions: string; limit: number; slots: number; allowed: Map<string, string>; signal: AbortSignal;
   experience?: ExperienceTurn; projected: Set<string>; recorded: Set<string> }
 /** Owner RPC ids the lead's session took: spliced into a step or claimed as a user message. */
 function takenRequests(events: readonly Event[]): Set<string> {
@@ -116,21 +118,25 @@ export class WorkspaceGroups {
   private readonly releases: (() => void)[] = []
   private readonly guarded: boolean
   private readonly prefix: string
+  private readonly team: NativeTeam
   constructor(private readonly ctx: HostContext, private readonly scope: string) {
+    this.team = new NativeTeam(ctx)
     this.prefix = groupPrefix(scope)
     const guard = ctx.tools?.guard?.(execution => {
       if (!execution.agent) return
       const root = this.rootOf(execution.agent.id)
       if (!root) return
-      const turn = this.active.get(root), teams = ctx.get('agentTeams')
-      if (!turn || !teams || !teamTools.includes(execution.name)) return '这场讨论只可在本群内协作。'
+      const turn = this.active.get(root)
+      if (!turn || !this.canUse(execution.name)) return '这场讨论只可在本群内协作。'
       try { turn.experience?.validate() } catch { return '这场讨论的经验授权已改变，请重新开始本轮。' }
       const actor = ctx.agents.get(execution.agent.id) as unknown as Agent | undefined
-      if (!actor || teams.tryMembership(actor)?.root.id !== root) return '发言者还未加入本群。'
+      if (!actor || this.team.membership(actor)?.root.id !== root) return '发言者还未加入本群。'
       if (turn.limit-- <= 0) return '本轮讨论已达到协作次数上限，请用现有消息回答。'
-      if (execution.name === 'spawn_teammate') {
-        const lead = ctx.agents.get(root) as unknown as Agent | undefined
-        if (execution.agent.id !== root || !lead || teams.listMembers(lead).length >= 4) return '本群已有参与者，请由接口人协调现有成员。'
+      if (execution.name === this.delegationTool) {
+        if (execution.agent.id !== root || turn.slots <= 0) return '请由接口人邀请新成员或协调现有成员。'
+        const args = obj(execution.arguments)
+        if (this.team.usesSubagents && ['cwd','agent_preset','provider','model','reasoning_effort'].some(key => Object.hasOwn(args, key))) return '群成员沿用这个会话的目录、工具和模型。请填写 name、description 和 prompt。'
+        turn.slots--
       }
     })
     if (guard) this.releases.push(guard)
@@ -145,16 +151,19 @@ export class WorkspaceGroups {
       const result = await next()
       if (result.kind === 'reject' || this.active.get(root) !== turn) return {kind: 'reject'}
       try { turn.experience?.validate() } catch { return {kind:'reject'} }
-      const teams = ctx.get('agentTeams'), member = teams?.tryMembership(agent)
-      if (!teams || member?.root.id !== root) return {kind: 'reject'}
-      const ids = new Set(teams.listMembers(member.root).map(m => m.id))
+      const member = this.team.membership(agent)
+      if (member?.root.id !== root) return {kind: 'reject'}
+      const ids = new Set((await this.team.members(member.root, turn.signal)).map(m => m.id))
+      if (this.active.get(root) !== turn) return {kind: 'reject'}
+      try { turn.experience?.validate() } catch { return {kind:'reject'} }
       return {...result, messages: result.messages.filter(message => {
         const source = message.source
         if (source?.kind === 'user') return agent.id === root
           ? source.rpcId === turn.request && speech(message.content) === turn.text
             || !!source.rpcId && turn.allowed.has(source.rpcId) && turn.allowed.get(source.rpcId) === speech(message.content)
           : !source.rpcId
-        return (source?.kind === 'agent-message' || source?.kind === 'subagent-settled') && !!source.senderSessionId && ids.has(source.senderSessionId)
+        const sender = source?.kind === 'subagent-settled' ? source.senderSessionId : teamMessageSender(source, root)
+        return !!sender && ids.has(sender)
       })}
     }, {prepend: true})
     if (preStep) this.releases.push(preStep)
@@ -176,11 +185,13 @@ export class WorkspaceGroups {
     }
   }
   leadId(workspace: string, session: string) { return groupLeadId(this.scope,workspace,session) }
-  available() { return this.guarded && !!this.ctx.get('agentTeams') && !!this.ctx.sessionController && !!this.ctx.workspaceRegistry && !!this.ctx.get('workingDirectory') }
+  available() { return this.guarded && this.team.available() && !!this.ctx.sessionController && !!this.ctx.workspaceRegistry && !!this.ctx.get('workingDirectory') }
+  private get delegationTool() { return this.team.usesSubagents ? 'subagent' : 'spawn_teammate' }
+  private canUse(name: string) { return teamTools.includes(name) || name === this.delegationTool }
   private rootOf(id: string, agent?: Agent): string | undefined {
     if (id.startsWith(this.prefix)) return id
     const live = agent || this.ctx.agents.get(id) as unknown as Agent | undefined
-    const root = live && this.ctx.get('agentTeams')?.tryMembership(live)?.root.id
+    const root = live && this.team.membership(live)?.root.id
     if (root?.startsWith(this.prefix)) return root
     // The agent/created hook can run before team enrollment. Its persisted parent binds that interval.
     const parent = this.ctx.agents.get(id)?.session?.header?.parentSession
@@ -194,9 +205,9 @@ export class WorkspaceGroups {
     if (existing) { existing.current = current; this.attached.add(agent); return }
     if (!agent.ctx?.tools?.guard || !agent.ctx.systemPrompt) return
     const binding = { current }
-    // Native team tools are agent-scoped. DSH's allow filter accepts only global tool names.
-    agent.ctx.tools.restrict({allow: []})
-    agent.ctx.tools.guard(call => !binding.current() || !teamTools.includes(call.name) ? '这场讨论只可在获准回合内使用本群工具。' : undefined)
+    const allowed = this.team.usesSubagents ? [...teamTools, this.delegationTool].filter(name => this.ctx.tools.get?.(name)) : []
+    agent.ctx.tools.restrict({allow: allowed})
+    agent.ctx.tools.guard(call => !binding.current() || !this.canUse(call.name) ? '这场讨论只可在获准回合内使用本群工具。' : undefined)
     agent.ctx.systemPrompt.section({name: 'superhub-v2-group', order: 80, interpolate: false, text: () => {
       const turn = binding.current()
       if (!turn) return '这场工作区讨论当前没有已派发的回合。'
@@ -208,8 +219,7 @@ export class WorkspaceGroups {
     this.attached.add(agent)
   }
   async prepare(root: string, cwd: string, title: string, signal: AbortSignal, bound: boolean) {
-    const teams = this.ctx.get('agentTeams')
-    if (!this.available() || !teams) throw beforeDispatch('DSH 群聊来源暂不可用。')
+    if (!this.available()) throw beforeDispatch('DSH 群聊来源暂不可用。')
     let result = await this.ctx.sessionController.resolveAgent(root)
     signal.throwIfAborted()
     if (!('error' in result) && !bound && result.agent.session?.snapshotEvents().some(e => e.type === 'turn/start' || e.type === 'user/message' || e.type === 'assistant/message')) {
@@ -228,11 +238,11 @@ export class WorkspaceGroups {
     if (!actual || realpathSync(actual) !== cwd) throw beforeDispatch('原生群聊的工作目录不属于本场会话。')
     this.attach(result.agent, root)
     if (!this.attached.has(result.agent)) throw beforeDispatch('DSH 宿主未提供本群的独立工具范围。')
-    for (const m of teams.listMembers(result.agent)) {
+    for (const m of await this.team.members(result.agent, signal)) {
       const agent = this.ctx.agents.get(m.id) as unknown as Agent | undefined
       if (agent && m.id !== root) this.attach(agent, root)
     }
-    return {lead: result.agent, teams}
+    return {lead: result.agent}
   }
   private async events(member: GroupMember, signal: AbortSignal): Promise<readonly Event[]> {
     const query = this.ctx.get('sessionQuery')
@@ -251,15 +261,14 @@ export class WorkspaceGroups {
     const sources = await Promise.all(members.map(async m => ({...m, events: await this.events(m, signal)})))
     return {messages: groupSpeech(lead, sources, orders, canonical), events: sources.find(s => s.id === lead)?.events ?? []}
   }
-  idleMembers(root: string, cwd: string) {
+  async idleMembers(root: string, cwd: string, signal: AbortSignal) {
     const lead = this.ctx.agents?.get(root) as unknown as Agent | undefined
-    const teams = this.ctx.get('agentTeams')
-    if (!lead?.session || !teams || teams.tryMembership(lead)?.root.id !== root) return
+    if (!lead?.session || !this.team.available() || this.team.membership(lead)?.root.id !== root) return
     const dir = this.ctx.get('workingDirectory')?.get(lead.session)
     if (!dir || realpathSync(dir) !== cwd) return
-    const members = teams.listMembers(lead)
+    const members = await this.team.members(lead, signal)
     if (!members.every(m => m.status === 'inactive' || m.status === 'failed')) return
-    return members.map(({id,name}) => ({id,name}))
+    return members.filter(member => !this.team.usesSubagents || member.status !== 'failed').map(({id,name}) => ({id,name}))
   }
   /**
    * Steer owner words into the lead's running turn of `request`. Only while that turn runs and the lead is working: an
@@ -303,7 +312,7 @@ export class WorkspaceGroups {
     }
     for (const id of ids) settled.set(id, seen.has(id) && !removed.has(id))
   }
-  async run(lead: Agent, teams: NativeTeams, request: string, text: string, instructions: string, signal: AbortSignal,
+  async run(lead: Agent, request: string, text: string, instructions: string, signal: AbortSignal,
     update: (messages: V2Message[], members: GroupMember[]) => void, orders?: ReadonlyMap<string, string>, settled = new Map<string, boolean>(),
     experience?: ExperienceTurn) {
     const root = lead.id
@@ -311,15 +320,14 @@ export class WorkspaceGroups {
     const cancel = () => {
       if (stopped) return
       stopped = true
-      for (const m of teams.listMembers(lead)) {
-        const agent = this.ctx.agents.get(m.id) as unknown as Agent | undefined
-        const binding = agent && teams.tryMembership(agent)
-        if (m.id !== root && binding && binding.root.id !== root) continue
-        for (const item of [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]) agent?.inbox?.remove(item.id)
-        agent?.cancel?.({kind: 'hook', reason: '本轮工单已停止'}, {keepInbox: false})
+      for (const agent of this.ctx.agents.list?.() ?? [lead]) {
+        if (agent !== lead && this.team.membership(agent)?.root !== lead) continue
+        for (const item of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) agent.inbox?.remove(item.id)
+        agent.cancel?.({kind: 'hook', reason: '本轮工单已停止'}, {keepInbox: false})
       }
     }
-    const live: LiveTurn = {request, text, instructions, limit: 32, allowed: new Map(), signal, experience, projected:new Set(), recorded:new Set()}
+    const slots = Math.max(0, 4 - (await this.team.members(lead, signal)).length)
+    const live: LiveTurn = {request, text, instructions, limit: 32, slots, allowed: new Map(), signal, experience, projected:new Set(), recorded:new Set()}
     this.active.set(root, live)
     signal.addEventListener('abort', cancel, {once: true})
     try {
@@ -327,14 +335,15 @@ export class WorkspaceGroups {
       experience?.validate()
       await this.ctx.sessionController.prompt({requestId: request, sessionId: root, mode: 'queue', content: [{type:'text', text}]}, signal)
       while (!signal.aborted) {
-        const members: NativeTeamMember[] = teams.listMembers(lead)
+        const members = await this.team.members(lead, signal)
         // The roster announces a teammate before its native session exists. Keep it in the
         // completion barrier, and start reading its history once provisioning has finished.
         const readable = members.filter(member => {
+          if (this.team.usesSubagents && member.status === 'failed') return false
           if (member.status !== 'provisioning' || member.role !== 'teammate' || member.id === root) return true
           const agent = this.ctx.agents.get(member.id) as unknown as Agent | undefined
-          const binding = agent && teams.tryMembership(agent)
-          if (teams.tryMembership(lead)?.root.id !== root || binding && binding.root.id !== root) throw new Error('群成员的原生归属不匹配。')
+          const binding = agent && this.team.membership(agent)
+          if (this.team.membership(lead)?.root.id !== root || binding && binding.root.id !== root) throw new Error('群成员的原生归属不匹配。')
           return false
         })
         const observed = await this.observe(root, readable, signal, orders, experience?.canonical)

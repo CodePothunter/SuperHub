@@ -6,7 +6,8 @@ import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { ExperienceRef } from '../core/workspace-experience.ts'
 import type { NativeExperience } from './workspace-native-experience.ts'
 import { workspaceSpeakerId } from './workspace-speaker-id.ts'
-import type { Agent, HostContext, NativeTeamMember, NativeTeams, SessionEventLike } from './ports.ts'
+import type { Agent, HostContext, NativeTeamMember, SessionEventLike } from './ports.ts'
+import { NativeTeam, teamMessageSender, teamMessageText, type TeamMessageSource } from './native-teams.ts'
 import { roomWorkBrief, type RoomWork } from './room-work.ts'
 import { LiaisonToolVisibility } from './liaison.ts'
 import { applySelection } from './models.ts'
@@ -20,8 +21,8 @@ const modelLabel = (selection: { provider: string; model: string; reasoningEffor
   selection ? `${selection.provider}/${selection.model}${selection.reasoningEffort ? `（思考深度 ${selection.reasoningEffort}）` : ''}` : '读不到'
 
 // chief_lookup、chief_brief 与 chief_ticket 在讨论里只读：chief_ticket 除 view 外都要求主人身份（tools.ts 的 guard）。
-export const roomTools: ReadonlySet<string> = new Set([
-  'chief_room_note', 'chief_connector', 'chief_lookup', 'chief_brief', 'chief_ticket', 'spawn_teammate', 'send_message', 'list_agents', 'wait_agent',
+const roomTools: ReadonlySet<string> = new Set([
+  'chief_room_note', 'chief_connector', 'chief_lookup', 'chief_brief', 'chief_ticket', 'send_message', 'list_agents', 'wait_agent',
   'interrupt_agent', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update', 'web_search', 'web_fetch',
 ])
 
@@ -58,28 +59,27 @@ const quotedSource = (text: string): string | undefined => {
 export function projectRoomMessages(session: string, name: string, events: readonly SessionEventLike[], names: Map<string, string>, conversation?: string): RoomMessage[] {
   const rows: RoomMessage[] = []
   const seen = new Set<string>()
-  const addInput = (event: SessionEventLike, data: { id?: string; content?: unknown; source?: { kind?: string; senderSessionId?: string; rpcId?: string } }, suffix = '') => {
+  type Input = { id?: string; content?: unknown; source?: TeamMessageSource }
+  const addInput = (event: SessionEventLike, data: Input, suffix = '') => {
     if (data.id && seen.has(data.id)) return
     const kind = data.source?.kind
-    if (kind !== 'user' && kind !== 'agent-message') return
-    const author = kind === 'user' ? 'you' : names.get(data.source?.senderSessionId ?? '') ?? data.source?.senderSessionId ?? '未知发送人'
-    const raw = textOf(data.content), frame = `Team message from ${author}:\n`
-    // Strip only the known native frame after identity has been derived from
-    // source metadata. Text never decides the author or recipient.
-    const text = kind === 'agent-message' && raw.startsWith(frame) ? raw.slice(frame.length) : raw
+    const sender = teamMessageSender(data.source, conversation)
+    if (kind !== 'user' && kind !== 'agent-message' && !sender) return
+    const author = kind === 'user' ? 'you' : sender ? names.get(sender) ?? sender : '未知发送人'
+    const raw = textOf(data.content)
+    const text = sender ? teamMessageText(raw, author, sender) : raw
     if (!text || text.startsWith('〔幕僚室设定〕')) return
     if (data.id) seen.add(data.id)
     // DSH seeds teammate activation prompts as source.kind=user, without a
     // human rpcId. Do not impersonate the owner for that native delegation.
     const unattributed = kind === 'user' && name !== 'lead' && !data.source?.rpcId
-    const sender = data.source?.senderSessionId
     let speakerId: string | undefined
     if (kind === 'user' && typeof data.source?.rpcId === 'string' && data.source.rpcId) speakerId = 'owner'
-    else if (conversation && kind === 'agent-message' && sender && names.has(sender)) speakerId = workspaceSpeakerId(conversation,'native-member',sender)
+    else if (conversation && sender && names.has(sender)) speakerId = workspaceSpeakerId(conversation,'native-member',sender)
     rows.push({ id: `${session}:${event.seq}${suffix}`, seq: event.seq, time: event.time, author: unattributed ? '原生输入（未具名）' : author, to: name, text, kind: unattributed ? 'status' : 'message', session, ...(speakerId && {speakerId}) })
   }
   for (const event of events) {
-    const data = event.data as { id?: string; content?: unknown; source?: { kind?: string; senderSessionId?: string }; message?: { content?: unknown }; inserted?: { id?: string; content?: unknown; source?: { kind?: string; senderSessionId?: string } }[] }
+    const data = event.data as Input & { message?: { content?: unknown }; inserted?: Input[] }
     if (event.type === 'agent/inbox/spliced') data.inserted?.forEach((message, i) => addInput(event, message, `:${i}`))
     if (event.type === 'user/message') addInput(event, data)
     if (event.type === 'assistant/message') {
@@ -126,6 +126,8 @@ export class NativeRooms {
   private readonly modelProblems = new Map<string, string>()
   private readonly toolVisibility: LiaisonToolVisibility
   private readonly offTools?: () => void
+  private readonly offSubagentStart?: () => void
+  readonly team: NativeTeam
   private readonly abort = new AbortController()
   constructor(private readonly ctx: HostContext, root: string, private readonly roles: () => readonly RoomRole[],
     private readonly permitted: () => boolean = () => true, private readonly work?: RoomWork, private readonly modelDefaults: () => ModelDefaults = () => ({ liaisonPinned: false }),
@@ -154,8 +156,14 @@ export class NativeRooms {
     this.rows = [...rows.values()]
     this.root = root
     this.save()
-    this.toolVisibility = new LiaisonToolVisibility(ctx.tools, id => this.containsSession(id) || this.containsSession(ctx.agents?.get(id)?.session?.header?.parentSession), name => !roomTools.has(name), true)
+    this.team = new NativeTeam(ctx)
+    this.toolVisibility = new LiaisonToolVisibility(ctx.tools, id => this.containsAgent(id), name => !this.allowsTool(name), true)
     if (ctx.tools) this.offTools = ctx.on?.('tools/change', () => this.toolVisibility.refresh())
+    // rc.5 publishes the native membership before the first prompt can freeze its model and tool set.
+    this.offSubagentStart = ctx.on?.('subagent/start', ({ id, local }) => {
+      const agent = local && ctx.agents?.get(id) as Agent | undefined
+      if (agent) this.attachContext(agent)
+    })
   }
   private root: string
   private saveRoom(row: RoomRecord) {
@@ -177,10 +185,25 @@ export class NativeRooms {
     return [...this.rows].reverse().map(r => ({ id: r.id, title: r.title, session: r.session, tickets: this.tickets(r, links) }))
   }
   containsSession(session: string | undefined) { return !!session && this.rows.some(r => r.session === session) }
-  roomIdForAgent(agent: Agent) {
-    const membership = this.ctx.get('agentTeams')?.tryMembership?.(agent)
-    return this.rows.find(r => r.session === membership?.root.id)?.id
+  get delegationTool() { return this.team.usesSubagents ? 'subagent' : 'spawn_teammate' }
+  allowsTool(name: string) { return roomTools.has(name) || name === this.delegationTool }
+  containsAgent(id: string) {
+    const agent = this.ctx.agents?.get(id) as Agent | undefined
+    if (agent && this.roomIdForAgent(agent)) return true
+    // During agent/created the new Agent has a durable parent and no resident subagent owner yet.
+    const seen = new Set<string>()
+    for (let session: string | undefined = id; session && !seen.has(session); session = this.ctx.agents?.get(session)?.session?.header?.parentSession) {
+      if (this.containsSession(session)) return true
+      seen.add(session)
+    }
+    return false
   }
+  membership(agent: Agent) {
+    const member = this.team.membership(agent)
+    const room = member && this.rows.find(row => row.session === member.root.id)
+    return member && room ? {...member, roomId:room.id} : undefined
+  }
+  roomIdForAgent(agent: Agent) { return this.membership(agent)?.roomId }
   workBrief(id: string) { return roomWorkBrief(this.meta(id).tickets ?? [], this.work) }
   workThread(id: string, ticketId: string) {
     const thread = this.meta(id).tickets?.includes(ticketId) && this.work?.thread(ticketId)
@@ -205,19 +228,19 @@ export class NativeRooms {
   }
   attachContext(agent: Agent) {
     this.clearStoppedInputs(agent)
-    if (!this.containsSession(agent.id) && !this.roomIdForAgent(agent) && !this.containsSession(this.ctx.agents?.get(agent.id)?.session?.header?.parentSession)) return
+    if (!this.containsAgent(agent.id) && !this.membership(agent)) return
     if (this.ctx.tools) this.toolVisibility.attach(agent)
     this.attachIdentity(agent)
     const system = agent.ctx?.systemPrompt
     if (this.promptSections.has(agent) || !system) return
     const experienceText = () => {
-      const membership = this.ctx.get('agentTeams')?.tryMembership(agent)
+      const membership = this.membership(agent)
       const room = this.rows.find(r => r.session === membership?.root.id)
       return room ? this.experiencePrompt(agent,room,membership?.root,membership?.name) : ''
     }
     const dynamic = this.experience && system.context?.({name:'chief-room-experience',order:130,required:true,interpolate:false,text:experienceText})
     const release = system.section({ name: 'chief-room-context', order: 9050, interpolate: false, text: () => {
-      const membership = this.ctx.get('agentTeams')?.tryMembership(agent)
+      const membership = this.membership(agent)
       const room = this.rows.find(r => r.session === membership?.root.id)
       if (!room) return ''
       const inherited = dynamic ? '' : this.experiencePrompt(agent, room, membership?.root, membership?.name)
@@ -233,9 +256,11 @@ export class NativeRooms {
       })
       const example = allRoles[0] ? `${allRoles[0].name}（${allRoles[0].id}）` : '研究员（researcher）'
       const returns = membership?.role === 'lead' ? this.returnSources(room.id, agent).slice(-12).map(({ source, status }) => ({ source, status })) : []
+      const delegate = this.delegationTool
+      const messaging = this.team.usesSubagents ? '先用 list_agents 检查现有成员，再用 send_message 的 agent 选择其名称。讨论接口人的原生名称是 lead。已有讨论中的旧成员可能显示会话标识，可用 chief_room_note read 查询对应的幕僚 id。\n' : ''
       return `${inherited ? inherited + '\n\n' : ''}你在幕僚室「${room.title}」。协作使用 DSH 原生团队工具。只发新的请求、证据或待决项，纯确认不要求对方再回复。等待中的祖先不重复派工。部分失败如实说明所欠。角色：${roles.join('；')}。
-幕僚 id 与中文名对照：${allRoles.map(r => `${r.id} = ${r.name}`).join('，')}。写给主人看的文字（汇总、回答、表格、待办、笔记）一律用幕僚中文名，需要时在括号里附 id，例如「${example}」，不要只写 id；spawn_teammate 的 name、request_execution 的 staff 等工具参数照旧写 id。
-主人要多位或每一位幕僚各自回答（例如「让每个人汇报一下自己用的模型」）时：讨论接口人为每位相关的 DSH 幕僚各用 spawn_teammate 拉起一名成员，name 必须写幕僚 id（如 researcher），宿主会让该成员按这位幕僚的幕僚卡模型和职责运行；不要拉起名字不是幕僚 id 的成员来代答。执行器为 codex、claude-code 或 remote 的幕僚只能经工单在自己的执行器上运行，讨论成员不能冒充：不要拉起，在讨论里如实说明「<幕僚中文名> 配置为 <执行器/模型>，只能通过工单运行」。主人确实要他本人回答时：codex、claude-code 幕僚用 request_execution 交给他一张只读工单；远程幕僚需经工作电脑工单交办，请主人在作战台他的幕僚卡上「点名交给」他，不要用 request_execution。收齐各成员回答后，按幕僚中文名逐一汇总给主人，不替成员编造。
+幕僚 id 与中文名对照：${allRoles.map(r => `${r.id} = ${r.name}`).join('，')}。写给主人看的文字（汇总、回答、表格、待办、笔记）一律用幕僚中文名，需要时在括号里附 id，例如「${example}」，不要只写 id。${delegate} 的 name 与 request_execution 的 staff 填幕僚 id。
+${messaging}主人要多位或每一位幕僚各自回答（例如「让每个人汇报一下自己用的模型」）时：讨论接口人向每位相关的 DSH 幕僚发送任务，尚未加入的各用 ${delegate} 拉起一名成员，name 必须写幕僚 id（如 researcher）。宿主按这位幕僚的幕僚卡模型和职责运行。执行器为 codex、claude-code 或 remote 的幕僚只能经工单在自己的执行器上运行，在讨论里如实说明「<幕僚中文名> 配置为 <执行器/模型>，只能通过工单运行」。主人确实要他本人回答时：codex、claude-code 幕僚用 request_execution 交给他一张只读工单。远程幕僚需经工作电脑工单交办，请主人在作战台他的幕僚卡上「点名交给」他。收齐各成员回答后，按幕僚中文名逐一汇总给主人。
 回答已有工作的追问时，先用下方关联工单的实际汇报、独立核验和主人补充，区分执行结果、核验意见与验收状态。带上工单号，说明哪些截至记录时间已做、哪些仍需主人操作。执行位置以汇报记录为准，不从路径猜测；没有证据时，不推断主人已完成某步。即使讨论笔记为空，关联工单也可能已有结果。需要更多细节时，用 chief_room_note 的 work 动作，按 ticket 及 source 读取具体记录。主人问到其他工作（例如"为什么某位幕僚老失败""自己看历史"）时，直接用只读工具自己查：chief_brief 看全局简报和近期工单，chief_ticket（action=view）看任意工单的详情和各轮执行记录（rounds），chief_lookup 查人物和横向线。工具限于本讨论资料、上述只读查询、原生团队协作、公开检索和获准连接器。正式执行需主人授权工单。
 接口人：需要主人回答时，用 chief_room_note 的 ask_owner 登记问题。需要幕僚正式去做时，用 request_execution：source 是触发你本轮的主人原话标识（作为授权来源；较早的原话不能授权新工单，主人没有在本轮开口时先用 ask_owner），scope 写你理解后的任务说明，另给负责角色 staff、工单标题 title、可选完成标准 done_when。operation 必填，由你按主人的意思判断：read 只读调查，直接派工；write 需要运行命令、写文件或启动外部执行器，建单后等主人批准。工具返回的 T- 编号才表示正式工单已登记，团队共享任务只是讨论分工。写入类工单等主人批准后由宿主派工，不要反复尝试执行命令。其他成员把待决事项交给讨论接口人。
 ${membership?.role === 'lead' ? `接口人私聊转交的需求有结果时，调用 chief_room_note 的 report_result 将完整可读的回报送回原对话。source 填下列委托的原话标识，或用 read 查找；幕僚回报触发的后续回合仍用原委托标识。text 直接写给主人看的结论，按实际答复说明每位幕僚的要点和缺项。仍缺答复用 status=partial 并写清原因，完整时用 ready。同一状态只交回一次，部分回报后可补最终结果。单纯接单、过程发言及中断没有可用结果时留在讨论。只对确实从私聊转来的委托使用此动作。
@@ -259,8 +284,7 @@ ${membership?.role === 'lead' ? `接口人私聊转交的需求有结果时，�
       if (scope && this.workCurrent?.(scope.workspaceId, scope.orderId)
         && (live || !room.liaisonResults?.some(result => result.requestId === input.requestId && result.status === 'ready'))) verified = scope
     } catch { /* The work can have been removed. */ }
-    const matching = this.ctx.get('agentTeams')?.listMembers(lead).filter(member => member.name === name && member.status !== 'failed')
-    const delegated = matching?.length === 1 && matching[0]?.id === agent.id ?
+    const delegated = name && this.team.uniquelyNamed(agent, lead, name) ?
       verified?.grants?.filter(grant => grant.recipient === name).map(({id, version, purpose}) => ({id, version, purpose})) : undefined
     return this.experience.prompt(agent.id, {workspaceId: verified?.workspaceId, task: input.text, delegated},
       {sessionId: room.id, nativeSessionId: agent.id, executorId: name ?? agent.id, turnId: input.requestId, orderId: verified?.orderId},
@@ -271,8 +295,8 @@ ${membership?.role === 'lead' ? `接口人私聊转交的需求有结果时，�
    * 并注入身份说明。Codex、Claude Code、远程的幕僚不由讨论成员代表（守卫拒绝拉起）；之前已拉起的这类成员必须首句如实声明。
    */
   private attachIdentity(agent: Agent) {
-    const membership = this.ctx.get('agentTeams')?.tryMembership?.(agent)
-    if (membership?.role !== 'teammate' || !this.rows.some(r => r.session === membership.root.id)) return
+    const membership = this.membership(agent)
+    if (membership?.role !== 'teammate') return
     const role = staffForMember(this.roles(), membership.name)
     if (!role) return
     const staff = roleStaff(role)
@@ -389,10 +413,10 @@ ${honest}`
   private async historicalResult(room: RoomRecord) {
     if (!liaisonRoomRequest.test(room.id)) return
     try {
-      const lead = await this.agent(room.id), teams = this.teams(), members = teams.listMembers(lead)
+      const lead = await this.agent(room.id), members = await this.team.members(lead, this.abort.signal)
       const root = members.find(member => member.id === room.session && member.role === 'lead')
       if (!root || members.some(member => member.status === 'running' || member.status === 'provisioning')) return
-      const events = await this.memberHistory(lead, teams, root)
+      const events = await this.memberHistory(lead, root)
       if (events) return historicalRoomResult(events, room, new Set(members.filter(member => member.role === 'teammate').map(member => member.id)))
     } catch { /* Historical evidence may be temporarily unavailable. Retry on the next read. */ }
   }
@@ -467,8 +491,12 @@ ${honest}`
     action.answered = true
     try { this.save() } catch (error) { delete action.answered; throw error }
   }
-  private teams() { const teams = this.ctx.get('agentTeams'); if (!teams) throw new Error('DSH 原生 Agent Teams 未启用，请加载 agent-team 与 tool-agent-team'); return teams }
-  async agent(id: string): Promise<Agent> { const result = await this.ctx.sessionController.resolveAgent(this.meta(id).session); if ('error' in result) throw new Error(`讨论会话不可用：${result.error.code}`); return result.agent }
+  async agent(id: string): Promise<Agent> {
+    const result = await this.ctx.sessionController.resolveAgent(this.meta(id).session)
+    if ('error' in result) throw new Error(`讨论会话不可用：${result.error.code}`)
+    await this.team.enable(result.agent, this.abort.signal)
+    return result.agent
+  }
   create(id: string, title: string) {
     if (!this.permitted()) throw new Error('原生讨论的调用守卫未就绪')
     if (!/^[a-zA-Z0-9_-]{1,120}$/.test(id) || !title.trim() || title.length > 200) throw new Error('讨论标识或标题无效')
@@ -480,7 +508,7 @@ ${honest}`
     this.pending.set(id, promise); return promise
   }
   private async createNative(id: string, title: string) {
-    this.teams()
+    if (!this.team.available()) throw new Error('DSH 原生讨论服务不可用，请检查宿主的 Agent Teams 配置')
     const session = roomSessionId(this.root,id)
     const current = await this.ctx.sessionController.resolveAgent(session)
     if ('error' in current) {
@@ -488,20 +516,22 @@ ${honest}`
       const workspace = await this.ctx.workspaceRegistry.create(this.root, '幕僚室')
       await this.ctx.sessionController.create({ sessionId: session, workspaceId: workspace.id, title })
     }
+    const resolved = 'error' in current ? await this.ctx.sessionController.resolveAgent(session) : current
+    if ('error' in resolved) throw new Error(`讨论会话不可用：${resolved.error.code}`)
+    await this.team.enable(resolved.agent, this.abort.signal, true)
     const row: RoomMeta = { id, title, session, notes: [] }
     this.rows.push(row); this.save()
-    const resolved = 'error' in current ? await this.ctx.sessionController.resolveAgent(session) : current
-    if (!('error' in resolved)) this.attachContext(resolved.agent)
+    this.attachContext(resolved.agent)
     return structuredClone(row)
   }
   /** The native roster may announce a teammate before its session log exists. Read existing
    * logs even in that interval, so both the cursor and request deduplication use actual events. */
-  private async memberHistory(lead: Agent, teams: NativeTeams, member: NativeTeamMember): Promise<readonly SessionEventLike[] | undefined> {
+  private async memberHistory(lead: Agent, member: NativeTeamMember, allowProvisioning = true): Promise<readonly SessionEventLike[] | undefined> {
     const joining = member.role === 'teammate' && member.id !== lead.id && member.status === 'provisioning'
     const live = this.ctx.agents?.get(member.id) as unknown as Agent | undefined
     if (joining) {
-      const binding = live && teams.tryMembership(live)
-      if (teams.tryMembership(lead)?.root.id !== lead.id || binding && binding.root.id !== lead.id) throw new Error('群成员的原生归属不匹配')
+      const binding = live && this.team.membership(live)
+      if (this.team.membership(lead)?.root.id !== lead.id || binding && binding.root.id !== lead.id) throw new Error('群成员的原生归属不匹配')
     }
     const query = this.ctx.get('sessionQuery')
     if (query?.observeSession) {
@@ -509,16 +539,19 @@ ${honest}`
         const view = await query.observeSession(member.id, {signal:this.abort.signal, projectionMode:'none'})
         try {
           if (view.header?.id !== undefined && view.header.id !== member.id) throw new Error('群成员的原生会话不匹配')
-          return view.events.slice()
+          return view.events.slice(view.inheritedEventCount ?? 0)
         } finally { view[Symbol.dispose]() }
       } catch (error) {
-        if (joining && error instanceof Error && 'code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return
+        if (error instanceof Error && 'code' in error) {
+          if ((joining && allowProvisioning || member.status === 'failed') && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return
+          if (member.status === 'failed' && ['SESSION_QUERY_CORRUPT_SESSION', 'SESSION_QUERY_SOURCE_CONFLICT'].includes(String(error.code))) return
+        }
         throw error
       }
     }
     const resolved = live ? {agent:live} : await this.ctx.sessionController.resolveAgent(member.id)
     if ('error' in resolved) {
-      if (joining && resolved.error.code === 'session/not-found') return
+      if ((joining && allowProvisioning || member.status === 'failed') && resolved.error.code === 'session/not-found') return
       throw new Error('原生成员历史暂不可读')
     }
     if (resolved.agent.id !== member.id || !resolved.agent.session) throw new Error('原生成员历史暂不可读')
@@ -527,13 +560,13 @@ ${honest}`
   knownPortraits(ids:readonly string[]) { return this.staffPortraits?.roomPortraits(ids) ?? {} }
 
   async view(id: string, after?: RoomCursor) {
-    const room = this.meta(id), lead = await this.agent(id), teams = this.teams()
-    const members = teams.listMembers(lead)
+    const room = this.meta(id), lead = await this.agent(id)
+    const members = await this.team.members(lead, this.abort.signal)
     const names = new Map(members.map(m => [m.id, m.name]))
     const messages: RoomMessage[] = []
     const positions: Record<string, number> = {}
     for (const member of members) {
-      const events = await this.memberHistory(lead, teams, member)
+      const events = await this.memberHistory(lead, member)
       positions[member.id] = events?.at(-1)?.seq ?? 0
       if (events) messages.push(...projectRoomMessages(member.id, member.name, events, names, room.session))
     }
@@ -556,7 +589,11 @@ ${honest}`
       record.portraits = portraits
     }
     const selected = this.knownPortraits(Object.keys(portraits))
-    return { ...room, ...(record.portraits && {portraits:{...portraits,...selected}}), members, messages: incremental ? messages.filter(message => message.seq > (after.positions[message.session] ?? 0)) : messages, cursor: { session: room.session, positions }, incremental, tasks: teams.listTasks(lead), available: true }
+    const tasks = this.team.tasks(lead).map(task => {
+      const ownerName = task.ownerName ?? (task.ownerId && names.get(task.ownerId))
+      return ownerName ? {...task, ownerName} : task
+    })
+    return { ...room, ...(record.portraits && {portraits:{...portraits,...selected}}), members, messages: incremental ? messages.filter(message => message.seq > (after.positions[message.session] ?? 0)) : messages, cursor: { session: room.session, positions }, incremental, tasks, available: true }
   }
   say(id: string, requestId: string, text: string, target = 'lead', replyTo?: string): Promise<unknown> {
     // The reference travels in the native message itself, never a second message ledger.
@@ -579,13 +616,13 @@ ${honest}`
   private async submit(id: string, requestId: string, text: string, target: string) {
     if (!this.permitted()) throw new Error('原生讨论的调用守卫未就绪')
     if (!/^[a-zA-Z0-9_-]{1,120}$/.test(requestId) || !text.trim() || text.length > 40000) throw new Error('需要消息正文与请求标识')
-    const lead = await this.agent(id), teams = this.teams(), members = teams.listMembers(lead)
+    const lead = await this.agent(id), members = await this.team.members(lead, this.abort.signal)
     const member = members.find(m => m.name === target)
     if (!member || member.status === 'failed' || member.status === 'provisioning') throw new Error('这位成员暂不可接收消息')
     const query = this.ctx.get('sessionQuery')
     if (query?.observeSession) {
       for (const recipient of members) {
-        const events = await this.memberHistory(lead, teams, recipient)
+        const events = await this.memberHistory(lead, recipient)
         if (!events) continue
         for (const event of events) {
           const data = event.data as { inserted?: { source?: { kind?: string; rpcId?: string }; content?: unknown }[]; source?: { kind?: string; rpcId?: string }; content?: unknown }
@@ -603,13 +640,14 @@ ${honest}`
     if (agent) this.attachContext(agent)
     if (target !== 'lead') {
       if (!this.ctx.subagents.prompt) throw new Error('宿主缺少原生子代理继续会话接口')
-      return this.ctx.subagents.prompt({ requestId, parentSessionId: lead.id, childSessionId: member.id, mode: 'continuable', delivery: 'steer', content: [{ type: 'text', text }] }, this.abort.signal)
+      return this.ctx.subagents.prompt({ requestId, childSessionId: member.id, delivery: 'steer', content: [{ type: 'text', text }],
+        ...(!this.team.usesSubagents && { parentSessionId: lead.id, mode: 'continuable' as const }) }, this.abort.signal)
     }
     return await this.ctx.sessionController.prompt({ requestId, sessionId: member.id, mode: 'steer', content: [{ type: 'text', text }] }, this.abort.signal)
   }
 
   async stop(id: string) {
-    const lead = await this.agent(id), teams = this.teams(), members = teams.listMembers(lead)
+    const lead = await this.agent(id), members = await this.team.members(lead, this.abort.signal)
     // Native Team interrupt preserves unclaimed work for continuation. An owner
     // stop must explicitly remove it through the native inbox before cancelling.
     // Persist only native sequence cutoffs, never a parallel message queue. On
@@ -617,21 +655,14 @@ ${honest}`
     // attachContext removes stopped inputs there through the same native inbox.
     const room = this.rows.find(room => room.id === id)!, boundaries = { ...room.stoppedThrough }
     for (const member of members) {
-      const query = this.ctx.get('sessionQuery')
-      if (query?.observeSession) {
-        const observation = await query.observeSession(member.id, { signal: this.abort.signal, projectionMode: 'none' })
-        try { boundaries[member.id] = observation.events.at(-1)?.seq ?? 0 } finally { observation[Symbol.dispose]() }
-      } else {
-        const agent = member.role === 'lead' ? lead : this.ctx.agents?.get(member.id) as Agent | undefined
-        if (!agent?.session) throw new Error('无法核对原生成员的停止位置')
-        boundaries[member.id] = agent.session.snapshotEvents().at(-1)?.seq ?? 0
-      }
+      const events = await this.memberHistory(lead, member, false)
+      if (events) boundaries[member.id] = events.at(-1)?.seq ?? 0
     }
     room.stoppedThrough = boundaries; this.save()
     for (const member of members) {
       const agent = member.role === 'lead' ? lead : this.ctx.agents?.get(member.id) as Agent | undefined
       if (agent) this.clearStoppedInputs(agent)
-      if (member.role !== 'lead' && member.status === 'running') teams.interrupt(lead, member.name)
+      if (member.role !== 'lead' && (member.status === 'running' || agent?.status === 'running')) this.team.interrupt(lead, member)
     }
     lead.cancel?.({ kind: 'hook', reason: 'chief-room-owner-stop' }, { keepInbox: false })
   }
@@ -654,6 +685,7 @@ ${honest}`
   dispose() {
     this.abort.abort()
     this.offTools?.()
+    this.offSubagentStart?.()
     this.toolVisibility.dispose()
     for (const release of [...this.promptSections.values(), ...this.identities.values()]) release()
     this.promptSections.clear()

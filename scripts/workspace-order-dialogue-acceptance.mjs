@@ -368,7 +368,7 @@ try {
       const before = (await orderNow(s)).remainingTurns
       const wait = executor === 'claude-code' ? "在前台运行 `python3 -c 'import time; time.sleep(45)'`，等它结束（不要放到后台，不要提前中断）。"
         : '在前台运行 `sleep 45`，等它自然结束（不要放到后台，不要提前中断）。'
-      const first = executor === 'dsh' ? '请先用 spawn_teammate 拉一位协作者，请它写三条关于时间管理的建议并用 send_message 回复你；收到回复后，再把三条建议整理成一份「工单回报」交给我。'
+      const first = executor === 'dsh' ? '请群里一位同事写三条关于时间管理的建议，让对方在群里回复你。收到回复后，把三条建议整理成一份「工单回报」交给我。'
         : steps(wait, '运行 `printf ORIGINAL > result.txt`。', '用一句话回复 result.txt 的内容。')
       const words = executor === 'dsh' ? '改用表格输出：汇总时用一张 Markdown 表格，每条建议一行，列名为「建议」「理由」。'
         : executor === 'staff' ? '改用表格输出：不要写长文，只交一张 Markdown 表格，五个好处各占一行，列名为「好处」「一句话说明」。'

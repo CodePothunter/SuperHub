@@ -19,6 +19,7 @@ import { API_PREFIX, json, serveApi, type ApiCall, type Route } from './dsh/http
 import { revokeSessions, sendMobileFile, startMobileServer, type MobileServer } from './dsh/mobile-server.ts'
 import type { HostContext } from './dsh/ports.ts'
 import { createRuntime, type Runtime } from './dsh/runtime.ts'
+import { installConnectorIsolation } from './dsh/connector-studio-native.ts'
 import { canonicalSelection } from './dsh/models.ts'
 import { classify, devCheckout, hasGit, resolveBrainDir, scaffoldBrain, SUGGESTED_BRAIN } from './dsh/scaffold.ts'
 import { chiefHomeOf, expandHome, hashPassword, publicSettings, remoteSettingsRejection, SettingsStore, type Settings, type SettingsPatch } from './dsh/settings.ts'
@@ -26,7 +27,7 @@ import type { ChiefControl } from './dsh/tools.ts'
 import type { CodexApprovalConfig } from './dsh/codex-approvals.ts'
 
 export const name = 'dsh-chief'
-export const inject = ['agents', 'subagents', 'sessionController', 'workspaceRegistry', 'webServer', 'tools']
+export const inject = ['agents', 'subagents', 'sessionController', 'workspaceRegistry', 'webServer', 'tools', 'agentPresets']
 
 export interface Config {
   /** 插件私有目录，缺省 $DSH_HOME/chief。一般不用改。 */
@@ -64,6 +65,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
 
   // ───────────── 运行时的建与拆 ─────────────
   let runtime: Runtime | undefined
+  const connectorIsolation = await installConnectorIsolation(ctx,() => runtime?.connectorSession)
   let problem: string | undefined
   let disposed = false
   /** 所有建拆操作排成一队，避免两次设置修改同时重建。 */
@@ -87,7 +89,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     const root = settings.get().brain
     if (!root || disposed || runtime) return
     try {
-      runtime = await createRuntime(ctx, { root, settings, chiefHome, pluginRoot, dev, ...profile?.patchPath ? { patchPath: profile.patchPath } : {}, liaisonSession: liaisonFor(root), control, codex: config.codex, approvalTimeoutMinutes: config.approvalTimeoutMinutes })
+      runtime = await createRuntime(ctx, { root, settings, chiefHome, pluginRoot, dev, ...profile?.patchPath ? { patchPath: profile.patchPath } : {}, liaisonSession: liaisonFor(root), control, codex: config.codex, approvalTimeoutMinutes: config.approvalTimeoutMinutes, connectorIsolation:connectorIsolation.available })
       problem = undefined
     } catch (error) {
       problem = (error as Error).message
@@ -313,6 +315,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (mobile) { await mobile.close(); mobile = undefined }
       await stop()
     })
+    await connectorIsolation.dispose()
   })
 
   await serial(start)

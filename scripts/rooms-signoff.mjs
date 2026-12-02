@@ -14,7 +14,7 @@ const pkg = process.env.CHIEF_ACCEPTANCE_PACKAGE
 assert.ok(pkg, 'must explicitly select the isolated candidate package')
 const work = mkdtempSync(join(tmpdir(), 'chief-signoff-')), home = join(work, 'home'), brain = join(work, 'brain')
 const env = { ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1' }; delete env.CHIEF_NOTIFY_URL
-const evidence = { host: 'DSH 0.2.2-rc.1', model: 'zhipu/glm-5.3', executor: 'native spawn', modelReplacement: false, work, candidate: createHash('sha256').update(readFileSync(pkg)).digest('hex'), cases: [] }
+const evidence = { host: `DSH ${execFileSync('dsh',['--version'],{encoding:'utf8'}).trim()}`, model: 'zhipu/glm-5.3', executor: 'native spawn', modelReplacement: false, work, candidate: createHash('sha256').update(readFileSync(pkg)).digest('hex'), cases: [] }
 const evidenceFile = `artifacts/acceptance/rooms-signoff${only ? '-' + only : ''}.json`
 const save = () => { mkdirSync('artifacts/acceptance', { recursive: true }); writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2)) }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))

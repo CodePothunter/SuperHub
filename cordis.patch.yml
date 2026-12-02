@@ -4,12 +4,4 @@
     - id: dsh-chief
       name: dsh-chief
 
-# Native DSH services own Team membership, peer inboxes, shared tasks and continuations.
-- insert:
-    - id: agent-team
-      name: '@deepseek-ai/dsh-experimental-agent-team'
-    - id: tool-agent-team
-      name: '@deepseek-ai/dsh-experimental-tool-agent-team'
-      config:
-        freshProvider: spawn
-        forkProvider: fork
+# Team tasks and subagent collaboration are supplied by the DSH base bundle.

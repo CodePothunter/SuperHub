@@ -620,7 +620,7 @@ async function conversation(host) {
   const members = []
   for (const room of await host.api('/rooms')) {
     const view = await host.api(`/rooms/${room.id}`)
-    const spawns = (await probe({ action: 'records' })).filter(row => row.session === room.session && row.name === 'spawn_teammate')
+    const spawns = (await probe({ action: 'records' })).filter(row => row.session === room.session && row.name === 'subagent')
     for (const member of view.members.filter(row => row.role !== 'lead')) {
       const route = routes[member.id]?.at(-1)
       members.push({ room: room.title, name: member.name, staff: staff.find(card => card.id === member.name)?.executor, model: route ? `${route.provider}/${route.model}` : undefined, identity: route?.identity === member.name })

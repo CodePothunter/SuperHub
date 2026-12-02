@@ -89,7 +89,7 @@ export const liaisonScript = {
 /** The discussion lead's calls. `ticket` and `source` are resolved from earlier tool results. A key also matches the owner's words quoted by the liaison. */
 export const leadScript = {
   '让每个人汇报一下自己用的模型': [
-    ROOM_MEMBERS.map(name => ['spawn_teammate', { name, description: `${name} 汇报模型`, prompt: `${SELF_REPORT}${name} 请用 send_message 告诉 lead 你本次实际运行的模型。` }]),
+    ROOM_MEMBERS.map(name => ['subagent', { name, description: `${name} 汇报模型`, prompt: `${SELF_REPORT}${name} 请用 send_message 告诉 lead 你本次实际运行的模型。` }]),
   ],
   '为什么工程师老失败？': [
     [['chief_room_note', { action: 'read' }]],
@@ -190,13 +190,13 @@ export function apply(ctx) {
       return messages.some(message => message.role === 'tool' && message.toolCallId === id)
         ? { text: '已介绍。' }
         : { calls: [{ type: 'tool-call', id, name: 'send_message',
-          arguments: JSON.stringify({ target: 'lead', message: INTRO_MARK + INTRO_ANSWERS[intro] }) }] }
+          arguments: JSON.stringify({ agent: 'lead', message: INTRO_MARK + INTRO_ANSWERS[intro] }) }] }
     }
     const name = new RegExp(`${SELF_REPORT}([a-z0-9-]+)`).exec(prompt)?.[1]
     if (!name) return undefined
     if (messages.some(message => message.role === 'tool' && message.toolCallId === `self-report-${name}`)) return { text: '已汇报。' }
     return { calls: [{ type: 'tool-call', id: `self-report-${name}`, name: 'send_message',
-      arguments: JSON.stringify({ target: 'lead', message: `${SELF_REPORT}${name}：本次实际运行 ${request.provider}/${request.model}` }) }] }
+      arguments: JSON.stringify({ agent: 'lead', message: `${SELF_REPORT}${name}：本次实际运行 ${request.provider}/${request.model}` }) }] }
   }
 
   function introductionPlan(messages) {
@@ -205,7 +205,7 @@ export function apply(ctx) {
     if (!results.has('intro-room-source')) return { calls: [call('intro-room-source', 'chief_room_note', { action: 'read' })] }
     const intros = Object.entries(INTRO_ANSWERS)
     if (!results.has('intro-spawn-chief')) return { calls: intros.map(([name]) => call('intro-spawn-' + name,
-      'spawn_teammate', { name, description: '介绍本人的职责与工作方式', prompt: INTRO_MARK + name + '，请用 send_message 回复 lead。' })) }
+      'subagent', { name, description: '介绍本人的职责与工作方式', prompt: INTRO_MARK + name + '，请用 send_message 回复 lead。' })) }
     const replies = messages.filter(message => message.role === 'user' && message.source?.kind === 'agent-message')
       .map(message => textOf(message.content).split(INTRO_MARK)[1]?.trim())
     const answers = intros.map(([, answer]) => replies.find(reply => reply === answer))

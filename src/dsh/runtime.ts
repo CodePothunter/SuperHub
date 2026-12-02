@@ -30,14 +30,18 @@ import { registerCodexApprovals, type CodexApprovalConfig } from './codex-approv
 import { contextTokens, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
 import { applySelection, canonicalSelection, contextWindow, liaisonSelection } from './models.ts'
 import { Worklines } from './worklines.ts'
-import { NativeRooms, roomTools } from './rooms.ts'
+import { NativeRooms } from './rooms.ts'
 import { executorOnly, staffForMember, teammateSelection, type ModelDefaults } from './staff-models.ts'
 import { roomExecution } from './room-execution.ts'
 import { recentTicketReplies } from './room-work.ts'
 import { Connectors } from './connectors.ts'
+import { connectorMcp } from './connector-studio-mcp.ts'
+import { ConnectorNative } from './connector-studio-native.ts'
+import { connectorStudioRoutes } from './connector-studio-routes.ts'
+import { ConnectorStudioStore } from './connector-studio-store.ts'
 import { Discussions } from './discussions.ts'
 import { DshExecutors, ticketDesk, type ParentFor } from './executors.ts'
-import { runtimeRoutes, type Route } from './http.ts'
+import { json, runtimeRoutes, type Route } from './http.ts'
 import { workspaceV2Routes } from './workspace-v2.ts'
 import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
@@ -91,6 +95,7 @@ const ROOM_EXECUTION_TOOLS = new Set(['bash', 'write', 'edit', 'apply_patch', 'r
 export const UI_STAFF = 'ui-smith'
 
 export interface RuntimeOptions {
+  connectorIsolation?: boolean
   root: string
   settings: SettingsStore
   /** $DSH_HOME/chief：部署记录等机器私有的东西放这里。 */
@@ -113,6 +118,7 @@ export interface Runtime {
   readonly root: string
   readonly scope: string
   readonly routes: Route
+  readonly connectorSession?: ConnectorNative
   state(owner?: boolean, commands?: boolean): WarroomState & { custom: Custom; dev: boolean }
   /** 按需查看工具限制与只读模型请求诊断；只含工具名，不含对话或凭据。 */
   liaisonToolStatus(): LiaisonToolStatus
@@ -767,6 +773,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const available = (executor: string) => executors.available(executor)
     const lookup = {
       info: (id: string) => {
+        const deskCreator = desk.creatorOf(id)
+        if (deskCreator) return {subagent:true,parent:deskCreator}
         const header = ctx.agents.get(id)?.session.header
         return header ? { subagent: header.origin === 'subagent', ...header.parentSession ? { parent: header.parentSession } : {} } : undefined
       },
@@ -829,26 +837,29 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const requestRoomExecution = roomExecution({ rooms, superhub, engine, ticket: id => store.ticket(id), outbox,
       available: executor => executors.available(executor, true) })
     const roomGuard = ctx.tools.guard?.(execution => {
-      const candidate = execution.agent?.id ? ctx.agents.get(execution.agent.id) as unknown as Agent | undefined : undefined
-      const membership = candidate && ctx.get('agentTeams')?.tryMembership(candidate)
-      const parent = execution.agent?.id ? ctx.agents.get(execution.agent.id)?.session.header.parentSession : undefined
-      const scoped = [membership?.root.id, execution.agent?.id, parent].some(id => rooms.containsSession(id))
-      if (!scoped) return undefined
-      if (!membership || !ctx.get('agentTeams')?.listMembers(membership.root).some(m => m.id === execution.agent?.id && m.status !== 'failed')) return '原生讨论身份已失效，请由主人重新授权。'
-      const externalSpawn = execution.name === 'spawn_teammate' && ['codex', 'claude-code'].includes(String((execution.arguments as { provider?: unknown } | undefined)?.provider ?? ''))
+      const id = execution.agent?.id
+      if (!id || !rooms.containsAgent(id)) return undefined
+      const candidate = ctx.agents.get(id) as Agent | undefined
+      const membership = candidate && rooms.membership(candidate)
+      if (!membership || !rooms.team.permits(id, membership.root)) return '原生讨论身份已失效，请由主人重新授权。'
+      const args = execution.arguments as { name?: string; provider?: unknown; cwd?: unknown; agent_preset?: unknown; model?: unknown; reasoning_effort?: unknown } | undefined
+      const spawn = execution.name === rooms.delegationTool
+      const externalSpawn = spawn && ['codex', 'claude-code'].includes(String(args?.provider ?? ''))
       // Codex、Claude Code、远程幕僚只能经工单在自己的执行器上运行：讨论成员不能以他的名字冒充。
-      const impersonated = execution.name === 'spawn_teammate' ? staffForMember(brain.staff(), String((execution.arguments as { name?: unknown } | undefined)?.name ?? '')) : undefined
+      const impersonated = spawn ? staffForMember(brain.staff(), String(args?.name ?? '')) : undefined
       if (impersonated && executorOnly(impersonated)) {
         return `${impersonated.name}（${impersonated.id}）的执行器是 ${impersonated.executor}，只能经工单在那个执行器上运行，讨论成员不能代他回答，未拉起。请在讨论里如实说明他的配置（执行器 ${impersonated.executor}${impersonated.model ? `，模型 ${impersonated.model}` : ''}）；主人要他本人回答时，用 chief_room_note 的 request_execution 交给他一张只读工单。`
       }
-      if (roomTools.has(execution.name) && !externalSpawn) return undefined
+      if (spawn && rooms.team.usesSubagents) {
+        if (membership.role !== 'lead') return '请由讨论接口人邀请新成员。已有成员可用 send_message 协作。'
+        if (args?.name && rooms.team.keepsLegacyName(membership.root, args.name)) return '这位幕僚已经在讨论里。请用 chief_room_note read 查其原生会话标识，通过 send_message 继续会话。'
+        if (args && [args.cwd, args.agent_preset, args.model, args.reasoning_effort, args.provider].some(value => value !== undefined)) return '讨论成员沿用当前讨论的目录、工具和幕僚卡模型。请填写 name、description 和 prompt。'
+      }
+      if (rooms.allowsTool(execution.name) && !externalSpawn) return undefined
       if (execution.callId && (externalSpawn || ROOM_EXECUTION_TOOLS.has(execution.name))) {
-        const roomId = rooms.roomIdForAgent(candidate!)
-        if (roomId) {
-          const action = rooms.executionBlocked(roomId, membership.root)
-          const detail = action.ticketId ? `已关联正式工单 ${action.ticketId}，请查看该工单状态。` : '已在接口人私聊和等你决定登记待办。请让讨论接口人用 chief_room_note request_execution 提交正式工单，等待主人批准。'
-          return `本讨论仅开放原生团队协作、公开检索、获准连接器，以及只读的 chief_ticket（view）、chief_brief、chief_lookup。${detail}`
-        }
+        const action = rooms.executionBlocked(membership.roomId, membership.root)
+        const detail = action.ticketId ? `已关联正式工单 ${action.ticketId}，请查看该工单状态。` : '已在接口人私聊和等你决定登记待办。请让讨论接口人用 chief_room_note request_execution 提交正式工单，等待主人批准。'
+        return `本讨论仅开放原生团队协作、公开检索、获准连接器，以及只读的 chief_ticket（view）、chief_brief、chief_lookup。${detail}`
       }
       return '本讨论仅开放原生团队协作、公开检索、获准连接器，以及只读的 chief_ticket（view）、chief_brief、chief_lookup。实际执行需经主人授权工单。'
     })
@@ -957,7 +968,20 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         },
       }),
     }
-    const calendarRoutes = workspaceCalendarRoutes({root,scope:brainScope,timeZone,roster,workspaces:workspaceStore,tools:ctx.tools})
+    const mcpConnectors = connectorMcp(ctx)
+    let studioStore: ConnectorStudioStore | undefined
+    let connectorSession: ConnectorNative | undefined
+    let studioRoutes: Route | undefined
+    try {
+      const store = new ConnectorStudioStore(root,{credentials:ctx.get('credentials'),transport:{mcp:mcpConnectors}})
+      await store.restoreKeys()
+      const native = new ConnectorNative(ctx,store,root,brainScope,opts.connectorIsolation === true,mcpConnectors.catalog)
+      studioStore = store
+      connectorSession = native
+      releases.push(() => store.close(),() => native.dispose())
+      studioRoutes = connectorStudioRoutes(brainScope,store,native)
+    } catch { ctx.logger.warn('链接器登记无法加载，其他工作区功能可以继续使用。') }
+    const calendarRoutes = workspaceCalendarRoutes({root,scope:brainScope,timeZone,roster,workspaces:workspaceStore,tools:ctx.tools,connectors:studioStore})
     releases.push(() => calendarRoutes.dispose())
     const materials = new WorkspaceMaterials({
       root,scope:brainScope,workspaces:() => workspaceStore.list(),
@@ -1076,6 +1100,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const routes: Route = async (call, res) => {
       if (call.seg[0] === 'input-attachments') return inputAttachments.route(call, res)
       if (call.seg[0] === 'v2' && call.seg[1] === 'schedules') return schedulesRoute(call, res)
+      if (call.seg[0] === 'v2' && (call.seg[1] === 'connectors' || call.seg[1] === 'connector-keys')) {
+        if (!studioRoutes) { json(res,503,{error:'链接器暂时无法读取本脑登记。'}); return true }
+        return studioRoutes(call,res)
+      }
       if (call.seg[0] === 'v2' && (call.seg[1] === 'calendar' || call.seg[1] === 'connections')) return calendarRoutes(call,res)
       if (call.seg[0] === 'v2' && (call.seg[1] === 'history' || call.seg[1] === 'people')) return historyRoutes(call, res)
       if (call.seg[0] === 'v2' && call.seg[1] === 'library') return materials.route(call,res)
@@ -1194,6 +1222,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       root,
       scope: brainScope,
       routes,
+      connectorSession,
       // 待审批命令只进主人自己的视图（电脑端宿主连接），和 /settings/approvals 的可见范围一致。
       state: (owner = true, commands = owner) => ({ ...warroomState(owner ? { ...deps, ...commands ? { commands: () => approvals.list() } : {} } : { ...deps, brainScope: undefined }), custom: custom.get(), dev,
         ...owner ? { superhubScope: brainScope } : {} }),

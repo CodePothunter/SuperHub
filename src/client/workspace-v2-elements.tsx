@@ -16,6 +16,13 @@ const glyphs = {
   book: <path d="M3 5c4-1 6 0 9 2 3-2 5-3 9-2v13c-4-1-6 0-9 2-3-2-5-3-9-2zm9 2v13"/>,
   list: <path d="M9 6h12M9 12h12M9 18h12M3 6h1m-1 6h1m-1 6h1"/>, box: <path d="m3 7 9-4 9 4-9 5zm0 0v10l9 4 9-4V7m-9 5v9"/>,
   grip: <path d="M9 5v1m6-1v1m-6 5v1m6-1v1m-6 5v1m6-1v1"/>,
+  key: <path d="M14.1 11.8a4.5 4.5 0 1 0-1.9-1.9L3 19v2h3v-3h3v-3z"/>,
+  lock: <><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></>,
+  link: <path d="m10 13 4-4m-6 6-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m2 2 1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(1 1)"/>,
+  shield: <path d="M12 22c5-2.2 8-6.3 8-11V5l-8-3-8 3v6c0 4.7 3 8.8 8 11zm-3.5-9.5 2.5 2.5 4.5-5"/>,
+  check: <path d="m5 12 4 4L19 6"/>,
+  forward: <path d="m14 5 7 7-7 7m7-7H4"/>,
+  terminal: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></>,
 }
 export function V2Icon({ name }: { name: keyof typeof glyphs }) {
   return <svg className="v2-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{glyphs[name]}</svg>

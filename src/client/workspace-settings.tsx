@@ -4,7 +4,7 @@ import { ModelPicker } from './model-select.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { clearV2PrivateCache, scopedResource, useV2Read, V2Client } from './workspace-v2-api.ts'
-import { Issue } from './workspace-v2-elements.tsx'
+import { Issue, V2Icon } from './workspace-v2-elements.tsx'
 import { SCHEDULE_STYLE, ScheduleSettings } from './workspace-schedules.tsx'
 
 type StaffEntry = {id:string; name:string; executor:string; brief:string}
@@ -41,7 +41,9 @@ function Section({ title, children }: { title:string; children:ReactNode }) {
 function submit(event:FormEvent<HTMLFormElement>) { event.preventDefault(); return new FormData(event.currentTarget) }
 const value = (form: FormData, name: string) => String(form.get(name) ?? '').trim()
 
-export function WorkspaceSettings({ configure, reloadBrain, openStaff, focusSchedules }: {configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; focusSchedules?:boolean}) {
+export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConnectors, focusSchedules }: {
+  configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; openConnectors?:()=>void; focusSchedules?:boolean
+}) {
   const {scope, revoke} = useContext(V2Client)
   const query = useV2Read('/v2/settings', isWorkspaceSettings)
   const [saving,setSaving] = useState(false)
@@ -76,6 +78,10 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, focusSche
   const page = query.data
   const admin = configure ? page?.admin : undefined
   return <div className="v2-settings"><style>{SCHEDULE_STYLE}</style>
+    {openConnectors && <Section title="链接器">
+      <p>让 DSH 接入需要的工具和服务，管理已经授权的链接器。</p>
+      <button type="button" className="v2-button" data-focus="open-connectors" onClick={openConnectors}><V2Icon name="link"/>打开链接器</button>
+    </Section>}
     <Issue text={query.error} retry={query.refresh}/>
     {!page && !query.error && <p className="v2-quiet" role="status">正在读取设置…</p>}
     {page && <><Section title="接口人与团队">

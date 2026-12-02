@@ -8,6 +8,7 @@ ops/chat-input-attachments/
 # 交付文档的配图原件通过工作区授权读取
 ops/superhub-v2-document-media/
 ops/superhub-library/
+ops/superhub-connector-studio/
 ops/legacy-order-cleanup/
 ops/legacy-order-cleanup.pending
 *.tmp

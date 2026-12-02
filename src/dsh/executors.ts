@@ -28,12 +28,13 @@ const leased = (value: Agent | ParentLease): value is ParentLease => 'release' i
  * 工单桌：工作目录是 work/<工单> 的执行（只读调查、提案，以及批准后在工单目录里执行的工单）用它作父会话。
  * DSH 子代理的会话 cwd 取自父会话，文件沙箱（write/edit 与 bash 沙箱）以会话 cwd 为可写根，和启动参数里的 cwd 无关。
  * 以接口人会话为父时，执行者能写整个第二大脑；以只绑定工单目录的桌为父，只能写本工单目录，读取不受影响，
- * 越界的命令只能走单次人工审批。每次执行建一张、结束即释放；不建工作区，会话记为接口人的子会话，
- * 工具调用的祖先链仍经过接口人（按幕僚身份受限）。
+ * 越界的命令只能走单次人工审批。每次执行建一张、结束即释放。会话保留接口人的父子线索，供工具守卫识别。
  */
 export function ticketDesk(ctx: HostContext, workRoot: string, hq: () => Promise<Agent>) {
+  const creators = new Map<string,string>()
   return {
     owns: (cwd: string) => /^T-\d+$/.test(relative(workRoot, cwd)),
+    creatorOf: (id: string) => creators.get(id),
     async open(dir: string): Promise<ParentLease> {
       if (!ctx.agents.create) throw new Error('宿主不支持创建工单桌会话，无法把执行限制在工单目录内，暂不派工')
       const parent = await hq()
@@ -42,8 +43,10 @@ export function ticketDesk(ctx: HostContext, workRoot: string, hq: () => Promise
       // 否则子代理既没有 read/write/bash 等工具，也没有模型。
       const route = parent.model?.current() ?? ctx.get('agentDefaultModel')?.currentSelection()
       const preset = ctx.agents.get(parent.id)?.session.header.agentPreset
+      // rc.5 已注册的子代理才有 runtime owner；临时桌本身是原生子代理树的根。
+      const origin = ctx.subagents?.rootOf ? {} : { origin:'subagent' as const }
       const handle = await ctx.agents.create({ sessionId: `chief-desk-${randomUUID()}`,
-        meta: { cwd: realpathSync(dir), parentSession: parent.id, origin: 'subagent', delegationDepth: 0, ...preset ? { agentPreset: preset } : {} },
+        meta: { cwd: realpathSync(dir), parentSession: parent.id, ...origin, delegationDepth: 0, ...preset ? { agentPreset: preset } : {} },
         setup: scope => { if (parent.ctx) scope.get('agentPresets')?.composeFrom(scope, parent.ctx) },
         ...route ? { agentOptions: { provider: route.provider, model: route.model, ...route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {} } } : {} })
       try {
@@ -53,7 +56,10 @@ export function ticketDesk(ctx: HostContext, workRoot: string, hq: () => Promise
         const approval = ctx.get('approval')
         if (approval && parent.session && approval.overrideOf(parent.session) === 'never') approval.setPolicy(handle.agent, 'never')
       } catch (error) { await handle.dispose().catch(() => undefined); throw error }
-      return { agent: handle.agent, release: () => handle.dispose() }
+      creators.set(handle.agent.id,parent.id)
+      return { agent: handle.agent, release: async () => {
+        try { await handle.dispose() } finally { creators.delete(handle.agent.id) }
+      } }
     },
   }
 }
@@ -148,20 +154,23 @@ export class DshExecutors implements Executors {
       unrestrict?.()
       if (childId) this.readOnlyAgents.delete(childId)
     }
-    const start = () => this.ctx.subagents.startActivation({
+    const activationOptions = {
       provider: providerName,
       ...childId ? { childId } : {},
       label: request.label.slice(0, 60),
-      request: {
-        prompt: [{ type: 'text', text: request.prompt + (codex ? '\n\n本工单的 Codex 外部命令使用作战室单次人工审批。若工作范围内必需的命令因沙箱而受阻，用命令工具的 sandbox_permissions=require_escalated 参数提交同一条确切命令，并说明具体原因。保持各命令独立、最小化，命令和可见输出中不要放凭证。审批被拒绝后不要重新提交同一请求。若审批被拒绝或过期导致必需的工作无法完成，以 blocked 汇报，写明需要主人批准的命令和原因。' : '') }],
-        parent,
-        cwd: request.cwd,
-        ...request.schema && caps.outputSchema ? { outputSchema: request.schema } : {},
-        ...agentOptions ? { agentOptions } : {},
-      },
       signal,
-      delivery: 'caller',
-    })
+      delivery: 'caller' as const,
+    }
+    const childRequest = {
+      prompt: [{ type: 'text', text: request.prompt + (codex ? '\n\n本工单的 Codex 外部命令使用作战室单次人工审批。若工作范围内必需的命令因沙箱而受阻，用命令工具的 sandbox_permissions=require_escalated 参数提交同一条确切命令，并说明具体原因。保持各命令独立、最小化，命令和可见输出中不要放凭证。审批被拒绝后不要重新提交同一请求。若审批被拒绝或过期导致必需的工作无法完成，以 blocked 汇报，写明需要主人批准的命令和原因。' : '') }],
+      parent,
+      cwd: request.cwd,
+      ...request.schema && caps.outputSchema ? { outputSchema: request.schema } : {},
+      ...agentOptions ? { agentOptions } : {},
+    }
+    const start = () => this.ctx.subagents.rootOf
+      ? this.ctx.subagents.startActivation({ ...activationOptions, ...childRequest })
+      : this.ctx.subagents.startActivation({ ...activationOptions, request: childRequest })
     const trace: Trace = {}
     // An ungranted command approval is an owner-side stop. The engine keeps the ticket waiting for the owner.
     const ownerStop = (error: unknown) => codex && trace.stopped && !signal.aborted

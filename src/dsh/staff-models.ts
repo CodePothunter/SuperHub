@@ -61,7 +61,7 @@ export function teammateSelection(staff: Pick<Staff, 'executor' | 'model' | 'rea
 /** 只能经工单在自己的执行器上运行、不能由讨论成员代表的幕僚。 */
 export const executorOnly = (staff: Pick<Staff, 'executor'>) => staff.executor !== 'dsh'
 
-/** 讨论成员的名字对应哪位幕僚：按 id（spawn_teammate 要求小写短横线名），其次按中文称呼。 */
+/** 讨论成员的名字对应哪位幕僚：先查幕僚 id，再查历史记录中使用的中文称呼。 */
 export function staffForMember<T extends Pick<Staff, 'id' | 'name'>>(roster: readonly T[], name: string): T | undefined {
   return roster.find(row => row.id === name) ?? roster.find(row => row.name === name)
 }
