@@ -29,7 +29,7 @@ export interface ConnectorStudioOptions {
   onChange?: () => void
 }
 
-export interface ConnectorOwnerPrompt { requestId: string; text: string; delivered: boolean }
+export interface ConnectorOwnerPrompt { requestId: string; text: string; delivered: boolean; questionCallId?: string }
 interface Grant { id: string; keyId?: string; keyGeneration?: number; mcpIdentity?: string }
 interface Slot { version: string; grant?: Grant }
 interface Version { id: string; spec: ConnectorSpec }
@@ -326,6 +326,21 @@ export class ConnectorStudioStore {
   ownerMessages(id: string): ConnectorOwnerPrompt[] {
     this.open()
     return structuredClone(chooseConnector(this.state, id).prompts)
+  }
+
+  setPromptQuestion(id: string, requestId: string, callId?: string): boolean {
+    this.open()
+    const prompts = chooseConnector(this.state, id).prompts
+    const index = prompts.findIndex(row => row.requestId === requestId)
+    const current = prompts[index]
+    if (!current || current.delivered) return false
+    if (current.questionCallId === callId) return true
+    const next = this.snapshot()
+    const prompt = chooseConnector(next, id).prompts[index]!
+    if (callId === undefined) delete prompt.questionCallId
+    else prompt.questionCallId = callId
+    this.commit(next)
+    return true
   }
 
   markPromptDelivered(id: string, requestId: string): void {

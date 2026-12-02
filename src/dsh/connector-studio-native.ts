@@ -1,7 +1,7 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { findConnectorSecrets, type ConnectorMessage } from '../core/connector-studio.ts'
-import { CONNECTOR_STUDIO_FOLDER, type ConnectorStudioStore } from './connector-studio-store.ts'
+import { CONNECTOR_STUDIO_FOLDER, type ConnectorOwnerPrompt, type ConnectorStudioStore } from './connector-studio-store.ts'
 import type { Agent, HostContext, LlmToolRequest, SessionEventLike, StepInput } from './ports.ts'
 import { workspaceError } from './superhub-goals.ts'
 
@@ -102,21 +102,15 @@ function relatedQuestion(events: readonly SessionEventLike[]): Question | undefi
 function promptKey(id: string, requestId: string) { return `${id}-${requestId}` }
 const calendarContext = '[SuperHub 页面上下文：这场对话从日历来源进入。请结合主人交代的目标。]'
 
-function ownerNativeText(event: SessionEventLike) {
-  if (event.type !== 'user/message') return ''
-  const data = object(event.data)
-  const kind = object(data.source).kind
-  const text = contentText(data.content)
-  if (kind === 'user') return text
-  if (kind !== 'user-question-reply') return ''
-  return questionAnswerText(text)
-}
-
 function questionAnswerText(text:string) {
   const value = tryParse(text).answers
   if (!Array.isArray(value) || value.length !== 1) return ''
   const answer = object(value[0])
   return typeof answer.custom === 'string' ? answer.custom : Array.isArray(answer.selected) ? answer.selected.filter(row => typeof row === 'string').join('、') : ''
+}
+
+function matchedQuestionReply(prompts:readonly ConnectorOwnerPrompt[], callId:unknown, text:string) {
+  if (typeof callId === 'string' && text) return prompts.find(row => row.questionCallId === callId && row.text === text)
 }
 
 const ownerContent = (source: StepInput) => contentText(source.content)
@@ -129,12 +123,11 @@ export class ConnectorNative {
   private readonly queued = new Set<string>()
   private readonly submitted = new Set<string>()
   private readonly faults = new Map<string, string>()
-  private readonly answers = new Map<string, {callId: string; requestId: string}>()
   readonly available: boolean
 
   constructor(private readonly ctx: HostContext, private readonly store: ConnectorStudioStore, private readonly root: string,
     private readonly scope: string, isolated: boolean, private readonly mcpCatalog: () => Promise<unknown>) {
-    this.available = isolated && !!ctx.get('userQuestions') && !!ctx.get('sessionQuery')
+    this.available = isolated && !!ctx.get('userQuestions') && !!ctx.get('sessionQuery') && !!ctx.get('workingDirectory')
     if (!this.available) return
     const listener = ctx.on?.('session/event', (session, event) => {
       const id = this.store.findBySession(session.id)
@@ -202,16 +195,16 @@ export class ConnectorNative {
   async acceptInput(sessionId: string, messages: StepInput[]) {
     const id = this.store.findBySession(sessionId)
     if (!id) return false
-    const registered = this.store.ownerMessages(id)
     for (const message of messages) {
       if (!Array.isArray(message.content) || message.content.length !== 1 || object(message.content[0]).type !== 'text') return false
       const text = ownerContent(message)
       if (findConnectorSecrets(text).length || await this.store.knownSecretIn(text)) return false
+      const registered = this.store.ownerMessages(id)
       if (message.source?.kind === 'user') {
         if (!registered.some(row => promptKey(id,row.requestId) === message.source?.rpcId && this.promptText(id,row.text) === text)) return false
       } else if (message.source?.kind === 'user-question-reply') {
-        const reply = this.answers.get(id)
-        if (!reply || reply.callId !== message.source.callId || !registered.some(row => row.requestId === reply.requestId && row.text === questionAnswerText(text))) return false
+        const reply = matchedQuestionReply(registered,message.source.callId,questionAnswerText(text))
+        if (!reply || reply.delivered) return false
       } else return false
     }
     return !this.lifetime.signal.aborted
@@ -236,57 +229,66 @@ export class ConnectorNative {
   private async ensure(id: string) {
     const existing = this.store.sessionId(id)
     const requestedId = existing ?? `${SESSION_PREFIX}${this.scope.replace(/[^a-zA-Z0-9_-]/g,'').slice(-18)}-${id}`
+    const cwd = join(this.root,'ops',CONNECTOR_STUDIO_FOLDER,'sessions',id)
     let resolved = await this.ctx.sessionController.resolveAgent(requestedId)
     this.lifetime.signal.throwIfAborted()
     if ('error' in resolved) {
       if (resolved.error.code !== 'session/not-found' || existing) throw new Error('制作会话不可用。')
-      const cwd = join(this.root,'ops',CONNECTOR_STUDIO_FOLDER,'sessions',id)
       mkdirSync(cwd,{recursive:true,mode:0o700})
-      const created = object(await this.ctx.sessionController.create({sessionId:requestedId,cwd,agentPreset:PRESET}))
+      const created = object(await this.ctx.sessionController.create({sessionId:requestedId,cwd:realpathSync(cwd),agentPreset:PRESET}))
       const {sessionId,agentPreset} = created
       if (typeof sessionId !== 'string' || sessionId !== requestedId || agentPreset !== PRESET) throw new Error('DSH 没有返回预期的制作会话。')
       this.lifetime.signal.throwIfAborted()
-      this.store.bindSession(id, sessionId)
       resolved = await this.ctx.sessionController.resolveAgent(sessionId)
     }
     this.lifetime.signal.throwIfAborted()
-    if ('error' in resolved) throw new Error('制作会话不可用。')
-    if (!existing) this.store.bindSession(id, resolved.agent.id)
-    if (ctxPreset(this.ctx, resolved.agent) !== PRESET) throw new Error('制作会话的组合已变更。')
-    if (!this.attached.has(resolved.agent)) {
-      const release = resolved.agent.ctx?.tools?.restrict({allow:authorTools})
+    if ('error' in resolved || resolved.agent.id !== requestedId) throw new Error('制作会话不可用。')
+    const {agent} = resolved
+    if (ctxPreset(this.ctx, agent) !== PRESET) throw new Error('制作会话的组合已变更。')
+    const actual = agent.session && this.ctx.get('workingDirectory')?.get(agent.session)
+    if (!actual || realpathSync(actual) !== realpathSync(cwd)) throw new Error('原生制作会话的工作目录不属于此链接器。')
+    if (!existing) this.store.bindSession(id, agent.id)
+    if (!this.attached.has(agent)) {
+      const release = agent.ctx?.tools?.restrict({allow:authorTools})
       if (typeof release !== 'function') throw new Error('制作会话缺少工具限制。')
-      this.attached.set(resolved.agent, release)
-      await this.ctx.sessionController.rename({sessionId:resolved.agent.id,title:this.store.view(id).title}).catch(() => undefined)
+      this.attached.set(agent, release)
+      await this.ctx.sessionController.rename({sessionId:agent.id,title:this.store.view(id).title}).catch(() => undefined)
     }
-    return resolved.agent
+    return agent
   }
 
   private async send(id: string) {
-    let pending = this.store.ownerMessages(id).filter(row => !row.delivered && !this.submitted.has(promptKey(id,row.requestId)))
-    if (!pending.length) return
+    const canSend = (row:ConnectorOwnerPrompt) => !row.delivered && !this.submitted.has(promptKey(id,row.requestId))
+    if (!this.store.ownerMessages(id).some(canSend)) return
     const agent = await this.ensure(id)
     const observed = agent.session?.snapshotEvents() ?? []
-    for (const event of observed) if (event.type === 'user/message') this.recordAdmission(id,event)
-    pending = this.store.ownerMessages(id).filter(row => !row.delivered && !this.submitted.has(promptKey(id,row.requestId)))
+    const registered = this.store.ownerMessages(id)
+    const admitted = new Set<string>()
+    for (const event of observed) {
+      if (event.type !== 'user/message') continue
+      const requestId = this.recordAdmission(id,event,registered)
+      if (requestId) admitted.add(requestId)
+    }
+    const prompts = this.store.ownerMessages(id)
+    const pending = prompts.filter(row => canSend(row) && !admitted.has(row.requestId))
     let question = relatedQuestion(observed)
+    const callId = question?.callId
+    const linkedRequest = callId && prompts.find(row => row.questionCallId === callId)?.requestId
     for (const row of pending) {
       const rpcId = promptKey(id,row.requestId)
       this.lifetime.signal.throwIfAborted()
       if (await this.store.knownSecretIn(row.text)) throw new Error('请将密钥移入密钥区。')
-      if (question && !this.answers.has(id)) {
+      if (question && (!linkedRequest || linkedRequest === row.requestId) && (!row.questionCallId || row.questionCallId === question.callId)) {
         const selected = question.options.includes(row.text)
-        this.answers.set(id,{callId:question.callId,requestId:row.requestId})
-        let answered = false
-        try {
-          answered = this.ctx.get('userQuestions')?.answer(agent,question.callId,{answers:[{id:question.id,selected:selected ? [row.text] : [],...selected ? {} : {custom:row.text}}]}) === true
-        } finally { if (!answered) this.answers.delete(id) }
+        if (!this.store.setPromptQuestion(id,row.requestId,question.callId)) continue
+        const answered = this.ctx.get('userQuestions')?.answer(agent,question.callId,{answers:[{id:question.id,selected:selected ? [row.text] : [],...selected ? {} : {custom:row.text}}]}) === true
         question = undefined
         if (answered) {
           if (!this.store.ownerMessages(id).find(saved => saved.requestId === row.requestId)?.delivered) this.submitted.add(rpcId)
           continue
         }
       }
+      if (!this.store.setPromptQuestion(id,row.requestId)) continue
       if (!agent.inbox?.nextTurn.some(input => input.source?.rpcId === rpcId) && !agent.inbox?.nextStep.some(input => input.source?.rpcId === rpcId)) {
         const response = object(await this.ctx.sessionController.prompt({requestId:rpcId,sessionId:agent.id,mode:'queue',content:[{type:'text',text:this.promptText(id,row.text)}]},
           AbortSignal.any([this.lifetime.signal,AbortSignal.timeout(25_000)])))
@@ -296,15 +298,16 @@ export class ConnectorNative {
     }
   }
 
-  private recordAdmission(id: string, event: SessionEventLike) {
-    const source = object(object(event.data).source)
-    const answer = this.answers.get(id)
-    const requestId = source.kind === 'user' && typeof source.rpcId === 'string' && source.rpcId.startsWith(`${id}-`)
-      ? source.rpcId.slice(id.length + 1) : source.kind === 'user-question-reply' && answer?.callId === source.callId ? answer?.requestId : undefined
-    if (!requestId || !this.store.ownerMessages(id).some(row => row.requestId === requestId && !row.delivered)) return
-    try { this.store.markPromptDelivered(id, requestId) } catch { this.faults.set(id,'已投递给 DSH，暂时无法更新本地回执。') }
-    this.submitted.delete(promptKey(id,requestId))
-    if (answer?.requestId === requestId) this.answers.delete(id)
+  private recordAdmission(id: string, event: SessionEventLike, prompts = this.store.ownerMessages(id)) {
+    const data = object(event.data), source = object(data.source)
+    const prompt = source.kind === 'user' ? prompts.find(row => promptKey(id,row.requestId) === source.rpcId)
+      : source.kind === 'user-question-reply' ? matchedQuestionReply(prompts,source.callId,questionAnswerText(contentText(data.content))) : undefined
+    if (!prompt) return
+    if (!prompt.delivered) {
+      try { this.store.markPromptDelivered(id,prompt.requestId) } catch { this.faults.set(id,'已投递给 DSH，暂时无法更新本地回执。') }
+    }
+    this.submitted.delete(promptKey(id,prompt.requestId))
+    return prompt.requestId
   }
 
   async detail(id: string) {
@@ -326,12 +329,14 @@ export class ConnectorNative {
     for (const event of events) {
       const data = object(event.data)
       if (event.type === 'user/message') {
-        const text = ownerNativeText(event)
         const source = object(data.source)
+        const content = contentText(data.content)
+        const text = source.kind === 'user-question-reply' ? questionAnswerText(content) : content
         const matched = source.kind === 'user'
           ? ownerMessages.find(row => promptKey(id,row.requestId) === source.rpcId)
-          : ownerMessages.findLast(row => row.text === text && !visible.has(row.requestId))
-        if (text && matched) {
+          : source.kind === 'user-question-reply' ? matchedQuestionReply(ownerMessages,source.callId,text)
+            ?? ownerMessages.findLast(row => row.delivered && row.questionCallId === undefined && row.text === text && !visible.has(row.requestId)) : undefined
+        if (text && matched && !visible.has(matched.requestId)) {
           visible.add(matched.requestId)
           messages.push({id:matched.requestId,role:'owner',text:matched.text})
         }
