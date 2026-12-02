@@ -22,6 +22,18 @@ export function providerBinaries({documentImages = false} = {}) {
 }
 
 export const button = (page, name) => page.getByRole('button', {name, exact:true})
+export async function chooseSettingsSection(page, name) {
+  const rail = page.getByRole('navigation', {name:'设置分区', exact:true})
+  const menu = button(page, '设置分区')
+  await rail.or(menu).waitFor()
+  if (await menu.isVisible()) {
+    await menu.click()
+    const drawer = page.getByRole('dialog', {name:'设置分区', exact:true})
+    await button(drawer, name).click()
+    await drawer.waitFor({state:'hidden'})
+  } else await button(rail, name).click()
+  await page.getByRole('heading', {name, exact:true}).waitFor()
+}
 export async function assertWorkspaceMark(container, color, shape, title) {
   assert.ok(color, '工作区应已分配颜色')
   const mark = container.locator(`.v2-workspace-color[data-shape="${shape}"]`)

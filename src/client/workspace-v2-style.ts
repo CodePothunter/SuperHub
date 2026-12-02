@@ -237,23 +237,9 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-experience-meta strong { font-size:13px; font-weight:650; }
 .wv2 .v2-staff-share { display:grid; justify-items:start; gap:4px; border-top:1px solid var(--v-line); padding-top:10px; margin-top:8px; }
 .wv2 .v2-dialog form>div:not([hidden])>label { display:grid; min-width:0; gap:5px; margin-bottom:13px; font-size:14px; font-weight:550; }
-.wv2 .v2-settings { max-width:960px; margin:2px 0 28px; }
-.wv2 .v2-settings-section { display:grid; grid-template-columns:minmax(160px,1fr) minmax(0,2fr); align-items:start; gap:28px;
-  padding:23px 0; border-bottom:1px solid var(--v-line); }
-.wv2 .v2-settings-section h2 { font:680 23px/1.5 var(--v-font); letter-spacing:-.035em; }
-.wv2 .v2-settings-section>div,.wv2 .v2-settings form,.wv2 .v2-settings label { display:grid; min-width:0; gap:10px; }
-.wv2 .v2-settings label { gap:4px; font-size:14px; font-weight:560; }
-.wv2 .v2-settings :is(small,.hint) { color:var(--v-muted); font-size:13px; font-weight:400; }
-.wv2 .v2-settings :is(.v2-button,.v2-link) { justify-self:start; justify-content:center; text-decoration:none; }
-.wv2 .v2-settings a.v2-button { color:var(--v-ink); }
-.wv2 .v2-settings .v2-ledger>div { padding:8px 0; }
 .wv2 .v2-settings-fold { margin:5px 0; }
 .wv2 .v2-settings-fold summary { padding:8px 0; cursor:pointer; font-weight:560; }
 .wv2 .v2-settings-fold details { padding-inline:12px; border-inline-start:1px solid var(--v-line); }
-.wv2 .v2-settings :is(p,small,li,dd,summary) { overflow-wrap:anywhere; }
-.wv2 .v2-addresses { list-style:none; padding:0; font-family:ui-monospace,monospace; font-size:13px; }
-.wv2 .v2-settings-feedback { position:sticky; bottom:4px; z-index:1; }
-.wv2 .v2-settings-feedback:has(.v2-issue,p) { margin-top:12px; padding:8px 12px; background:var(--v-surface); border:1px solid var(--v-line); border-radius:9px; }
 .wv2 .v2-order-outputs { margin:12px 0 20px; }
 .wv2 .v2-order-outputs .v2-card { margin-top:8px; }
 .wv2 .v2-outputs { margin-top:20px; }
@@ -663,8 +649,6 @@ ${chatMarkdown} .md-table[data-comparison] th:first-child { inline-size:calc(7ic
   .wv2 .v2-pending-approvals~.v2-result-inbox~.v2-today { grid-row:7; }
   .wv2 .v2-tier-option { flex:1 1 0; min-height:44px; padding:6px 8px; }
   .wv2 .v2-section-head h2,.wv2 .v2-job h2 { font-size:20px; }
-  .wv2 .v2-settings-section { grid-template-columns:minmax(0,1fr); gap:8px; padding:17px 0; }
-  .wv2 .v2-settings-section h2 { font-size:20px; }
   .wv2 .v2-home .v2-row-title strong { font-size:16px; }
   .wv2 .v2-space-card { padding:10px 2px; }
   .wv2 .v2-people { margin-block:15px; }

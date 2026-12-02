@@ -19,7 +19,8 @@ function render(configure:boolean, value:typeof remote = desktop) {
   vi.spyOn(client, 'useV2Read').mockImplementation((path,valid) => ({
     data: path && valid(value,path) ? value : undefined, error:undefined, refresh:async () => {},
   }))
-  return renderToStaticMarkup(<WorkspaceSettings configure={configure} openStaff={()=>{}} reloadBrain={async () => {}}/>)
+  return renderToStaticMarkup(<WorkspaceSettings configure={configure} openStaff={()=>{}} openConnectors={()=>{}}
+    reloadBrain={async () => {}} section="team" selectSection={()=>{}}/>)
 }
 afterEach(() => vi.restoreAllMocks())
 it('can read only the current runtime settings or its properly formed admin detail', () => {
@@ -27,8 +28,14 @@ it('can read only the current runtime settings or its properly formed admin deta
   expect(isWorkspaceSettings(remote)).toBe(true)
   expect(isWorkspaceSettings(desktop)).toBe(true)
   expect(isWorkspaceSettings({...remote,notifyUrl:1})).toBe(false)
-  expect(isWorkspaceSettings({...remote,liaisonTools:{sessions:[{sessionId:'x'}]}})).toBe(false)
+  expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,sessions:[{sessionId:'x'}]}})).toBe(false)
+  expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,guardInstalled:'false'}})).toBe(false)
+  expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,requestAudit:'unknown'}})).toBe(false)
   expect(isWorkspaceSettings({...desktop,concurrency:5})).toBe(false)
+  expect(isWorkspaceSettings({...desktop,admin:{...desktop.admin,settings:{...desktop.admin.settings,git:'yes'}}})).toBe(false)
+  expect(isWorkspaceSettings({...desktop,admin:{...desktop.admin,settings:{
+    ...desktop.admin.settings,mobile:{...desktop.admin.settings.mobile,host:undefined},
+  }}})).toBe(false)
   expect(isWorkspaceSettings({...safe,scope:undefined})).toBe(false)
   expect(isWorkspaceSettings({...safe,admin:{...desktop.admin,staff:[{...desktop.admin.staff[0],brief:undefined}]}})).toBe(false)
 })
@@ -37,8 +44,12 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
   expect(admin).toContain('我的幕僚')
   expect(admin).toContain('/example/private-brain')
   expect(admin).toContain('保存团队设置')
-  expect(admin).toContain('接口人工具诊断')
-  expect(admin).toContain('保存密码')
+  expect(admin).toContain('查看诊断')
+  expect(admin).toContain('执行守卫已启用')
+  expect(admin).toContain('更换手机密码')
+  expect(admin).toContain('切换第二大脑')
+  expect(admin).toContain('aria-current="page"')
+  expect(render(false,{...remote,liaisonTools:{...liaisonTools,guardInstalled:false}})).toContain('执行守卫未启用')
   for (const mobile of [render(false, remote), render(false)]) {
     expect(mobile).toContain('我的幕僚')
     expect(mobile).toContain('local/model')
@@ -46,10 +57,10 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
     expect(mobile).toContain('保存团队设置')
     expect(mobile).toContain('保存时间与提醒')
     expect(mobile).toContain('https://push.example/topic')
-    expect(mobile).toContain('接口人工具诊断')
+    expect(mobile).toContain('查看诊断')
     expect(mobile).toContain('href="/logout"')
     expect(mobile).toContain('在电脑上的 DSH 里')
-    expect(mobile).not.toMatch(/项目编辑|private-brain|保存密码|保存端口|关闭手机访问|切换目录|20000/)
+    expect(mobile).not.toMatch(/项目编辑|private-brain|保存密码|保存手机访问|更换手机密码|>切换第二大脑<|name="port"|20000/)
   }
 })
 it('requires the original message to come from the opened work order and preserves a partial source', () => {

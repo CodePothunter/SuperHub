@@ -1,8 +1,11 @@
 export const CONNECTOR_STYLE = `
-.wv2 .connector-shell {
+.wv2 :is(.connector-shell,.connector-drawer,.v2-settings) {
   --connector-mint:light-dark(#216955,#a5e1c8); --connector-mint-back:light-dark(#e6f5ed,#203b33);
   --connector-amber-back:light-dark(#fff4e5,#3d3023); --connector-red-back:light-dark(#fff0ee,#442c2c);
-  --connector-canvas:light-dark(#eef0f4,#111216); --connector-rail:light-dark(#f4f6f9,#17191e);
+  --connector-rail:light-dark(#f4f6f9,#17191e);
+}
+.wv2 .connector-shell {
+  --connector-canvas:light-dark(#eef0f4,#111216);
   display:grid; place-items:center; flex:1; min-width:0; min-height:0;
   padding:clamp(14px,5vh,43px) clamp(18px,4cqw,44px); background:var(--connector-canvas);
 }

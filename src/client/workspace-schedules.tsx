@@ -1,32 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { BY_LABEL } from '../core/schedules.ts'
 import type { NoticeSchedule } from '../dsh/outbox.ts'
 import { useV2Read, useV2Write } from './workspace-v2-api.ts'
-import { Issue, readableTime } from './workspace-v2-elements.tsx'
+import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 import { isScheduleList, isScheduleReceipt, type ScheduleListView } from './workspace-v2-response.ts'
 
 const SCHEDULES = '/v2/schedules'
 type Row = ScheduleListView['schedules'][number]
 
 export const SCHEDULE_STYLE = `
-.wv2 #schedules h2 { scroll-margin-top:88px; }
-.wv2 .v2-schedules { list-style:none; padding:0; margin:0; display:grid; gap:0; }
-.wv2 .v2-schedules>li { display:grid; gap:6px; padding:12px 0; border-top:1px solid var(--v-soft); min-width:0; }
-.wv2 .v2-schedules>li:first-child { border-top:0; padding-top:2px; }
-.wv2 .v2-schedule-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 10px; min-width:0; }
-.wv2 .v2-schedule-head strong { font-size:16px; overflow-wrap:anywhere; }
-.wv2 .v2-schedule-head .v2-schedule-state { color:var(--v-muted); font-size:13px; }
-.wv2 .v2-schedule-head .v2-schedule-state.on { color:var(--hub-brand-text); }
-.wv2 .v2-schedules dl { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:2px 12px; margin:0; font-size:14px; }
-.wv2 .v2-schedules dt { color:var(--v-muted); font-size:13px; }
-.wv2 .v2-schedules dd { margin:0; overflow-wrap:anywhere; }
-.wv2 .v2-schedules dd.failed { color:var(--v-alert); }
-.wv2 .v2-schedules dd.missed { color:var(--v-amber); }
-.wv2 .v2-schedules .v2-actions { display:flex; flex-wrap:wrap; gap:4px 14px; }
-.wv2 .v2-schedules .v2-actions button { min-height:36px; }
 .wv2 .v2-notice-actions { display:flex; flex-wrap:wrap; gap:2px 14px; margin-top:6px; }
 .wv2 .v2-notice-actions .v2-link { min-height:34px; }
-@media (max-width:700px) { .wv2 .v2-schedules .v2-actions button,.wv2 .v2-notice-actions .v2-link { min-height:44px; } }
+@media (max-width:700px) { .wv2 .v2-notice-actions .v2-link { min-height:44px; } }
 `
 
 function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
@@ -40,19 +25,11 @@ function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
 }
 
 /** 「设置 → 定时安排」：全部安排，可开关、删除（删除需确认）；修改经接口人。 */
-export function ScheduleSettings({ focus }: { focus?: boolean }) {
-  const query = useV2Read(SCHEDULES, isScheduleList, 30_000)
+export function ScheduleSettings({ active = true, openTime }: { active?:boolean; openTime?:() => void }) {
+  const query = useV2Read(active ? SCHEDULES : undefined, isScheduleList, 30_000)
   const write = useV2Write(isScheduleReceipt, false)
   const [message, setMessage] = useState('')
-  const heading = useRef<HTMLHeadingElement>(null)
   const page = query.data
-  const focused = useRef(false)
-  useEffect(() => {
-    if (!focus || !page || focused.current) return
-    focused.current = true
-    heading.current?.scrollIntoView({ block: 'start' })
-    heading.current?.focus({ preventScroll: true })
-  }, [focus, page])
   async function act(row: Row, action: 'enable' | 'disable' | 'remove') {
     if (action === 'remove' && !window.confirm(`删除定时安排「${row.title}」？删除后不会再提醒，需要时跟接口人说一句重新建立。`)) return
     setMessage('')
@@ -61,19 +38,21 @@ export function ScheduleSettings({ focus }: { focus?: boolean }) {
     await query.refresh()
     setMessage(action === 'remove' ? `已删除「${row.title}」。` : action === 'enable' ? `已开启「${row.title}」。` : `已停用「${row.title}」。`)
   }
-  return <section aria-labelledby="v2-schedules-title" className="v2-settings-section" id="schedules">
-    <h2 id="v2-schedules-title" ref={heading} tabIndex={-1}>定时安排</h2>
-    <div>
+  return <div className="v2-settings-panels" id="schedules">
+    <div className="v2-settings-stack">
       <Issue text={query.error} retry={query.refresh}/>
       {!page && !query.error && <p className="v2-quiet" role="status">正在读取定时安排…</p>}
+      <Issue text={write.error}/>
+      {message && <p className="v2-settings-result" role="status">{message}</p>}
       {page && <>
-        <p><small>到点在接口人对话里提醒你{page.push ? '，同时推送到手机' : '；配置推送地址后也会推送到手机'}。时间按 {page.timeZone}。要新建或修改，跟接口人说一句，比如“工作日 9 点提醒我未关闭的工单”。</small></p>
-        {!page.schedules.length && <p className="v2-quiet">还没有定时安排。跟接口人说一句，比如“工作日 9 点提醒我未关闭的工单”。</p>}
+        {!page.schedules.length && <div className="v2-settings-card emphasis"><p>还没有定时安排。跟接口人说一句，比如“工作日 9 点提醒我未关闭的工单”。</p></div>}
         {page.schedules.length > 0 && <ul className="v2-schedules" aria-label="定时安排">{page.schedules.map(row => {
           const last = lastRun(row)
-          return <li key={row.id} data-schedule-id={row.id}>
-            <div className="v2-schedule-head"><strong>{row.title}</strong>
-              <span className={'v2-schedule-state' + (row.enabled ? ' on' : '')}>{row.enabled ? '已开启' : '已停用'}</span></div>
+          return <li key={row.id} className="v2-settings-card" data-schedule-id={row.id}>
+            <div className="v2-settings-card-row">
+              <div className="v2-settings-card-head"><span className="v2-settings-icon"><V2Icon name="calendar"/></span><strong>{row.title}</strong></div>
+              <span className="v2-settings-status" data-tone={row.enabled ? 'ok' : undefined}>{row.enabled ? '已开启' : '已停用'}</span>
+            </div>
             <dl>
               <dt>时间</dt><dd>{row.whenLabel}</dd>
               <dt>下一次</dt><dd>{row.enabled ? row.nextLabel ?? '近期没有' : '停用中'}</dd>
@@ -81,18 +60,25 @@ export function ScheduleSettings({ focus }: { focus?: boolean }) {
               <dt>建立者</dt><dd>{BY_LABEL[row.by]}</dd>
             </dl>
             <div className="v2-actions">
-              <button type="button" className="v2-link" disabled={write.busy} aria-label={(row.enabled ? '停用' : '开启') + '「' + row.title + '」'}
+              <button type="button" className="v2-button" disabled={write.busy} aria-label={(row.enabled ? '停用' : '开启') + '「' + row.title + '」'}
                 onClick={() => { void act(row, row.enabled ? 'disable' : 'enable') }}>{row.enabled ? '停用' : '开启'}</button>
               {row.removable && <button type="button" className="v2-link" disabled={write.busy} aria-label={'删除「' + row.title + '」'}
                 onClick={() => { void act(row, 'remove') }}>删除</button>}
             </div>
           </li>
         })}</ul>}
-        <Issue text={write.error}/>
-        {message && <p role="status">{message}</p>}
       </>}
     </div>
-  </section>
+    {page && <div className="v2-settings-card">
+      <div className="v2-settings-card-head">
+        <span className="v2-settings-icon" data-mint><V2Icon name="clock"/></span>
+        <div><h3>安排使用的时区</h3><p>{page.timeZone}</p></div>
+      </div>
+      <p className="v2-settings-hint">到点在接口人对话里提醒你{page.push ? '，同时推送到手机' : '；配置推送地址后也会推送到手机'}。</p>
+      {!!page.schedules.length && <p className="v2-settings-hint">要新建或修改，跟接口人说一句，比如“工作日 9 点提醒我未关闭的工单”。</p>}
+      {openTime && <div className="v2-actions"><button type="button" className="v2-button" onClick={openTime}>调整时区<V2Icon name="forward"/></button></div>}
+    </div>}
+  </div>
 }
 
 /** 接口人对话里定时提醒下面的两个操作：停用这条安排、到设置里查看。 */

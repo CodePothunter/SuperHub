@@ -10,6 +10,10 @@ export const segment = encodeURIComponent
 export const V2Client = createContext({ scope: '', revoke: (_message: string) => {} })
 type Observation<T> = { key: string; data?: T; error?: string; status?: number }
 const messageOf = (error: unknown) => error instanceof Error ? error.message : '读取工作区时出现问题'
+type RefreshObservation<T> = {
+  (): Promise<void>
+  (applyReceipt: (data: T) => T): Promise<void>
+}
 
 export function resourceQuery(resource: string, values: URLSearchParams) {
   const [path, search] = resource.split('?')
@@ -47,9 +51,12 @@ export function useV2Read<T extends Scoped>(resource: string | undefined, valid:
     liveKey.current = key
     return () => { liveKey.current = undefined; generation.current++ }
   }, [key])
-  const refresh = useCallback(async () => {
+  const refresh: RefreshObservation<T> = useCallback(async (applyReceipt?: (data: T) => T) => {
     if (!key || !path || !resource || key !== liveKey.current) return
     const version = ++generation.current
+    // A failed readback keeps the fields already confirmed by the write.
+    if (typeof applyReceipt === 'function') setState(previous =>
+      previous?.key === key && previous.data ? { ...previous, data:applyReceipt(previous.data) } : previous)
     try {
       const data = await hubRead<Scoped>(scope, path)
       if (!valid(data, resource)) throw new Error('工作区返回的内容不完整，请重新读取。')

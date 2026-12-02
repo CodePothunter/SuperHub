@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
-import { button, signIn } from './workspace-browser-fixture.mjs'
+import { button, chooseSettingsSection, signIn } from './workspace-browser-fixture.mjs'
 
 const OWNER_WORDS = '每周一到周五上午 9:00 检查并提醒我各工作区尚未关闭的工单'
 const SELF_WORDS = '周岚说后天给评审意见，你到时候上午十点回头看一下。'
@@ -105,6 +105,8 @@ try {
     return said
   }
   const settingsRow = (page, title) => page.locator('#schedules li').filter({ has: page.locator('strong', { hasText: title }) })
+  const settingsTitle = page => page.getByRole('heading', { name: '定时安排', exact: true })
+  const schedulesFocused = page => settingsTitle(page).evaluate(el => el === document.activeElement)
 
   // 1. 验收原话经接口人建立；回执写明下一次时间、投递位置、推送与查看位置。
   await today(desktop)
@@ -120,7 +122,9 @@ try {
 
   // 2. 「设置 → 定时安排」列出该条。
   await button(desktop, '设置').click()
-  await desktop.getByRole('heading', { name: '定时安排', exact: true }).waitFor()
+  await chooseSettingsSection(desktop, '时间与提醒')
+  await button(desktop, '查看定时安排').click()
+  await until(() => schedulesFocused(desktop), '从「时间与提醒」到「定时安排」')
   const row = settingsRow(desktop, '未关闭工单提醒')
   await row.waitFor()
   const rowText = await row.innerText()
@@ -164,7 +168,7 @@ try {
   if (shots) await desktop.screenshot({ path: join(shots, 'schedules-liaison-1440.png') })
   await button(turn, '在设置中查看').click()
   await dialog.waitFor({ state: 'detached' })
-  await until(() => desktop.evaluate(() => document.activeElement?.id === 'v2-schedules-title'), '焦点落在「定时安排」')
+  await until(() => schedulesFocused(desktop), '焦点落在「定时安排」')
   console.log('PASS 接口人提醒与「在设置中查看」')
 
   // 6. 停用：在提醒里停用，清单显示已停用；下一个工作日不再投递。
@@ -179,7 +183,8 @@ try {
   await tick(later)
   assert.equal((await notices(created.id)).length, 1, '停用后不再投递')
   await desktop.reload()
-  await desktop.getByRole('heading', { name: '定时安排', exact: true }).waitFor()
+  await settingsTitle(desktop).waitFor()
+  await until(() => schedulesFocused(desktop), '重新载入定时安排深链后的标题焦点')
   await until(async () => (await settingsRow(desktop, '未关闭工单提醒').innerText()).includes('已停用'), '清单显示已停用')
   console.log('PASS 停用')
 
@@ -189,6 +194,7 @@ try {
   const follow = (await schedules()).find(r => r.by === 'liaison')
   assert.ok(follow?.at && selfReceipt.includes(follow.nextLabel), `跟进回执写明时间：${selfReceipt}`)
   await button(desktop, '设置').click()
+  await chooseSettingsSection(desktop, '定时安排')
   await until(async () => (await settingsRow(desktop, follow.title).innerText().catch(() => '')).includes('接口人自定跟进'), '跟进出现在清单')
   await tick(new Date(Date.parse(follow.next) + minute))
   const [followed] = await notices(follow.id)
@@ -219,7 +225,7 @@ try {
   let retry = (await schedules()).find(r => r.id === 'evening-review')
   assert.deepEqual([retry.lastRun.status, retry.lastRun.attempts], ['failed', 1])
   await desktop.reload()
-  await desktop.getByRole('heading', { name: '定时安排', exact: true }).waitFor()
+  await settingsTitle(desktop).waitFor()
   await until(async () => (await settingsRow(desktop, '晚报').innerText()).includes(`失败，第 1 次，将在 ${retry.retryLabel} 重试`), '清单显示重试时间')
   await tick(new Date(first.getTime() + 5 * minute))
   assert.equal((await schedules()).find(r => r.id === 'evening-review').lastRun.attempts, 1, '未到重试时间不重跑')
@@ -232,7 +238,7 @@ try {
   assert.equal(failed.length, 1, '三次失败后只有一条失败说明')
   assert.match(failed[0].text, /^定时安排「晚报」这次没能完成（已试 3 次）：.*模型服务暂时不可用（夹具）.*\n— 来自定时安排「晚报」· 工作日 21:30$/s)
   await desktop.reload()
-  await desktop.getByRole('heading', { name: '定时安排', exact: true }).waitFor()
+  await settingsTitle(desktop).waitFor()
   await until(async () => /失败（[^）]+，已试 3 次）/.test(await settingsRow(desktop, '晚报').innerText()), '清单显示最终失败')
   await host.api('/v2/schedules/evening-review' + q, { action: 'disable' })
   console.log('PASS 失败重试')
@@ -241,7 +247,7 @@ try {
   await desktop.goto(host.base + '/#v2?' + new URLSearchParams({ scope, view: 'workspace', workspace: landing.id, panel: 'experience' }))
   await desktop.getByText('每周日 20:00 自动整理', { exact: false }).waitFor()
   await button(desktop, '在设置中管理').click()
-  await until(() => desktop.evaluate(() => document.activeElement?.id === 'v2-schedules-title'), '从「经验」到「定时安排」')
+  await until(() => schedulesFocused(desktop), '从「经验」到「定时安排」')
   const dream = (await schedules()).find(r => r.id === 'weekly-dream')
   // An earlier tick may already have recorded this Sunday as missed (ticks jump ahead of the host's real clock).
   await tick(new Date(Date.parse(dream.next) + (dream.lastRun ? 7 * 86_400_000 : 0) + minute))
@@ -251,6 +257,7 @@ try {
 
   // 10. 删除：确认后清单与运行数据里都没有。
   await desktop.goto(host.base + '/#v2?' + new URLSearchParams({ scope, view: 'settings', item: 'schedules' }))
+  await settingsTitle(desktop).waitFor()
   await settingsRow(desktop, '未关闭工单提醒').waitFor()
   assert.equal(await button(settingsRow(desktop, '早报'), '删除「早报」').count(), 0, '系统内置项没有删除')
   desktop.once('dialog', prompt => { assert.match(prompt.message(), /删除定时安排「未关闭工单提醒」/); void prompt.accept() })
@@ -268,6 +275,8 @@ try {
   await button(phone, '进入').click()
   await phone.getByRole('heading', { name: '今天', exact: true }).waitFor()
   await phone.goto(host.mobileBase + '/#v2?' + new URLSearchParams({ scope, view: 'settings', item: 'schedules' }))
+  await settingsTitle(phone).waitFor()
+  await until(() => schedulesFocused(phone), '手机定时安排深链的标题焦点')
   const phoneRow = settingsRow(phone, '晚报')
   await phoneRow.waitFor()
   assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '手机设置页不横向溢出')

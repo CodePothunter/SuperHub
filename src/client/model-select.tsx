@@ -128,11 +128,12 @@ export interface ModelValue { model: string; effort: string }
  * 模型 + 思考深度两个下拉。layout=field 对应设置页的 .wr-field（标签一列、控件一列），
  * layout=form 对应幕僚卡 .wr-form 里纵向的 label。两个下拉各自有可访问名称，说明经 aria-describedby 关联。
  */
-export function ModelPicker({ value, onChange, label, effortLabel: effortName = '思考深度', hint, layout, disabled }: {
-  value: ModelValue; onChange: (next: ModelValue) => void; label: string; effortLabel?: string; hint?: React.ReactNode; layout: 'field' | 'form'; disabled?: boolean
+export function ModelPicker({ value, savedValue, onChange, label, effortLabel: effortName = '思考深度', hint, layout, disabled }: {
+  value: ModelValue; savedValue?: ModelValue; onChange: (next: ModelValue) => void; label: string; effortLabel?: string; hint?: React.ReactNode; layout: 'field' | 'form'; disabled?: boolean
 }) {
   const { catalog, error } = useModelCatalog()
-  const [saved] = useState(value)
+  const [initial] = useState(value)
+  const saved = savedValue ?? initial
   const [notice, setNotice] = useState<string>()
   const models = modelOptions(value.model, catalog, error, saved.model)
   const efforts = effortChoices(value.model, value.effort, catalog, error)

@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { chooseSettingsSection } from './workspace-browser-fixture.mjs'
 
 const { chromium } = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const scope = 'connector-browser-fixture'
@@ -182,6 +183,7 @@ try {
       await page.keyboard.press('Escape')
       await calendar.waitFor({state:'hidden'})
       await button(page,'设置').click()
+      await chooseSettingsSection(page,'链接器')
       const open = button(page,'打开链接器')
       await open.press('Enter')
       await heading(page,'链你所需').waitFor()
@@ -350,6 +352,7 @@ try {
       await page.goBack()
       await vault.waitFor({state:'hidden'})
       await page.goBack()
+      await heading(page,'链接器').waitFor()
       await open.waitFor()
       assert.ok(await focusIs(open))
       await privateState(page)
