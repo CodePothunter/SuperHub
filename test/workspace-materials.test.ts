@@ -417,9 +417,26 @@ describe('从已发布的对话和文件保存资料', () => {
     const filtered = (query: Record<string,string>) => f.list('?'+new URLSearchParams({state:'saved',...query}))
     expect(await filtered({tag:'规范',limit:'1'})).toMatchObject({saved:2,nextOffset:1})
     expect(await filtered({workspaceId:a.work.id,sourceKind:'message',q:'周报 alpha-064 api',tag:'api'}))
-      .toMatchObject({saved:1,items:[{id:saved!.id}],filters:{workspaces:expect.arrayContaining([{id:a.work.id,name:a.work.name}]),tags:expect.arrayContaining(['API'])}})
+      .toMatchObject({saved:1,items:[{id:saved!.id}],filters:{workspaces:expect.arrayContaining([{id:a.work.id,name:a.work.name,color:a.work.color}]),tags:expect.arrayContaining(['API'])}})
     expect(await filtered({q:'ALPHA-064',sourceKind:'document'})).toMatchObject({saved:0,items:[]})
     expect(await filtered({q:'ALPHA-064',workspaceId:b.work.id})).toMatchObject({saved:0,items:[]})
+  })
+
+  it('在资料筛选显示当前归属颜色，改色后原资料和私聊选项保持原样', async () => {
+    const f = fixture(), scoped = await f.workspace()
+    await f.workspace('没有资料的工作区')
+    const privateRef:MaterialSource = {kind:'liaison',sessionId:'liaison-current',traceId:'initial',messageId:'33'}
+    expect((await f.save(scoped.ref)).status).toBe(200)
+    expect((await f.save(privateRef)).status).toBe(200)
+    const privateFacet = {id:'',name:'接口人私聊'}
+    const previous = await f.list('?state=saved')
+    expect(previous.filters?.workspaces).toEqual([privateFacet,{id:scoped.work.id,name:scoped.work.name,color:'indigo'}])
+
+    const edit = {requestId:'edit-library-workspace',name:'访谈新名称',color:'olive',expected:{name:scoped.work.name,color:scoped.work.color}}
+    expect((await f.call('/workspaces/' + scoped.work.id + '/edit',edit)).status).toBe(200)
+    const current = await f.list('?state=saved')
+    expect(current.filters?.workspaces).toEqual([privateFacet,{id:scoped.work.id,name:edit.name,color:edit.color}])
+    expect(current.items).toEqual(previous.items)
   })
 
   it('最近一页装不下的资料仍能在原消息上显示保存状态', async () => {

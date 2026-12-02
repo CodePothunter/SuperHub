@@ -6,6 +6,7 @@ import { SUPERHUB_SURFACES, type SuperhubSurface } from '../core/workspace-produ
 import type { Scoped } from './superhub-api.ts'
 import { WorkspaceMark } from './workspace-brand.tsx'
 import { WorkspaceIcon } from './workspace-icon.tsx'
+import { WorkspaceColorMark, WORKSPACE_COLOR_STYLE } from './workspace-color.tsx'
 import { CreateSpace, EditSpace, ManageWorkspaces } from './workspace-management.tsx'
 import hubEmblem from './artwork/hub-fold.webp'
 import { clearV2PrivateCache, resourceQuery, segment, useV2Read, useV2Write, V2Client, V2_ROOT } from './workspace-v2-api.ts'
@@ -71,7 +72,7 @@ function BrainWorkspace(props: Props) {
     clearV2PrivateCache(props.scope)
     setDenied(message)
   } }), [props.scope])
-  return <div className="wv2"><style>{WORKSPACE_V2_STYLE + WORKSPACE_DOCUMENT_STYLE}</style><V2Client.Provider value={client}>
+  return <div className="wv2"><style>{WORKSPACE_V2_STYLE + WORKSPACE_DOCUMENT_STYLE + WORKSPACE_COLOR_STYLE}</style><V2Client.Provider value={client}>
     {denied ? <main className="v2-bound v2-offline"><h1>工作区暂不可读</h1><p role="alert">{denied}</p>
       <button className="v2-button primary" onClick={() => setDenied('')}>重新连接</button>
       {props.native && <button className="v2-button" onClick={props.native}>返回 DSH</button>}</main> : <Home {...props}/>}
@@ -275,6 +276,10 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     revision: view && [view.sessions.length, ...view.orders.map(order => [order.id, order.remainingTurns, order.sessionDeletedAt])].flat().join('/')}
   const selecting = place.view === 'workspace' && !!workspace
   const workspaceHeading = selecting && !panel && !place.delegation && shown
+  const titleWorkspace = workspaceHeading || (selecting && !panel && delegation && shown)
+  const pageTitle = place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
+    : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
+    : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label
   const reading = selecting && panel && !!place.session
   const libraryDetail = place.view === 'history' && !!place.item && place.item !== MATERIAL_RECOMMENDATIONS && !place.item.startsWith('ticket:')
   const liaisonSession = selecting && view?.sessions.find(s => s.id === (panel ? visibleSession : delegation?.sessionId))
@@ -339,9 +344,9 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         {selecting && (panel || delegation) && <div className="v2-eyebrow">{shown?.name}</div>}
         <div className={workspaceHeading ? 'v2-workspace-title' : undefined}>
           {workspaceHeading && <WorkspaceIcon icon={workspaceHeading.icon ?? recommendWorkspaceIcon(workspaceHeading.name, workspaceHeading.goal)}/>}
-          <h1 data-page-title tabIndex={-1}>{place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
-            : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
-            : place.view === 'profile' ? place.item ? '核对资料' : '从别的助手导入' : SUPERHUB_SURFACES[place.view].label}</h1>
+          <h1 data-page-title tabIndex={-1} className={titleWorkspace ? 'v2-workspace-marked-title' : undefined}>
+            {titleWorkspace ? <><WorkspaceColorMark color={titleWorkspace.color} title={titleWorkspace.name}/><span>{pageTitle}</span></> : pageTitle}
+          </h1>
         </div>
         {workspaceHeading && workspaceHeading.goal && <p>{workspaceHeading.goal}</p>}
       </div>{place.view === 'workspace' && spaces.length > 0 && <div className="v2-actions v2-workspace-actions">
@@ -355,7 +360,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         {place.view === 'profile' && <button className="v2-link" onClick={() => setPopup('export')}>导出</button>}
       </div>}
       {pendingList(place.view === 'today')}
-      <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})} revision={noticeRevision}/>
+      <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})} revision={noticeRevision} workspaces={spaces}/>
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">
         <button aria-current={!place.panel ? 'page' : undefined} onClick={() => openWorkspace(chosenId)}><V2Icon name="work"/>概览</button>
         <button aria-current={panel ? 'page' : undefined} onClick={() => go({ view: 'workspace', workspace: chosenId, panel: 'execution' })}><V2Icon name="chat"/>执行</button>
@@ -511,7 +516,8 @@ export function V2Brand({home}: {home: () => void}) {
 function WorkspaceRow({space, open}: {space: V2Workspace; open: (id: string) => void}) {
   return <button type="button" className="v2-space-card" data-workspace-id={space.id} onClick={() => open(space.id)}>
     <WorkspaceIcon icon={space.icon ?? recommendWorkspaceIcon(space.name, space.goal)}/>
-    <span className="v2-space-description"><strong>{space.name}</strong>{space.goal && <small>{space.goal}</small>}
+    <span className="v2-space-description"><strong className="v2-workspace-marked-title">
+      <WorkspaceColorMark color={space.color} title={space.name}/><span>{space.name}</span></strong>{space.goal && <small>{space.goal}</small>}
       {space.archivedAt && <small>已归档 · {archivedTime(space.archivedAt)}</small>}</span>
     <span className="v2-open">进入工作区<V2Icon name="next"/></span>
   </button>
@@ -589,9 +595,11 @@ export function Overview({ view, openJob, openSession, delegate, create }: {
   view: V2WorkspaceView; openJob: (id: string) => void; openSession: (id: string) => void; delegate: () => void; create: () => void
 }) {
   const archived = useArchived()
+  const {color, name} = view.workspace
   const orphaned = view.orders.filter(order => order.sessionDeletedAt)
   const orderRow = (order: V2Delegation) => <button data-focus={'job-' + order.id} className="v2-row v2-order-row" key={order.id} onClick={() => openJob(order.id)}>
-    <span className="v2-row-title"><strong>{order.title}</strong><span className="v2-status">{delegationState(order)}</span></span>
+    <span className="v2-row-title"><strong className="v2-workspace-marked-title"><WorkspaceColorMark color={color} title={name}/><span>{order.title}</span></strong>
+      <span className="v2-status">{delegationState(order)}</span></span>
     <small>{order.owner}{order.promise !== order.title && ' · ' + order.promise}</small>
     {order.status === 'done' ? <span className="v2-next" data-state="done">已完成{order.completedAt && ' · ' + readableTime(order.completedAt)}</span>
       : order.status === 'closed' ? order.reason && <span className="v2-next">{order.reason}</span>
@@ -603,7 +611,8 @@ export function Overview({ view, openJob, openSession, delegate, create }: {
       const orders = view.orders.filter(order => order.sessionId === session.id)
       return <section key={session.id} className="v2-card" aria-label={session.title}>
         <button className="v2-row v2-order-session" data-focus={'session-' + session.id} onClick={() => openSession(session.id)}>
-          <span className="v2-row-title"><strong>{session.title}</strong><V2Icon name="next"/></span>
+          <span className="v2-row-title"><strong className="v2-workspace-marked-title">
+            <WorkspaceColorMark color={color} shape="line" title={name}/><span>{session.title}</span></strong><V2Icon name="next"/></span>
           <small>{sessionKind(session)}{session.closed && ' · 已关闭'} · {orders.length} 张工单</small></button>
         {orders.map(orderRow)}
       </section>

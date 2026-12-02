@@ -4,6 +4,7 @@ import type { SpeakerPortraits } from './workspace-avatars.ts'
 import type { ChatInputAttachment } from './chat-attachments.ts'
 import type { SavedOrderResults } from './workspace-notices.ts'
 import type { WorkspaceIcon } from './workspace-icons.ts'
+import type { WorkspaceColor } from './workspace-colors.ts'
 import type { V2DocumentAsset } from './workspace-document-media.ts'
 
 /** Public SuperHub 2.0 objects. Native handles and filesystem paths stay with the source. */
@@ -19,6 +20,7 @@ export interface V2Workspace {
   icon?: WorkspaceIcon
   /** Older boards only have the icon assigned by the original three-image catalogue. */
   iconMode?: 'auto' | 'manual'
+  color?: WorkspaceColor
   /**
    * Absolute, resolved project directory where this workspace's Codex and Claude Code orders run by default. Absent: the
    * SuperHub working directory of each session (older workspaces included). A change applies from the next turn.

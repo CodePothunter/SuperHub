@@ -135,9 +135,11 @@ describe('已归档工作区页', () => {
   })
 
   it('keeps an open editor read-only after archive and only offers active rows in the organizer', () => {
-    const edited = inside(true, <EditSpace workspace={shelved} close={vi.fn()} saved={vi.fn()} refresh={vi.fn()}/>)
+    const edited = inside(true, <EditSpace workspace={{...shelved,color:'teal'}} close={vi.fn()} saved={vi.fn()} refresh={vi.fn()}/>)
     expect(edited).toContain('工作区已归档，恢复后可继续编辑。')
     expect(edited).toMatch(/class="v2-button primary" disabled="">保存修改/)
+    expect(edited).toContain('<fieldset class="v2-workspace-color-picker" disabled=""><legend>工作区颜色</legend>')
+    expect(edited).toMatch(/<input(?=[^>]*name="workspace-color")(?=[^>]*value="teal")(?=[^>]*checked="")[^>]*>/)
     const managed = renderToStaticMarkup(<ManageWorkspaces spaces={[other,shelved,{...space,id:'copy'}]} close={vi.fn()} refresh={vi.fn()}/>)
     expect([...managed.matchAll(/data-workspace-row="([^"]+)"/g)].map(match => match[1])).toEqual([other.id,'copy'])
     expect(managed).toContain('aria-label="上移 客户访谈" disabled=""')

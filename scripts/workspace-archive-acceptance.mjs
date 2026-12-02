@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
+import { assertWorkspaceMark } from './workspace-browser-fixture.mjs'
 
 const keep = process.argv.includes('--keep')
 const shots = process.env.CHIEF_ARCHIVE_SCREENSHOTS
@@ -80,6 +81,21 @@ try {
     return dialog
   }
 
+  await check('新建工作区的颜色各异，标题、会话和工单沿用该区颜色', async () => {
+    assert.equal(new Set([A.color,B.color,M.color]).size,3)
+    await openWorkspace(desktop,host.base,A)
+    await assertWorkspaceMark(desktop.locator('.v2-workspace-title'),A.color,'dot')
+    const overview = desktop.getByRole('region',{name:'会话与工单'})
+    await assertWorkspaceMark(overview.locator(`[data-focus="session-${session.id}"]`),A.color,'line')
+    await assertWorkspaceMark(overview.locator(`[data-focus="job-${order.id}"]`),A.color,'dot')
+    await overview.locator(`[data-focus="job-${order.id}"]`).click()
+    await desktop.getByRole('heading',{name:order.title,exact:true,level:1}).waitFor()
+    await assertWorkspaceMark(desktop.locator('.v2-work-hero'),A.color,'dot')
+    await desktop.goto(host.base + hash({view:'workspace',workspace:A.id,panel:'execution',session:session.id}))
+    await assertWorkspaceMark(desktop.getByRole('navigation',{name:'执行会话列表'}).locator(`[data-focus="session-${session.id}"]`),A.color,'line')
+    await assertWorkspaceMark(desktop.getByRole('region',{name:session.title,exact:true}).locator('header').first(),A.color,'line')
+  })
+
   await check('A1 有进行中的工单时归档被拒，原因列出工单', async () => {
     await openWorkspace(desktop, host.base, A)
     const dialog = await confirmArchive(desktop)
@@ -120,11 +136,12 @@ try {
   await check('A2 已归档页只读：横幅与恢复可见，写入口不在', async () => {
     const banner = desktop.getByRole('region', {name: '工作区已归档'})
     await banner.waitFor({timeout: 8_000})
+    const directory = desktop.getByRole('region', {name: '项目目录', exact: true})
+    await directory.getByText(project, {exact: true}).waitFor({timeout: 8_000})
     assert.ok(await banner.getByRole('button', {name: '恢复', exact: true}).isVisible())
     for (const name of ['新建工单', '新建会话', '归档工作区', '绑定目录', '修改', '解除', '编辑工作区']) {
       assert.equal(await desktop.getByRole('button', {name, exact: true}).count(), 0, '不应出现「' + name + '」')
     }
-    assert.ok(await desktop.getByText(project).first().isVisible(), '项目目录照常显示')
     await picture(desktop, 'a2-archived-page')
   })
   await check('A3 写已归档工作区的接口返回 409', async () => {
@@ -179,7 +196,7 @@ try {
     await mobile.getByRole('region', {name: '工作区已归档'}).waitFor({state: 'detached', timeout: 8_000})
     assert.equal((await get(wsPath(M))).workspace.archivedAt, undefined)
   })
-  await check('工作区编辑保存名称、目标和头像，冲突后保留输入，原目录与工单可读', async () => {
+  await check('工作区编辑保存名称、目标、头像和颜色，冲突后保留输入，原目录与工单可读', async () => {
     await desktop.bringToFront()
     await openWorkspace(desktop, host.base, A)
     await desktop.getByRole('button', {name:'编辑工作区',exact:true}).click()
@@ -188,11 +205,14 @@ try {
     await editor.getByLabel('当前目标').fill('整理可核对的路线')
     await editor.getByRole('button', {name:'选择头像'}).click()
     await editor.getByRole('radio', {name:'预算与财务'}).check()
-    await post(wsPath(A) + '/edit', {name:'同事刚刚改的名字', expected:{name:A.name}})
+    const chosenColor = editor.getByRole('radio',{name:'玫红',exact:true})
+    await chosenColor.check()
+    await post(wsPath(A) + '/edit', {name:'同事刚刚改的名字',color:'amber',expected:{name:A.name,color:A.color}})
     await editor.getByRole('button', {name:'保存修改'}).click()
     await editor.getByText('同事刚刚改的名字', {exact:true}).last().waitFor()
     assert.equal(await editor.getByLabel('工作区名称').inputValue(),'旅行计划验收甲')
     assert.equal(await editor.getByLabel('当前目标').inputValue(),'整理可核对的路线')
+    assert.ok(await chosenColor.isChecked())
     await editor.getByRole('button', {name:'保留我的输入并核对当前值'}).click()
     await editor.getByRole('button', {name:'保存修改'}).click()
     await editor.waitFor({state:'detached'})
@@ -203,6 +223,8 @@ try {
     assert.equal(updated.workspace.projectDirectory,project)
     assert.equal(updated.workspace.goal,'整理可核对的路线')
     assert.equal(updated.workspace.iconMode,'manual')
+    assert.equal(updated.workspace.color,'rose')
+    await assertWorkspaceMark(desktop.locator('.v2-workspace-title'),'rose','dot')
     assert.ok(updated.orders.some(row => row.id === order.id))
     assert.equal(new URLSearchParams(new URL(desktop.url()).hash.slice(4)).get('workspace'),A.id)
     await desktop.getByRole('button', {name:'编辑工作区',exact:true}).click()
@@ -213,6 +235,7 @@ try {
     await editor.waitFor({state:'detached'})
     const {workspace: automatic} = await get(wsPath(A))
     assert.deepEqual([automatic.icon,automatic.iconMode,automatic.goal],['travel','auto',''])
+    assert.equal(automatic.color,'rose')
     await desktop.locator('.v2-workspace-title [data-workspace-icon="travel"]').waitFor()
   })
   await check('工作区顺序支持手机触摸、桌面键盘和拖动，重启后两处同序', async () => {
@@ -242,6 +265,7 @@ try {
     await desktop.getByRole('button',{name:'切换工作区'}).click()
     const switcher = desktop.getByRole('dialog',{name:'切换工作区'})
     await until(async () => await switcher.locator('.v2-space-card').first().getAttribute('data-workspace-id') === M.id, '切换器读到手机保存的顺序')
+    await assertWorkspaceMark(switcher.locator(`.v2-space-card[data-workspace-id="${M.id}"]`),M.color,'dot')
     assert.equal(new URLSearchParams(new URL(desktop.url()).hash.slice(4)).get('workspace'),first.id)
     await switcher.getByRole('button',{name:'关闭详情'}).click()
     assert.ok(await heading.isVisible())
@@ -271,6 +295,8 @@ try {
     await host.stop()
     await host.start()
     assert.deepEqual(await orderIds(),saved)
+    assert.equal((await get(wsPath(A))).workspace.color,'rose')
+    assert.equal((await get(wsPath(M))).workspace.color,M.color)
     await desktop.reload()
     await todayCards(desktop)
     const visible = page => page.locator('.v2-space-card').evaluateAll(rows => rows.map(row => row.dataset.workspaceId))
@@ -286,6 +312,7 @@ try {
     }
     await until(async () => JSON.stringify(await visible(mobile)) === JSON.stringify(saved), '手机重开后读取保存顺序')
     assert.deepEqual(await visible(mobile), saved, '手机重开后读取保存顺序')
+    await assertWorkspaceMark(mobile.locator(`.v2-space-card[data-workspace-id="${A.id}"]`),'rose','dot')
   })
 } finally {
   await browser?.close()

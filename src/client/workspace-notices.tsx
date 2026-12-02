@@ -5,7 +5,8 @@ import type { Scoped } from './superhub-api.ts'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 import { DocumentBody, noticeDocument, useOpenDocument, type DocumentRequest } from './workspace-document.tsx'
-import type { V2Attachment } from '../core/workspace-v2.ts'
+import type { V2Attachment, V2Workspace } from '../core/workspace-v2.ts'
+import { WorkspaceColorMark } from './workspace-color.tsx'
 
 const path = '/v2/notices'
 interface NoticeDetail extends Scoped { notice:OrderResultNotice; text:string }
@@ -34,8 +35,9 @@ interface Props {
   today: boolean
   goToday: () => void
   revision?: number
+  workspaces?: readonly Pick<V2Workspace, 'id' | 'name' | 'color'>[]
 }
-export function OrderResultInbox({today, goToday, revision}: Props) {
+export function OrderResultInbox({today, goToday, revision, workspaces}: Props) {
   const openDocument = useOpenDocument()
   const [offset,setOffset] = useState(0)
   const [history,setHistory] = useState(false)
@@ -49,12 +51,17 @@ export function OrderResultInbox({today, goToday, revision}: Props) {
     <div className="v2-section-head"><h2 aria-live="polite"><V2Icon name="book"/>工单交付{list?.unread ? '（' + list.unread + ' 条未读）' : ''}</h2>
       {list.total > list.unread && <button data-document-return className="v2-link" onClick={() => {setOffset(0);setHistory(!history)}}>{history ? '只看未读' : '查看已读'}</button>}</div>
     <Issue text={query.error} retry={query.refresh}/>
-    {rows.length > 0 && <div className="v2-card">{rows.map(row => <button type="button" key={row.id} className="v2-row"
-      onClick={event => openDocument(noticeDocument(row), event.currentTarget)}>
-      <span className="v2-row-title"><strong>{row.title}</strong><V2Icon name="next"/></span>
-      <small>{row.orderTitle}{row.orderDeletedAt ? ' · 工单已删除' : row.orderDone && ' · 工单已完成'}
-        {row.sessionDeletedAt && ' · 会话已删除'} · {status[row.kind]} · {readableTime(row.at)}{history && (row.read ? ' · 已读' : ' · 未读')}</small>
-    </button>)}</div>}
+    {rows.length > 0 && <div className="v2-card">{rows.map(row => {
+      const workspace = workspaces?.find(space => space.id === row.workspaceId)
+      const name = workspace?.name ?? row.workspaceName
+      return <button type="button" key={row.id} className="v2-row"
+        onClick={event => openDocument(noticeDocument(row), event.currentTarget)}>
+        <span className="v2-row-title"><strong className="v2-workspace-marked-title">
+          <WorkspaceColorMark color={workspace?.color} title={name}/><span>{row.title}</span></strong><V2Icon name="next"/></span>
+        <small>{row.orderTitle}{row.orderDeletedAt ? ' · 工单已删除' : row.orderDone && ' · 工单已完成'}
+          {row.sessionDeletedAt && ' · 会话已删除'} · {status[row.kind]}{name && ' · ' + name} · {readableTime(row.at)}{history && (row.read ? ' · 已读' : ' · 未读')}</small>
+      </button>
+    })}</div>}
     {(offset > 0 || list?.nextOffset !== undefined && (history || list.unread > list.nextOffset)) && <div className="v2-actions">
       {offset > 0 && <button className="v2-link" onClick={() => setOffset(Math.max(0,offset-25))}>上一页</button>}
       {list?.nextOffset !== undefined && <button className="v2-link" onClick={() => setOffset(list.nextOffset!)}>下一页</button>}

@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
-import { button, backToOrder, CODEX_STAFF, codexStaff, createOrder, createSession, joinStaff, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
+import { assertWorkspaceMark, button, backToOrder, CODEX_STAFF, codexStaff, createOrder, createSession, joinStaff, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
 
 const {chromium} = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const host = await acceptanceHost({probe:'workspace-v2-probe.mjs',mobile:true,extraEnv:{PATH:providerBinaries({documentImages:true}) + delimiter + process.env.PATH}})
@@ -26,6 +26,27 @@ async function picture(page, name) {
 }
 const place = page => new URLSearchParams(new URL(page.url()).hash.slice(4))
 const documentPage = page => page.getByRole('main',{name:'文档阅读页'})
+const materialRow = (section, title) => button(section,title).locator('..')
+
+async function libraryLine(section, title, color, scopeName) {
+  const mark = await assertWorkspaceMark(materialRow(section,title),color,'line',scopeName)
+  const dimensions = await mark.evaluate(element => {
+    const article = element.closest('article')
+    const row = article.getBoundingClientRect()
+    const line = element.getBoundingClientRect()
+    const style = getComputedStyle(element)
+    const boundary = article.nextElementSibling?.getBoundingClientRect().top ?? article.parentElement.getBoundingClientRect().bottom
+    return {width:line.width,top:line.top-row.top,bottom:row.bottom-line.bottom,left:line.left-row.left,
+      rowGap:boundary-line.bottom,radius:style.borderTopLeftRadius,color:style.backgroundColor}
+  })
+  assert.equal(dimensions.width,4)
+  assert.equal(dimensions.radius,'2px')
+  for (const gap of [dimensions.top,dimensions.bottom]) assert.ok(gap >= 10 && gap <= 12, '每行竖线留空，实际 ' + gap)
+  assert.ok(dimensions.left >= 10 && dimensions.left <= 12, '竖线距条目左侧的距离为 ' + dimensions.left)
+  assert.ok(dimensions.rowGap >= 10 && dimensions.rowGap <= 12, '竖线距行分隔的距离为 ' + dimensions.rowGap)
+  assert.notEqual(dimensions.color,'rgba(0, 0, 0, 0)')
+  return dimensions.color
+}
 
 try {
   codexStaff(host.brain)
@@ -55,6 +76,7 @@ try {
   await newSpace(desktop,'试点研发','交给团队制作并验证报名页')
   const workspace = openWorkspace(desktop)
   const base = '/v2/workspaces/' + workspace
+  const originalColor = (await get(base)).workspace.color
   await joinStaff(host,scope,workspace,[[CODEX_STAFF.id,'制作报名页与交接文稿']])
   // No order has delivered anything yet: the overview has no 「最近产物」 and the board says so.
   await desktop.getByRole('region',{name:'会话与工单'}).waitFor()
@@ -217,6 +239,14 @@ try {
   const initialLibrary = await get('/v2/library')
   assert.equal(initialLibrary.saved,0)
   assert.deepEqual(initialLibrary.items.map(item => item.id),[proposal.id])
+  const recommendationPage = await browser.newPage({viewport:{width:1440,height:900},locale:'zh-CN'})
+  try {
+    await signIn(recommendationPage,host)
+    await recommendationPage.goto(host.base + '/#v2?' + new URLSearchParams({scope,view:'history',item:'recommendations'}))
+    const pending = recommendationPage.getByRole('region',{name:'待确认资料',exact:true})
+    await libraryLine(pending,proposal.title,originalColor,'试点研发')
+  } finally { await recommendationPage.close() }
+  passed('待确认的资料沿用来源工作区颜色和逐行竖线')
   await button(reader,'存为资料').click()
   await button(reader,'已保存 · 查看资料').waitFor()
   const saved = (await get('/v2/library')).items.find(item => item.id === proposal.id)
@@ -247,10 +277,16 @@ try {
   await liaisonChoices.waitFor({state:'hidden'})
   await liaison.waitFor()
   assert.equal(await liaisonPicker.evaluate(el=>document.activeElement === el),true)
-  await liaisonInput.fill('把当前工单的现场检查文档打开给我看看。')
+  const privateWords = '把当前工单的现场检查文档打开给我看看。'
+  await liaisonInput.fill(privateWords)
   await button(liaison,'发送').click()
   const liaisonCard = button(liaison,'现场检查报告')
   await liaisonCard.waitFor({timeout:60_000})
+  const privateMessage = liaison.locator('.v2-turn.mine').filter({hasText:privateWords})
+  await button(privateMessage,'存为资料').click()
+  await button(privateMessage,'已保存 · 查看资料').waitFor()
+  const privateSaved = (await get('/v2/library')).items.find(item => item.source.kind === 'liaison' && item.state === 'saved')
+  assert.ok(privateSaved)
   await liaisonInput.fill('继续核对时的草稿')
   await liaisonCard.click()
   await reader.getByRole('heading',{name:'现场检查',exact:true}).waitFor()
@@ -471,6 +507,79 @@ try {
   await desktop.goto(host.base + '/' + firstHash)
   await button(reader,'存为资料').waitFor()
   passed('桌面可以取消或确认删除，书本列表和计数更新，原交付与已发送的引用仍然可读')
+
+  await desktop.goto(host.base + '/#v2?' + new URLSearchParams({scope,view:'today'}))
+  await newSpace(desktop,'客户访谈','从录音归纳下一轮问题')
+  const interviews = openWorkspace(desktop)
+  const interviewBase = '/v2/workspaces/' + interviews
+  const interviewColor = (await get(interviewBase)).workspace.color
+  assert.notEqual(interviewColor,originalColor)
+  await createSession(desktop,'访谈后的整理')
+  const interviewSession = place(desktop).get('session')
+  const interviewWords = '访谈素材先核对时间戳，再记录下一轮需要追问的场景和具体事例。'
+  await say(desktop,interviewWords)
+  const interviewDialogue = await get(interviewBase + '/sessions/' + interviewSession)
+  const interviewTurn = interviewDialogue.messages.find(message => message.text === interviewWords)
+  assert.ok(interviewTurn)
+  const write = (path,body) => host.api(path + '?' + new URLSearchParams({scope}),{requestId:randomUUID(),...body})
+  const interviewSaved = (await write('/v2/library/save',{source:{kind:'message',workspaceId:interviews,sessionId:interviewSession,
+    traceId:interviewTurn.traceId ?? interviewDialogue.traceId,messageId:interviewTurn.id}})).item
+  const longTitle = '访谈后的可核对记录及下一轮研究问题与团队交接约定'
+  const interviewTags = ['访谈方法','原话核对','交接约定','素材整理','研究练习']
+  await write('/v2/library/' + encodeURIComponent(interviewSaved.id) + '/metadata',{title:longTitle,tags:interviewTags})
+
+  await desktop.goto(libraryUrl)
+  const currentNote = (await get('/v2/library/' + encodeURIComponent(learned.id))).item
+  const lightColor = await libraryLine(savedList,currentNote.title,originalColor,'试点研发')
+  await libraryLine(savedList,longTitle,interviewColor,'客户访谈')
+  await libraryLine(savedList,privateSaved.title,'neutral','接口人私聊')
+  await libraryLine(savedList,'旧版发布约定','neutral','全局资料')
+  const expectedOrder = (await host.api('/v2/history?' + new URLSearchParams({scope,limit:'20'}))).items.map(item => item.title)
+  assert.deepEqual(await savedList.locator('.v2-library-list > article .v2-row-title strong').allTextContents(),expectedOrder)
+  await search.workspace.selectOption(workspace)
+  await assertWorkspaceMark(savedList.locator('.v2-material-workspace-select'),originalColor,'dot')
+  await button(savedList,longTitle).waitFor({state:'hidden'})
+  await button(savedList,currentNote.title).waitFor()
+  await search.workspace.selectOption('')
+  await button(savedList,privateSaved.title).waitFor()
+  await assertWorkspaceMark(savedList.locator('.v2-material-workspace-select'),'neutral','dot')
+  await button(savedList,'清除筛选').click()
+  await desktop.setViewportSize({width:850,height:900})
+  await libraryLine(savedList,longTitle,interviewColor,'客户访谈')
+  assert.ok(await savedList.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+  await desktop.mouse.move(0,0)
+  await picture(desktop,'library-workspace-colors-tablet')
+  await desktop.setViewportSize({width:1440,height:900})
+  await picture(desktop,'library-workspace-colors-desktop')
+
+  await mobile.reload()
+  const darkColor = await libraryLine(mobileList,currentNote.title,originalColor,'试点研发')
+  assert.notEqual(darkColor,lightColor,'深色主题应使用对应的识别色')
+  await mobile.setViewportSize({width:320,height:844})
+  await libraryLine(mobileList,longTitle,interviewColor,'客户访谈')
+  assert.ok(await mobileList.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+  await picture(mobile,'library-workspace-colors-mobile-dark')
+  await tools(mobileList).workspace.selectOption(workspace)
+  await assertWorkspaceMark(mobileList.locator('.v2-material-workspace-select'),originalColor,'dot')
+  assert.ok((await tools(mobileList).workspace.boundingBox()).width >= 120, '窄屏给工作区名称和色点留足空间')
+  await button(mobileList,'清除筛选').click()
+  await mobile.setViewportSize({width:390,height:844})
+  passed('两区、私聊及全局资料按原顺序混排。不同屏宽及主题中，名称和标签可读，原生筛选显示对应圆点')
+
+  await desktop.goto(host.base + '/#v2?' + new URLSearchParams({scope,view:'workspace',workspace}))
+  await button(desktop,'编辑工作区').click()
+  const editor = desktop.getByRole('dialog',{name:'编辑工作区'})
+  await editor.getByRole('radio',{name:'玫红',exact:true}).check()
+  await button(editor,'保存修改').click()
+  await editor.waitFor({state:'hidden'})
+  await assertWorkspaceMark(desktop.locator('.v2-workspace-title'),'rose','dot')
+  await desktop.goto(libraryUrl)
+  await libraryLine(savedList,currentNote.title,'rose','试点研发')
+  await libraryLine(savedList,longTitle,interviewColor,'客户访谈')
+  assert.deepEqual((await get('/v2/library/' + encodeURIComponent(learned.id))).item.tags,currentNote.tags)
+  await mobile.reload()
+  await libraryLine(mobileList,currentNote.title,'rose','试点研发')
+  passed('编辑工作区颜色后，已有资料读取新色，其他工作区和主题标签保留，手机重开与桌面一致')
   assert.deepEqual(errors,[])
 } finally {
   await browser?.close()

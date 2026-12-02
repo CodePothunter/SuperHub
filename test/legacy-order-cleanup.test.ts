@@ -133,7 +133,9 @@ describe('下线旧工单', () => {
     expect(board.session(f.workspaceId,f.sessionId).delegationIds).toEqual(['v2-open','v2-closed'])
     expect(() => board.delegation(f.workspaceId,'T-0001')).toThrow('没有这张工单')
     expect(board.receipt({id:'old',key:'req-old',hash:'old'})).toBeUndefined()
-    expect(f.json(f.boardPath)).toEqual({...before,workspaces:before.workspaces.map(workspace=>({...workspace,icon:'project',iconMode:'auto'}))})
+    expect(f.json(f.boardPath)).toEqual({...before,workspaces:before.workspaces.map(workspace=>({
+      ...workspace,icon:'project',iconMode:'auto',color:'indigo',
+    }))})
     board.setSessionClosed(mutationKey(['test','close'],{requestId:'close'}),f.workspaceId,f.sessionId,true)
     expect(new WorkspaceV2Store(f.root,f.scope).session(f.workspaceId,f.sessionId).closed).toBe(true)
     expect(cleanupLegacyOrders(f.root).ticketIds).toEqual(['T-0001','T-0042'])

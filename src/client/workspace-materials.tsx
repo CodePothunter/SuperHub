@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
+import { isWorkspaceColor } from '../core/workspace-colors.ts'
 import { LIBRARY_TYPE_LABELS } from '../core/workspace-history.ts'
 import {
   isMaterialItem, isMaterialMarker, MATERIAL_QUERY_MAX, MATERIAL_SOURCE_LABELS, MATERIAL_TITLE_MAX, MATERIAL_VERSION,
@@ -7,6 +8,7 @@ import {
   type MaterialDetail, type MaterialFilters, type MaterialItem, type MaterialList, type MaterialMarker, type MaterialMarkers, type MaterialSource,
 } from '../core/workspace-materials.ts'
 import type { Scoped } from './superhub-api.ts'
+import { WorkspaceColorMark } from './workspace-color.tsx'
 import { useOpenDocument } from './workspace-document.tsx'
 import { DeleteLibraryItem, LibraryDetail, LibraryProse } from './workspace-library-detail.tsx'
 import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
@@ -20,7 +22,8 @@ export function isMaterialFilters(value: unknown): value is MaterialFilters {
   if (!value || typeof value !== 'object') return false
   const row = value as Partial<MaterialFilters>
   return Array.isArray(row.tags) && row.tags.every(tag => typeof tag === 'string') &&
-    Array.isArray(row.workspaces) && row.workspaces.every(space => !!space && typeof space.id === 'string' && typeof space.name === 'string')
+    Array.isArray(row.workspaces) && row.workspaces.every(space => !!space && typeof space.id === 'string' && typeof space.name === 'string' &&
+      (space.color === undefined || isWorkspaceColor(space.color)))
 }
 function listOf(value: Scoped): value is MaterialList {
   const row = value as Partial<MaterialList>
@@ -66,17 +69,29 @@ const style = `
 .wv2 .v2-material-picker-panel > .v2-section-head { padding:2px 8px; margin:0 0 5px; align-items:center; }
 .wv2 .v2-material-picker-panel > label { display:flex; align-items:center; min-height:36px; margin-inline:8px; }
 .wv2 .v2-material-picker-panel h3 { margin:0; font-size:14px; }
+.wv2 .v2-library-list { --v-library-content-start:26px; }
+.wv2 .v2-library-list > article { display:flow-root; position:relative; }
 .wv2 .v2-library-list > article + article { border-top:1px solid var(--v-soft); }
-.wv2 .v2-library-list .v2-row { min-height:44px; }
-.wv2 .v2-home .v2-history .v2-library-list .v2-row { border-bottom:0; }
+.wv2 .v2-library-list > article > .v2-row { min-height:44px; padding-inline-start:var(--v-library-content-start); }
+.wv2 .v2-home .v2-history .v2-library-list > article > .v2-row { border-bottom:0; padding-inline-start:var(--v-library-content-start); }
+.wv2 .v2-library-list > article > .v2-row > .v2-workspace-color {
+  position:absolute; inset-inline-start:11px; inset-block:11px; height:auto;
+}
 .wv2 .v2-library-date { white-space:nowrap; }
-.wv2 .v2-library-list > article > .v2-output-tags { margin:0 17px 12px; }
-.wv2 .v2-library-review { padding:0 17px 12px; overflow-wrap:anywhere; }
+.wv2 .v2-library-scope-name { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.wv2 .v2-library-list > article > .v2-output-tags { margin-block:0 12px; margin-inline:var(--v-library-content-start) 17px; }
+.wv2 .v2-library-review { padding:0 0 12px; padding-inline:var(--v-library-content-start) 17px; overflow-wrap:anywhere; }
 .wv2 .v2-library-review p { margin:0 0 6px; }
 .wv2 :is(.v2-library-review,.v2-material-list-status) .v2-quiet { padding:0; }
 .wv2 .v2-material-tools { display:grid; grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
 .wv2 :is(.v2-material-tools,.v2-material-edit)>label { display:grid; align-content:start; gap:4px; min-width:0; color:var(--v-muted); font-size:13px; }
 .wv2 .v2-material-tools :is(input,select) { min-height:42px; min-width:0; }
+.wv2 .v2-material-workspace-select { position:relative; min-width:0; }
+.wv2 .v2-material-workspace-select > select { display:block; width:100%; }
+.wv2 .v2-material-workspace-select > .v2-workspace-color {
+  position:absolute; z-index:1; inset-inline-start:8px; inset-block-start:50%; transform:translateY(-50%); pointer-events:none;
+}
+.wv2 .v2-material-workspace-select > .v2-workspace-color + select { padding-inline-start:22px; }
 .wv2 .v2-material-list-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
 .wv2 .v2-material-edit { display:grid; gap:12px; max-width:640px; padding:clamp(16px,3cqw,24px); margin:0 0 22px; }
 .wv2 .v2-material-edit .v2-material-edit-hint { margin-top:-3px; color:var(--v-muted); font-size:13px; }
@@ -86,6 +101,10 @@ const style = `
   .wv2 .v2-material-tools>.v2-people-search { grid-column:1/-1; }
   .wv2 .v2-material-tools select { padding-inline:6px; }
   .wv2 .v2-material-save .v2-link { min-height:44px; }
+}
+@container (max-width: 360px) {
+  .wv2 .v2-material-tools { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .wv2 .v2-material-tools > label:last-child { grid-column:1/-1; }
 }
 `
 
@@ -204,18 +223,28 @@ export function useMaterialParams(query: MaterialQuery) {
   return params
 }
 
-export interface LibraryRowData {id:string; title:string; description:string; at?:string; tags?:string[]; review?:ReactNode}
+export interface LibraryRowData {
+  id:string; title:string; description:string; workspaceId?:string; at?:string; tags?:string[]; review?:ReactNode
+}
 
-export function LibraryRows({items,openItem}: {items:readonly LibraryRowData[]; openItem:(id:string)=>void}) {
+export function LibraryRows({items,workspaces = [],openItem}: {
+  items:readonly LibraryRowData[]; workspaces?:ReadonlyArray<MaterialFilters['workspaces'][number]>; openItem:(id:string)=>void
+}) {
   const descriptionId = useId()
+  const workspacesById = new Map(workspaces.map(space => [space.id,space]))
   return <div className="v2-card v2-library-list">{items.map((item,index) => {
     const id = descriptionId + '-' + index
     const at = item.at && !/^\d{4}-\d{2}-\d{2}$/.test(item.at) && Number.isFinite(Date.parse(item.at)) ? readableTime(item.at) : item.at
-    const described = !!(item.description || at)
+    const workspace = item.workspaceId ? workspacesById.get(item.workspaceId) : undefined
+    const workspaceName = item.workspaceId === undefined ? '全局资料' : item.workspaceId === '' ? '接口人私聊' : workspace?.name
+    const described = !!(item.description || at || workspaceName)
     return <article key={item.id}>
       <button type="button" className="v2-row" aria-label={item.title} aria-describedby={described ? id : undefined} onClick={() => openItem(item.id)}>
+        <WorkspaceColorMark color={workspace?.color} shape="line" title={workspaceName}/>
         <span className="v2-row-title"><strong>{item.title}</strong><V2Icon name="next"/></span>
-        {described && <small id={id}>{item.description}{at && <span className="v2-library-date">{item.description && ' · '}{at}</span>}</small>}
+        {described && <small id={id}>{item.description}{at && <span className="v2-library-date">{item.description && ' · '}{at}</span>}
+          {workspaceName && <span className="v2-library-scope-name"> · 归属 {workspaceName}</span>}
+        </small>}
       </button>
       <Tags tags={item.tags}/>
       {item.review && <div className="v2-library-review">{item.review}</div>}
@@ -237,6 +266,9 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
   const filters = data?.filters ?? remembered
   const tags = filters?.tags ?? []
   const workspaces = filters?.workspaces ?? []
+  const selectedWorkspace = workspaces.find(space => space.id === workspaceId)
+  const knownWorkspace = selectedWorkspace ?? remembered?.workspaces.find(space => space.id === workspaceId)
+  const selectedWorkspaceName = knownWorkspace?.name ?? (workspaceId ? '所选工作区' : '接口人私聊')
   const matched = data?.matched
   useEffect(() => {
     if (offset > 0 && matched !== undefined && offset >= matched) {
@@ -256,12 +288,15 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
         {tag && !tags.includes(tag) && <option value={tag}>{tag}</option>}
         {tags.map(value => <option key={value}>{value}</option>)}
       </select></label>
-      <label>工作区<select value={workspaceId ?? '*'} onChange={event => narrow({workspaceId:event.currentTarget.value === '*' ? undefined : event.currentTarget.value})}>
-        <option value="*">全部工作区</option>
-        {workspaceId !== undefined && !workspaces.some(space => space.id === workspaceId) && <option value={workspaceId}>
-          {remembered?.workspaces.find(space => space.id === workspaceId)?.name ?? (workspaceId ? '所选工作区' : '接口人私聊')}</option>}
-        {workspaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
-      </select></label>
+      <label>工作区<span className="v2-material-workspace-select">
+        {workspaceId !== undefined && <WorkspaceColorMark color={workspaceId ? knownWorkspace?.color : undefined}/>}
+        <select value={workspaceId ?? '*'} title={workspaceId !== undefined ? selectedWorkspaceName : undefined}
+          onChange={event => narrow({workspaceId:event.currentTarget.value === '*' ? undefined : event.currentTarget.value})}>
+          <option value="*">全部工作区</option>
+          {workspaceId !== undefined && !selectedWorkspace && <option value={workspaceId}>{selectedWorkspaceName}</option>}
+          {workspaces.map(space => <option key={space.id} value={space.id}>{space.name}</option>)}
+        </select>
+      </span></label>
       <label>类型<select value={sourceKind ?? ''} onChange={event => narrow({sourceKind:event.currentTarget.value || undefined})}>
         <option value="">全部类型</option>
         {Object.entries(pending ? candidateTypes : LIBRARY_TYPE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
@@ -275,7 +310,7 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
     {!data && !error && <p role="status">正在读取资料…</p>}
     {data && !data.items.length && <div className="v2-empty">{filtered ? '没有符合条件的资料。' : offset ? '这一页没有资料。'
       : pending ? '暂无待确认的推荐。' : empty ?? '可从对话、工单或交付文档保存资料。'}</div>}
-    {!!data?.items.length && <LibraryRows items={data.items} openItem={openItem}/>}
+    {!!data?.items.length && <LibraryRows items={data.items} workspaces={workspaces} openItem={openItem}/>}
     {(offset > 0 || data?.nextOffset !== undefined) && <nav aria-label="资料翻页">
       <button type="button" className="v2-link" disabled={!offset} onClick={() => change({...query,offset:Math.max(0,offset-pageSize)})}>上一页</button>
       <button type="button" className="v2-link" disabled={data?.nextOffset === undefined} onClick={() => data?.nextOffset !== undefined && change({...query,offset:data.nextOffset})}>下一页</button>
@@ -293,6 +328,7 @@ export function MaterialRecommendations({query,change,openItem}: {
   const data = list.data
   const {offset} = query
   const items = data ? data.items.map(item => ({id:item.id,title:item.title,at:item.at,tags:item.tags,
+    workspaceId:item.source.kind === 'liaison' ? '' : item.source.workspaceId,
     description:[MATERIAL_SOURCE_LABELS[item.source.kind],item.sourceLabel,item.author].filter(Boolean).join(' · '),
     review:<><p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p><CandidateActions item={item} changed={() => {
       if (offset && data.items.length === 1) change({...query,offset:Math.max(0,offset-pageSize)})

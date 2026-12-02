@@ -118,6 +118,39 @@ describe('workspace management', () => {
       .toMatchObject({status:409,data:{error:WORKSPACE_ARCHIVED}})
   })
 
+  it('guards workspace color edits independently and preserves the color through archive and restart', async () => {
+    const f = fixture(), w = await f.workspace(), other = await f.workspace('另一工作区')
+    const path = '/' + w.id
+    const edit = {requestId:'color-edit',color:'terracotta',expected:{color:w.color}}
+    expect((await f.call(path + '/edit', edit, {owner:false})).status).toBe(403)
+    expect((await f.call(path + '/edit', edit, {scope:'brain-b'})).status).toBe(409)
+    expect((await f.call(path + '/edit', {requestId:'color-missing-expected',color:'terracotta'})).status).toBe(400)
+    expect((await f.call(path + '/edit', {...edit,requestId:'color-invalid',color:'__proto__'})).status).toBe(400)
+    expect((await f.call(path + '/edit', {...edit,requestId:'color-bad-expected',expected:{color:null}})).status).toBe(400)
+
+    const changed = await f.call(path + '/edit', edit, {via:'public'})
+    expect(changed).toMatchObject({status:200,data:{workspace:{id:w.id,color:'terracotta',icon:w.icon}}})
+    const stale = {requestId:'color-stale',name:'不应生效',color:'rose',expected:{name:w.name,color:w.color}}
+    expect(await f.call(path + '/edit', stale)).toMatchObject({status:409,data:{error:'工作区颜色刚刚已变更，请核对当前颜色'}})
+    expect((await f.view(w)).workspace).toMatchObject({name:w.name,color:'terracotta'})
+
+    const rename = {requestId:'color-peer-rename',name:'工作区新名称',expected:{name:w.name}}
+    expect(await f.call(path + '/edit', rename)).toMatchObject({status:200,data:{workspace:{name:rename.name,color:'terracotta'}}})
+    expect(await f.call(path + '/edit', edit)).toEqual(changed)
+    expect((await f.call(path + '/edit', {...edit,color:'amber'})).status).toBe(409)
+    expect((await f.call('/order', {requestId:'color-reorder',expected:[w.id,other.id],order:[other.id,w.id]})).status).toBe(200)
+    expect((await f.call(path + '/archive', {requestId:'color-archive'})).status).toBe(200)
+    expect(await f.call(path + '/edit', {requestId:'color-archived-edit',color:'olive',expected:{color:'terracotta'}}))
+      .toMatchObject({status:409,data:{error:WORKSPACE_ARCHIVED}})
+    expect((await f.view(w)).workspace).toMatchObject({color:'terracotta',archivedAt:expect.any(String)})
+    expect((await f.call(path + '/restore', {requestId:'color-restore'})).status).toBe(200)
+    f.restart()
+    expect((await f.call<{workspaces:V2Workspace[]}>('')).data.workspaces).toMatchObject([
+      {id:other.id,color:other.color}, {id:w.id,name:rename.name,color:'terracotta'},
+    ])
+    expect(await f.call(path + '/edit', edit)).toEqual(changed)
+  })
+
   it('shares the saved display order across clients and preserves archived slots through new work and restart', async () => {
     const f = fixture()
     const a = await f.workspace('甲'), b = await f.workspace('乙'), c = await f.workspace('丙')

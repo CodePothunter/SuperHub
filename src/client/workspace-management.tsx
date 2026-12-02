@@ -1,18 +1,27 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { workspaceArchived, type V2Workspace } from '../core/workspace-v2.ts'
 import { recommendWorkspaceIcon, workspaceIconLabel, type WorkspaceIcon as IconId } from '../core/workspace-icons.ts'
+import { WORKSPACE_COLOR_LABELS, type WorkspaceColor } from '../core/workspace-colors.ts'
 import type { Scoped } from './superhub-api.ts'
+import { WorkspaceColorMark, WorkspaceColorPicker } from './workspace-color.tsx'
 import { WorkspaceIcon, WorkspaceIconPicker } from './workspace-icon.tsx'
 import { segment, useV2Write, V2_ROOT } from './workspace-v2-api.ts'
 import { Issue, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 
-interface Draft { name: string; goal: string; icon: IconId | null }
+interface Draft { name: string; goal: string; icon: IconId | null; color?: WorkspaceColor }
 type WorkspaceReceipt = Scoped & { workspace: V2Workspace }
-const labels = {name:'工作区名称', goal:'当前目标', icon:'工作区头像'} satisfies Record<keyof Draft, string>
-const keys = ['name', 'goal', 'icon'] as const
+const labels = {name:'工作区名称', goal:'当前目标', icon:'工作区头像', color:'工作区颜色'} satisfies Record<keyof Draft, string>
+const keys = ['name', 'goal', 'icon', 'color'] as const
 
 function fieldsOf(workspace?: V2Workspace): Draft {
-  return {name:workspace?.name ?? '', goal:workspace?.goal ?? '', icon:workspace?.iconMode === 'manual' ? workspace.icon ?? null : null}
+  return {name:workspace?.name ?? '', goal:workspace?.goal ?? '', icon:workspace?.iconMode === 'manual' ? workspace.icon ?? null : null,
+    color:workspace?.color}
+}
+
+function describeField(draft: Draft, key: keyof Draft) {
+  if (key === 'icon') return draft.icon ? workspaceIconLabel(draft.icon) : '自动推荐'
+  if (key === 'color') return draft.color ? WORKSPACE_COLOR_LABELS[draft.color] : '未分配'
+  return draft[key] || '（空）'
 }
 
 function WorkspaceFields({value, change, disabled}: {value: Draft; change: (value: Draft) => void; disabled: boolean}) {
@@ -57,8 +66,7 @@ export function EditSpace({workspace, close, saved, refresh}: {
   const changed = keys.filter(key => next[key] !== base[key])
   const conflicts = changed.filter(key => live[key] !== base[key])
   const reviewCurrent = () => {
-    setDraft({name:changed.includes('name') ? draft.name : live.name, goal:changed.includes('goal') ? draft.goal : live.goal,
-      icon:changed.includes('icon') ? draft.icon : live.icon})
+    setDraft({...live, ...Object.fromEntries(changed.map(key => [key, draft[key]]))})
     setBase(live)
   }
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -73,11 +81,12 @@ export function EditSpace({workspace, close, saved, refresh}: {
   }
   return <V2Dialog title="编辑工作区" meta={workspace.name} close={close}><form onSubmit={submit}>
     <WorkspaceFields value={draft} change={setDraft} disabled={write.busy || readOnly}/>
+    {draft.color && <WorkspaceColorPicker value={draft.color} choose={color => setDraft({...draft,color})} disabled={write.busy || readOnly}/>}
     {readOnly && <Issue text="工作区已归档，恢复后可继续编辑。"/>}
     {!readOnly && conflicts.length > 0 && <div className="v2-issue v2-workspace-conflict" role="status">
       <p>其他页面已保存这些值：</p>
       <dl>{conflicts.map(key => <div key={key}><dt>{labels[key]}</dt>
-        <dd>{key === 'icon' ? live.icon ? workspaceIconLabel(live.icon) : '自动推荐' : live[key] || '（空）'}</dd></div>)}</dl>
+        <dd>{describeField(live,key)}</dd></div>)}</dl>
       <button className="v2-button" type="button" disabled={write.busy} onClick={event => {
         reviewCurrent()
         event.currentTarget.form?.querySelector<HTMLInputElement>('input[name="name"]')?.focus({preventScroll:true})
@@ -171,7 +180,8 @@ export function ManageWorkspaces({spaces, close, refresh}: {spaces: V2Workspace[
             setDragging(space.id)
           }}><V2Icon name="grip"/></span>}
         <WorkspaceIcon icon={space.icon ?? recommendWorkspaceIcon(space.name, space.goal)}/>
-        <span className="v2-space-description"><strong>{space.name}</strong>
+        <span className="v2-space-description"><strong className="v2-workspace-marked-title">
+          <WorkspaceColorMark color={space.color} title={space.name}/><span>{space.name}</span></strong>
           {visible.some(other => other.id !== space.id && other.name === space.name) && <small>{space.goal || space.owner}</small>}</span>
         <div className="v2-workspace-row-actions">
           <button className="v2-button" type="button" data-action="edit" aria-label={'编辑 ' + space.name} disabled={write.busy} onClick={() => setEditing(space.id)}>

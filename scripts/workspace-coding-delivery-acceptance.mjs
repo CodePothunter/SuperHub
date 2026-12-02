@@ -11,7 +11,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
-import { button, backToOrder, CODEX_STAFF, codexStaff, createOrder, createSession, joinStaff, openOrderInfo, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
+import { assertWorkspaceMark, button, backToOrder, CODEX_STAFF, codexStaff, createOrder, createSession, joinStaff, openOrderInfo, openOrderSession, openWorkspace, newSpace, providerBinaries, say, signIn } from './workspace-browser-fixture.mjs'
 
 const {chromium} = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const host = await acceptanceHost({probe:'workspace-v2-probe.mjs',mobile:true,extraEnv:{PATH:providerBinaries() + delimiter + process.env.PATH}})
@@ -114,8 +114,10 @@ try {
   assert.equal(resultReceipt.read,false)
   assert.match(resultReceipt.messageId,/^g-\d+$/)
   await desktop.getByRole('button',{name:/\d+ 条新交付/}).click()
-  let tray = desktop.getByRole('region',{name:'工单交付提醒'})
-  await tray.getByRole('button',{name:/交接清单/}).click()
+  const desktopDelivery = desktop.getByRole('region',{name:'工单交付提醒'}).getByRole('button',{name:/交接清单/})
+  const deliveryWorkspace = (await get('/v2/workspaces/' + resultReceipt.workspaceId)).workspace
+  await assertWorkspaceMark(desktopDelivery,deliveryWorkspace.color,'dot',deliveryWorkspace.name)
+  await desktopDelivery.click()
   const report = desktop.getByRole('main',{name:'文档阅读页'})
   await report.getByText('核对交付日期').waitFor()
   await until(async () => (await get('/v2/notices/'+resultReceipt.id)).notice.read,'主人打开后登记已读')
@@ -159,6 +161,7 @@ try {
   assert.equal(project.orders.filter(order => order.sessionId === sessionId).length,2)
   assert.equal(project.sessions.find(row => row.id === sessionId).engine,'roster')
   passed('两张工单的交付按工单区分：各自只列本单成员链接的文件')
+  await set(base+'/edit',{color:'rose',expected:{color:project.workspace.color}})
   const mobile = await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN',isMobile:true,hasTouch:true})
   mobile.on('pageerror', error => errors.push(error.message))
   await mobile.bringToFront()
@@ -167,9 +170,13 @@ try {
   await button(mobile,'进入').click()
   await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
   // The same notice, already read on the desktop, opens on the phone and leads back to its order.
-  tray = mobile.getByRole('region',{name:'工单交付提醒'})
+  const tray = mobile.getByRole('region',{name:'工单交付提醒'})
   await button(tray,'查看已读').click()
-  await tray.getByRole('button',{name:/交接清单/}).click()
+  const mobileDelivery = tray.getByRole('button',{name:/交接清单/})
+  await assertWorkspaceMark(mobileDelivery,'rose','dot',deliveryWorkspace.name)
+  assert.ok((await mobileDelivery.innerText()).includes(deliveryWorkspace.name))
+  await mobileDelivery.click()
+  passed('首页未读交付显示工作区颜色，改色后手机已读列表里的同一条交付采用新色')
   const mobileReport = mobile.getByRole('main',{name:'文档阅读页'})
   await mobileReport.getByText('核对交付日期').waitFor()
   await button(mobileReport,'打开工单').click()

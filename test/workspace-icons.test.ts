@@ -82,7 +82,7 @@ it('repairs old automatic images and their create receipts once, retaining all o
     writeFileSync(file, JSON.stringify(board))
 
     const reopened = new WorkspaceV2Store(root, scope)
-    expect(reopened.list()).toEqual([{...unknown,icon:'project',iconMode:'auto'},original])
+    expect(reopened.list()).toMatchObject([{...unknown,icon:'project',iconMode:'auto'},original])
     expect(reopened.createWorkspace(mutation, body).workspace).toEqual(original)
     reopened.dispose()
     const saved = readFileSync(file, 'utf8')

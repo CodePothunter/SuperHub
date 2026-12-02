@@ -45,7 +45,7 @@ interface Options {
   propose?: Propose
   tag?: Tag
   scan?(): Promise<MaterialSource[]>
-  workspaces?(): readonly {id:string;name:string}[]
+  workspaces?(): Readonly<MaterialFilters['workspaces']>
   problem?(error: unknown): void
   now?(): Date
   readMedia?(document: V2Attachment, id: string): DocumentImage | undefined
@@ -257,7 +257,8 @@ export class WorkspaceMaterials {
       workspaceIds.add(row.workspaceId)
       for (const value of row.tags ?? []) if (!tags.has(materialTextKey(value))) tags.set(materialTextKey(value),value)
     }
-    const workspaces = (this.options.workspaces?.() ?? []).filter(row => workspaceIds.has(row.id)).map(({id,name}) => ({id,name}))
+    const workspaces = (this.options.workspaces?.() ?? []).filter(row => workspaceIds.has(row.id))
+      .map(({id,name,color}) => ({id,name,...color && {color}}))
     if (workspaceIds.has('')) workspaces.unshift({id:'',name:'接口人私聊'})
     return {tags:[...tags.values()].sort((a,b) => a.localeCompare(b,'zh-CN')),workspaces}
   }
