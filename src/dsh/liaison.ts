@@ -9,6 +9,7 @@
  *   3. 对话太长时换一段新会话（思路取自 DS-Bot 的 parts.js，做了简化）：事实都在第二大脑里，
  *      交接只需要最近的原话和"去哪里查"，不再让模型另写交接笔记。
  */
+import { MEMORY_STORE_REFUSAL, touchesMemoryStore } from '../core/personal-memory.ts'
 import type { ChatMessage } from './chat.ts'
 import type { Agent, LlmToolRequest, PendingInput, SessionEventLike, Tools } from './ports.ts'
 
@@ -63,10 +64,12 @@ export function knownDeny(exists: (name: string) => boolean, deny: readonly stri
 export function liaisonGuard(isLiaison: (id: string) => boolean, deny: readonly string[] = LIAISON_DENY,
   inactive?: (id: string) => boolean) {
   const blocked = new Set(deny)
-  return (execution: { readonly name: string; readonly agent?: { readonly id: string } }): string | undefined => {
+  return (execution: { readonly name: string; readonly agent?: { readonly id: string }; readonly arguments?: unknown }): string | undefined => {
     const id = execution.agent?.id
     if (!id || !isLiaison(id)) return undefined
     if (inactive?.(id)) return '这次工具调用来自编辑前的对话，请在当前对话继续。'
+    // 不靠沙箱的防护：任何工具的参数（命令文本、文件路径）碰到个人记忆库目录都拒绝。
+    if (touchesMemoryStore(execution.arguments)) return MEMORY_STORE_REFUSAL
     // DSH 远程模块的工具能在别的机器上开会话、发指令、传文件：工作电脑上的事一律走外务的派工和核验
     if (execution.name.startsWith('remote_'))
       return `接口人不能用 ${execution.name} 直接操作别的机器：工作电脑上的事用 chief_inbox 交给外务，经派工和核验回传。`

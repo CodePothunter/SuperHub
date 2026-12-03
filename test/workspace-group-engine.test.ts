@@ -7,6 +7,7 @@ import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import { GroupEngine, GROUP_ADMIN_NOTE, GROUP_DELIVERY, linkedGroupFiles, memberIdentity, memberPrompt, type GroupEngineOptions } from '../src/dsh/workspace-group-engine.ts'
 import { groupRoster, GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from '../src/dsh/workspace-group-members.ts'
 import { GROUP_LIMITS, type GroupEffect } from '../src/dsh/workspace-group-scheduler.ts'
+import { MEMORY_BINDING, type MemoryRef, type MemoryTurnContext } from '../src/core/personal-memory.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
 
 const roots: string[] = []
@@ -60,7 +61,7 @@ const ROSTER: GroupRosterMember[] = [
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
 function setup(options: { dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
-  experience?: GroupEngineOptions['experience'] } = {}) {
+  experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
   const effects: GroupEffect[] = []
@@ -68,7 +69,7 @@ function setup(options: { dir?: string; roster?: GroupRosterMember[]; dsh?: Fake
   const engineOptions: GroupEngineOptions = {
     scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: () => join(dir, 'project'),
     info: () => ({ workspaceName: '方舟评测', goal: '评测方舟模型服务', title: '端点排查' }),
-    roster: () => roster, runners: { dsh, codex }, onEffects: rows => effects.push(...rows), experience: options.experience,
+    roster: () => roster, runners: { dsh, codex }, onEffects: rows => effects.push(...rows), experience: options.experience, memory: options.memory,
     approvals: { pending: filter => [{ id: 'a1', workspaceId: filter.workspaceId!, sessionId: filter.sessionId!, workOrderId: null, turnId: 'c3.1', tool: 'codex', memberId: 'eng',
       command: 'rm -rf build', cwd: dir, reason: '删除文件', requestedAt: '2026-11-24T00:00:00.000Z', expiresAt: '2026-11-24T00:30:00.000Z' }] },
     ...options.now && { now: options.now },
@@ -807,5 +808,135 @@ describe('成员发言里链接的文件', () => {
     expect(lines.at(-1)).toMatchObject({ author: '工程师', attachments: [{ name: '打开报名表', path: join(work, '报名表.md') }] })
     const handed = t.engine.liaisonSay('@工程师 参考 [打开报名表](报名表.md)', { ref: 'start-x' })
     expect(handed.attachments).toBeUndefined()
+  })
+})
+
+/** 假个人记忆：给研究员准备一条记忆；能用的读者由测试决定。 */
+function fakeMemory(allowed: Set<string>) {
+  const prepared: MemoryTurnContext[] = [], stamped: { artifactId: string; turnId: string; refs: readonly MemoryRef[] }[] = []
+  const refs: MemoryRef[] = [{ factId: 'f-1', revision: 1 }]
+  const memory: NonNullable<GroupEngineOptions['memory']> = {
+    async prepareTurn(context) {
+      prepared.push(context)
+      return { turnId: context.turnId, reader: context.reader, epoch: 1, facts: [], refs, text: `${MEMORY_BINDING}[["f-1",1]]\n- 主人有一本青岚谱字帖`, outcome: 'used' }
+    },
+    assertCurrent() {}, recordDelivery() {},
+    usable: (_refs, reader) => allowed.has(reader.principal.kind === 'liaison' ? 'liaison' : reader.principal.staffId),
+    historyUsable: (_refs, reader) => allowed.has(reader.principal.kind === 'liaison' ? 'liaison' : reader.principal.staffId),
+    turnRefs: () => [],
+    stampArtifact: (artifactId, turnId, extra) => { stamped.push({ artifactId, turnId, refs: extra ?? [] }); return [...extra ?? []] },
+  }
+  return { memory, prepared, stamped, refs }
+}
+
+describe('个人记忆在群里', () => {
+  it('只给非工单的 DSH 成员回合准备记忆，读者是名册里的接收者；Codex 与工单回合不准备', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    const owner = t.engine.ownerSay('@研究员 我有哪本字帖？')
+    await flush()
+    const res = t.dsh.last('res').call
+    expect(fake.prepared).toHaveLength(1)
+    expect(fake.prepared[0]).toMatchObject({ reader: { principal: { kind: 'staff', staffId: 'res' }, executor: 'dsh', workspaceId: 'w1' },
+      ownerText: '@研究员 我有哪本字帖？', currentSource: { sourceId: `group:g1:${owner.seq}`, channel: 'group', messageId: 'g-' + owner.seq } })
+    expect(res.memory?.prepared?.outcome).toBe('used')
+    t.engine.ownerSay('@工程师 跑一下测试')
+    await flush()
+    expect(t.codex.last('eng').call.memory?.prepared).toBeUndefined()
+    t.engine.ownerSay('@谋士 看看工单', { workOrderId: 'o1' })
+    await flush()
+    expect(t.dsh.last('adv').call.memory?.prepared).toBeUndefined()
+    expect(fake.prepared).toHaveLength(1)
+  })
+
+  it('用了记忆的成员回复盖上记忆印章；没权限的成员、Codex 和工单回合都看不到这一行，接口人能看到', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 我有哪本字帖？')
+    await flush()
+    const { call, sink } = t.dsh.last('res')
+    sink.finished(call.callId, { text: '你有一本青岚谱字帖', toolCalls: 0, status: 'completed' })
+    const line = t.engine.ledger.all().find(row => row.text === '你有一本青岚谱字帖')!
+    expect(line.memoryRefs).toEqual(fake.refs)
+    expect(fake.stamped).toEqual([{ artifactId: `group-line:g1:${line.traceId ?? 'initial'}:${line.seq}`, turnId: expect.stringContaining('group:g1:'), refs: fake.refs }])
+
+    t.engine.ownerSay('@谋士 上面说了什么？')
+    await flush()
+    expect(t.dsh.last('adv').call.prompt).not.toContain('青岚谱')
+    t.engine.ownerSay('@工程师 上面说了什么？')
+    await flush()
+    expect(t.codex.last('eng').call.prompt).not.toContain('青岚谱')
+    expect(t.engine.projectLiaisonHistory(t.engine.ledger.all(), t.engine.ledger.lastSeq).map(row => row.text)).toContain('你有一本青岚谱字帖')
+    expect(t.engine.projectLiaisonHistory(t.engine.ledger.all(), t.engine.ledger.lastSeq, 'o1').map(row => row.text)).not.toContain('你有一本青岚谱字帖')
+    // 交接协调写出的追问和交办不带记忆标记，所以它的输入里没有带记忆的行。
+    expect(t.engine.projectLiaisonGaps(t.engine.ledger.all(), t.engine.ledger.lastSeq).lines.map(row => row.text)).not.toContain('你有一本青岚谱字帖')
+  })
+
+  it('权限收回后，接口人历史里也滤掉这一行；没有记忆服务时带印章的行一律不给', async () => {
+    const allowed = new Set(['res', 'liaison'])
+    const fake = fakeMemory(allowed)
+    const dir = temp()
+    const t = setup({ dir, memory: fake.memory })
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 我有哪本字帖？')
+    await flush()
+    const { call, sink } = t.dsh.last('res')
+    sink.finished(call.callId, { text: '你有一本青岚谱字帖', toolCalls: 0, status: 'completed' })
+    allowed.delete('liaison')
+    expect(t.engine.projectLiaisonHistory(t.engine.ledger.all(), t.engine.ledger.lastSeq).map(row => row.text)).not.toContain('你有一本青岚谱字帖')
+    t.engine.dispose()
+    const plain = setup({ dir })
+    await plain.engine.start()
+    plain.engine.ownerSay('@研究员 刚才说了什么？')
+    await flush()
+    expect(plain.dsh.last('res').call.prompt).not.toContain('青岚谱')
+  })
+})
+
+describe('个人记忆的二次转述', () => {
+  /** 只有研究员这一回合真的召回了记忆；其余成员靠回放读到。 */
+  function recallFor(allowed: Set<string>, recaller: string) {
+    const fake = fakeMemory(allowed)
+    const base = fake.memory.prepareTurn
+    fake.memory.prepareTurn = async (context, signal) => context.reader.principal.kind === 'staff' && context.reader.principal.staffId === recaller
+      ? base(context, signal) : {turnId: context.turnId, reader: context.reader, epoch: 1, facts: [], refs: [], text: '', outcome: 'not-needed'}
+    return fake
+  }
+
+  it('同区成员读到带印章的群行后自己转述：它的发言也盖章，Codex 读不到', async () => {
+    const fake = recallFor(new Set(['res', 'adv', 'liaison']), 'res')
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 我有哪本字帖？')
+    await flush()
+    const first = t.dsh.last('res')
+    first.sink.finished(first.call.callId, { text: '你有一本青岚谱字帖', toolCalls: 0, status: 'completed' })
+    t.engine.ownerSay('@谋士 把上面研究员说的复述一遍')
+    await flush()
+    const adv = t.dsh.last('adv')
+    expect(adv.call.prompt).toContain('青岚谱')
+    expect(adv.call.memory?.prepared?.outcome).toBe('not-needed')
+    expect(adv.call.memory?.inputRefs).toEqual(fake.refs)
+    adv.sink.finished(adv.call.callId, { text: '研究员说的是青岚谱', toolCalls: 0, status: 'completed' })
+    const retold = t.engine.ledger.all().find(row => row.text === '研究员说的是青岚谱')!
+    expect(retold.memoryRefs).toEqual(fake.refs)
+    t.engine.ownerSay('@工程师 上面说了什么？')
+    await flush()
+    expect(t.codex.last('eng').call.prompt).not.toContain('青岚谱')
+  })
+
+  it('这场原生会话以前放进过、仍可续用的记忆：本回合没召回，发言照样盖章', async () => {
+    const fake = recallFor(new Set(['res', 'liaison']), 'nobody')
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    t.engine.sessions.setMember('res', { kind: 'dsh', cwd: join(t.dir, 'project'), session: 'native-res', memory: fake.refs })
+    t.engine.ownerSay('@研究员 随便聊聊')
+    await flush()
+    const res = t.dsh.last('res')
+    expect(res.call.memory?.prepared?.outcome).toBe('not-needed')
+    res.sink.finished(res.call.callId, { text: '还记得那本青岚谱吗', toolCalls: 0, status: 'completed' })
+    expect(t.engine.ledger.all().find(row => row.text === '还记得那本青岚谱吗')!.memoryRefs).toEqual(fake.refs)
   })
 })

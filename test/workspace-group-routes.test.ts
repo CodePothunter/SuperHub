@@ -28,6 +28,7 @@ import type { EngagementCoordinator, EngagementDecision, EngagementInput, OwnerA
 import type { ExperienceEvidence } from '../src/core/workspace-experience.ts'
 import { createExperienceLearning, type ExperienceLearning } from '../src/dsh/workspace-experience-learning.ts'
 import type { Llm } from '../src/dsh/ports.ts'
+import type { MemoryOwnerSource } from '../src/core/personal-memory.ts'
 
 const scope = 'brain-g'
 const cleanup: (() => void)[] = []
@@ -80,7 +81,8 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string } = {}) {
+function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+  memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const dsh = new FakeRunner(), codex = new FakeRunner()
@@ -114,7 +116,7 @@ function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | '
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -2334,5 +2336,60 @@ describe('群里接口人回合的主人来源', () => {
     expect((await f.call('/owner-actions/' + action!.id + '/reply', {requestId: 'owner-answer', text: 'gpt 6.1 sol high'}, true)).status).toBe(200)
     await waitFor(() => expect(f.dsh.count('liaison')).toBe(calls + 1))
     expect(source(f.dsh.last('liaison').call.callId)).toMatchObject({speakerId: 'owner', text: 'gpt 6.1 sol high', requestId: expect.any(String)})
+  })
+})
+
+describe('个人记忆：主人在群里说的话登记为来源', () => {
+  function memorySpy() {
+    let broken = false
+    const recorded: MemoryOwnerSource[] = [], superseded: string[] = [], retracted: string[] = []
+    const memory = {
+      recordOwnerSource: (source: MemoryOwnerSource) => { if (broken) throw new Error('库暂时不可用'); recorded.push(source) },
+      supersedeOwnerSource: (sourceId: string) => { superseded.push(sourceId) },
+      retractSession: (sessionId: string) => { retracted.push(sessionId) },
+    }
+    return { memory, recorded, superseded, retracted, ids: () => [...new Set(recorded.map(row => row.sourceId))], break: (value: boolean) => { broken = value } }
+  }
+
+  it('没有经验学习器也照样在成功返回前登记；只登记主人的话，重放不重复；删除会话收回来源', async () => {
+    const spy = memorySpy()
+    const f = fixture({ memory: spy.memory })
+    const ws = await f.workspace(), session = await f.group(ws)
+    const said = await f.say(session, '@研究员 我有一本青岚谱字帖，最近搁置了')
+    expect(said.status).toBe(200)
+    const seq = Number(said.data.messageId.slice(2))
+    expect(spy.recorded).toEqual([expect.objectContaining({ sourceId: `group:${session.id}:${seq}`, channel: 'group', revision: 'initial',
+      workspaceId: ws.id, sessionId: session.id, messageId: said.data.messageId, text: '@研究员 我有一本青岚谱字帖，最近搁置了' })])
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '记下了。', false)
+    expect(spy.ids()).toEqual([`group:${session.id}:${seq}`])
+    const body = { requestId: 'same-words', text: '再说一遍' }
+    await f.call('/' + ws.id + '/sessions/' + session.id + '/messages', body)
+    await f.call('/' + ws.id + '/sessions/' + session.id + '/messages', body)
+    expect(spy.ids()).toHaveLength(2)
+    expect((await f.call('/' + ws.id + '/sessions/' + session.id + '/delete', { requestId: f.id() })).status).toBe(200)
+    expect(spy.retracted).toEqual([session.id])
+  })
+
+  it('账本已写、登记失败或重启打断：之后在这个群发言时补登；改稿作废旧来源并登记新原话', async () => {
+    const spy = memorySpy()
+    const f = fixture({ memory: spy.memory })
+    const ws = await f.workspace(), session = await f.group(ws)
+    spy.break(true)
+    const lost = await f.say(session, '我周末一般在家练字')
+    expect(lost.status).toBe(200)
+    expect(spy.recorded).toEqual([])
+    spy.break(false)
+    f.restart()
+    const next = await f.say(session, '@研究员 帮我排一下周末')
+    expect(spy.ids()).toEqual(expect.arrayContaining([`group:${session.id}:${lost.data.messageId.slice(2)}`, `group:${session.id}:${next.data.messageId.slice(2)}`]))
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '好的。', false)
+
+    const edit = await f.call<{ traceId: string; messageId: string }>('/' + ws.id + '/sessions/' + session.id + '/messages/' + next.data.messageId + '/edit',
+      { requestId: f.id(), expectedTraceId: 'initial', text: '@研究员 帮我排一下周日' })
+    expect(edit.status).toBe(200)
+    expect(spy.superseded).toEqual([`group:${session.id}:${next.data.messageId.slice(2)}`])
+    expect(spy.recorded.at(-1)).toMatchObject({ text: '@研究员 帮我排一下周日', revision: edit.data.traceId, traceId: edit.data.traceId })
   })
 })

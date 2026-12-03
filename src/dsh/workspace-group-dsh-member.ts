@@ -27,6 +27,7 @@ import { applySelection } from './models.ts'
 import type { Agent, HostContext, Logger, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from './ports.ts'
 import { appendCommandLog } from './workspace-command-log.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
+import { mergeMemoryRefs, touchesHostRecords, touchesMemoryStore, HOST_RECORDS_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../core/personal-memory.ts'
 import { experienceHistory, experiencePrompt, experienceRevoked, groupCallKey, MemberInputError, memberInputs, memoriesRevoked, seenMemories, toolDetail, type GroupIdentity, type LiveInputSteer, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
 /** 群成员不能用的工具：弹窗提问（SuperHub 看不到）、会派出子会话的（逃出按会话的把关）、插件管理。 */
@@ -81,6 +82,9 @@ interface Tracker {
   /** 会话已认领这次投递的请求。 */
   taken: boolean
   experienceRecorded?: true
+  /** 个人记忆：这一回合真的放进了请求（核对通过）；已记过“送达”。 */
+  memorySent?: true
+  memoryRecorded?: true
   /** 认领它的那一轮（turn 编号；并进别人的一轮时可能不知道）。 */
   claimed?: number
   lastTurnStart?: number
@@ -101,6 +105,10 @@ export interface DshMemberRunnerOptions {
   gate?: Pick<CodingGate, 'open'>
   /** 算作团队协作、不算开工的工具名。 */
   teamTools?: ReadonlySet<string>
+  /** 宿主内部记录的绝对路径（大脑 ops/、DSH 会话日志与配置、插件私有目录）：群成员的工具参数碰到就拒绝。 */
+  hostRecords?: readonly string[]
+  /** 不带子路径时也拒绝的目录（大脑根目录）。 */
+  hostRoots?: readonly string[]
   logger?: Logger
 }
 
@@ -126,6 +134,8 @@ export class DshMemberRunner implements MemberRunner {
     add(ctx.tools?.guard?.(execution => {
       const id = execution.agent?.id
       if (!id?.startsWith(this.prefix)) return
+      if (touchesMemoryStore(execution.arguments)) return MEMORY_STORE_REFUSAL
+      if (touchesHostRecords(execution.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return HOST_RECORDS_REFUSAL
       const tracker = this.bySession.get(id)
       if (tracker) {
         try { this.assertExperience(tracker) }
@@ -152,7 +162,9 @@ export class DshMemberRunner implements MemberRunner {
     const invalidHistory = call.experience
       ? !!binding?.memories?.length || experienceRevoked(call.experience, binding?.experience)
       : memoriesRevoked(binding, call.member)
-    const revoked = !!known && invalidHistory
+    // 这场会话里放进过的个人记忆：失效了、换到工单回合（② 里不用记忆）或没有记忆服务可核对时，换新会话。
+    const memoryStale = !!binding?.memory?.length && (!call.memory || !!call.workOrderId || !call.memory.port.historyUsable(binding.memory, call.memory.reader))
+    const revoked = !!known && (invalidHistory || memoryStale)
     const ownerReplayOnly = !!call.experience && (invalidHistory || binding?.ownerReplayOnly === true || latest?.ownerReplayOnly === true)
     const sessionId = revoked ? `${base}-${randomUUID().slice(0, 8)}` : known ?? base
     if (this.bySession.has(sessionId)) throw new Error(`${call.member.name} 在本群还有一回合没结束。`)
@@ -165,6 +177,7 @@ export class DshMemberRunner implements MemberRunner {
       ...ownerReplayOnly && {ownerReplayOnly:true},
       ...(call.experience ? {experience: experienceHistory(sessionId === known ? binding?.experience : undefined)}
         : {memories: seenMemories(binding, call.member, sessionId !== known)}),
+      ...sessionId === known && binding?.memory?.length && {memory: binding.memory},
     })
     const tracker: Tracker = { key:groupCallKey(call.group, call.callId), call, sink, sessionId, request: '', push: 0, taken: false, toolCalls: 0, cancelled: false, eventSeq: 0, steers: [] }
     // A new session has none of the group's earlier lines: it reads the recent ones instead of only what is new.
@@ -193,10 +206,17 @@ export class DshMemberRunner implements MemberRunner {
   }
 
   /** 登记、开把关、记下投递，再投递；没送达就全部撤回。 */
-  private async submit(tracker: Tracker, requestId: string, mode: 'queue' | 'steer', text: string, materials: MemberInputs) {
+  private async submit(tracker: Tracker, requestId: string, mode: 'queue' | 'steer', text: string, materials: MemberInputs, steerRefs?: readonly MemoryRef[]) {
     const signal = AbortSignal.timeout(PROMPT_TIMEOUT_MS)
     const selection = tracker.call.experience
-    const body = mode === 'queue' && selection ? experiencePrompt(selection) + '\n\n' + text : text
+    const prepared = tracker.call.memory?.prepared
+    let memoryText = ''
+    if (mode === 'queue' && tracker.push === 1 && prepared?.outcome === 'used' && prepared.text) {
+      // 发出前再核对一次：权限变了就丢掉，本轮不带记忆。
+      try { tracker.call.memory!.port.assertCurrent(prepared); memoryText = prepared.text }
+      catch { this.options.logger?.warn('群成员 %s 的个人记忆已失效，本轮不带记忆', tracker.call.member.name) }
+    }
+    const body = [mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
     const content: NativePromptPart[] = [{type: 'text', text: body}]
     const refs = memberInputs(materials)
     if (refs.length) {
@@ -215,6 +235,24 @@ export class DshMemberRunner implements MemberRunner {
       if (binding?.session !== sessionId) throw new Error('群成员的会话已改变')
       // An uncertain delivery must still prevent unsafe resumption after a future revocation.
       call.group.sessions.setMember(call.member.id, {...binding, experience: experienceHistory(binding.experience, selection.entries)})
+    }
+    // 这场会话里将会有的个人记忆：本轮注入的，加上回放进来的、用到过记忆的群行。
+    const carried = mergeMemoryRefs(memoryText && prepared ? prepared.refs : [],
+      mode === 'queue' && tracker.push === 1 ? tracker.call.memory?.inputRefs : mode === 'steer' ? steerRefs : [])
+    if (carried.length) {
+      const {call, sessionId} = tracker
+      const binding = call.group.sessions.member(call.member.id)
+      if (binding?.session !== sessionId) throw new Error('群成员的会话已改变')
+      // 没能确认送达也记下：以后撤权时这场会话不能再续用。
+      call.group.sessions.setMember(call.member.id, {...binding, memory: mergeMemoryRefs(binding.memory, carried)})
+      const live = call.group.sessions.live(call.callId)
+      if (live) call.group.sessions.setLive(call.callId, {...live, memory: mergeMemoryRefs(live.memory, carried), memoryTurn: tracker.call.memory?.turnId ?? live.memoryTurn})
+    }
+    if (memoryText && prepared) {
+      const {call, sessionId} = tracker
+      tracker.memorySent = true
+      try { call.memory!.port.recordDelivery(prepared, {turnId: prepared.turnId, sessionId: call.group.groupId, nativeSessionId: sessionId, executorId: call.member.id}, 'selected') }
+      catch (error) { this.options.logger?.warn('群成员 %s 的记忆回执没记下：%s', call.member.name, String(error)) }
     }
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
     try {
@@ -279,7 +317,7 @@ export class DshMemberRunner implements MemberRunner {
     tracker.steers.push(entry)
     const drop = () => { tracker.steers = tracker.steers.filter(row => row !== entry) }
     try {
-      await this.submit(tracker, request, 'steer', words.text, words)
+      await this.submit(tracker, request, 'steer', words.text, words, words.memoryRefs)
     } catch (error) {
       drop()
       if (stored) tracker.call.group.sessions.inputSteer(callId, request)
@@ -392,6 +430,12 @@ export class DshMemberRunner implements MemberRunner {
     return { callId, workspaceId: group.workspaceId, groupId: group.groupId, memberId: member.id }
   }
 
+  /** 这个会话当前这一轮已经把个人记忆发给了成员（建单、派单等转交要挡住）。 */
+  memoryTouched(sessionId: string): boolean {
+    const tracker = this.bySession.get(sessionId)
+    return !!tracker && !tracker.cancelled && this.byCall.get(tracker.key) === tracker && !!tracker.memorySent
+  }
+
   dispose() {
     this.disposed = true
     for (const tracker of this.byCall.values()) tracker.lease?.close()
@@ -484,7 +528,7 @@ export class DshMemberRunner implements MemberRunner {
     }
     if (event.type === 'turn/start' && typeof data.turn === 'number') tracker.lastTurnStart = data.turn
     if (!tracker.taken) return
-    if (modelResponded(event,tracker.claimed)) this.recordExperience(tracker)
+    if (modelResponded(event,tracker.claimed)) { this.recordExperience(tracker); this.recordMemory(tracker) }
     if (event.type === 'assistant/message' || event.type === 'tool/call' || event.type === 'turn/end') {
       try { this.assertExperience(tracker) }
       catch {
@@ -554,6 +598,16 @@ export class DshMemberRunner implements MemberRunner {
     } catch (error) { this.options.logger?.warn('群成员 %s 的经验回执没记下：%s', call.member.name, String(error)) }
   }
 
+  /** 模型对带记忆的这一句有了回应：记“已送达”（只记一次）。 */
+  private recordMemory(tracker: Tracker) {
+    const {call} = tracker
+    const prepared = call.memory?.prepared
+    if (!tracker.memorySent || tracker.memoryRecorded || !prepared) return
+    tracker.memoryRecorded = true
+    try { call.memory!.port.recordDelivery(prepared, {turnId: prepared.turnId, sessionId: call.group.groupId, nativeSessionId: tracker.sessionId, executorId: call.member.id}, 'delivered') }
+    catch (error) { this.options.logger?.warn('群成员 %s 的记忆回执没记下：%s', call.member.name, String(error)) }
+  }
+
   private cancelNative(sessionId: string) {
     try { this.ctx.sessionController.cancel?.({sessionId}) }
     catch (error) { this.options.logger?.warn('群成员会话不能停止：%s', String(error)) }
@@ -603,7 +657,10 @@ export class DshMemberRunner implements MemberRunner {
 
   private async preExecute(call: NativeToolCall, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> {
     const id = call.agent?.id
-    if (!this.isMemberSession(id) || !(GATED_TOOLS as readonly string[]).includes(call.name)) return next()
+    if (!this.isMemberSession(id)) return next()
+    if (touchesMemoryStore(call.arguments)) return { kind: 'deny', reason: MEMORY_STORE_REFUSAL }
+    if (touchesHostRecords(call.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return { kind: 'deny', reason: HOST_RECORDS_REFUSAL }
+    if (!(GATED_TOOLS as readonly string[]).includes(call.name)) return next()
     const args = obj(call.arguments)
     const tracker = this.bySession.get(id!)
     const lease = tracker?.lease

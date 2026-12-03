@@ -23,6 +23,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Worklines } from './worklines.ts'
 import type { Agent, HostContext, SessionEventLike, ToolExecution } from './ports.ts'
 import { describeCustom, SECTION_IDS, TAB_IDS } from '../core/custom.ts'
+import { MEMORY_HANDOFF_REFUSAL, memoryHandoff } from '../core/personal-memory.ts'
 import type { ExportResult, ExportTarget } from '../core/export.ts'
 import type { CustomStore } from './custom-store.ts'
 import { briefCard, briefText, stageLabel, ticketDetail, ticketThread, toolCard, warroomState, type StateDeps } from './view.ts'
@@ -169,7 +170,7 @@ export interface ScheduleAccess { store: ScheduleStore; timeZone: string; now?: 
  */
 export interface GroupTurn { workspaceId?: string; owner?: { requestId: string; text: string } }
 
-export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; isLiaison: (id: string) => boolean; lookup: AgentLookup; worklines?: Worklines; readOnlyExecution?: (id: string) => boolean; executionBinding?: (id: string) => { ticketId: string; assignmentId: string } | undefined; schedules: ScheduleAccess; ui: UiControl; control: ChiefControl; importer: Importer; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; groups?: Pick<WorkspaceGroupHost, 'refresh'>; groupTurn?: (agentId: string) => GroupTurn | undefined; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
+export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; isLiaison: (id: string) => boolean; lookup: AgentLookup; worklines?: Worklines; readOnlyExecution?: (id: string) => boolean; executionBinding?: (id: string) => { ticketId: string; assignmentId: string } | undefined; schedules: ScheduleAccess; ui: UiControl; control: ChiefControl; importer: Importer; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; groups?: Pick<WorkspaceGroupHost, 'refresh'>; groupTurn?: (agentId: string) => GroupTurn | undefined; memoryTouched?: (agentId: string) => boolean; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
   activeLiaison?: (id: string) => boolean; workspaceDialogue?: LiaisonDialogue; workspaceDialogueStatus?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueStatus'];
   liaisonOrderDocuments?: ReturnType<typeof workspaceV2Routes>['liaisonOrderDocuments'];
   workspaceHistory?: (id: string) => readonly SessionEventLike[];
@@ -278,6 +279,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   const register = (definition: Parameters<HostContext['tools']['register']>[0], options?: Parameters<HostContext['tools']['register']>[1]) => ctx.tools.register({ ...definition, execute: async (args, execution) => {
     const id = (execution as ToolExecution & { agent?: { id: string } }).agent?.id
     if (id && deps.readOnlyExecution?.(id) && !(['chief_lookup', 'chief_brief'].includes(definition.name) || (definition.name === 'chief_ticket' && args.action === 'view'))) throw new Error('交付讨论只读，写操作需主人显式转为跟进工单')
+    // 本轮已带上个人记忆：建单、派单、开会话、讨论和转交执行一律停在落单之前（工单记忆由后续子任务放开）。
+    if (id && memoryHandoff(definition.name, args) && deps.memoryTouched?.(id)) throw new Error(MEMORY_HANDOFF_REFUSAL)
     try { return jsonSafe(await definition.execute(args, execution), definition.name) }
     catch (error) {
       if (error instanceof WorkspaceTargetChoices) return jsonSafe(error.result(), definition.name)

@@ -36,6 +36,8 @@ export interface Settings {
   liaisonModel?: string
   /** 接口人的思考深度（所选模型 reasoning.efforts 里的 id）；不设时用模型默认。只在指定了模型时有效。 */
   liaisonReasoningEffort?: string
+  /** 个人记忆总开关：只存 false（关闭）；缺省为开。关闭时不登记、不抽取、不召回，库里的数据和忘记指纹保留。 */
+  personalMemory?: false
 }
 
 export interface LiaisonBinding { session: string; brain: string; base?: string; parts?: string[] }
@@ -82,10 +84,11 @@ function normalize(raw: unknown): Settings {
     } } : {},
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') ? { liaisonModel: r.liaisonModel } : {},
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') && typeof r.liaisonReasoningEffort === 'string' && r.liaisonReasoningEffort ? { liaisonReasoningEffort: r.liaisonReasoningEffort } : {},
+    ...r.personalMemory === false ? { personalMemory: false as const } : {},
   }
 }
 
-export type SettingsPatch = Partial<Omit<Settings, 'mobile'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined }
+export type SettingsPatch = Partial<Omit<Settings, 'mobile' | 'personalMemory'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined; personalMemory?: boolean }
 
 export class SettingsStore {
   readonly file: string
@@ -115,6 +118,7 @@ export class SettingsStore {
     if (patch.notifyUrl === '') delete merged.notifyUrl
     if (patch.liaisonModel === '') delete merged.liaisonModel
     if (patch.liaisonReasoningEffort === '') delete merged.liaisonReasoningEffort
+    if (patch.personalMemory === true) delete merged.personalMemory
     if (patch.notifyUrl && !/^https?:\/\//.test(patch.notifyUrl)) throw new Error('推送地址要以 http:// 或 https:// 开头')
     if (patch.timeZone !== undefined && !validTimeZone(patch.timeZone)) throw new Error(`不认识的时区：${patch.timeZone}`)
     if (patch.concurrency !== undefined && !(Number.isInteger(patch.concurrency) && patch.concurrency >= 1 && patch.concurrency <= 6)) throw new Error('并发数是 1 到 6 的整数')

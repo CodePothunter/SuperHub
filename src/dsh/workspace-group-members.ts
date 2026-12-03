@@ -15,6 +15,8 @@ import { nameProblem } from '../core/mentions.ts'
 import type { Staff } from '../core/model.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
 import type { StaffContext, StaffMember } from '../core/workspace-staff.ts'
+import type { MemoryReader, MemoryRef, PreparedMemory } from '../core/personal-memory.ts'
+import type { PersonalMemoryService } from './personal-memory.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ModelSelection } from './ports.ts'
 import { teammateSelection, type ModelDefaults } from './staff-models.ts'
@@ -115,9 +117,22 @@ export interface MemberCall extends MemberInputs {
   ownerRecapInputs?: MemberInputs
   experience?: ExperienceSelection
   workOrderId?: string
+  /** 个人记忆：本轮准备好的结果（只给 DSH 成员），以及核对这场原生会话历史用的读者和端口。 */
+  memory?: MemberMemory
+}
+/** 群引擎交给 DSH 成员运行器的个人记忆。Codex / Claude Code 成员永远拿不到 `prepared`。 */
+export interface MemberMemory {
+  reader: MemoryReader
+  turnId: string
+  prepared?: PreparedMemory
+  /** 这一回合的群行输入里（原样回放给它的、用到过个人记忆的群行）带着的版本：二次转述也要能过滤。 */
+  inputRefs?: MemoryRef[]
+  port: Pick<PersonalMemoryService, 'assertCurrent' | 'recordDelivery' | 'historyUsable'>
 }
 export type MemberReattach = Omit<MemberCall, 'prompt' | 'recap' | 'recapInputs' | 'ownerRecapInputs' | keyof MemberInputs>
-export interface MemberWords extends MemberInputs { id: string; text: string }
+export interface MemberWords extends MemberInputs { id: string; text: string
+  /** 这次插话带进去的群行用过的个人记忆版本：之后这场会话里的发言照样盖章，撤权时这场会话不再续用。 */
+  memoryRefs?: MemoryRef[] }
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
 
@@ -250,6 +265,8 @@ export interface MemberSessionBinding {
   ownerReplayOnly?: true
   workOrderId?: string
   inputScoped?: true
+  /** 这场原生会话里可能已经放进过的个人记忆版本（含没能确认送达的）。失效、换到工单回合或关掉个人记忆时换新会话。 */
+  memory?: MemoryRef[]
 }
 
 /** 经验的指纹（只存指纹，不在映射里再存一份原文）。 */
@@ -265,7 +282,9 @@ export const seenMemories = (binding: Pick<MemberSessionBinding, 'memories'> | u
   [...new Set([...fresh ? [] : binding?.memories ?? [], ...memoryMarks(member.memories)])]
 /** 正在跑的一回合投递了什么：DSH 会话里那条请求的 id，第几次推送，以及已经转给调度器的最后一个会话事件序号。 */
 export interface LiveInputSteer { request: string; id: string; refs: ChatInputAttachment[] }
-export interface LiveCallBinding { memberId: string; session: string; request: string; push: number; eventSeq?: number; at: string; inputAttachments?: ChatInputAttachment[]; inputSteers?: LiveInputSteer[]; experience?: ExperienceRef[] }
+export interface LiveCallBinding { memberId: string; session: string; request: string; push: number; eventSeq?: number; at: string; inputAttachments?: ChatInputAttachment[]; inputSteers?: LiveInputSteer[]; experience?: ExperienceRef[]
+  /** 这一回合放进请求的个人记忆版本和回合号：重启续上后照样给它的发言盖章。 */
+  memory?: MemoryRef[]; memoryTurn?: string }
 interface MembersFile { version: 1; members: Record<string, MemberSessionBinding>; live: Record<string, LiveCallBinding>; orders?: Record<string, MemberSessionBinding> }
 
 const emptyMembers = (): MembersFile => ({ version: 1, members: {}, live: {} })
@@ -350,7 +369,8 @@ export class GroupMemberSessions {
       && previous.ownerReplayOnly === binding.ownerReplayOnly
       && JSON.stringify(previous.experience) === JSON.stringify(binding.experience)
       && JSON.stringify(previous.experienceSeen) === JSON.stringify(binding.experienceSeen)
-      && JSON.stringify(previous.memories ?? []) === JSON.stringify(binding.memories ?? [])) return
+      && JSON.stringify(previous.memories ?? []) === JSON.stringify(binding.memories ?? [])
+      && JSON.stringify(previous.memory ?? []) === JSON.stringify(binding.memory ?? [])) return
     const next = {...binding, at: new Date(this.now()).toISOString()}
     this.write({ ...data, members: { ...data.members, [memberId]: next }, ...next.inputScoped && {orders: {...data.orders, [orderBinding(memberId, binding.workOrderId)]: next}} })
   }
