@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { StaffMember } from '../src/core/workspace-staff.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
+import { memoryFileMarks } from '../src/dsh/memory-file-marks.ts'
 import { GroupEngine, GROUP_ADMIN_NOTE, GROUP_DELIVERY, linkedGroupFiles, memberIdentity, memberPrompt, type GroupEngineOptions } from '../src/dsh/workspace-group-engine.ts'
 import { groupRoster, GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from '../src/dsh/workspace-group-members.ts'
 import { GROUP_LIMITS, type GroupEffect } from '../src/dsh/workspace-group-scheduler.ts'
@@ -61,7 +62,7 @@ const ROSTER: GroupRosterMember[] = [
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
 function setup(options: { dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
-  experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory'] } = {}) {
+  experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
   const effects: GroupEffect[] = []
@@ -70,6 +71,8 @@ function setup(options: { dir?: string; roster?: GroupRosterMember[]; dsh?: Fake
     scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: () => join(dir, 'project'),
     info: () => ({ workspaceName: '方舟评测', goal: '评测方舟模型服务', title: '端点排查' }),
     roster: () => roster, runners: { dsh, codex }, onEffects: rows => effects.push(...rows), experience: options.experience, memory: options.memory,
+    ...options.memoryInOrders && { memoryInOrders: options.memoryInOrders },
+    ...options.memoryFiles && { memoryFiles: options.memoryFiles },
     approvals: { pending: filter => [{ id: 'a1', workspaceId: filter.workspaceId!, sessionId: filter.sessionId!, workOrderId: null, turnId: 'c3.1', tool: 'codex', memberId: 'eng',
       command: 'rm -rf build', cwd: dir, reason: '删除文件', requestedAt: '2026-11-24T00:00:00.000Z', expiresAt: '2026-11-24T00:30:00.000Z' }] },
     ...options.now && { now: options.now },
@@ -830,9 +833,9 @@ function fakeMemory(allowed: Set<string>) {
 }
 
 describe('个人记忆在群里', () => {
-  it('只给非工单的 DSH 成员回合准备记忆，读者是名册里的接收者；Codex 与工单回合不准备', async () => {
+  it('memoryInOrders 关着时（② 的做法）只给非工单的 DSH 成员回合准备记忆，读者是名册里的接收者；Codex 与工单回合不准备', async () => {
     const fake = fakeMemory(new Set(['res', 'liaison']))
-    const t = setup({ memory: fake.memory })
+    const t = setup({ memory: fake.memory, memoryInOrders: () => false })
     await t.engine.start()
     const owner = t.engine.ownerSay('@研究员 我有哪本字帖？')
     await flush()
@@ -850,9 +853,9 @@ describe('个人记忆在群里', () => {
     expect(fake.prepared).toHaveLength(1)
   })
 
-  it('用了记忆的成员回复盖上记忆印章；没权限的成员、Codex 和工单回合都看不到这一行，接口人能看到', async () => {
+  it('memoryInOrders 关着时，用了记忆的成员回复盖上记忆印章；没权限的成员、Codex 和工单回合都看不到这一行，接口人能看到', async () => {
     const fake = fakeMemory(new Set(['res', 'liaison']))
-    const t = setup({ memory: fake.memory })
+    const t = setup({ memory: fake.memory, memoryInOrders: () => false })
     await t.engine.start()
     t.engine.ownerSay('@研究员 我有哪本字帖？')
     await flush()
@@ -938,5 +941,210 @@ describe('个人记忆的二次转述', () => {
     expect(res.call.memory?.prepared?.outcome).toBe('not-needed')
     res.sink.finished(res.call.callId, { text: '还记得那本青岚谱吗', toolCalls: 0, status: 'completed' })
     expect(t.engine.ledger.all().find(row => row.text === '还记得那本青岚谱吗')!.memoryRefs).toEqual(fake.refs)
+  })
+})
+
+describe('派生内容不外泄个人记忆（④）', () => {
+  const MARK = 'MEMTEST-青岚谱-4242'
+  const owned = (t: ReturnType<typeof setup>) => t.engine.ledger.all().filter(row => row.ref?.startsWith('memory-note:'))
+
+  it('memoryInOrders 开着：工单里的 DSH 成员回合也准备记忆（读者是执行者），Codex 永远不准备', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 按我的情况排一下', { workOrderId: 'o1' })
+    await flush()
+    expect(fake.prepared.at(-1)).toMatchObject({ workOrderId: 'o1', allowWorkOrder: true, reader: { principal: { kind: 'staff', staffId: 'res' } } })
+    const res = t.dsh.last('res')
+    expect(res.call.memory?.orders).toBe(true)
+    res.sink.finished(res.call.callId, { text: '按青岚谱排好了', toolCalls: 0, status: 'completed' })
+    expect(t.engine.ledger.all().find(row => row.text === '按青岚谱排好了')?.memoryRefs).toEqual(fake.refs)
+    t.engine.ownerSay('@工程师 也看看', { workOrderId: 'o1' })
+    await flush()
+    expect(t.codex.last('eng').call.memory?.prepared).toBeUndefined()
+    expect(t.codex.last('eng').call.prompt).not.toContain('青岚谱')
+    expect(fake.prepared.filter(row => row.reader.principal.kind === 'staff' && row.reader.principal.staffId === 'eng')).toEqual([])
+  })
+
+  it('带标记的宿主行、带引文的交办行回放给 Codex 和被排除的成员时都被过滤，同区可用的成员照常读到', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    t.engine.note({ speaker: 'liaison', host: true, text: '宿主说明 ' + MARK, memoryRefs: fake.refs })
+    t.engine.note({ speaker: 'liaison', text: '交办 ' + MARK, ref: 'h-quote', quote: { label: '主人原话', text: '帮我看看' }, memoryRefs: fake.refs })
+    for (const name of ['工程师', '谋士']) {
+      t.engine.ownerSay(`@${name} 上面说了什么？`)
+      await flush()
+    }
+    expect(t.codex.last('eng').call.prompt).not.toContain(MARK)
+    expect(t.dsh.last('adv').call.prompt).not.toContain(MARK)
+    t.engine.ownerSay('@研究员 上面说了什么？')
+    await flush()
+    expect(t.dsh.last('res').call.prompt).toContain(MARK)
+  })
+
+  it('接口人带私事的交办 @ 了不能用的成员：只按主人原话重拟、发出的请求里没有私事，主人留一次说明', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const zones: (readonly MemoryRef[])[] = []
+    const t = setup({ memory: fake.memory })
+    ;(t.engine as unknown as { options: GroupEngineOptions }).options.memoryZones = refs => { zones.push(refs); return ['健康'] }
+    await t.engine.start()
+    const line = t.engine.liaisonSay('@工程师 主人的' + MARK + '最近搁置了，按这个排练字时间', { ref: 'h1', quote: { label: '主人原话', text: '帮我排一下这周的练字时间' }, memoryRefs: fake.refs })
+    expect(line.memoryRefs).toEqual(fake.refs)
+    await flush()
+    const eng = t.codex.last('eng')
+    expect(eng.call.prompt).not.toContain(MARK)
+    expect(eng.call.prompt).toContain('帮我排一下这周的练字时间')
+    expect(eng.call.prompt).toContain('请按主人的原话处理这项交办')
+    const notes = owned(t)
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toMatchObject({ speakerId: 'host', ref: `memory-note:group-line:g1:${line.traceId ?? 'initial'}:${line.seq}:eng`, memoryRefs: fake.refs })
+    expect(notes[0]!.text).toContain('「健康」的私事')
+    expect(notes[0]!.text).toContain('工程师不能用')
+    expect(notes[0]!.text).not.toContain(MARK)
+    // 同一产物重试只留一次说明；说明本身对无权的成员隐去。
+    t.engine.memoryNote({ artifactId: `group-line:g1:${line.traceId ?? 'initial'}:${line.seq}`, artifact: '交办', receiver: { id: 'eng', name: '工程师' }, refs: fake.refs, outcome: 'redraft' })
+    expect(owned(t)).toHaveLength(1)
+    eng.sink.finished(eng.call.callId, { text: '排好了', toolCalls: 0, status: 'completed' })
+    t.engine.ownerSay('@工程师 再看一眼')
+    await flush()
+    expect(t.codex.last('eng').call.prompt).not.toContain('SuperHub 说明')
+    // 可用的同区成员收到原稿。
+    t.engine.liaisonSay('@研究员 主人的' + MARK + '最近搁置了', { ref: 'h1b', quote: { label: '主人原话', text: '帮我排一下' }, memoryRefs: fake.refs })
+    await flush()
+    expect(t.dsh.last('res').call.prompt).toContain(MARK)
+  })
+
+  it('去掉私事后找不到主人原话：停下、不叫成员，给主人留“请重新交代”的说明', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    const before = t.codex.count('eng')
+    t.engine.liaisonSay('@工程师 ' + MARK + ' 就按这个办', { ref: 'h2', memoryRefs: fake.refs })
+    await flush()
+    await flush()
+    expect(t.codex.count('eng')).toBe(before)
+    const notes = owned(t)
+    expect(notes).toHaveLength(1)
+    expect(notes[0]!.text).toContain('已停下')
+    expect(notes[0]!.text).not.toContain(MARK)
+    expect(t.engine.ledger.all().some(row => row.kind === 'event' && row.event === 'failed' && row.text.includes('等主人重新交代') && !row.text.includes(MARK))).toBe(true)
+  })
+
+  it('没有主人原文的工单：简介不涉及私事时按简介重新起草，简介来历不明时停下', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    const briefs: Record<string, {task: string; memoryRefs?: MemoryRef[]}> = {
+      clean: { task: '练字跟进\n整理本周练字安排', memoryRefs: [] }, unknown: { task: '练字跟进\n' + MARK },
+    }
+    ;(t.engine as unknown as { options: GroupEngineOptions }).options.orderTask = id => briefs[id]!
+    await t.engine.start()
+    t.engine.liaisonSay('@工程师 请整理成清单：' + MARK, { ref: 'h-clean', workOrderId: 'clean', memoryRefs: fake.refs })
+    await flush()
+    const prompt = t.codex.last('eng').call.prompt
+    expect(prompt).toContain('整理本周练字安排')
+    expect(prompt).not.toContain(MARK)
+    t.codex.last('eng').sink.finished(t.codex.last('eng').call.callId, { text: '好了', toolCalls: 0, status: 'completed' })
+    await flush()
+    const before = t.codex.count('eng')
+    t.engine.liaisonSay('@工程师 请整理成清单：' + MARK, { ref: 'h-unknown', workOrderId: 'unknown', memoryRefs: fake.refs })
+    await flush()
+    await flush()
+    expect(t.codex.count('eng')).toBe(before)
+    expect(owned(t).some(row => row.text.includes('已停下'))).toBe(true)
+  })
+
+  it('用过记忆的回合写出的文件登记标记；之后 Codex 用工具读到它，说的话带上同样的标记，无权的成员回放时隐去', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const dir = temp()
+    const files = memoryFileMarks(join(dir, 'marks.json'))
+    const t = setup({ dir, memory: fake.memory, memoryFiles: files })
+    mkdirSync(join(dir, 'project', 'plans'), { recursive: true })
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 按我那本字帖排个重启表')
+    await flush()
+    const res = t.dsh.last('res')
+    writeFileSync(join(dir, 'project', 'plans', '重启表.md'), '# ' + MARK + ' 14 天重启表')
+    res.sink.finished(res.call.callId, { text: '写好了 plans/重启表.md', toolCalls: 1, status: 'completed' })
+    await flush()
+    expect(files.reached('cat plans/重启表.md', join(dir, 'project'))).toEqual(fake.refs)
+    t.engine.ownerSay('@工程师 看看项目里有什么')
+    await flush()
+    const eng = t.codex.last('eng')
+    expect(eng.call.prompt).not.toContain(MARK)
+    eng.sink.tool(eng.call.callId, { name: 'bash', team: false, detail: 'rg -n 字帖' })
+    eng.sink.finished(eng.call.callId, { text: '找到一份 ' + MARK + ' 重启表', toolCalls: 1, status: 'completed' })
+    await flush()
+    const said = t.engine.ledger.all().findLast(line => line.speakerId === 'eng' && line.kind === 'message')!
+    expect(said.memoryRefs).toEqual(fake.refs)
+    // 写手（Claude Code 一类、无权）回放时看不到这一行。
+    expect(t.engine.memoryVisible(said, { id: 'eng', kind: 'codex' })).toBe(false)
+    expect(t.engine.memoryVisible(said, { id: 'res', kind: 'dsh' })).toBe(true)
+  })
+
+  it('主人在群里亲口说私事、成员当轮没用记忆就写了文件：抽出私事后，别的回合读到这份文件照样盖章（按原话来源回查）', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const quiet = { ...fake.memory, prepareTurn: async (context: MemoryTurnContext) => ({ turnId: context.turnId, reader: context.reader, epoch: 1, facts: [], refs: [], text: '', outcome: 'none' as const }) }
+    const dir = temp()
+    const extracted = new Map<string, MemoryRef[]>()
+    const files = memoryFileMarks(join(dir, 'marks.json'), ids => ids.flatMap(id => extracted.get(id) ?? []))
+    const t = setup({ dir, memory: quiet, memoryFiles: files })
+    mkdirSync(join(dir, 'project'), { recursive: true })
+    await t.engine.start()
+    const owner = t.engine.ownerSay('@研究员 我有一本' + MARK + '字帖，最近搁置了，帮我写个重启计划')
+    await flush()
+    const res = t.dsh.last('res')
+    writeFileSync(join(dir, 'project', '练字-重启计划.md'), '# ' + MARK)
+    res.sink.finished(res.call.callId, { text: '计划写好了：[练字-重启计划.md](练字-重启计划.md)', toolCalls: 1, status: 'completed' })
+    await flush()
+    // 还没抽出私事：读到也不并章。
+    expect(files.reached('cat 练字-重启计划.md', join(dir, 'project'))).toEqual([])
+    extracted.set(`group:g1:${owner.seq}`, fake.refs)
+    expect(files.reached('cat 练字-重启计划.md', join(dir, 'project'))).toEqual(fake.refs)
+    t.engine.ownerSay('@工程师 看看上一级目录里有什么计划')
+    await flush()
+    const eng = t.codex.last('eng')
+    eng.sink.tool(eng.call.callId, { name: 'bash', team: false, detail: 'cat "' + join(dir, 'project', '练字-重启计划.md') + '"' })
+    eng.sink.finished(eng.call.callId, { text: '计划里写着 ' + MARK, toolCalls: 1, status: 'completed' })
+    await flush()
+    const said = t.engine.ledger.all().findLast(line => line.speakerId === 'eng' && line.kind === 'message')!
+    expect(said.memoryRefs).toEqual(fake.refs)
+  })
+
+  it('用到私事的交办行带的材料不给无权的成员，回复链上主人的原件照常给', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const t = setup({ memory: fake.memory })
+    await t.engine.start()
+    const mine: ChatInputAttachment = { id: 'a-owner', name: '报价.pdf', kind: 'file', bytes: 10 }
+    const derived: ChatInputAttachment = { id: 'a-private', name: '私事.txt', kind: 'file', bytes: 10 }
+    const owner = t.engine.note({ speaker: 'owner', text: '帮我核对报价', requestId: 'r-owner', inputAttachments: [mine] })
+    t.engine.note({ speaker: 'liaison', text: '@工程师 ' + MARK, ref: 'h3', replyTo: owner.seq, inputAttachments: [derived], memoryRefs: fake.refs })
+    const handoff = t.engine.ledger.all().at(-1)!
+    t.engine.callFor('eng', { triggerSeq: handoff.seq, note: '接口人请你处理' })
+    await flush()
+    const eng = t.codex.last('eng').call
+    const files = [...eng.inputAttachments ?? [], ...eng.readAttachments ?? []].map(file => file.id)
+    expect(files).not.toContain('a-private')
+    expect(files).toContain('a-owner')
+    expect(eng.prompt).toContain('帮我核对报价')
+    expect(eng.prompt).not.toContain(MARK)
+  })
+
+  it('交接协调按接口人这位读者读带标记的行；开关关着时退回 ② 的一律不读', async () => {
+    const fake = fakeMemory(new Set(['res', 'liaison']))
+    const on = setup({ memory: fake.memory })
+    await on.engine.start()
+    on.engine.note({ speaker: 'liaison', text: '成果 ' + MARK, ref: 'r1', memoryRefs: fake.refs })
+    expect(on.engine.projectLiaisonGaps(on.engine.ledger.all(), on.engine.ledger.lastSeq).lines.map(row => row.text)).toContain('成果 ' + MARK)
+    const off = setup({ memory: fake.memory, memoryInOrders: () => false })
+    await off.engine.start()
+    off.engine.note({ speaker: 'liaison', text: '成果 ' + MARK, ref: 'r1', memoryRefs: fake.refs })
+    expect(off.engine.projectLiaisonGaps(off.engine.ledger.all(), off.engine.ledger.lastSeq).lines.map(row => row.text)).not.toContain('成果 ' + MARK)
+    // 撤掉接口人的权限：协调也读不到。
+    const revoked = fakeMemory(new Set(['res']))
+    const gone = setup({ memory: revoked.memory })
+    await gone.engine.start()
+    gone.engine.note({ speaker: 'liaison', text: '成果 ' + MARK, ref: 'r1', memoryRefs: revoked.refs })
+    expect(gone.engine.projectLiaisonGaps(gone.engine.ledger.all(), gone.engine.ledger.lastSeq).lines.map(row => row.text)).not.toContain('成果 ' + MARK)
   })
 })

@@ -139,6 +139,10 @@ export interface PersonalMemoryService extends PersonalMemoryPort {
   historyUsable(refs: readonly MemoryRef[], reader: MemoryReader): boolean
   /** 这一回合经 chief_memory 读到或改过的版本（不含召回送达的）。群里据此放行“主人本轮亲口要求”的确认语。 */
   toolRefs(turnId: string): MemoryRef[]
+  /** ④ 的拦截说明用：这些版本中个人私事说在哪些区（没有区的记为 null）。不返回正文。 */
+  refWorkspaces(refs: readonly MemoryRef[]): (string | null)[]
+  /** ④：从这些原话来源（`group:<会话>:<序号>` 等）抽出的个人私事版本，供“带记忆的文件”登记按来源回查。 */
+  sourceRefs(sourceIds: readonly string[]): MemoryRef[]
   /** 宿主为已登录主人的一次页面操作签发凭据（只给路由层用，HTTP 参数和模型拿不到签发能力）。 */
   pageProof(action: MemoryPageAction, requestId?: string): string
   /** 一条记忆的当前版本（③ 的页面与聊天命令核对目标用）。已忘记、超出读者范围或不存在时为 undefined。 */
@@ -1037,6 +1041,15 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
       return refs
     },
     artifactRefs(artifactId) { return store?.artifactRefs(artifactId) },
+    sourceRefs(sourceIds) { try { return store ? mergeMemoryRefs(store.sourceFactRefs(sourceIds)) : [] } catch { return [] } },
+    refWorkspaces(refs) {
+      const zones = new Set<string | null>()
+      for (const ref of refs) {
+        const fact = store?.factRow(ref.factId, ref.revision)
+        if (fact && personalKind(fact.kind)) zones.add(fact.workspaceId ?? null)
+      }
+      return [...zones]
+    },
     usable(refs, reader) {
       if (!refs.length) return true
       if (!store || !readerValid(reader)) return false

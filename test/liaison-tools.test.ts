@@ -25,7 +25,7 @@ import { publicSettings, type Settings } from '../src/dsh/settings.ts'
 import { SuperhubIntake } from '../src/dsh/superhub.ts'
 import { registerTools, type GroupTurn } from '../src/dsh/tools.ts'
 import { liaisonGuard } from '../src/dsh/liaison.ts'
-import { MEMORY_BINDING, MEMORY_HANDOFF_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../src/core/personal-memory.ts'
+import { MEMORY_BINDING, MEMORY_HANDOFF_REFUSAL, MEMORY_RECORD_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../src/core/personal-memory.ts'
 import { NativePersonalMemory } from '../src/dsh/personal-memory-native.ts'
 import type { PersonalMemoryService } from '../src/dsh/personal-memory.ts'
 import type { MemoryDirectory } from '../src/dsh/workspace-memory-control.ts'
@@ -56,6 +56,7 @@ const settings: Settings = { timeZone: 'Asia/Shanghai', concurrency: 2, mobile: 
 const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
 function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
+  memoryRefsOf?: (id: string) => MemoryRef[] | undefined; memoryUsed?: (id: string) => boolean; memoryInOrders?: () => boolean
   memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
@@ -133,7 +134,8 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
   const workspaceRoutes = workspaceV2Routes({store:workspaceStore, staff:staffStore, ...(groups && {groups}), source:{
     read:async session => ({messages:messages.get(session.id) ?? []}),
     send:async () => {}, attachment:async () => undefined,
-  }})
+  }, ...options.memoryInOrders && {memoryInOrders: options.memoryInOrders,
+    memory: {recordOwnerSource() {}, retractSession() {}, supersedeOwnerSource() {}, usable: () => false, refWorkspaces: () => []}}})
   cleanup.push(() => { workspaceRoutes.dispose(); groups?.dispose() })
   const outbox = { enqueue: vi.fn() }
   const schedules = new ScheduleStore(root, { timeZone: 'Asia/Shanghai', now: () => SCHEDULE_NOW })
@@ -161,6 +163,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
     activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched, memoryOwnerChanged: options.memoryOwnerChanged,
+    memoryRefsOf: options.memoryRefsOf, memoryUsed: options.memoryUsed, memoryInOrders: options.memoryInOrders,
     ...options.memory && { memory: options.memory, memoryDirectory: options.memoryDirectory },
   } as unknown as Parameters<typeof registerTools>[1])
 
@@ -1688,6 +1691,37 @@ describe('个人记忆的边界', () => {
     // 没带记忆：走正常的交办校验（这里因缺少参数被交办本身拒绝，而不是被记忆边界拦下）。
     const normal = await f.call('chief_inbox', { text: '研究字帖', intent: 'execute' }, turn).catch((error: Error) => error)
     expect(normal instanceof Error ? normal.message : '').not.toBe(MEMORY_HANDOFF_REFUSAL)
+  })
+
+  it('④ 开关开着：工作区建单与补充不再拒绝，起草回合用过的记忆版本随工单落盘；其余转交仍按 ② 拒绝；核不出版本时照旧拒绝', async () => {
+    const refs: MemoryRef[] = [{ factId: 'f-qinglan', revision: 2 }]
+    let known: MemoryRef[] | undefined = refs
+    const f = host({ memoryTouched: id => id === 'hq', memoryRefsOf: () => known, memoryInOrders: () => true })
+    const said = '把构建脚本超时改成 30 分钟'
+    const result = plain(await f.call('chief_workspace', { action: 'assign', executor: 'codex', title: said, promise: said }, f.liaison(f.ownerTurn(said, 'mem-1'))))
+    const orderId = (result as { order: { id: string } }).order.id
+    // 不在群里的旧会话执行者无法按名册核对：交办和简介按主人原话重拟，工单印章是已核实的空标记，回执告诉接口人。
+    expect(f.workspaceStore.orderMemoryRefs(orderId)).toEqual([])
+    expect(String(result.message)).toContain('已不带私事重新起草')
+    await expect(f.call('chief_inbox', { text: '研究字帖', intent: 'execute' }, f.liaison(f.ownerTurn('交给研究员', 'mem-2')))).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    await expect(f.call('chief_room', { action: 'discuss', text: 'x' }, f.liaison(f.ownerTurn('问问大家', 'mem-3')))).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    known = undefined
+    await expect(f.call('chief_workspace', { action: 'assign', executor: 'codex', title: said, promise: said }, f.liaison(f.ownerTurn(said, 'mem-4')))).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    // 开关关着：恢复 ② 的拒绝。
+    const off = host({ memoryTouched: id => id === 'hq', memoryRefsOf: () => refs, memoryInOrders: () => false })
+    await expect(off.call('chief_workspace', { action: 'assign', executor: 'codex', title: said, promise: said }, off.liaison(off.ownerTurn(said, 'mem-5')))).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+  })
+
+  it('用过记忆时写第二大脑文件只照录主人本轮原话，转述或改写要先请主人确认', async () => {
+    let used = true
+    const touched: string[] = []
+    const f = host({ memoryUsed: () => used, memoryTouched: id => { touched.push(id); return true } })
+    const turn = f.liaison(f.ownerTurn('记一下：周三和王老师聊了练字'))
+    await expect(f.call('chief_record', { kind: 'interaction', person: '王老师', text: '主人和王老师聊了青岚谱字帖的近况' }, turn)).rejects.toThrow(MEMORY_RECORD_REFUSAL)
+    expect(touched).toEqual(['hq'])
+    expect(await f.call('chief_record', { kind: 'interaction', person: '王老师', text: '周三和王老师聊了练字' }, turn)).toMatchObject({ message: expect.stringContaining('王老师') })
+    used = false
+    expect(await f.call('chief_record', { kind: 'interaction', person: '王老师', text: '主人和王老师交流' }, turn)).toMatchObject({ message: expect.any(String) })
   })
 
   it('接口人的任何工具参数碰到记忆库目录都拒绝，其他会话不受这条拦截影响', () => {

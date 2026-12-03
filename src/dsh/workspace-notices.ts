@@ -5,8 +5,14 @@ import { messageWorkOrder, type V2Attachment, type V2Delegation, type V2Dialogue
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
+import type { MemoryRef } from '../core/personal-memory.ts'
 
-export interface StoredResult extends Omit<OrderResultNotice, 'orderTitle' | 'workspaceName'> { text: string; requestId?: string }
+export interface StoredResult extends Omit<OrderResultNotice, 'orderTitle' | 'workspaceName'> { text: string; requestId?: string
+  /**
+   * ④：这份回报用到的个人记忆版本（从来源群行复制，交付汇总按输入合并）。主人看通知不过滤；被拼进别的回合时按那一轮的读者现查。
+   * 只在服务端使用，不进通知视图。
+   */
+  memoryRefs?: MemoryRef[] }
 
 export const fileVersion = (file: Pick<V2Attachment, 'format' | 'content' | 'media'>) => workspaceFingerprint(file.media?.length
   ? [file.format, file.content, file.media.map(({href, id, type}) => [href, id, type])]
@@ -52,6 +58,8 @@ export interface GroupResultLine {
   traceId?: string
   deliveryIssues?: string[]
   files: (Pick<V2Attachment, 'id' | 'label' | 'format' | 'content' | 'media'>)[]
+  /** 来源群行的个人记忆标记（④）。 */
+  memoryRefs?: MemoryRef[]
 }
 
 function withDeliveryIssues(text: string, issues?: string[]): string {
@@ -84,7 +92,7 @@ export function groupResults(scope: string, space: V2Workspace, session: V2Sessi
       workspaceId: space.id, orderId: line.orderId, sessionId: session.id, messageId,
       ...line.traceId && {traceId: line.traceId},
       title: attachments[0]?.label || (partial ? '阶段回报' : '工单回报'),
-      kind: partial ? 'partial' : 'report', at: line.at, read: false, attachments, text})
+      kind: partial ? 'partial' : 'report', at: line.at, read: false, attachments, text, ...line.memoryRefs?.length && {memoryRefs: line.memoryRefs}})
   }
   return results
 }
@@ -113,7 +121,7 @@ export class WorkspaceResultNotices {
     private readonly groups?: GroupResultSource,
     private readonly recorded?: (result: StoredResult) => void) {}
 
-  private present({text, requestId, ...notice}: StoredResult): OrderResultNotice {
+  private present({text, requestId, memoryRefs: _memory, ...notice}: StoredResult): OrderResultNotice {
     const order = this.store.reference(notice.workspaceId, 'order', notice.orderId)
     const session = this.store.reference(notice.workspaceId, 'session', notice.sessionId)
     const workspaceName = this.store.workspace(notice.workspaceId).name

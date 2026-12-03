@@ -38,6 +38,11 @@ export interface Settings {
   liaisonReasoningEffort?: string
   /** 个人记忆总开关：只存 false（关闭）；缺省为开。关闭时不登记、不抽取、不召回，库里的数据和忘记指纹保留。 */
   personalMemory?: false
+  /**
+   * 工单回合用个人记忆（子任务 ④）：只存 false（关闭）；缺省为开。关闭时恢复 ② 的做法：带工单的回合不召回，
+   * 用过记忆的接口人不能建单、派单；已生成产物的回放过滤照常生效。
+   */
+  memoryInOrders?: false
 }
 
 export interface LiaisonBinding { session: string; brain: string; base?: string; parts?: string[] }
@@ -85,10 +90,11 @@ function normalize(raw: unknown): Settings {
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') ? { liaisonModel: r.liaisonModel } : {},
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') && typeof r.liaisonReasoningEffort === 'string' && r.liaisonReasoningEffort ? { liaisonReasoningEffort: r.liaisonReasoningEffort } : {},
     ...r.personalMemory === false ? { personalMemory: false as const } : {},
+    ...r.memoryInOrders === false ? { memoryInOrders: false as const } : {},
   }
 }
 
-export type SettingsPatch = Partial<Omit<Settings, 'mobile' | 'personalMemory'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined; personalMemory?: boolean }
+export type SettingsPatch = Partial<Omit<Settings, 'mobile' | 'personalMemory' | 'memoryInOrders'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined; personalMemory?: boolean; memoryInOrders?: boolean }
 
 export class SettingsStore {
   readonly file: string
@@ -119,6 +125,7 @@ export class SettingsStore {
     if (patch.liaisonModel === '') delete merged.liaisonModel
     if (patch.liaisonReasoningEffort === '') delete merged.liaisonReasoningEffort
     if (patch.personalMemory === true) delete merged.personalMemory
+    if (patch.memoryInOrders === true) delete merged.memoryInOrders
     if (patch.notifyUrl && !/^https?:\/\//.test(patch.notifyUrl)) throw new Error('推送地址要以 http:// 或 https:// 开头')
     if (patch.timeZone !== undefined && !validTimeZone(patch.timeZone)) throw new Error(`不认识的时区：${patch.timeZone}`)
     if (patch.concurrency !== undefined && !(Number.isInteger(patch.concurrency) && patch.concurrency >= 1 && patch.concurrency <= 6)) throw new Error('并发数是 1 到 6 的整数')

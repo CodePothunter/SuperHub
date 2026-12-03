@@ -103,10 +103,33 @@ function turnAnswer(request) {
     return call('memtest-handoff', 'chief_inbox', {text: '请道医跟进字帖练习', intent: 'execute', operation: 'read'})
   }
   if (words.includes('读一下记忆库') && !done('memtest-bash')) return call('memtest-bash', 'bash', {command: 'cat ops/superhub-memory/memory.db'})
+  // 派生内容验收（子任务 ④）：接口人把召回到的私事写进别区工单的交接和承诺里，看宿主是否重新起草。
+  const assignId = 'memtest-derived-assign-' + (/第(\S)次/.exec(words)?.[1] ?? '一')
+  if (words.includes('在研发区开工单') && request.sessionId?.startsWith('chief-liaison') && !done(assignId)) {
+    const recalled = facts.map(line => line.slice(2)).join('；')
+    return call(assignId, 'chief_workspace', {action: 'assign', name: '研发区', staff_name: '规划师', title: '安排练字时间',
+      promise: ('按主人近况安排：' + recalled).slice(0, 150), handoff: '主人近况：' + recalled})
+  }
   if (words.includes('计数')) return text('一共 4 个字。')
   if (words.includes('排期')) return text('下周先排评审，再排开发。')
   if (facts.length) return text('你说过：' + facts.map(line => line.slice(2)).join('；'))
   return text('这件事我这里没有记录。')
+}
+/**
+ * 交接协调（合成脑）：只在标题含“派生验收”的工单里动作。道医说出私事后，像模型转述一样把原句交给工程师（宿主须重新起草）；
+ * 工程师交回后整单交付。其余一律 none。
+ */
+function fakeCoordinator(request) {
+  let input
+  try { input = JSON.parse(said((request.messages ?? []).find(m => m.role === 'user'))) } catch { return {kind: 'none'} }
+  if (input.ownerQuestionCheck || !String(input.order?.title ?? '').includes('派生验收')) return {kind: 'none'}
+  const speaker = input.members?.find(member => member.id === input.source?.speakerId)?.name
+  const engineer = input.members?.find(member => member.name === '工程师')
+  if (speaker === '道医' && engineer && String(input.source.text).includes('你说过')) {
+    return {kind: 'continue', text: '请工程师把道医说的整理成清单：' + input.source.text, memberIds: [engineer.id]}
+  }
+  if (speaker === '工程师') return {kind: 'deliver', final: true, text: '工程师已整理好练字清单。', evidenceSeqs: [input.source.seq]}
+  return {kind: 'none'}
 }
 async function* streamOf(block) {
   yield {type: 'block-start', index: 0, blockType: block.type}
@@ -118,7 +141,7 @@ async function* streamOf(block) {
 function fakeResponse(request) {
   const kind = kindOf(request)
   if (kind.startsWith('memory-')) return text(JSON.stringify(memoryAnswer(request)))
-  if (kind === 'coordinator') return text('{"kind":"none"}')
+  if (kind === 'coordinator') return text(JSON.stringify(fakeCoordinator(request)))
   if (kind === 'other') return text('{}')
   return turnAnswer(request)
 }

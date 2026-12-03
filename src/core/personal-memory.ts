@@ -427,3 +427,64 @@ export function memoryHandoff(tool: string, args: Record<string, unknown> | unde
 }
 export const MEMORY_HANDOFF_REFUSAL = '这一轮或这段对话已经用到主人的个人记忆，不能在这里建单、派单、开会话或转交执行，调用没有执行。'
   + '请先回复主人：本轮结束后会换一段不带记忆的新对话，请主人重新说一次要交办的事；转交时用主人的原话，不要带上记忆里的内容。'
+
+// ───── 子任务 ④：派生产物（工单、派单、报告、通知、附件、资料）带记忆标记、按最终接收者现查 ─────
+
+/**
+ * 一份产物的标记能不能进这位接收者的请求。经宿主确认的空标记直接通过；有标记就按读者现查 `usable`，不缓存结论。
+ * `refs` 为 undefined 表示“尚未经核实”（写入中缺章）：调用方决定按旧数据放行还是隐去，这里按无权处理。
+ */
+export function memoryVisibleTo(port: Pick<PersonalMemoryPort, 'usable'> | undefined, refs: readonly MemoryRef[] | undefined, reader: MemoryReader): boolean {
+  if (refs === undefined) return false
+  if (!refs.length) return true
+  if (!port) return false
+  try { return port.usable(refs, reader) } catch { return false }
+}
+
+/** 产物 ID（与 `groupLineArtifact` 同一种写法）：`<类别>:<该产物现有的稳定 ID>`。 */
+export const orderArtifact = (orderId: string, generation?: number) => generation === undefined ? `order:${orderId}` : `order:${orderId}:${generation}`
+export const noticeArtifact = (noticeId: string) => `notice:${noticeId}`
+export const libraryArtifact = (itemId: string, version: string | number) => `library:${itemId}:${version}`
+export const attachmentArtifact = (attachmentId: string) => `attachment:${attachmentId}`
+
+/**
+ * ④ 接手的转交出口：`memoryInOrders` 开着时，这些调用不再一律拒绝，而是把本轮的记忆版本盖到产物上、
+ * 发出前按最终接收者现查，没权限就不带私事重拟或停下。其余转交工具（讨论、旧工单、委派、会话直发）仍按 ② 拒绝。
+ */
+export function memoryHandoffCovered(tool: string, args: Record<string, unknown> | undefined): boolean {
+  return tool === 'chief_workspace' && (args?.action === 'assign' || args?.action === 'follow_order')
+}
+
+/**
+ * 写进第二大脑文件的工具（花名册、承诺、会议、横向线、幕僚资料与经验）：这些文件没有标记可言，任何 DSH 成员都能读到。
+ * 本轮或本段用过记忆时，只允许照录主人本轮原话里的内容（主人亲口给的、目标可读），否则请主人确认。
+ * 返回要核对的文字字段；不是这类写入时返回 undefined。
+ */
+export function memoryRecordWrite(tool: string, args: Record<string, unknown> | undefined): string[] | undefined {
+  const text = (...keys: string[]) => keys.flatMap(key => {
+    const value = args?.[key]
+    return typeof value === 'string' && value.trim() ? [value.trim()] : Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && !!item.trim()) : []
+  })
+  if (tool === 'chief_record') {
+    if (args?.kind === 'commitment_close') return []
+    return text('text', 'stance', 'role', 'team', 'organization', 'reports_to', 'title', 'line', 'blocker', 'groups', 'add_groups', 'with', 'new_name')
+  }
+  // chief_workspace 的 remember_staff / remember_experience 本来就只收主人本轮原话的连续摘录（quote），不在这里另查。
+  if (tool === 'chief_staff' && (args?.action === 'create' || args?.action === 'update')) return text('brief')
+  return undefined
+}
+export const MEMORY_RECORD_REFUSAL = '这一轮或这段对话已经用到主人的个人记忆，而第二大脑里的花名册、承诺和幕僚资料对所有成员可读，调用没有执行。'
+  + '只记主人本轮原话里亲口说的内容时，请把要写的文字照录主人原话再调用一次；要写入别的内容，请先向主人确认、等主人亲口说出要记的原文。'
+
+/** 主人看得到的拦截说明：只写区名和接收者，不写私事正文。 */
+export function memoryDerivedNote(input: { artifact: string; zones: readonly string[]; receiver: string; outcome: 'redraft' | 'stop' | 'hidden' }): string {
+  const where = input.zones.length ? input.zones.map(zone => `「${zone}」`).join('、') + '的私事' : '你说过的私事'
+  if (input.outcome === 'redraft') return `（SuperHub 说明）这份${input.artifact}涉及${where}，${input.receiver}不能用，已不带私事重新起草，只按你的原话交办。`
+  if (input.outcome === 'stop') return `（SuperHub 说明）这份${input.artifact}涉及${where}，${input.receiver}不能用；去掉私事后没有可以独立执行的要求，已停下。需要的话请你重新交代一下要做什么。`
+  return `（SuperHub 说明）${input.artifact}涉及${where}，${input.receiver}不能用，已对它隐去。`
+}
+
+/** 不带私事重拟的派单正文：只用主人亲口给出的原话（主人本轮原话本身是授权来源，目标可读）。 */
+export function memoryRedraftText(ownerWords: string): string {
+  return `请按主人的原话处理这项交办（SuperHub 已去掉转述里你不能用的个人背景）：\n「${ownerWords.trim()}」`
+}

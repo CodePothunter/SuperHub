@@ -11,6 +11,8 @@ import { createHash, randomUUID } from 'node:crypto'
  *                                 把第二大脑里你确认过的"关于我"导出给别的系统。--write 只替换文件里 SuperHub 管理的区块
  *                                 Claude Code 的 SessionStart 钩子用 --for session，每开一个会话自动带上最新内容
  *   superhub cleanup-legacy-orders --brain <目录> [--apply <清单标识>]
+ *   superhub memory-backfill-derived --brain <目录> [--apply]
+ *                                 给 ② 上线后、④ 上线前生成的工单与回报补上个人记忆标记（只加不减，可重复执行；需先停 dsh-web）
  *
  * 配置从 $DSH_HOME/chief/config.json 读（缺省 ~/.dsh/chief），可以用 CHIEF_HOME 指定别的位置。
  */
@@ -233,6 +235,18 @@ async function cleanupLegacyOrdersCommand() {
   }
 }
 
+async function memoryBackfillDerivedCommand() {
+  const [brainFlag, location, ...rest] = process.argv.slice(3)
+  const apply = rest.length === 1 && rest[0] === '--apply'
+  if (brainFlag !== '--brain' || !location || location.startsWith('--') || rest.length && !apply) die('用法：superhub memory-backfill-derived --brain <目录> [--apply]')
+  try {
+    const { backfillDerivedMemory } = await import('../lib/memory-derived-backfill.js')
+    console.log(JSON.stringify(backfillDerivedMemory(resolve(expand(location)), apply), null, 2))
+  } catch (error) {
+    die(error instanceof Error ? error.message : String(error))
+  }
+}
+
 const command = process.argv[2]
 if (command === 'bridge') await bridge()
 else if (command === 'runner') { const { main } = await import('./runner.mjs'); await main() }
@@ -240,7 +254,8 @@ else if (command === 'remote-setup') remoteSetup()
 else if (command === 'doctor') doctor()
 else if (command === 'export') await exportCommand()
 else if (command === 'cleanup-legacy-orders') await cleanupLegacyOrdersCommand()
+else if (command === 'memory-backfill-derived') await memoryBackfillDerivedCommand()
 else {
-  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | cleanup-legacy-orders --brain 目录 [--apply 清单标识]>')
+  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | cleanup-legacy-orders --brain 目录 [--apply 清单标识] | memory-backfill-derived --brain 目录 [--apply]>')
   process.exit(command ? 2 : 0)
 }
