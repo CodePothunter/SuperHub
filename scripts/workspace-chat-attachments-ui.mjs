@@ -17,7 +17,7 @@ const area = mkdtempSync(join(tmpdir(), 'chief-chat-input-ui-'))
 const {chromium} = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const file = (name, content) => ({name, mimeType:'text/plain', buffer:Buffer.from(content)})
 const image = {name:'sample.png', mimeType:'image/png',
-  buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGMwyzr/59F2BggFADQsCAkWhEUKAAAAAElFTkSuQmCC', 'base64')}
+  buffer:readFileSync(new URL('../test/fixtures/chat-input/figure.png', import.meta.url))}
 const note = file('记录 & 1.txt', '合成记录，编号 317\n')
 const extra = file('补充.txt', '留给下一条')
 const removed = file('撤下.txt', '发送前移除')
@@ -75,6 +75,22 @@ async function opensImage(page, link) {
     await popup.waitForLoadState('domcontentloaded')
     await until(async () => popup.locator('img').first().evaluate(img => img.naturalWidth > 0).catch(() => false), '打开消息原图')
   } finally { await popup.close() }
+}
+
+async function openDraftImage(page, form, name, touch = false) {
+  const trigger = button(selected(form), '查看大图 ' + name)
+  const thumbnail = trigger.locator('img')
+  const thumbnailBox = await thumbnail.boundingBox()
+  const src = await thumbnail.getAttribute('src')
+  if (touch) await trigger.tap()
+  else await trigger.click()
+  const dialog = page.getByRole('dialog', {name, exact:true})
+  const photo = dialog.getByRole('img', {name, exact:true})
+  await until(async () => await photo.isVisible() && await photo.evaluate(img => img.naturalWidth > 0), '查看待发原图')
+  const photoBox = await photo.boundingBox()
+  assert.ok(photoBox && thumbnailBox && photoBox.width > thumbnailBox.width, '原图预览大于输入框缩略图')
+  assert.equal(await photo.getAttribute('src'), src, '大图使用原来的待发图片')
+  return {dialog, trigger}
 }
 
 let browser, host
@@ -151,6 +167,10 @@ try {
     await until(async () => await thumb.isVisible() && await thumb.evaluate(node => node.naturalWidth > 0), '上传完成前显示剪贴板缩略图')
     const box = await thumb.boundingBox()
     assert.ok(box && box.width <= 82 && box.width >= 52 && Math.abs(box.width - box.height) < 2, '待发图片紧凑排列')
+    const {dialog, trigger} = await openDraftImage(desktop, d.form, image.name)
+    await desktop.keyboard.press('Escape')
+    await dialog.waitFor({state:'detached'})
+    assert.ok(await trigger.evaluate(node => node === document.activeElement), '关闭预览后焦点回到缩略图')
     assert.equal(await d.text.inputValue(), '普通文字粘贴')
     assert.ok(await button(d.form, '发送').isDisabled(), '上传期间等待附件回执')
   } finally { resumeUpload.resolve() }
@@ -283,6 +303,15 @@ try {
   assert.equal(await selected(phonePrivate.form).getByRole('listitem').count(), 2)
   const thumbnail = selected(phonePrivate.form).getByRole('img', {name:privateImage.name})
   await until(async () => thumbnail.evaluate(img => img.naturalWidth > 0), '手机能显示发送前的原图缩略图')
+  const {dialog: mobilePreview} = await openDraftImage(mobile, phonePrivate.form, privateImage.name, true)
+  await mobile.keyboard.press('Escape')
+  await mobilePreview.waitFor({state:'detached'})
+  assert.ok(await phonePrivate.text.isVisible(), 'Escape 只关闭大图，接口人私聊保持打开')
+  await openDraftImage(mobile, phonePrivate.form, privateImage.name, true)
+  await button(mobilePreview, '关闭大图').tap()
+  await mobilePreview.waitFor({state:'detached'})
+  assert.equal(await phonePrivate.text.inputValue(), '看看新附的图和记录。')
+  assert.equal(await selected(phonePrivate.form).getByRole('listitem').count(), 2)
   assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
   const response = mobile.waitForResponse(res => res.request().method() === 'POST' && isChat(new URL(res.url())))
   await button(phonePrivate.form, '发送').tap()

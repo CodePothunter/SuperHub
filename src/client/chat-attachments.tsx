@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
 import { ApiError, chiefApiBase, uploadChatFile } from './api.ts'
-import { V2Icon } from './workspace-v2-elements.tsx'
+import { V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
 
 function targetQuery(scope: string, target: ChatAttachmentTarget) {
   const query = new URLSearchParams({scope, sessionId:target.sessionId})
@@ -133,24 +133,34 @@ function fileSize(bytes: number) {
 }
 
 function SelectedChatAttachments({ draft, sending }: { draft: AttachmentDraft; sending?: boolean }) {
+  const [previewKey, setPreviewKey] = useState<number>()
   if (!draft.items.length) return null
-  return <ul className="chat-selected-files" aria-label="待发送附件" aria-live="polite">
-    {draft.items.map(row => {
-      const thumbnail = row.preview && !row.error ? row.preview : undefined
-      return <li key={row.key} data-thumbnail={thumbnail ? '' : undefined} data-failed={row.error ? '' : undefined}>
-        {thumbnail ? <>
-          <img src={thumbnail} alt={row.file.name} title={row.file.name}/>
-          {!row.attachment && <small className="chat-thumbnail-status">正在上传…</small>}
-        </> : <>
-          <span className="chat-file-icon"><V2Icon name="file"/></span>
-          <span className="chat-file-detail"><strong title={row.file.name}>{row.file.name}</strong>
-            <small>{row.error ? '上传失败 · ' + row.error : row.attachment ? fileSize(row.attachment.bytes) : '正在上传…'}</small></span>
-        </>}
-        {row.error && <button type="button" className="chat-file-retry" aria-label={'重新上传 ' + row.file.name} onClick={() => void draft.retry(row)}>重试</button>}
-        <button type="button" className="chat-file-remove" aria-label={'移除 ' + row.file.name} disabled={sending} onClick={() => draft.remove([row.key])}><V2Icon name="close"/></button>
-      </li>
-    })}
-  </ul>
+  const preview = draft.items.find(row => row.key === previewKey)
+  return <>
+    <ul className="chat-selected-files" aria-label="待发送附件" aria-live="polite">
+      {draft.items.map(row => {
+        const thumbnail = row.preview && !row.error ? row.preview : undefined
+        return <li key={row.key} data-thumbnail={thumbnail ? '' : undefined} data-failed={row.error ? '' : undefined}>
+          {thumbnail ? <>
+            <button type="button" className="chat-thumbnail" aria-label={'查看大图 ' + row.file.name} aria-haspopup="dialog"
+              title={row.file.name} onClick={() => setPreviewKey(row.key)}>
+              <img src={thumbnail} alt={row.file.name}/>
+            </button>
+            {!row.attachment && <small className="chat-thumbnail-status">正在上传…</small>}
+          </> : <>
+            <span className="chat-file-icon"><V2Icon name="file"/></span>
+            <span className="chat-file-detail"><strong title={row.file.name}>{row.file.name}</strong>
+              <small>{row.error ? '上传失败 · ' + row.error : row.attachment ? fileSize(row.attachment.bytes) : '正在上传…'}</small></span>
+          </>}
+          {row.error && <button type="button" className="chat-file-retry" aria-label={'重新上传 ' + row.file.name} onClick={() => void draft.retry(row)}>重试</button>}
+          <button type="button" className="chat-file-remove" aria-label={'移除 ' + row.file.name} disabled={sending} onClick={() => draft.remove([row.key])}><V2Icon name="close"/></button>
+        </li>
+      })}
+    </ul>
+    {preview?.preview && <V2Dialog title={preview.file.name} size="image" close={() => setPreviewKey(undefined)}>
+      <img className="chat-preview-image" src={preview.preview} alt={preview.file.name}/>
+    </V2Dialog>}
+  </>
 }
 
 export function ChatComposer({ draft, text, disabled, sending, status, accessory, children }: {

@@ -83,7 +83,11 @@ export function V2Dialog({ title, meta, close, fallbackFocus, size, presentation
     }
   }, [])
   return <dialog ref={dialog} className={size ? 'v2-dialog ' + size : 'v2-dialog'} data-presentation={presentation}
-    aria-label={title} onCancel={event => { event.preventDefault(); if (presentation === 'modal') close() }}>
+    aria-label={title} onCancel={event => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (presentation === 'modal') close()
+    }}>
     <header><div>{meta && <div className="v2-eyebrow">{meta}</div>}<h2 ref={titleRef} tabIndex={-1}>{title}</h2></div>
       {presentation !== 'inline' && <button className="v2-icon-btn" type="button" aria-label={size === 'image' ? '关闭大图' : '关闭详情'} onClick={close}><V2Icon name="close"/></button>}</header>
     <div className="v2-dialog-body" role="group" aria-label="详情内容" tabIndex={0}>{children}</div>
