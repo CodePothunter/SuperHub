@@ -53,9 +53,11 @@ import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
 import { commandExperienceEvidence, readExperienceEvidence } from './workspace-experience-evidence.ts'
 import { NativeExperience } from './workspace-native-experience.ts'
-import { liaisonSourceId, memoryBindingLine, stripMemoryBlocks, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
+import { groupSourceId, liaisonSourceId, memoryBindingLine, stripMemoryBlocks, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
 import { createPersonalMemory, llmMemoryModel, memorySourceWorkspace } from './personal-memory.ts'
 import { NativePersonalMemory } from './personal-memory-native.ts'
+import type { MemoryDirectory } from './workspace-memory-control.ts'
+import { workspaceMemoryRoutes } from './workspace-memory-routes.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-store.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -299,6 +301,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       const state = personalMemory.diagnostics()
       if (!state.available) ctx.logger.warn('个人记忆库没有打开（%s），本次运行不登记、不召回。', state.reason ?? 'unknown')
     }
+    /** 记忆页与 chief_memory 用的名册：本脑工作区和各区成员（不含接口人）。 */
+    const memoryDirectory: MemoryDirectory = {
+      workspaces: () => workspaceStore.list().map(space => ({id: space.id, name: space.name, archived: workspaceArchived(space)})),
+      members: workspaceId => memoryRoster(workspaceId).filter(member => member.id !== LIAISON_MEMBER_ID)
+        .map(({id, name, kind}) => ({id, name, kind})),
+    }
+    const memoryRoute = workspaceMemoryRoutes({scope: brainScope, memory: personalMemory, directory: memoryDirectory})
     /** 接口人各段共用一个记忆槽位。 */
     const nativeMemory = new NativePersonalMemory(personalMemory, id => isLiaison(id) ? 'liaison' : undefined,
       key => key === 'liaison' ? liaisonMemoryReader() : undefined, memoryFailure)
@@ -1204,11 +1213,23 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
       liaisonSource: chat.source.bind(chat),
       memoryTouched: agentId => liaisonMemoryTouched(agentId) || dshMembers.memoryTouched(agentId),
+      groupMemoryUsed: (agentId, refs) => dshMembers.noteMemory(agentId, refs),
+      memoryOwnerChanged: (agentId, refs) => nativeMemory.ownerChange(agentId, refs),
+      memory: personalMemory, memoryDirectory,
       groupTurn: agentId => {
         if (!dshMembers.isMemberSession(agentId)) return undefined
         const call = dshMembers.callOf(agentId)
-        const owner = call?.memberId === LIAISON_MEMBER_ID ? groupHost.ownerTurn(call.groupId, call.callId) : undefined
-        return { ...call && { workspaceId: call.workspaceId }, ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text } } }
+        const liaison = call?.memberId === LIAISON_MEMBER_ID
+        const owner = call && liaison ? groupHost.ownerTurn(call.groupId, call.callId) : undefined
+        // 群接口人本轮的记忆授权：主人这一行（和上一句）在记忆库里登记的来源版本，与群账本写入时一致。
+        const ownerSource = (line: { seq: number; traceId?: string }): MemorySourceRef => ({ sourceId: groupSourceId(call!.groupId, line.seq), channel: 'group',
+          revision: line.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: call!.workspaceId, sessionId: call!.groupId, ...line.traceId && { traceId: line.traceId },
+          messageId: 'g-' + line.seq })
+        const previous = call && owner ? groupHost.previousOwnerLine(call.groupId, owner.seq) : undefined
+        return { ...call && { workspaceId: call.workspaceId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
+          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text },
+            memory: { turnId: `group:${call!.groupId}:${call!.callId}`, source: ownerSource(owner),
+              ...previous && { previous: { source: ownerSource(previous), text: previous.text } } } } }
       } }))
     for (const agent of ctx.agents.list?.() ?? []) rooms.attachContext(agent)
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
@@ -1234,6 +1255,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (call.seg[0] === 'v2' && (call.seg[1] === 'calendar' || call.seg[1] === 'connections')) return calendarRoutes(call,res)
       if (call.seg[0] === 'v2' && (call.seg[1] === 'history' || call.seg[1] === 'people')) return historyRoutes(call, res)
       if (call.seg[0] === 'v2' && call.seg[1] === 'library') return materials.route(call,res)
+      if (call.seg[0] === 'v2' && call.seg[1] === 'memory') return memoryRoute(call,res)
       if (call.seg[0] === 'v2' && call.seg[1] === 'profile') return profileImports.route(call, res)
       if (call.seg[0] === 'v2') return v2Routes(call, res)
       return await workspaceRoutes(call, res) || legacyRoutes(call, res)

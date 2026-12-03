@@ -84,6 +84,22 @@ describe('原生注入', () => {
     expect(() => memory.request({...request(`${block}`), sessionId: 'stranger'} as LlmToolRequest, async function* () {})).toThrow(/失效/)
   })
 
+  it('主人本轮让工具改过的条目：本轮剩下的请求照常发出，不记送达；回合结束后恢复拒绝', async () => {
+    const p = port(), memory = native(p)
+    await memory.prepare('liaison', ctx, target)
+    memory.prompt('hq-1')
+    p.setUsable(false); p.setStale(true)
+    memory.ownerChange('stranger', refs)
+    expect(() => memory.request(request(`设定\n${block}`), async function* () {})).toThrow(/失效/)
+    memory.ownerChange('hq-1', refs)
+    expect(await drain(memory.request(request(`设定\n${block}`), async function* () { yield {type: 'text-delta'} }))).toHaveLength(1)
+    expect(p.deliveries).toEqual(['selected:hq-1'])
+    const other = `${MEMORY_BINDING}[["f-2",1]]\n- 别的事`
+    expect(() => memory.request(request(`设定\n${block}\n${other}`), async function* () {})).toThrow(/失效/)
+    memory.finishTurn('hq-1')
+    expect(() => memory.request(request(`设定\n${block}`), async function* () {})).toThrow(/失效/)
+  })
+
   it('回合结束清掉用过的结果；还没轮到的那一句留着', async () => {
     const p = port(), memory = native(p)
     await memory.prepare('liaison', ctx, target)

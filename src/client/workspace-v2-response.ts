@@ -317,3 +317,48 @@ export function isScheduleList(value: unknown): value is ScheduleListView {
 }
 /** 定时安排开关、删除的回执。 */
 export const isScheduleReceipt = (value: Scoped) => record(value) && value.ok === true
+
+/** `GET /v2/memory`：「设置 → 记忆」。条目、名册和可重新记住的忘记标记（不含正文）。 */
+export interface MemoryPrincipalName { key: string; name: string }
+export interface MemoryItemRow {
+  factId: string; revision: number; kind: 'self' | 'preference' | 'state' | 'practice'; topic: string; text: string; observedAt: string
+  workspaceId?: string; workspaceName: string; readersLabel: string; status: string
+  limit?: { only?: unknown[]; exclude?: unknown[] }
+  limitNames?: { only?: MemoryPrincipalName[]; exclude?: MemoryPrincipalName[] }
+  sources: { sourceId: string; channel: string; revision: string; workspaceId?: string }[]
+}
+export interface MemoryMemberRow { id: string; name: string; kind: 'dsh' | 'codex' | 'claude-code'; workspaceIds: string[] }
+export type MemoryListView = Scoped & {
+  items: MemoryItemRow[]; next?: string; epoch: number
+  workspaces: { id: string; name: string; archived: boolean }[]
+  members: MemoryMemberRow[]
+  forgotten: { fingerprintId: string; kind: string; at: string }[]
+}
+const MEMORY_KINDS = ['self', 'preference', 'state', 'practice']
+const principalNames = (value: unknown) => value === undefined || Array.isArray(value) && value.every(row => record(row) && strings(row, 'key', 'name'))
+function memoryItem(value: unknown): value is MemoryItemRow {
+  return record(value) && strings(value, 'factId', 'topic', 'text', 'observedAt', 'workspaceName', 'readersLabel', 'status')
+    && Number.isInteger(value.revision) && MEMORY_KINDS.includes(String(value.kind)) && optionalText(value.workspaceId)
+    && (value.limitNames === undefined || record(value.limitNames) && principalNames(value.limitNames.only) && principalNames(value.limitNames.exclude))
+    && Array.isArray(value.sources) && value.sources.every(row => record(row) && strings(row, 'sourceId', 'channel', 'revision'))
+}
+export function isMemoryList(value: unknown): value is MemoryListView {
+  return record(value) && typeof value.scope === 'string' && Number.isInteger(value.epoch) && optionalText(value.next)
+    && Array.isArray(value.items) && value.items.every(memoryItem)
+    && Array.isArray(value.workspaces) && value.workspaces.every(row => record(row) && strings(row, 'id', 'name') && typeof row.archived === 'boolean')
+    && Array.isArray(value.members) && value.members.every(row => record(row) && strings(row, 'id', 'name') && ['dsh', 'codex', 'claude-code'].includes(String(row.kind))
+      && Array.isArray(row.workspaceIds))
+    && Array.isArray(value.forgotten) && value.forgotten.every(row => record(row) && strings(row, 'fingerprintId', 'kind', 'at'))
+}
+/** `GET /v2/memory/<factId>/source`：仍有效的原话（含引文位置）。 */
+export type MemorySourceView = Scoped & { factId: string; originals: { sourceId: string; channel: string; text: string; quote: string; quoteStart: number; quoteEnd: number }[] }
+export function isMemorySource(value: unknown): value is MemorySourceView {
+  return record(value) && typeof value.scope === 'string' && typeof value.factId === 'string' && Array.isArray(value.originals)
+    && value.originals.every(row => record(row) && strings(row, 'sourceId', 'channel', 'text', 'quote') && Number.isInteger(row.quoteStart) && Number.isInteger(row.quoteEnd))
+}
+/** 记忆写操作的回执：只有 ID、版本与代次；正文只在条目仍有效时随 item 返回。 */
+export type MemoryReceiptView = Scoped & { epoch: number; receipt: { action: string; epoch: number; replayed?: true; factId?: string; revision?: number; fingerprintId?: string }; item?: MemoryItemRow }
+export function isMemoryReceipt(value: unknown): value is MemoryReceiptView {
+  return record(value) && typeof value.scope === 'string' && Number.isInteger(value.epoch) && record(value.receipt) && typeof value.receipt.action === 'string'
+    && (value.item === undefined || memoryItem(value.item))
+}

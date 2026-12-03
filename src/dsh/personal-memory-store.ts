@@ -653,15 +653,20 @@ export class PersonalMemoryStore {
       if (controls.some(control => control.action === 'forget' && !control.span) || this.forgotten(source.text)) {
         this.run(`UPDATE sources SET state='skipped', text=NULL WHERE source_id=? AND revision=?`, [sourceId, revision])
         this.run(`INSERT INTO source_extractions(source_id,source_revision,extract_policy,state,at) VALUES(?,?,?,?,?)`, [sourceId, revision, policy, 'forgotten', this.at()])
-        return {committed: true, refs: [], written: 0, skippedForgotten: facts.length, epoch: this.bumpEpoch()}
+        // 只是把待抽来源标成跳过：没有哪条事实的可见范围变了，不推进代次。
+        return {committed: true, refs: [], written: 0, skippedForgotten: facts.length, epoch: this.epoch()}
       }
       const overlaps = (control: SourceControl, fact: CheckedFact) => !control.span || control.span[0] < fact.quoteEnd && fact.quoteStart < control.span[1]
       let written = 0, skippedForgotten = 0
+      // 代次只为“已准备的记忆可能失效”而推进：旧版本被替代、已有事实被收窄。新事实和补证据不推进，
+      // 否则后台抽取会让主人在页面上的收窄、归区无故 409。
+      let invalidates = false
       for (const fact of facts) {
         if (this.forgotten(fact.text, fact.topic, fact.subject, source.text.slice(fact.quoteStart, fact.quoteEnd))) { skippedForgotten++; continue }
         const hit = controls.filter(control => overlaps(control, fact))
         if (hit.some(control => control.action === 'forget')) { skippedForgotten++; continue }
-        const limit = hit.reduce<MemoryLimit | undefined>((current, control) => narrowLimit(current, control.limit), fact.limit)
+        // 整句的收窄（主人对尚未成稿的来源说“只让接口人知道”）记在来源上，成稿时同样套上。
+        const limit = hit.reduce<MemoryLimit | undefined>((current, control) => narrowLimit(current, control.limit), narrowLimit(fact.limit, source.limit))
         const support = (factId: string, factRevision: number) => this.run(`INSERT OR IGNORE INTO fact_sources(fact_id,revision,source_id,source_revision,quote_start,quote_end)
           VALUES(?,?,?,?,?,?)`, [factId, factRevision, sourceId, revision, fact.quoteStart, fact.quoteEnd])
         const currentRow = this.get(`SELECT * FROM facts WHERE workspace_id IS ? AND kind=? AND subject_key=? AND aspect_key=? AND forgotten_at IS NULL
@@ -676,19 +681,19 @@ export class PersonalMemoryStore {
           written++
           continue
         }
-        if (limit) this.setFactLimit(current.factId, narrowLimit(this.factLimit(current.factId), limit))
+        if (limit) { this.setFactLimit(current.factId, narrowLimit(this.factLimit(current.factId), limit)); invalidates = true }
         const sameClaim = memoryFingerprintText(current.text) === memoryFingerprintText(fact.text)
         if (sameClaim && current.status === 'active') { support(current.factId, current.revision); written += limit ? 1 : 0; continue }
         // 较早的陈述（例如历史回填）不能替代较新的现状，也不能撤销主人后来的更正。
         if (observedAt < current.observedAt) continue
-        if (current.status === 'active') this.setFactStatus(current.factId, current.revision, 'superseded')
+        if (current.status === 'active') { this.setFactStatus(current.factId, current.revision, 'superseded'); invalidates = true }
         this.insertFact({factId: current.factId, revision: current.revision + 1, fact, workspaceId: source.workspaceId, observedAt, replaces: current.revision})
         support(current.factId, current.revision + 1)
         written++
       }
       this.run(`UPDATE sources SET state='done' WHERE source_id=? AND revision=?`, [sourceId, revision])
       this.run(`INSERT INTO source_extractions(source_id,source_revision,extract_policy,state,at) VALUES(?,?,?,?,?)`, [sourceId, revision, policy, 'done', this.at()])
-      const epoch = written || skippedForgotten ? this.bumpEpoch() : this.epoch()
+      const epoch = invalidates ? this.bumpEpoch() : this.epoch()
       return {committed: true, refs: refsOf(), written, skippedForgotten, epoch}
     })
   }

@@ -4,6 +4,8 @@
  * - 记录每一次实际发出的模型请求：属于哪个会话、是个人记忆的哪一步还是回合请求、里面有没有测试标记和记忆版本标记、模型的答复。
  * - 屏障：`hold` 打开时，到达的“抽取”请求先停住，`release` 才放行（模拟后台还没跑完）；关掉后新的抽取照常（前台补查）。
  * - `CHIEF_MEMORY_PROBE_FAKE=1`：不连真实模型，按固定脚本作答（合成脑套件）。不设时一律透传，只记录。
+ *   主人对接口人说“你记得我什么”“记住：……”“忘掉……那件事”时，脚本按原话调用 chief_memory（记忆页验收用，子任务 ③）。
+ * - 每条回合请求另记本轮记忆块里的事实行（`facts`），供“下一轮立即生效”的核对。
  */
 export const inject = ['llm', 'webServer', 'connection']
 
@@ -57,6 +59,9 @@ function fakeIntent(input) {
   const q = String(input.question ?? '')
   if (q.includes('别用记忆')) return {need: 'personal', optOut: true, topics: [], terms: [], refers: []}
   if (q.includes('计数')) return {need: 'text-op', optOut: false, topics: [], terms: [], refers: []}
+  // 记忆页验收：“关于X你记得什么”按 X 找。
+  const about = /关于(\S+?)你记得/.exec(q)?.[1]
+  if (about) return {need: 'history', optOut: false, topics: [], terms: [about], refers: []}
   if (q.includes('排期')) return {need: 'work', optOut: false, topics: [], terms: ['排期'], refers: []}
   if (/上次|之前|那本|练得|交办/.test(q)) return {need: 'history', optOut: false, topics: [], terms: ['字帖'], refers: ['那本']}
   return {need: 'work', optOut: false, topics: [], terms: [], refers: []}
@@ -68,21 +73,32 @@ function memoryAnswer(request) {
   if (kind === 'memory-intent') return fakeIntent(input)
   return {picks: (input.candidates ?? []).slice(0, 3).map(({factId, revision}) => ({factId, revision, why: 'fixture'})), ambiguous: []}
 }
-/** 回合请求：记忆块在系统提示、运行时上下文或本轮第一句里时，复述其中的事实；否则说不知道。 */
-function turnAnswer(request) {
+/** 请求里最后一个记忆块列出的事实行（系统提示、运行时上下文或本轮第一句）。 */
+function boundFacts(request) {
   const messages = request.messages ?? []
-  const last = messages.at(-1)
-  if (last?.role === 'tool') return text('工具结果：' + said(last).slice(0, 300))
-  // 本轮主人的话：最后一条助手消息之后的全部用户消息（群成员本轮前面还有时间、身份等宿主插入的段落）。
-  const turnStart = messages.findLastIndex(m => m.role === 'assistant') + 1
-  const words = messages.slice(turnStart).filter(m => m.role === 'user' && m.source?.kind !== 'runtime-context').map(said).join('\n')
   const all = [systemText(request), ...messages.filter(m => m.role === 'user').map(said)].join('\n')
   const lines = all.split('\n')
   const at = lines.findLastIndex(line => line.includes(BINDING))
   const facts = []
   for (const line of at < 0 ? [] : lines.slice(at + 1)) { if (line.startsWith('- ')) facts.push(line); else if (facts.length) break }
-  facts.splice(3)
+  return facts
+}
+/** 回合请求：记忆块在系统提示、运行时上下文或本轮第一句里时，复述其中的事实；否则说不知道。 */
+function turnAnswer(request) {
+  const messages = request.messages ?? []
+  const last = messages.at(-1)
+  if (last?.role === 'tool') return text('工具结果：' + said(last).slice(0, 1200))
+  // 本轮主人的话：最后一条助手消息之后的全部用户消息（群成员本轮前面还有时间、身份等宿主插入的段落）。
+  const turnStart = messages.findLastIndex(m => m.role === 'assistant') + 1
+  const words = messages.slice(turnStart).filter(m => m.role === 'user' && m.source?.kind !== 'runtime-context').map(said).join('\n')
+  const facts = boundFacts(request).slice(0, 3)
   const done = id => messages.some(m => m.role === 'tool' && m.toolCallId === id)
+  // 记忆页验收（子任务 ③）：主人亲口说的整理记忆的话，按原话交给 chief_memory。
+  const remember = /记住：(.+)$/m.exec(words)?.[1]?.trim()
+  if (remember && !done('memui-remember')) return call('memui-remember', 'chief_memory', {action: 'remember', text: remember})
+  if (words.includes('你记得我什么') && !done('memui-show')) return call('memui-show', 'chief_memory', {action: 'show'})
+  const forget = /忘掉(.+?)那件事/.exec(words)?.[1]
+  if (forget && !done('memui-forget')) return call('memui-forget', 'chief_memory', {action: 'forget', query: forget})
   if (words.includes('请交办给道医') && !done('memtest-handoff')) {
     return call('memtest-handoff', 'chief_inbox', {text: '请道医跟进字帖练习', intent: 'execute', operation: 'read'})
   }
@@ -118,7 +134,7 @@ export function apply(ctx) {
     const own = JSON.stringify((request.messages ?? []).filter(m => m.role !== 'system' && m.role !== 'user'))
     const identity = /〔群成员身份〕你是「([^」]+)」/.exec(whole)?.[1]
     const row = {id: ++serial, at: new Date().toISOString(), sessionId: request.sessionId ?? null, kind, identity: identity ?? null,
-      marks: [...new Set(whole.match(MARK) ?? [])], nums: [...new Set(whole.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], ownNums: [...new Set(own.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], binding: whole.includes(BINDING), contextBinding: contextBinding(request),
+      marks: [...new Set(whole.match(MARK) ?? [])], nums: [...new Set(whole.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], ownNums: [...new Set(own.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], binding: whole.includes(BINDING), contextBinding: contextBinding(request), facts: kind === 'turn' ? boundFacts(request).slice(0, 10) : [],
       lastUser: said((request.messages ?? []).findLast(m => m.role === 'user' && m.source?.kind !== 'runtime-context')).slice(0, 600),
       held: false, reply: ''}
     // 测试标记在系统内容里第一次出现的位置附近，供失败时判断是哪一段带进来的。

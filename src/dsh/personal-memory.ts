@@ -137,8 +137,12 @@ export interface PersonalMemoryService extends PersonalMemoryPort {
    * 忘记、停用、收窄或关闭个人记忆后为 false，宿主据此换段。
    */
   historyUsable(refs: readonly MemoryRef[], reader: MemoryReader): boolean
+  /** 这一回合经 chief_memory 读到或改过的版本（不含召回送达的）。群里据此放行“主人本轮亲口要求”的确认语。 */
+  toolRefs(turnId: string): MemoryRef[]
   /** 宿主为已登录主人的一次页面操作签发凭据（只给路由层用，HTTP 参数和模型拿不到签发能力）。 */
   pageProof(action: MemoryPageAction, requestId?: string): string
+  /** 一条记忆的当前版本（③ 的页面与聊天命令核对目标用）。已忘记、超出读者范围或不存在时为 undefined。 */
+  item(factId: string, access: MemoryReadAccess): MemoryListItem | undefined
   /** 权限代次变化（写入提交后）时通知；返回取消函数。宿主据此让闲着的原生会话及时换段。 */
   onChange(listener: () => void): () => void
   pause(): void
@@ -302,7 +306,10 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
     }
     const original = await options.readOriginal?.(source)
     signal.throwIfAborted()
-    if (original && (!original.current || maskSpans(original.text, forgottenSpans(source)) !== source.text)) {
+    // 抽取途中主人可能忘掉了这句的一段（库里的原话换成等长占位）：按库里现在的原话核对，别把它当成改稿。
+    const latest = store.sourceRow(source.sourceId, source.revision)
+    const stored = latest?.text ?? source.text
+    if (original && (!original.current || maskSpans(original.text, forgottenSpans(source)) !== stored)) {
       store.retireSourceRevision(source.sourceId, source.revision, 'deleted')
       return {committed: false, refs: [], written: 0, skippedForgotten: 0, epoch: store.epoch()}
     }
@@ -621,6 +628,15 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
     return {items, ...next && items.length >= limit ? {next} : {}, epoch}
   }
 
+  function item(factId: string, access: MemoryReadAccess): MemoryListItem | undefined {
+    const who = readAccess(access)
+    if (!store || !who || typeof factId !== 'string' || !factId) return undefined
+    const fact = store.latestFact(factId)
+    if (!fact || fact.forgotten) return undefined
+    if (!who.owner && (fact.status !== 'active' || !usableBy(fact, who.reader))) return undefined
+    return listItem(fact)
+  }
+
   async function source(factId: string, access: MemoryReadAccess, revision?: number): Promise<MemoryResult<{originals: MemoryOriginal[]}>> {
     const who = readAccess(access)
     if (!store || !who) return missing()
@@ -672,6 +688,8 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
       }
       const authority = request.authority
       const supporting = authority?.kind === 'owner-words' ? memory.sourceRow(authority.source.sourceId, authority.source.revision) : undefined
+      // 主人用这句话明确要求记住或更正：这句就按命令落盘，不再让后台从同一句里另抽一份（否则会多出一条重复的事实）。
+      if (supporting?.state === 'pending') memory.commitExtraction(supporting.sourceId, supporting.revision, EXTRACT_POLICY, [])
       const fact = memory.writeFact({...current ? {factId: current.factId} : {}, kind, topic: request.topic?.trim() || current?.topic || topicOf(request.text),
         text: request.text.trim(), ...request.workspaceId ? {workspaceId: request.workspaceId} : {}, observedAt: now().toISOString(),
         ...supporting ? {source: {sourceId: supporting.sourceId, revision: supporting.revision, quoteStart: 0, quoteEnd: supporting.text?.length ?? 0}} : {}})
@@ -768,7 +786,8 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
           const result: MemoryLimit = {}
           const only = request.widen.only?.length ? drop(next?.only, request.widen.only) : next?.only
           const exclude = drop(next?.exclude, request.widen.exclude)
-          if (only) result.only = only
+          // “只给”的人全部撤掉＝撤销这项限制（③ 的“撤销只给”），不是变成谁都不能用。
+          if (only?.length) result.only = only
           if (exclude?.length) result.exclude = exclude
           next = result.only || result.exclude ? result : undefined
         }
@@ -996,6 +1015,7 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
       })
     },
     pageProof,
+    item,
     list, source, forgotten, write, forget, rememberAgain, changeScope, practices, importPractice, importTombstone, importGrant, backfill,
     prepareTurn,
     assertCurrent,
@@ -1006,6 +1026,7 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
     },
     deliveries(query): MemoryDeliveryRow[] { return store?.deliveries(query) ?? [] },
     recordToolUse(turnId, refs) { if (store && refs.length) store.recordToolUse(turnId, mergeMemoryRefs(refs)) },
+    toolRefs(turnId) { return store ? mergeMemoryRefs(store.toolRefs(turnId)) : [] },
     turnRefs(turnId) {
       if (!store) return []
       return mergeMemoryRefs(turnRefsCache.get(turnId), store.turnDeliveryRefs(turnId), store.toolRefs(turnId))

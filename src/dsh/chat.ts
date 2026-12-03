@@ -141,7 +141,7 @@ const clip = (text: unknown, n: number) => { const t = String(text ?? '').replac
 const TOOL_LABEL: Record<string, string> = {
   chief_record: '记入花名册', chief_lookup: '查了花名册', chief_inbox: '交给幕僚团', chief_ticket: '处理了工单', chief_brief: '看了态势',
   chief_room: '衔接讨论', chief_schedule: '调整了定时安排', chief_staff: '调整了幕僚', chief_ui: '改了界面',
-  chief_read_attachment: '读了聊天附件',
+  chief_read_attachment: '读了聊天附件', chief_memory: '整理了记忆',
 }
 const RECORD_KIND: Record<string, string> = {
   interaction: '互动', person: '人物资料', commitment: '承诺', commitment_close: '结掉承诺', line_progress: '横向线进展', meeting: '会议', line: '新横向线', judgement: '你的判断',
@@ -178,6 +178,12 @@ export function describeTool(name: string, rawArgs: string): { label: string; de
     }
     case 'chief_staff': return { label: '调整幕僚', detail: clip([a.name ?? a.id, a.action].filter(Boolean).join('，'), 30) }
     case 'chief_ui': return { label: '改界面', detail: clip(a.request ?? a.action, 48) }
+    case 'chief_memory': {
+      // 只给动作名：参数里可能有主人的私事原话。
+      const labels: Record<string, string> = { show: '查看记忆', remember: '记住一件事', correct: '更正记忆', forget: '忘记一件事', remember_again: '重新记住',
+        restrict: '收窄记忆范围', unrestrict: '放宽记忆范围', assign_workspace: '记忆归到工作区' }
+      return { label: labels[String(a.action)] ?? '整理记忆' }
+    }
     case 'chief_import': return { label: a.action === 'submit' ? '收录待核对资料' : '查看导入提示词' }
     case 'bash': return { label: '运行命令', detail: clip(a.command, 48) }
     case 'read': case 'glob': case 'grep': return { label: '翻看资料', detail: clip(a.path ?? a.pattern ?? a.file_path, 40) }
@@ -900,6 +906,9 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 
 ## 改幕僚团
 主人说"加一个帮我盯竞品的""让谋士以后多给反方意见"之类，用 chief_staff 直接办：新角色由你把角色卡写完整（职责一句话，做事方式写具体），不要反过来让主人写。改完一两句话告诉他这位幕僚现在负责什么。
+
+## 主人的记忆
+主人问"你记得我什么"、说"记住……""不对，是……""忘掉这件事""这件事健康区也可以用""只让接口人知道""别让检索官知道""检索官也可以知道了""重新记住刚才忘掉的那件"，用 chief_memory 办，不要自己决定忘不忘、给不给谁。对上多条时把工具列出的候选给主人选。读到的内容只回答主人，不转述给其他成员，也不写进工单。
 
 ## 改界面
 主人对作战台的样子或用法有要求（"主色换成深蓝""把承诺放到最上面""事件流用不上，藏起来""加一块显示本周目标"），先用 chief_ui 的 show 看现在的定制和能改什么，再用 set 改。改完立即生效，告诉主人改了什么；返回里有 notApplied 的，如实说哪些没改成、为什么。主人说"改回去""不好看"就用 undo。

@@ -11,7 +11,7 @@ const { chromium } = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PAT
 const host = await acceptanceHost({ mobile:true, probe:'workspace-v2-probe.mjs' })
 const checks = []
 const errors = []
-const sections = [['team','接口人与团队'], ['time','时间与提醒'], ['schedules','定时安排'],
+const sections = [['team','接口人与团队'], ['memory','记忆'], ['time','时间与提醒'], ['schedules','定时安排'],
   ['mobile','手机访问'], ['connectors','链接器'], ['data','资料与诊断']]
 const heading = (page,name) => page.getByRole('heading',{name,exact:true})
 const settingsNav = page => page.getByRole('navigation',{name:'设置分区',exact:true})
@@ -250,7 +250,7 @@ try {
   await desktop.getByRole('heading',{name:'准备本周资料',level:1}).waitFor()
   assert.equal(new URL(desktop.url()).hash,orderHash)
   await until(() => focused(button(desktop,'设置')),'从设置回到工单的原入口')
-  passed('桌面共用页头和版心，六分区切换保留草稿、保存回执、原工单和焦点，手机访问开关与密码实际生效')
+  passed('桌面共用页头和版心，七分区切换保留草稿、保存回执、原工单和焦点，手机访问开关与密码实际生效')
 
   for (const width of [390,320]) {
     const mobile = await browser.newPage({viewport:{width,height:800},isMobile:true,hasTouch:true,locale:'zh-CN',
@@ -345,7 +345,7 @@ try {
     const denied = await mobile.evaluate(async resource => (await fetch('/chief/api' + resource)).status,resource)
     assert.equal(denied,401)
     await mobile.close()
-    passed(width + ' 像素手机从目录访问六分区，实际保存团队、时区和推送，返回原日历日期，退出后会话失效')
+    passed(width + ' 像素手机从目录访问七分区，实际保存团队、时区和推送，返回原日历日期，退出后会话失效')
   }
   activePage = desktop
   await desktop.bringToFront()
