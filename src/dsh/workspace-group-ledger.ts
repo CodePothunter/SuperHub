@@ -12,6 +12,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readF
 import { join } from 'node:path'
 import { isChatInputAttachment, type ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ExperienceRef } from '../core/workspace-experience.ts'
+import type { MemoryRef } from '../core/personal-memory.ts'
 
 export const GROUP_LEDGER_FILE = 'ledger.jsonl'
 export const GROUP_SEEN_FILE = 'seen.json'
@@ -68,6 +69,8 @@ export interface GroupLine {
   ownerQuestionCheck?: true
   /** Versions whose content may have influenced this line. An empty array is a checked, unrestricted line. */
   experienceRefs?: ExperienceRef[]
+  /** 这一行用到的个人记忆版本（宿主盖章）：回放给别的成员时按对方的权限过滤，主人行、宿主行也不例外。 */
+  memoryRefs?: MemoryRef[]
 }
 export type GroupLineInput = Omit<GroupLine, 'seq' | 'at' | 'mentions'> & { mentions?: string[] }
 
@@ -98,6 +101,11 @@ function validEngagement(value: unknown): boolean {
   return typeof row.callId === 'string' && row.triggerSeq !== undefined && optionalSeq(row.triggerSeq) && optionalSeq(row.generation) && optionalString(row.answerTo) && optionalString(row.memberId) && optionalString(row.by)
 }
 
+function validMemoryRefs(value: unknown): boolean {
+  return value === undefined || Array.isArray(value) && value.every(item => item && typeof item.factId === 'string' && item.factId
+    && Number.isSafeInteger(item.revision) && item.revision > 0)
+}
+
 function validExperienceRefs(value: unknown): boolean {
   return value === undefined || Array.isArray(value) && value.every(item => item && typeof item.id === 'string'
     && Number.isSafeInteger(item.version) && item.version > 0)
@@ -118,6 +126,7 @@ function validLine(value: unknown): value is GroupLine {
     && (line.ownerQuestionCheck === undefined || line.ownerQuestionCheck === true && line.memberCompleted === true &&
       line.replyTo !== undefined && line.workOrderId === undefined && line.engagement === undefined && line.ref === undefined)
     && validExperienceRefs(line.experienceRefs)
+    && validMemoryRefs(line.memoryRefs)
     && (line.all === undefined || line.all === true) && optionalString(line.ref) && optionalString(line.requestId)
     && (line.inputAttachments === undefined || Array.isArray(line.inputAttachments) && line.inputAttachments.every(isChatInputAttachment))
     && (line.deliveryIssues === undefined || Array.isArray(line.deliveryIssues) && line.deliveryIssues.length <= 12
@@ -225,6 +234,7 @@ export class GroupLedger implements GroupSay {
       ...input.memberCompleted && { memberCompleted: input.memberCompleted },
       ...input.ownerQuestionCheck && { ownerQuestionCheck: input.ownerQuestionCheck },
       ...input.experienceRefs && { experienceRefs: input.experienceRefs.map(ref => ({...ref})) },
+      ...input.memoryRefs?.length && { memoryRefs: input.memoryRefs.map(ref => ({factId: ref.factId, revision: ref.revision})) },
     }
     if (!validLine(line)) throw new Error('群账本的行格式不对。')
     mkdirSync(this.dir, { recursive: true })

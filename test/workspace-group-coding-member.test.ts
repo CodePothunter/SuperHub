@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2CodingPermission } from '../src/core/workspace-v2.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import type { ExperienceEntry, ExperienceRef } from '../src/core/workspace-experience.ts'
+import { MEMORY_BINDING } from '../src/core/personal-memory.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
 import { CodingGate, GATE_TOKEN_ENV } from '../src/dsh/coding-gate.ts'
@@ -420,5 +421,25 @@ describe('主人的话立即送进在干活的编程工具成员', () => {
     await expect(t.runner.steer('c1', { id: 'steer-3', text: '#3 主人：用中文' }, t.group)).resolves.toBe('pending')
     await s.done
     expect(s.finished[0]).toMatchObject({ status: 'completed', text: '按主人的话改了：#3 主人：用中文' })
+  })
+})
+
+describe('编程工具成员与个人记忆', () => {
+  it('即使调用里带着准备好的记忆，Codex 与 Claude Code 的输入里也没有记忆块', async () => {
+    for (const tool of ['codex', 'claude-code'] as const) {
+      const t = setup(async (_spec, _prompt, { say }) => {
+        say(tool === 'codex' ? { type: 'turn.completed' } : { type: 'result', subtype: 'success', result: '好' })
+        return 0
+      }, { tool })
+      const reader = { principal: { kind: 'staff' as const, staffId: 'eng' }, executor: tool, workspaceId: 'w1' }
+      const prepared = { turnId: 't', reader, epoch: 1, facts: [], refs: [{ factId: 'f-1', revision: 1 }], text: `${MEMORY_BINDING}[["f-1",1]]\n- 主人有一本青岚谱字帖`, outcome: 'used' as const }
+      const port = { assertCurrent: () => {}, recordDelivery: vi.fn(), historyUsable: () => true }
+      const log = sinkLog()
+      await t.runner.run({ ...t.call('c1'), workOrderId: undefined, memory: { reader, turnId: 't', port, prepared } }, log.sink)
+      await log.done
+      expect(t.h.calls[0]!.prompt).not.toContain('青岚谱')
+      expect(t.h.calls[0]!.prompt).not.toContain(MEMORY_BINDING)
+      expect(port.recordDelivery).not.toHaveBeenCalled()
+    }
   })
 })

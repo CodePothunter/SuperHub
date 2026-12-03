@@ -33,6 +33,8 @@ export interface LiaisonEditRequest {
 export interface LiaisonEdit {
   request: LiaisonEditRequest
   originalMessageId: string
+  /** 被改的那句原话的请求号（个人记忆据此作废旧来源；旧记录没有）。 */
+  originalRequestId?: string
   traceId: string
   /** Also serves as the stable native request ID for admitting the revised words. */
   messageId: string

@@ -431,7 +431,8 @@ export class LiaisonChat {
     private readonly orderLabel?: (workspaceId:string,orderId:string) => string | { title: string; deletedAt?: string } | undefined,
     private readonly discussionResults?: (receipts: readonly DiscussionReceipt[], options?: { historical?: boolean }) => Promise<DiscussionResult[]>,
     private readonly input?: { service: ChatAttachments; forRequest: AttachmentLookup },
-    private readonly beforeDelivery?: (requestId: string, text: string) => Promise<void>,
+    /** 送达前的检查；可返回一个“确认被接口人接收后”再执行的回调（个人记忆据此登记原话来源）。 */
+    private readonly beforeDelivery?: (requestId: string, text: string) => Promise<void | (() => void)>,
     private readonly editing?: LiaisonEditing,
     private readonly sessionLabel?: (workspaceId: string, sessionId: string) => { title: string; deletedAt?: string } | undefined) {
     this.parts = typeof session === 'string' ? fixedParts(session) : session
@@ -655,7 +656,7 @@ export class LiaisonChat {
         const attachments = this.editAttachments(anchor.inputAttachments ?? [])
         if (!request.text.trim() && !attachments.length) throw liaisonEditError(400, '原话内容不能为空')
         const traceId = randomUUID()
-        let edit: LiaisonEdit = prior ?? { request, originalMessageId: messageId, traceId,
+        let edit: LiaisonEdit = prior ?? { request, originalMessageId: messageId, originalRequestId: anchor.requestId, traceId,
           messageId: 'edit-' + traceId, at: Date.now(), phase: 'preparing', context, ...origin?.operation === 'read' && { readOnly: true }, attachments }
         editing.assertCurrent()
         if (!prior) editing.traces.record(edit, binding)
@@ -782,12 +783,13 @@ export class LiaisonChat {
 
   private async deliver(text: string, mode: 'auto' | 'queue' | 'steer', requestId: string, refs: readonly ChatInputAttachment[]): Promise<void> {
     await this.parts.ready()
-    await this.beforeDelivery?.(requestId,text)
+    const accepted = await this.beforeDelivery?.(requestId,text)
     this.delivering++
     try {
       const agent = await this.agent() // 确保会话已存在并带上接口人的设定
-      if (this.parts.archived().some(message => message.role === 'you' && message.requestId === requestId)) return
+      if (this.parts.archived().some(message => message.role === 'you' && message.requestId === requestId)) return accepted?.()
       await this.prompt(agent, text, mode, requestId, refs)
+      accepted?.()
     } finally {
       this.delivering--
     }

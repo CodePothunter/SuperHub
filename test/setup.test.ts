@@ -40,6 +40,17 @@ describe('配置', () => {
     expect(store.get().notifyUrl).toBeUndefined()
   })
 
+  it('个人记忆开关：缺省为开，只存“关闭”，重新打开即删掉这一项', () => {
+    const dir = join(tmp(), 'chief')
+    const store = new SettingsStore(dir)
+    expect(store.get().personalMemory).toBeUndefined()
+    store.update({ personalMemory: false })
+    expect(new SettingsStore(dir).get().personalMemory).toBe(false)
+    store.update({ personalMemory: true })
+    expect(new SettingsStore(dir).get().personalMemory).toBeUndefined()
+    expect(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'))).not.toHaveProperty('personalMemory')
+  })
+
   it('坏文件按缺省处理并留下备份', () => {
     const dir = join(tmp(), 'chief')
     mkdirSync(dir)

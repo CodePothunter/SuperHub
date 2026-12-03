@@ -24,6 +24,8 @@ import { Roster } from '../src/dsh/roster.ts'
 import { publicSettings, type Settings } from '../src/dsh/settings.ts'
 import { SuperhubIntake } from '../src/dsh/superhub.ts'
 import { registerTools, type GroupTurn } from '../src/dsh/tools.ts'
+import { liaisonGuard } from '../src/dsh/liaison.ts'
+import { MEMORY_HANDOFF_REFUSAL, MEMORY_STORE_REFUSAL } from '../src/core/personal-memory.ts'
 import { workspaceHistoryRoutes } from '../src/dsh/workspace-history.ts'
 import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
@@ -49,7 +51,7 @@ const settings: Settings = { timeZone: 'Asia/Shanghai', concurrency: 2, mobile: 
 /** 周三上午 10 点（上海）：定时安排的回执按这个时刻算下一次。 */
 const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
-function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[] } = {}) {
+function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -153,7 +155,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
-    activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults,
+    activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched,
   } as unknown as Parameters<typeof registerTools>[1])
 
   /** 主人本轮原话：宿主确认的人类 RPC 输入。 */
@@ -1662,5 +1664,31 @@ describe('chief_schedule：定时安排的唯一入口', () => {
     expect(JSON.stringify(settings.parameters)).not.toMatch(/rule/)
     expect(await f.call('chief_settings', { action: 'show' })).toMatchObject({ schedules: expect.stringContaining('chief_schedule list') })
     expect(f.registered.has('chief_followup')).toBe(false)
+  })
+})
+
+describe('个人记忆的边界', () => {
+  it('本轮已带上个人记忆：建单、派单、开会话、讨论都停在落单之前；查询照常；没带记忆时照常交办', async () => {
+    let touched = true
+    const f = host({ memoryTouched: id => id === 'hq' && touched })
+    const turn = f.liaison(f.ownerTurn('帮我把这件事交给研究员去做'))
+    await expect(f.call('chief_inbox', { text: '研究字帖', intent: 'execute' }, turn)).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    await expect(f.call('chief_workspace', { action: 'assign', workspace: '采购', text: 'x' }, turn)).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    await expect(f.call('chief_room', { action: 'discuss', text: 'x' }, turn)).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    expect(f.store.tickets()).toEqual([])
+    await expect(f.call('chief_brief', {}, turn)).resolves.toBeDefined()
+    await expect(f.call('chief_workspace', { action: 'list' }, turn)).resolves.toBeDefined()
+    touched = false
+    // 没带记忆：走正常的交办校验（这里因缺少参数被交办本身拒绝，而不是被记忆边界拦下）。
+    const normal = await f.call('chief_inbox', { text: '研究字帖', intent: 'execute' }, turn).catch((error: Error) => error)
+    expect(normal instanceof Error ? normal.message : '').not.toBe(MEMORY_HANDOFF_REFUSAL)
+  })
+
+  it('接口人的任何工具参数碰到记忆库目录都拒绝，其他会话不受这条拦截影响', () => {
+    const guard = liaisonGuard(id => id === 'hq')
+    expect(guard({ name: 'read', agent: { id: 'hq' }, arguments: { path: '/brain/ops/superhub-memory/memory.db' } })).toBe(MEMORY_STORE_REFUSAL)
+    expect(guard({ name: 'chief_lookup', agent: { id: 'hq' }, arguments: { query: 'OPS\\Superhub-Memory' } })).toBe(MEMORY_STORE_REFUSAL)
+    expect(guard({ name: 'chief_lookup', agent: { id: 'hq' }, arguments: { query: '字帖' } })).toBeUndefined()
+    expect(guard({ name: 'read', agent: { id: 'other' }, arguments: { path: 'ops/superhub-memory/key' } })).toBeUndefined()
   })
 })

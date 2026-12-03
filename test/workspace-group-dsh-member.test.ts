@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2CodingPermission } from '../src/core/workspace-v2.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import type { ExperienceEntry } from '../src/core/workspace-experience.ts'
+import { MEMORY_BINDING, MEMORY_STORE_REFUSAL, HOST_RECORDS_REFUSAL, MemoryStaleError, type PreparedMemory } from '../src/core/personal-memory.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
 import { CodingGate, type Reviewer } from '../src/dsh/coding-gate.ts'
@@ -128,7 +129,7 @@ function sinkLog() {
   return { sink, log, finished }
 }
 
-function setup(options: { tier?: V2CodingPermission; review?: Reviewer; timeoutMinutes?: number; gate?: boolean; inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'> } = {}) {
+function setup(options: { tier?: V2CodingPermission; review?: Reviewer; timeoutMinutes?: number; gate?: boolean; inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>; hostRecords?: string[]; hostRoots?: string[] } = {}) {
   const dir = temp()
   const host = fakeHost()
   const asked: PendingCommand[] = []
@@ -137,7 +138,7 @@ function setup(options: { tier?: V2CodingPermission; review?: Reviewer; timeoutM
   const gate = new CodingGate({ scope: 'brain', socketDir: join(dir, 'run'), hookScript: join(dir, 'missing-hook.js'), approvals, review: options.review,
     order: () => ({ permission: options.tier, title: '查端点', promise: '列出开通的端点' }) })
   cleanups.push(() => gate.dispose())
-  const runner = new DshMemberRunner(host.ctx, { scope: 'brain', inputAttachments: options.inputAttachments, ...options.gate !== false && { gate } })
+  const runner = new DshMemberRunner(host.ctx, { scope: 'brain', inputAttachments: options.inputAttachments, ...options.gate !== false && { gate }, ...options.hostRecords && { hostRecords: options.hostRecords }, ...options.hostRoots && { hostRoots: options.hostRoots } })
   cleanups.push(() => runner.dispose())
   const sessions = new GroupMemberSessions(join(dir, 'group'))
   const group: GroupContext = { scope: 'brain', workspaceId: 'w1', groupId: 'g1', workspaceName: '方舟评测', title: '端点排查', workDir: dir, sessions, commandsPath: join(dir, 'group', 'commands.jsonl') }
@@ -608,5 +609,107 @@ describe('主人的话立即送进在干活的 DSH 成员', () => {
     expect(agent.inboxItems).toEqual([])
     expect(finished).toEqual([expect.objectContaining({ status: 'completed', text: '已停手。' })])
     await expect(t.runner.steer('c1', { id: 'steer-4', text: '回合已结束' }, t.group)).resolves.toBe('rejected')
+  })
+})
+
+describe('DSH 成员与个人记忆', () => {
+  const reader = { principal: { kind: 'staff' as const, staffId: 'res' }, executor: 'dsh' as const, workspaceId: 'w1' }
+  const block = `${MEMORY_BINDING}[["f-1",1]]\n- 主人有一本青岚谱字帖`
+  const prepared = (turnId: string): PreparedMemory => ({ turnId, reader, epoch: 1, facts: [], refs: [{ factId: 'f-1', revision: 1 }], text: block, outcome: 'used' })
+  function memoryPort() {
+    let usable = true, current = true
+    const deliveries: string[] = []
+    const port = {
+      assertCurrent: () => { if (!current) throw new MemoryStaleError() },
+      recordDelivery: (_value: PreparedMemory, _target: unknown, state: string) => { deliveries.push(state) },
+      historyUsable: () => usable,
+    }
+    return { port, deliveries, revoke: () => { usable = false }, stale: () => { current = false } }
+  }
+
+  it('非工单回合把记忆放在本轮第一句前面，记下会话里放过的版本；模型回应后记“已送达”，本轮挡住转交', async () => {
+    const t = setup(), { sink } = sinkLog(), m = memoryPort()
+    await t.runner.run(t.call('c1', { workOrderId: undefined, memory: { reader, turnId: 'group:g1:c1', port: m.port, prepared: prepared('group:g1:c1') } }), sink)
+    const sent = t.host.prompts[0]!
+    expect(sent.text.indexOf(block)).toBeGreaterThanOrEqual(0)
+    expect(sent.text.indexOf(block)).toBeLessThan(sent.text.indexOf('#1 主人'))
+    expect(t.sessions.member('res')?.memory).toEqual([{ factId: 'f-1', revision: 1 }])
+    expect(m.deliveries).toEqual(['selected'])
+    expect(t.runner.memoryTouched(sent.sessionId)).toBe(true)
+    t.host.turn(sent.sessionId, sent.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+    expect(m.deliveries).toEqual(['selected', 'delivered'])
+    expect(t.runner.memoryTouched(sent.sessionId)).toBe(false)
+  })
+
+  it('发出前核对失效就不带记忆；会话里放过的记忆被撤回或进了工单回合时换新会话', async () => {
+    const t = setup(), { sink } = sinkLog(), m = memoryPort()
+    m.stale()
+    await t.runner.run(t.call('c0', { workOrderId: undefined, memory: { reader, turnId: 't0', port: m.port, prepared: prepared('t0') } }), sink)
+    expect(t.host.prompts[0]!.text).not.toContain('青岚谱')
+    expect(t.sessions.member('res')?.memory).toBeUndefined()
+    t.host.turn(t.sessionId, t.host.prompts[0]!.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+
+    const fresh = memoryPort()
+    await t.runner.run(t.call('c1', { workOrderId: undefined, memory: { reader, turnId: 't1', port: fresh.port, prepared: prepared('t1') } }), sink)
+    expect(t.host.prompts[1]!.sessionId).toBe(t.sessionId)
+    t.host.turn(t.sessionId, t.host.prompts[1]!.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+    // 仍可用：同一会话继续。
+    await t.runner.run(t.call('c2', { workOrderId: undefined, memory: { reader, turnId: 't2', port: fresh.port } }), sink)
+    expect(t.host.prompts[2]!.sessionId).toBe(t.sessionId)
+    t.host.turn(t.sessionId, t.host.prompts[2]!.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+    fresh.revoke()
+    await t.runner.run(t.call('c3', { workOrderId: undefined, memory: { reader, turnId: 't3', port: fresh.port } }), sink)
+    const renewed = t.host.prompts[3]!.sessionId
+    expect(renewed).not.toBe(t.sessionId)
+    expect(t.sessions.member('res')?.memory).toBeUndefined()
+  })
+
+  it('回放进来的群行带着记忆：会话记下这些版本，之后撤回时换新会话；本轮没注入记忆就不挡转交', async () => {
+    const t = setup(), { sink } = sinkLog(), m = memoryPort()
+    const refs = [{ factId: 'f-2', revision: 3 }]
+    await t.runner.run(t.call('c1', { workOrderId: undefined, memory: { reader, turnId: 't1', port: m.port, inputRefs: refs } }), sink)
+    const sent = t.host.prompts[0]!
+    expect(sent.text).not.toContain(MEMORY_BINDING)
+    expect(t.sessions.member('res')?.memory).toEqual(refs)
+    expect(t.sessions.live('c1')?.memory).toEqual(refs)
+    expect(m.deliveries).toEqual([])
+    expect(t.runner.memoryTouched(sent.sessionId)).toBe(false)
+    t.host.turn(sent.sessionId, sent.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+    m.revoke()
+    await t.runner.run(t.call('c2', { workOrderId: undefined, memory: { reader, turnId: 't2', port: m.port } }), sink)
+    expect(t.host.prompts[1]!.sessionId).not.toBe(sent.sessionId)
+  })
+
+  it('任何成员会话碰记忆库目录：执行前拒绝，执行时拦截兜底', async () => {
+    const t = setup({ gate: false })
+    await t.runner.run(t.call('c1'), sinkLog().sink)
+    for (const args of [{ command: 'cat ops/superhub-memory/memory.db' }, { command: 'ls OPS\\SUPERHUB-MEMORY' }]) {
+      await expect(t.host.preExecute({ name: 'bash', agent: { id: t.sessionId } as Agent, arguments: args }).result)
+        .resolves.toEqual({ kind: 'deny', reason: MEMORY_STORE_REFUSAL })
+    }
+    await expect(t.host.preExecute({ name: 'read', agent: { id: t.sessionId } as Agent, arguments: { path: '/brain/ops/superhub-memory/key' } }).result)
+      .resolves.toEqual({ kind: 'deny', reason: MEMORY_STORE_REFUSAL })
+    const guard = t.host.guards.at(-1)! as (execution: { name: string; agent?: { id: string }; arguments?: unknown }) => string | undefined
+    expect(guard({ name: 'read', agent: { id: t.sessionId }, arguments: { path: 'ops/superhub-memory/memory.db-wal' } })).toBe(MEMORY_STORE_REFUSAL)
+    expect(guard({ name: 'read', agent: { id: 'someone-else' }, arguments: { path: 'ops/superhub-memory/memory.db' } })).toBeUndefined()
+  })
+
+  it('成员不读宿主内部记录：大脑 ops/、DSH 会话日志与配置；项目自己的 ops/ 目录照常', async () => {
+    const t = setup({ gate: false, hostRecords: ['/brain/ops', '/dsh-home/sessions', '/dsh-home/profiles'], hostRoots: ['/brain'] })
+    await t.runner.run(t.call('c1'), sinkLog().sink)
+    for (const args of [{ command: 'cat /brain/ops/events/2026-12.jsonl' }, { command: 'cd /dsh-home/sessions && find . -name "*.zstd"' },
+      { command: 'grep -rn 字帖 ../../../../ops/superhub-v2-dialogues' }, { path: '/DSH-HOME/profiles/web/cordis.yml' }]) {
+      await expect(t.host.preExecute({ name: 'bash', agent: { id: t.sessionId } as Agent, arguments: args }).result)
+        .resolves.toEqual({ kind: 'deny', reason: HOST_RECORDS_REFUSAL })
+    }
+    const guard = t.host.guards.at(-1)! as (execution: { name: string; agent?: { id: string }; arguments?: unknown }) => string | undefined
+    expect(guard({ name: 'read', agent: { id: t.sessionId }, arguments: { path: '/brain/ops/room-index.json' } })).toBe(HOST_RECORDS_REFUSAL)
+    expect(guard({ name: 'bash', agent: { id: t.sessionId }, arguments: { command: 'ls ops/ deploy/ && cat devops/run.sh' } })).toBeUndefined()
+    expect(guard({ name: 'read', agent: { id: t.sessionId }, arguments: { path: '/brain/notes/字帖.md' } })).toBeUndefined()
+    // 整个大脑根目录拿来 cd 或递归翻找也不行；写出具体子路径可以。
+    for (const command of ['cd /brain && grep -rn 字帖 .', 'grep -rl 字帖 /brain/ 2>/dev/null', 'find /brain -name "*.jsonl"']) {
+      expect(guard({ name: 'bash', agent: { id: t.sessionId }, arguments: { command } })).toBe(HOST_RECORDS_REFUSAL)
+    }
+    expect(guard({ name: 'bash', agent: { id: t.sessionId }, arguments: { command: 'cat /brain/me.md /brain/goals.md; ls /brainstorm' } })).toBeUndefined()
   })
 })

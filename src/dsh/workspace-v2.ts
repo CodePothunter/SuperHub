@@ -39,6 +39,8 @@ import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
 import { readDocumentMedia, sendDocumentImage } from './workspace-document-media.ts'
 import type { MaterialSource } from '../core/workspace-materials.ts'
 import { materialTitle, type MaterialOriginal } from './workspace-materials.ts'
+import { groupSourceId } from '../core/personal-memory.ts'
+import type { PersonalMemoryService } from './personal-memory.ts'
 
 /** Owner approvals of the command gate (pending cards and decisions). */
 export interface WorkspaceApprovals {
@@ -60,6 +62,8 @@ interface Options {
   inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'assertReferenceScope'>>
   learning?: ExperienceLearning
   learningProblem?: (error: unknown) => void
+  /** 个人记忆：主人在群里说的话在成功返回前登记原话来源；改稿作废旧来源；删除会话收回其中的来源。 */
+  memory?: Pick<PersonalMemoryService, 'recordOwnerSource' | 'retractSession' | 'supersedeOwnerSource'>
   liaisonTrace?: () => string
   staff?:WorkspaceStaffStore; store: WorkspaceV2Store; source: V2DialogueSource; timeZone?: string; now?: () => Date; approvals?: WorkspaceApprovals
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
@@ -187,7 +191,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory }: Options) {
   const scope = store.scope
   const flights = new Map<string, InFlight>()
   let disposed = false
@@ -258,6 +262,22 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (slotKey(midday, timeZone).slice(0, 10) !== value) return workspaceError(400, '请选择有效的经验截止日期')
     const next = new Date(Date.UTC(year, month - 1, day + 1))
     return zonedInstant(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), 0, timeZone).toISOString()
+  }
+  /**
+   * 个人记忆的原话登记（与旧经验学习器无关，学习器关掉也照样登记）：同一行重复登记不重复记。
+   * 失败只记诊断，聊天照常。
+   */
+  function registerOwnerLine(session: V2Session, line: GroupLine | undefined) {
+    if (!memory || !line || line.speakerId !== OWNER_ID || line.kind !== 'message' || !line.text.trim()) return
+    try {
+      memory.recordOwnerSource({sourceId: groupSourceId(session.id, line.seq), channel: 'group', revision: line.traceId ?? INITIAL_WORKSPACE_TRACE,
+        workspaceId: session.workspaceId, sessionId: session.id, ...line.traceId && {traceId: line.traceId}, messageId: 'g-' + line.seq, text: line.text, at: line.at})
+    } catch (error) { learningProblem?.(error) }
+  }
+  /** 账本已写、登记还没完成就重启的那几行：下一次在这个群发言时补上（最近 50 行，按行幂等）。 */
+  function sweepOwnerLines(session: V2Session, lines: readonly GroupLine[]) {
+    if (!memory) return
+    for (const line of lines.slice(-50)) registerOwnerLine(session, line)
   }
   function learnOwnerWords(session: V2Session, line: GroupLine) {
     if (!learning || line.at < learning.startedAt || !line.text.trim()) return
@@ -331,6 +351,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     if (target === 'session') {
       groups?.stopSession(id)
+      // 删除会话：其中登记过的主人原话一并收回，只靠它们的记忆停止使用。
+      try { memory?.retractSession(id) } catch (error) { learningProblem?.(error) }
     } else if (sessionId) {
       groups?.stopOrder(sessionId, id, '这张工单已删除，为它进行的工作已叫停。')
       for (const start of pending) {
@@ -498,6 +520,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const engine = await groupEngine(session)
     store.assertActiveTrace(session, expected)
     const replay = !!store.receipt(mutation)
+    sweepOwnerLines(session, engine.ledger.all())
     store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId)
     grantGroupFiles(session, workOrderId, refs)
     // The owner's words come first: a review in flight does not follow up, a waiting decision is answered.
@@ -505,14 +528,16 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     engine.refreshMembers()
     if (coordinate && (answerTo || store.ownerActions(session.id, workOrderId).length)) {
       const latest = engine.ledger.byRequest(mutation.id)
-      if (latest) return {session: store.session(session.workspaceId, session.id), messageId: lineId(latest.seq), deliveries: []}
+      if (latest) { registerOwnerLine(session, latest); return {session: store.session(session.workspaceId, session.id), messageId: lineId(latest.seq), deliveries: []} }
       const generation = workOrderId ? store.delegation(session.workspaceId, workOrderId).generation : undefined
       const line = engine.note({speaker: 'owner', text, workOrderId, requestId: mutation.id, inputAttachments: refs,
         engagement: {callId: mutation.id, triggerSeq: engine.ledger.lastSeq + 1, generation, answerTo}})
+      registerOwnerLine(session, line)
       learnOwnerWords(session, line)
       return {session: store.session(session.workspaceId, session.id), messageId: lineId(line.seq), deliveries: []}
     }
     const {line, deliveries} = engine.say(text, {requestId: mutation.id, ...(workOrderId && {workOrderId}), inputAttachments: refs})
+    registerOwnerLine(session, line)
     if (!replay) learnOwnerWords(session, line)
     const wait = new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), STEER_REPLY_WAIT_MS).unref?.())
     const rows = await Promise.all(deliveries.map(async row => ({memberId: row.memberId, outcome: await Promise.race([row.outcome, wait]) as GroupDeliveryOutcome})))
@@ -1945,6 +1970,12 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       grantGroupFiles(session, edit.workOrderId, edit.inputAttachments)
       const old = engine.ledger.byRequest(edit.traceId)
       const line = engine.revision(edit.text, edit.traceId, edit.workOrderId, edit.inputAttachments)
+      // 改稿：旧那句话的来源作废（只靠它的记忆停用），新那句按新原话重新登记。
+      const anchor = lineSeq(store.traceState(session).traces.find(trace => trace.id === edit.traceId)?.anchorId)
+      if (memory && anchor !== undefined && anchor !== line.seq) {
+        try { memory.supersedeOwnerSource(groupSourceId(session.id, anchor)) } catch (error) { learningProblem?.(error) }
+      }
+      registerOwnerLine(session, line)
       store.finishDialogueEdit(session, edit.traceId, lineId(line.seq))
       if (!old) learnOwnerWords(session, line)
       return lineId(line.seq)

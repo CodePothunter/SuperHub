@@ -18,6 +18,9 @@ import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ExperienceRef, ExperienceSelection } from '../core/workspace-experience.ts'
+import { groupLineArtifact, groupSourceId, mergeMemoryRefs, type MemoryReader, type MemoryRef, type PreparedMemory } from '../core/personal-memory.ts'
+import type { PersonalMemoryService } from './personal-memory.ts'
+import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { Logger } from './ports.ts'
 import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupSay } from './workspace-group-ledger.ts'
@@ -44,6 +47,13 @@ export const GROUP_ADMIN_NOTE = '你是本群管理员。主人没有 @ 人的�
 
 export interface GroupInfo { workspaceName: string; goal: string; title: string }
 
+export type GroupMemoryAccess = Pick<PersonalMemoryService, 'prepareTurn' | 'assertCurrent' | 'recordDelivery' | 'usable' | 'historyUsable' | 'turnRefs' | 'stampArtifact'>
+/** 一次成员回合的记忆读者：接口人按接口人，其余按名册里的成员与执行器，区是本群所在的区。 */
+export function groupMemoryReader(member: Pick<GroupRosterMember, 'id' | 'kind'>, workspaceId: string): MemoryReader {
+  return member.id === LIAISON_MEMBER_ID ? {principal: {kind: 'liaison'}, executor: 'dsh', workspaceId}
+    : {principal: {kind: 'staff', staffId: member.id}, executor: member.kind, workspaceId}
+}
+
 export interface GroupEngineOptions {
   scope: string
   workspaceId: string
@@ -63,6 +73,11 @@ export interface GroupEngineOptions {
   roster: () => GroupRosterMember[]
   runners: Partial<Record<GroupMemberKind, MemberRunner>>
   experience?: ExperienceAccess
+  /**
+   * 个人记忆（子任务 ②）：DSH 成员（含接口人）被叫前准备一次；群行盖上用到的版本，回放给别的成员时按对方的权限过滤。
+   * 读者是这一轮请求的接收者：接口人跨区，本区 DSH 成员用本区的，Codex / Claude Code 成员永远拿不到个人私事。
+   */
+  memory?: GroupMemoryAccess
   orderTask?: (orderId: string) => {task: string; original?: string}
   /** 本群待主人批准的命令（`CodingGate.pending`）。 */
   approvals?: { pending(filter: { workspaceId?: string; sessionId?: string }): V2PendingApproval[] }
@@ -309,6 +324,8 @@ export class GroupEngine {
   /** 在跑的回合最近调的工具与中途发言（只在内存里；重启后从账本补中途发言）。 */
   private readonly doing = new Map<string, { tool?: GroupMemberTool; progress?: { text: string; at: number } }>()
   private readonly callExperience = new Map<string, ExperienceSelection>()
+  /** 每次成员回合的记忆：回合号与准备好的版本（盖章、发布前复核用）。 */
+  private readonly callMemory = new Map<string, {turnId: string; reader: MemoryReader; refs: readonly MemoryRef[]}>()
   private readonly deliveriesPath: string
   private delivered: Record<string, GroupDelivery[]> | undefined
   private readonly sink: MemberCallSink
@@ -382,11 +399,11 @@ export class GroupEngine {
       state.batches = state.batches.filter(batch => !blocked(batch.workOrderId))
     }
     // Members' lines link their files (`[名字](相对路径)`): those inside the group's working directory become attachments.
-    const say: GroupSay = { say: input => this.ledger.say(this.withFiles(input)) }
+    const say: GroupSay = { say: input => this.stampMemory(this.ledger.say(this.withFiles(input))) }
     const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage,
       checkOwnerQuestions: this.options.checkOwnerQuestions, idPrefix: this.options.idPrefix, ...state && { state }, ...this.options.limits && { limits: this.options.limits },
       ...this.options.holdOrderWakes && { holdOrderWakes: true },
-      ...this.options.experience && {canPublish:call=>this.canPublishExperience(call)} })
+      ...(this.options.experience || this.options.memory) && {canPublish:call=>this.canPublishExperience(call) && this.canPublishMemory(call)} })
     this.scheduler = scheduler
     if (this.retired) scheduler.retire()
     const alive: string[] = []
@@ -404,9 +421,14 @@ export class GroupEngine {
         const experience = this.selectExperience(member, call.triggerSeq, call.workOrderId)
         if (experience) this.callExperience.set(call.id, experience)
         const identity = memberIdentity(experience ? {...member, memories: undefined} : member, this.options.info(), group.workDir)
+        const live = this.sessions.live(call.id)
         if (await runner.reattach({ callId: call.id, group, member, identity, experience, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)) {
           if (this.closing || blocked?.(call.workOrderId)) runner.cancel(call.id, group)
-          else alive.push(call.id)
+          else {
+            alive.push(call.id)
+            // 重启前这一回合放进过个人记忆：续上后的发言照样盖章。
+            if (live?.memory?.length && live.memoryTurn) this.callMemory.set(call.id, {turnId: live.memoryTurn, reader: this.memoryReader(member), refs: live.memory})
+          }
         }
       } catch (error) { this.options.logger?.warn('群成员 %s 的回合没能续上：%s', member.name, String(error)) }
     }
@@ -737,6 +759,11 @@ export class GroupEngine {
 
   /** A member's message or progress line: the files it links inside the working directory, as its attachments. */
   private withFiles(input: GroupLineInput): GroupLineInput {
+    const memory = input.memberCallId ? this.callMemory.get(input.memberCallId) : undefined
+    if (memory && this.options.memory) {
+      const refs = mergeMemoryRefs(memory.refs, this.options.memory.turnRefs(memory.turnId), input.memoryRefs)
+      if (refs.length) input = {...input, memoryRefs: refs}
+    }
     if (this.options.experience && input.memberCallId) {
       const selected = this.callExperience.get(input.memberCallId)?.entries
       const captured = this.sessions.native(input.speakerId, input.workOrderId)?.experience
@@ -756,6 +783,38 @@ export class GroupEngine {
       ? this.inputsFor(input.speakerId, input.workOrderId, trigger, this.ledger.all().filter(line => line.seq <= visibleThrough)).materials : {}
     const images = new Set([...materials.inputAttachments ?? [], ...materials.readAttachments ?? []].filter(file => file.kind === 'image').map(file => file.id))
     return {...input, ...this.options.archiveFiles(links, workDir, input, images)}
+  }
+
+  /** 盖章：用到记忆的群行在产物表里登记（④ 按产物 ID 查回）。 */
+  private stampMemory(line: GroupLine): GroupLine {
+    const memory = line.memberCallId ? this.callMemory.get(line.memberCallId) : undefined
+    if (memory && this.options.memory && line.memoryRefs?.length) {
+      try { this.options.memory.stampArtifact(groupLineArtifact(this.options.groupId, line.traceId ?? INITIAL_WORKSPACE_TRACE, line.seq), memory.turnId, line.memoryRefs) }
+      catch (error) { this.options.logger?.warn('群行的记忆印章没记下：%s', String(error)) }
+    }
+    return line
+  }
+
+  memoryReader(member: Pick<GroupRosterMember, 'id' | 'kind'>): MemoryReader { return groupMemoryReader(member, this.options.workspaceId) }
+
+  /**
+   * 带记忆标记的一行能不能进这位接收者的请求：先于主人行、宿主行、引文的直接放行判断。
+   * 工单回合（② 里不用记忆）一律不放；没有记忆服务时核对不了，也不放。
+   */
+  memoryVisible(line: GroupLine, member: Pick<GroupRosterMember, 'id' | 'kind'>, workOrderId?: string): boolean {
+    if (!line.memoryRefs?.length) return true
+    const memory = this.options.memory
+    if (!memory || workOrderId) return false
+    try { return memory.usable(line.memoryRefs, this.memoryReader(member)) } catch { return false }
+  }
+
+  /** 回合用过的记忆在发布前仍然可用（运行到一半被忘记、收窄时不发出）。 */
+  private canPublishMemory(call: GroupCall) {
+    const memory = this.callMemory.get(call.id)
+    if (!memory?.refs.length) return true
+    const access = this.options.memory
+    if (!access) return false
+    try { return access.historyUsable(memory.refs, memory.reader) } catch { return false }
   }
 
   private useRoster(next: GroupRosterMember[]) {
@@ -874,6 +933,8 @@ export class GroupEngine {
 
   /** 接口人可读的历史（只过滤）：批次验收、回报发布及其附件用它。 */
   projectLiaisonHistory(lines: readonly GroupLine[], triggerSeq: number, workOrderId?: string) {
+    const liaisonMember = {id: LIAISON_MEMBER_ID, kind: 'dsh' as const}
+    lines = lines.filter(line => this.memoryVisible(line, liaisonMember, workOrderId))
     const liaison = this.roster.find(member => member.id === LIAISON_MEMBER_ID)
     if (!liaison && this.options.experience) return lines.filter(line => !line.experienceRefs?.length)
     const scope = this.liaisonScope(triggerSeq,workOrderId)
@@ -882,6 +943,8 @@ export class GroupEngine {
 
   /** 接口人可读的历史，读不到原文的成员成果换成宿主说明行：交接协调用它。 */
   projectLiaisonGaps(lines: readonly GroupLine[], triggerSeq: number, workOrderId?: string): {lines: GroupLine[]; gaps: LiaisonGap[]} {
+    // 交接协调只排下一步，不需要个人记忆；它写出的追问、交办行不带记忆标记，所以带记忆标记的行一律不进它的输入（④ 前的派生防护）。
+    lines = lines.filter(line => !line.memoryRefs?.length)
     const liaison = this.roster.find(member => member.id === LIAISON_MEMBER_ID)
     if (!liaison) return {lines: this.projectLiaisonHistory(lines,triggerSeq,workOrderId), gaps: []}
     const scope = this.liaisonScope(triggerSeq,workOrderId)
@@ -916,6 +979,7 @@ export class GroupEngine {
       effects = fn(scheduler)
       const remaining = new Set(scheduler.calls.map(call => call.id))
       for (const callId of this.callExperience.keys()) if (!remaining.has(callId)) this.callExperience.delete(callId)
+      for (const callId of this.callMemory.keys()) if (!remaining.has(callId)) this.callMemory.delete(callId)
       this.persist(save || effects.length > 0, strict)
     } catch (error) {
       if (before) scheduler.restore(before)
@@ -1034,9 +1098,11 @@ export class GroupEngine {
       return { memberId: effect.memberId, outcome: 'queued' }
     }
     if (!runner?.steer) { this.steering.set(key, Promise.resolve(fallback())); return }
-    let lines = this.ledger.unseen(effect.memberId).filter(line => line.seq <= effect.seq && (!line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId)))
-    const experience = this.callExperience.get(effect.callId)
     const participant = this.roster.find(row => row.id === effect.memberId)
+    const receiver = participant ?? {id: effect.memberId, kind: this.kinds.get(effect.memberId) ?? 'dsh'}
+    let lines = this.ledger.unseen(effect.memberId).filter(line => line.seq <= effect.seq && (!line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
+      && this.memoryVisible(line, receiver, effect.workOrderId))
+    const experience = this.callExperience.get(effect.callId)
     if (experience && participant) {
       let current: ExperienceSelection | undefined, liaisonScope: LiaisonScope | undefined
       try {
@@ -1054,10 +1120,21 @@ export class GroupEngine {
       if (liaisonScope) lines = lines.flatMap(line => this.liaisonLine(line, liaisonScope, effect.seq, effect.workOrderId) ?? [])
       else for (let index = lines.length - 1; index >= 0; index--) if (!this.replayAllowed(lines[index]!, {...experience, entries})) lines.splice(index, 1)
     }
-    if (!lines.some(line => line.seq === effect.seq)) { const own = this.ledger.get(effect.seq); if (own) lines.push(own) }
+    if (!lines.some(line => line.seq === effect.seq)) {
+      const own = this.ledger.get(effect.seq)
+      if (own && !this.memoryVisible(own, receiver, effect.workOrderId)) { this.steering.set(key, Promise.resolve(fallback())); return }
+      if (own) lines.push(own)
+    }
     let sent: Promise<MemberSteer>
     const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, lines)
-    try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text: steerText(lines) + refs.note, ...refs.materials }, this.groupIdentity) }
+    const steerRefs = mergeMemoryRefs(...lines.map(line => line.memoryRefs))
+    if (steerRefs.length) {
+      // 插进来的群行用过个人记忆：这一回合之后的发言同样盖章。
+      const current = this.callMemory.get(effect.callId)
+      const reader = current?.reader ?? this.memoryReader(receiver)
+      this.callMemory.set(effect.callId, {turnId: current?.turnId ?? `group:${this.options.groupId}:${effect.callId}`, reader, refs: mergeMemoryRefs(current?.refs, steerRefs)})
+    }
+    try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text: steerText(lines) + refs.note, ...refs.materials, ...steerRefs.length && {memoryRefs: steerRefs} }, this.groupIdentity) }
     catch (error) { sent = Promise.reject(error) }
     const done = sent.then(outcome => {
       if (outcome === 'rejected' || this.disposed) return fallback()
@@ -1096,6 +1173,35 @@ export class GroupEngine {
     }
     catch (error) { this.fail(effect.callId, error instanceof Error ? error.message : String(error)); return }
     if (experience) this.callExperience.set(effect.callId,experience)
+    const memory = this.options.memory
+    if (!memory) { this.launch(effect, member, runner, group, experience, liaisonScope); return }
+    // 个人记忆：回合开始前异步准备一次（只给 DSH 成员、非工单回合），结果绑定到这一轮、这位接收者。
+    const reader = this.memoryReader(member)
+    const turnId = `group:${this.options.groupId}:${effect.callId}`
+    if (member.kind !== 'dsh' || effect.workOrderId) {
+      this.launch(effect, member, runner, group, experience, liaisonScope, {reader, turnId, port: memory})
+      return
+    }
+    const trigger = this.ledger.get(effect.triggerSeq)
+    const ownerText = trigger?.speakerId === OWNER_ID ? trigger.text : trigger?.quote?.text ?? trigger?.text ?? ''
+    const recent = this.ledger.all().filter(line => line.seq < effect.triggerSeq && !line.workOrderId && line.kind === 'message'
+      && !line.memoryRefs?.length).slice(-6).map(lineText)
+    const currentSource = trigger?.speakerId === OWNER_ID ? {sourceId: groupSourceId(this.options.groupId, trigger.seq), channel: 'group' as const,
+      revision: trigger.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: this.options.workspaceId, sessionId: this.options.groupId,
+      ...trigger.traceId ? {traceId: trigger.traceId} : {}, messageId: 'g-' + trigger.seq} : undefined
+    memory.prepareTurn({reader, turnId, sessionId: this.options.groupId, ownerText, recentLines: recent, ...currentSource && {currentSource}})
+      .catch((): PreparedMemory => ({turnId, reader, epoch: 0, facts: [], refs: [], text: '', outcome: 'unavailable'}))
+      .then(prepared => {
+        // 准备期间回合可能已被叫停、群已换版本：不再开始。
+        if (this.disposed || this.retired || !this.scheduler?.calls.some(call => call.id === effect.callId && RUNNING.includes(call.status))) return
+        this.launch(effect, member, runner, group, experience, liaisonScope, {reader, turnId, port: memory, prepared})
+      })
+      .catch(error => this.fail(effect.callId, error instanceof Error ? error.message : String(error)))
+  }
+
+  /** 拼话并交给运行器；送达后记下已读。 */
+  private launch(effect: StartEffect, member: GroupRosterMember, runner: MemberRunner, group: GroupContext, experience: MemberCall['experience'],
+    liaisonScope: LiaisonScope | undefined, memory?: MemberCall['memory']) {
     const info = this.options.info()
     const binding = this.sessions.member(member.id)
     const isFresh = !binding || binding.kind !== member.kind || binding.cwd !== group.workDir || binding.inputScoped && binding.workOrderId !== effect.workOrderId || this.ledger.seen(member.id) === undefined
@@ -1107,7 +1213,7 @@ export class GroupEngine {
       return other ? [{ name: other.name, status: row.status as GroupCallStatus, ...minutesSince(now, row.since) !== undefined && { minutes: minutesSince(now, row.since) } }] : []
     })
     const promptFor = (asFresh: boolean, authorizedOnly = false) => {
-      const visible = (line: GroupLine) => liaisonScope
+      const visible = (line: GroupLine) => !this.memoryVisible(line, member, effect.workOrderId) ? undefined : liaisonScope
         ? this.liaisonLine(line, liaisonScope, effect.triggerSeq, effect.workOrderId, undefined, authorizedOnly)
         : this.replayAllowed(line,experience,authorizedOnly) ? line : undefined
       const lines = (asFresh ? this.ledger.all() : this.ledger.unseen(member.id)).flatMap(line =>
@@ -1125,15 +1231,27 @@ export class GroupEngine {
       const results = (effect.results ?? []).filter(seq => !shown.has(seq)).flatMap(seq => this.ledger.get(seq) ?? [])
         .flatMap(line => line.workOrderId === effect.workOrderId && visible(line) || [])
       const {materials, note} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results])
-      return {text: memberPrompt({ member, members: this.roster, info, start: effect, lines, results, busy, fresh: asFresh }) + note, inputs: materials}
+      return {text: memberPrompt({ member, members: this.roster, info, start: effect, lines, results, busy, fresh: asFresh }) + note, inputs: materials,
+        memoryRefs: mergeMemoryRefs(...[...lines, ...results].map(line => line.memoryRefs))}
     }
     const initial = promptFor(isFresh)
     const recap = isFresh ? initial : promptFor(true)
     const ownerRecap = experience && promptFor(true, true)
+    if (memory) {
+      // 这一回合的发言要盖上它上下文里可能有的全部个人记忆：本轮注入的、回放进来的群行带着的、
+      // 以及这场原生会话以前放进过且仍可续用的（不可续用时运行器会换新会话）。二次转述因此也能按读者过滤。
+      const inputRefs = mergeMemoryRefs(initial.memoryRefs, recap.memoryRefs, ownerRecap ? ownerRecap.memoryRefs : [])
+      const earlier = !effect.workOrderId ? this.sessions.native(member.id, effect.workOrderId)?.memory ?? [] : []
+      let kept: readonly MemoryRef[] = []
+      try { kept = earlier.length && memory.port.historyUsable(earlier, memory.reader) ? earlier : [] } catch { kept = [] }
+      const refs = mergeMemoryRefs(memory.prepared?.outcome === 'used' ? memory.prepared.refs : [], inputRefs, kept)
+      this.callMemory.set(effect.callId, {turnId: memory.turnId, reader: memory.reader, refs})
+      if (inputRefs.length) memory = {...memory, inputRefs}
+    }
     const identity = memberIdentity(experience ? {...member, memories: undefined} : member, info, group.workDir)
     const call: MemberCall = { callId: effect.callId, group, member, identity, prompt: initial.text, recap: authorizedOnly => authorizedOnly && ownerRecap ? ownerRecap.text : recap.text,
       ...initial.inputs, recapInputs: recap.inputs, ownerRecapInputs: ownerRecap?.inputs, experience,
-      ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } }
+      ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId }, ...memory && { memory } }
     let delivered: Promise<void>
     try { delivered = runner.run(call, this.sink) }
     catch (error) { delivered = Promise.reject(error) }

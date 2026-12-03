@@ -38,6 +38,8 @@ export interface GroupHostOptions {
   roster: (workspaceId: string) => GroupRosterMember[]
   runners: Partial<Record<GroupMemberKind, MemberRunner>>
   experience?: GroupEngineOptions['experience']
+  /** 个人记忆：DSH 成员回合前准备、群账本行盖记忆来源（Codex/CC 不接入）。 */
+  memory?: GroupEngineOptions['memory']
   approvals?: GroupEngineOptions['approvals']
   inputAttachments?: Pick<ChatAttachments, 'deliveryImage'>
   locks?: DirectoryLocks
@@ -219,6 +221,7 @@ export class WorkspaceGroupHost {
       roster: () => this.options.roster(workspaceId),
       runners: this.runners,
       experience: this.options.experience,
+      memory: this.options.memory,
       orderTask: orderId => {
         const order = this.options.store.delegation(workspaceId,orderId)
         return {task:[order.title,order.promise].join('\n'),
