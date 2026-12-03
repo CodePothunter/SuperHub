@@ -82,8 +82,21 @@ function fixture(autoTags = false) {
   }
   const list = async (filter = '') => (await call<MaterialList>('/library'+filter)).json()
   const save = (source:MaterialSource,requestId='save-'+ ++counter) => call<{item:MaterialItem}>('/library/save',{source,requestId})
-  return {root,messages,documents,ownerOnly,call,workspace,list,save,attach,propose,tag,read:() => materials,
-    restart() {materials.dispose();materials=mount()}}
+  const restart = () => {materials.dispose();materials=mount()}
+  const indexFile = join(root,'ops',WORKSPACE_LIBRARY_FOLDER,'index.json')
+  /** A recommendation stored by an earlier build and never confirmed. */
+  async function legacyCandidate(source:MaterialSource) {
+    const {id} = (await save(source,'legacy-'+ ++counter)).json().item
+    const data = JSON.parse(readFileSync(indexFile,'utf8'))
+    const {savedAt:_savedAt,...row} = data.rows[id]
+    data.rows[id] = {...row,state:'candidate',title:'报表按周计算的口径',tags:['报表','自然周'],
+      reason:'以后出报表仍会用这条口径。',excerpt:original.slice(0,27)}
+    writeFileSync(indexFile,JSON.stringify(data))
+    restart()
+    return id as string
+  }
+  return {root,messages,documents,ownerOnly,call,workspace,list,save,attach,propose,tag,read:() => materials,restart,
+    indexFile,legacyCandidate}
 }
 
 describe('从已发布的对话和文件保存资料', () => {
@@ -157,11 +170,12 @@ describe('从已发布的对话和文件保存资料', () => {
     const other = await f.workspace('可推荐的新来源')
     vi.useFakeTimers()
     try {
+      // Even when a proposer answers, nothing is written as a recommendation.
       f.read().observe([a.ref,other.ref])
       await vi.advanceTimersByTimeAsync(1000)
-      const pending = (await f.list('?state=candidate')).items
-      expect(pending.map(item => item.source)).toEqual([other.ref])
-      expect((await f.call('/library/'+encodeURIComponent(pending[0]!.id)+'/delete',{requestId:'delete-candidate'})).status).toBe(409)
+      expect(f.propose).toHaveBeenCalledOnce()
+      expect(await f.list('?state=candidate')).toMatchObject({items:[],candidates:0})
+      expect((await f.call<MaterialMarkers>('/library/markers')).json()).toMatchObject({items:[],candidates:0})
     } finally { vi.useRealTimers() }
 
     const restored = await f.save(a.ref)
@@ -258,7 +272,7 @@ describe('从已发布的对话和文件保存资料', () => {
     } finally {vi.useRealTimers()}
   })
 
-  it('工作区归档期间不生成新推荐，恢复后重新核对同一来源', async () => {
+  it('工作区归档期间不送模型；恢复后模型即使给出推荐也不写入待确认', async () => {
     const f = fixture(), {work,ref} = await f.workspace()
     const path = '/workspaces/'+work.id
     expect((await f.call(path+'/archive',{requestId:'park-workspace'})).status).toBe(200)
@@ -272,49 +286,58 @@ describe('从已发布的对话和文件保存资料', () => {
       f.read().observe([ref])
       await vi.advanceTimersByTimeAsync(500)
       expect(f.propose).toHaveBeenCalledOnce()
-      expect((await f.list()).candidates).toBe(1)
+      expect(await f.list()).toMatchObject({candidates:0,saved:0,items:[]})
+      expect(JSON.parse(readFileSync(f.indexFile,'utf8')).rows).toEqual({})
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('系统推荐须主人确认，手动保存和接受并发去重，忽略后同版不再出现', async () => {
+  it('旧推荐不再展示、计数或打开；旧客户端确认得到 410、忽略无副作用，原处手动保存照常', async () => {
     const f = fixture(), a = await f.workspace()
-    f.read().observe([a.ref])
-    await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
-    const candidate = (await f.list('?state=candidate')).items[0]!
-    expect(candidate).toMatchObject({source:a.ref,title:'报表按周计算的口径',reason:'以后出报表仍会用这条口径。',tags:['报表','自然周']})
-    expect(original).toContain(candidate.excerpt)
+    const id = await f.legacyCandidate(a.ref)
+    const stored = () => JSON.parse(readFileSync(f.indexFile,'utf8'))
+    const before = stored()
+    expect(before.rows[id]).toMatchObject({state:'candidate'})
+    expect(await f.list()).toMatchObject({saved:0,candidates:0,items:[],filters:{tags:[],workspaces:[]}})
+    expect(await f.list('?state=candidate')).toMatchObject({saved:0,candidates:0,items:[]})
+    expect((await f.call<MaterialMarkers>('/library/markers')).json()).toEqual({scope,items:[],candidates:0})
     expect(f.read().historyItems()).toEqual([])
-    const edit = await f.call<{item:MaterialItem}>('/library/'+encodeURIComponent(candidate.id)+'/metadata',{
-      requestId:'candidate-metadata',title:'周报口径',tags:['项目约定'],
-    })
-    expect(edit.status).toBe(200)
-    const [manual,approval] = await Promise.all([
-      f.save(a.ref),f.call<{item:MaterialItem}>('/library/'+encodeURIComponent(candidate.id)+'/accept',{requestId:'confirmed'}),
-    ])
-    expect(manual.json().item.id).toBe(candidate.id)
-    expect(approval.json().item.id).toBe(candidate.id)
-    expect(approval.json().item).toMatchObject({title:'周报口径',tags:['项目约定'],version:candidate.version})
-    expect(await f.list()).toMatchObject({saved:1,candidates:0})
+    const path = '/library/'+encodeURIComponent(id)
+    for (const read of [path, path+'/document?version='+a.ref.messageId]) expect((await f.call(read)).status).toBe(404)
+    expect((await f.call(path+'/metadata',{requestId:'candidate-metadata',title:'周报口径',tags:['项目约定']})).status).toBe(404)
+    expect((await f.call(path+'/attach',{target:{workspaceId:a.work.id,sessionId:a.session.id},version:'0'.repeat(64)})).status).toBe(404)
+    expect((await f.call(path+'/delete',{requestId:'delete-candidate'})).status).toBe(404)
+    const accepted = await f.call<{error:string}>(path+'/accept',{requestId:'confirmed'})
+    expect(accepted.status).toBe(410)
+    expect(accepted.json().error).toBe('资料推荐已停用，可从原消息直接保存')
+    expect((await f.call(path+'/accept',{requestId:'confirmed'})).status).toBe(410)
+    for (const requestId of ['dismiss','dismiss']) {
+      const dismissed = await f.call(path+'/dismiss',{requestId})
+      expect(dismissed.status).toBe(200)
+      expect(dismissed.json()).toEqual({scope,ok:true})
+    }
+    expect(stored()).toEqual(before)
 
-    const b = await f.workspace('第二个访谈')
-    f.read().observe([b.ref])
-    await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
-    const ignored = (await f.list('?state=candidate')).items[0]!
-    expect((await f.call('/library/'+encodeURIComponent(ignored.id)+'/dismiss',{requestId:'dismiss'})).status).toBe(200)
-    f.restart()
-    f.read().observe([b.ref])
+    // The owner saves the same version from the original message, also while an older client tries to confirm it.
+    const [manual,approval] = await Promise.all([f.save(a.ref),f.call(path+'/accept',{requestId:'confirmed-again'})])
+    expect(approval.status).toBe(410)
+    expect(manual.status).toBe(200)
+    expect(manual.json().item).toMatchObject({id,state:'saved',source:a.ref})
+    expect(manual.json().item).not.toHaveProperty('reason')
+    expect(await f.list()).toMatchObject({saved:1,candidates:0,items:[{id,state:'saved'}]})
+    expect((await f.call<{item:MaterialDetail}>(path)).json().item.body).toBe(original)
+    expect(f.read().historyItems().map(item => item.id)).toEqual([id])
+    expect((await f.call(path+'/attach',{target:{workspaceId:a.work.id,sessionId:a.session.id},version:manual.json().item.version})).status).toBe(200)
+
     const privateRef:MaterialSource = {kind:'liaison',sessionId:'liaison-current',traceId:'initial',messageId:'33'}
-    f.read().observe([privateRef])
-    await vi.waitFor(async () => expect((await f.list('?workspaceId=')).candidates).toBe(1),{timeout:2600})
-    expect(await f.list('?workspaceId='+b.work.id)).toMatchObject({saved:0,candidates:0,items:[]})
-    expect((await f.save(b.ref)).json().item.id).toBe(ignored.id)
     const privateItem = (await f.save(privateRef)).json().item
-    const path = '/library/'+encodeURIComponent(privateItem.id)+'/attach'
-    expect((await f.call(path,{target:{workspaceId:a.work.id,sessionId:a.session.id},version:privateItem.version})).status).toBe(404)
-    expect((await f.call(path,{target:{sessionId:'liaison-current'},version:privateItem.version})).status).toBe(200)
+    const attach = '/library/'+encodeURIComponent(privateItem.id)+'/attach'
+    expect((await f.call(attach,{target:{workspaceId:a.work.id,sessionId:a.session.id},version:privateItem.version})).status).toBe(404)
+    expect((await f.call(attach,{target:{sessionId:'liaison-current'},version:privateItem.version})).status).toBe(200)
     expect((await f.list('?workspaceId=')).saved).toBe(1)
+    expect((await f.call(path+'/delete',{requestId:'delete-saved'})).status).toBe(200)
+    expect(await f.list('?workspaceId='+a.work.id)).toMatchObject({saved:0,items:[]})
   })
 
   it('资料推荐只采纳当前批次中确实出现的原句', async () => {
@@ -355,21 +378,19 @@ describe('从已发布的对话和文件保存资料', () => {
     } finally {vi.useRealTimers()}
   })
 
-  it('升级时把旧规则推荐撤出待确认并交回模型核对', async () => {
+  it('升级后旧规则推荐撤出索引，交回模型复筛的结果也不再写成推荐', async () => {
     const f = fixture(), a = await f.workspace(), b = await f.workspace()
     const saved = (await f.save(b.ref)).json().item
-    f.read().observe([a.ref])
-    await vi.waitFor(async () => expect((await f.list()).candidates).toBe(1),{timeout:2200})
-    const legacy = (await f.list('?state=candidate')).items[0]!
-    const filename = join(f.root,'ops',WORKSPACE_LIBRARY_FOLDER,'index.json')
-    const data = JSON.parse(readFileSync(filename,'utf8'))
-    delete data.rows[legacy.id].tags
-    data.rows[legacy.id].reason = '这份文档在对话中正式交付，可以按原版继续使用。'
-    writeFileSync(filename,JSON.stringify(data))
-    f.propose.mockResolvedValueOnce([])
+    const id = await f.legacyCandidate(a.ref)
+    const data = JSON.parse(readFileSync(f.indexFile,'utf8'))
+    delete data.rows[id].tags
+    data.rows[id].reason = '这份文档在对话中正式交付，可以按原版继续使用。'
+    writeFileSync(f.indexFile,JSON.stringify(data))
     f.restart()
     expect(await f.list()).toMatchObject({candidates:0,saved:1,items:[{id:saved.id}]})
-    await vi.waitFor(() => expect(f.propose).toHaveBeenCalledTimes(2),{timeout:2200})
+    await vi.waitFor(() => expect(f.propose).toHaveBeenCalledOnce(),{timeout:2200})
+    await vi.waitFor(() => expect(JSON.parse(readFileSync(f.indexFile,'utf8')).seen[id]).toBe('reviewed'),{timeout:2200})
+    expect(Object.values(JSON.parse(readFileSync(f.indexFile,'utf8')).rows).map(row => (row as MaterialItem).state)).toEqual(['saved'])
     expect((await f.list()).candidates).toBe(0)
   })
 

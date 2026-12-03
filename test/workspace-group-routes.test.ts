@@ -158,12 +158,12 @@ describe('群成员的成长记录', () => {
     const proof = input.evidence?.[0]
     const text = proof?.kind === 'group' ? lesson : proof?.kind === 'delivery' ? groupLesson : undefined
     const answer = input.entries ? {changes: []} : input.evidence ? {changes: text && proof
-      ? [{action: 'learn', text, basis: [proof.id], reason: '成员成果写明了这样做'}] : []} : {action: 'none'}
+      ? [{action: 'learn', text, basis: [proof.id], verdict: 'accept', reason: '成员成果写明了这样做'}] : []} : {action: 'none'}
     if (input.summary) texts.push(input.summary)
     yield {type: 'text-delta', text: JSON.stringify(answer)}
   }} satisfies Pick<Llm, 'stream'>)
 
-  it.each([false, true])('从宿主持久化的成员成果生成本区个人候选（协调器 %s）', async coordinate => {
+  it.each([false, true])('从宿主持久化的成员成果生成本区个人经验（协调器 %s）', async coordinate => {
     const lesson = '排查端点超时时先用只读命令核对区域配置，再检查重试日志。'
     const texts: string[] = []
     const f = fixture({
@@ -181,7 +181,7 @@ describe('群成员的成长记录', () => {
     const source = (await f.view(session)).data.messages.find(message => message.text === result)!
     const local = () => f.call<StaffView>('/' + ws.id + '/staff')
     const memory = expect.objectContaining({audience: 'staff', staffId: 'engineer', discoveredBy: 'engineer',
-      workspaceId: ws.id, status: 'proposed', text: lesson, evidence: [expect.objectContaining({kind: 'group',
+      workspaceId: ws.id, status: 'active', text: lesson, evidence: [expect.objectContaining({kind: 'group',
         workspaceId: ws.id, sessionId: session.id, messageId: source.id, quote: result})]})
     await vi.waitFor(async () => expect((await local()).data.memories).toEqual([memory]))
     expect((await local()).data.sharedExperiences).toBeUndefined()
@@ -198,11 +198,22 @@ describe('群成员的成长记录', () => {
     retry.sink.finished(retry.call.callId, {status: 'failed', text: '', toolCalls: 0, detail: '没有取到日志'})
     f.restart()
     const organized = await f.call<StaffView>('/' + ws.id + '/staff', {action: 'organize', requestId: f.id()})
+    expect(organized.status).toBe(200)
     expect(organized.data.memories).toEqual([memory])
     expect(texts).toEqual([result])
+    // A candidate stored by an earlier build: not listed, and an older client's adoption ends with 410 and no change.
+    f.staff().apply(ws.id, {action: 'learn', staffId: 'engineer', text: '旧版留下的待采纳做法', proposed: true, requestId: f.id()})
+    const legacy = f.staff().experienceMemories(ws.id).find(entry => entry.status === 'proposed')!
+    expect((await local()).data.memories).toEqual([memory])
+    for (const action of ['accept', 'keep']) {
+      const refused = await f.call('/' + ws.id + '/staff', {action, staffId: 'engineer', memoryId: legacy.id, version: 1, requestId: f.id()})
+      expect(refused).toMatchObject({status: 410, data: {error: '待采纳经验已停用。要记住什么，直接告诉接口人。'}})
+    }
+    expect((await f.call('/' + ws.id + '/staff?memory=' + legacy.id + '&version=1')).status).toBe(404)
+    expect(f.staff().experienceMemories(ws.id).find(entry => entry.id === legacy.id)).toEqual(legacy)
   })
 
-  it('正式阶段回报可作为候选依据，普通过程发言和空结束没有新条目', async () => {
+  it('正式阶段回报可作为经验依据，普通过程发言和空结束没有新条目', async () => {
     const texts: string[] = []
     const lesson = '核对现行端点价格时将活动折扣和标准单价分列。'
     const groupLesson = '价格表的标准单价与活动折扣各附原始价目表。'
@@ -217,7 +228,7 @@ describe('群成员的成长记录', () => {
     const read = (await f.view(job.session)).data
     const source = read.messages.find(message => message.text === report)!
     const local = () => f.call<StaffView>('/' + ws.id + '/staff')
-    const memory = expect.objectContaining({audience: 'staff', staffId: 'researcher', status: 'proposed', text: lesson,
+    const memory = expect.objectContaining({audience: 'staff', staffId: 'researcher', status: 'active', text: lesson,
       orderId: job.delegation.id, evidence: [expect.objectContaining({messageId: source.id, orderId: job.delegation.id, quote: report})]})
     await vi.waitFor(async () => expect((await local()).data.memories).toEqual([memory]))
     f.dsh.answer('researcher', '[PASS]', false)
@@ -225,7 +236,7 @@ describe('群成员的成长记录', () => {
     const organized = await f.call<StaffView>('/' + ws.id + '/staff', {action: 'organize', requestId: f.id()})
     expect(organized.data.memories).toEqual([memory])
     expect(organized.data.sharedExperiences).toEqual([expect.objectContaining({audience: 'shared', text: groupLesson,
-      workspaceId: ws.id, status: 'proposed', evidence: [expect.objectContaining({kind: 'delivery', messageId: source.id})]})])
+      workspaceId: ws.id, status: 'active', evidence: [expect.objectContaining({kind: 'delivery', messageId: source.id})]})])
     expect(texts.filter(text => text === report)).toHaveLength(1)
   })
 })
@@ -1373,7 +1384,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await readOutputs()).data.outputs).toHaveLength(2)
   })
 
-  it('交付附件经整理模型判断后采纳同区做法，下一张工单收到采纳的版本；Dream 读得到附件原文', async () => {
+  it('交付附件经整理模型判断后采纳同区做法，未采纳的不留候选，下一张工单收到采纳的版本；Dream 读得到附件原文', async () => {
     const method = '访谈逐字稿保留时间戳，方便复核引文'
     const condition = '适用于受访者已同意录音的访谈'
     const result = '每条抽查引文可按时间戳定位到录音'
@@ -1387,11 +1398,12 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       if (input.entries) dreams.push(input as (typeof dreams)[number])
       const proof = input.evidence?.find(item => item.kind === 'artifact' && item.original && !item.staffId)
       const known = input.existing?.find(item => item.text === method)
-      // The model's judgment: one interview is a candidate; a second, different interview proves the method.
+      // The model's judgment: one interview is not enough; a second, different interview proves the method.
+      const proven = !!proof?.quote?.includes('乙')
       const answer = input.entries ? {changes: []} : !input.evidence ? {action: 'none'} : {changes: !proof ? [] : [{
         ...(known ? {action: 'support', id: known.id} : {action: 'learn', text: method, situation: condition, boundary: '仅用于核对引文来源'}),
-        basis: [proof.id], verdict: known && proof.quote?.includes('乙') ? 'accept' : 'candidate',
-        reason: known ? '第二场访谈的逐字稿同样按时间戳定位到了录音' : '一场访谈的逐字稿按时间戳核对了引文',
+        basis: [proof.id], verdict: proven ? 'accept' : 'candidate',
+        reason: proven ? '第二场访谈的逐字稿同样按时间戳定位到了录音' : '一场访谈的逐字稿按时间戳核对了引文',
         missing: '另一场访谈的同类结果', citations: [{basis: proof.id, quote: result}],
       }]}
       yield {type: 'text-delta', text: JSON.stringify(answer)}
@@ -1409,16 +1421,18 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       await f.call(path, {action:'organize', audience:'shared', requestId:f.id()})
       return job
     }
-    const first = await deliver('interview-first', body('甲'), 1)
+    await deliver('interview-first', body('甲'), 1)
     const memories = async () => (await f.call<StaffView>(path)).data.sharedExperiences
-    expect(await memories()).toEqual([expect.objectContaining({text:method, status:'proposed', pendingReason:'另一场访谈的同类结果',
-      maintenance:expect.objectContaining({actor:'system', action:'learn', reason:'一场访谈的逐字稿按时间戳核对了引文'})})])
+    // Not adopted yet: nothing waits for the owner, and nothing is selected.
+    expect(await memories()).toEqual([])
+    expect(f.staff().experienceMemories(ws.id)).toEqual([])
     expect(f.staff().selectExperience({workspaceId:ws.id, task:'访谈出稿保留时间戳'}).entries).toEqual([])
-    expect(dreams.at(-1)?.entries[0]?.evidence).toEqual(expect.arrayContaining([
-      expect.objectContaining({kind:'artifact', readable:true, excerpt:expect.stringContaining(result)})]))
+    expect(dreams).toEqual([])
     const second = await deliver('interview-second', body('乙'), 2)
     expect(await memories()).toEqual([expect.objectContaining({text:method, status:'active',
       maintenance:expect.objectContaining({actor:'system', action:'accept', reason:'第二场访谈的逐字稿同样按时间戳定位到了录音'})})])
+    expect(dreams.at(-1)?.entries[0]?.evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({kind:'artifact', readable:true, excerpt:expect.stringContaining(result)})]))
     const [adopted] = (await memories())!
     const third = f.route().assign('interview-next', '让研究员复核访谈引文的时间戳', undefined, ws.id, undefined,
       {title:'访谈出稿核对', promise: '访谈逐字稿保留时间戳，核对引文'}, 'researcher')
@@ -1426,7 +1440,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect(f.dsh.last('researcher').call).toMatchObject({workOrderId:third.delegation.id,
       experience:{entries:[expect.objectContaining({id:adopted!.id, version:adopted!.version})]}})
     const sources = adopted!.evidence?.filter(item => item.kind === 'artifact').map(item => item.orderId)
-    expect(sources).toEqual(expect.arrayContaining([first.delegation.id, second.delegation.id]))
+    expect(sources).toEqual([second.delegation.id])
   })
 
   it('新版原件正式交付后马上停用旧前提，整理确认后自动更正同一条经验', async () => {

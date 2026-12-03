@@ -39,6 +39,12 @@ it('「设置 → 定时安排」列出时间规则、下一次、上一次结�
   read({ ...list, schedules: [row({ lastRun: { slot: '2026-11-26T09:00', at: '2026-11-26T01:01:00.000Z', status: 'failed', detail: '模型暂不可用', attempts: 1,
     retryAt: '2026-11-26T01:11:00.000Z' }, retryLabel: '09:11' })] })
   expect(renderToStaticMarkup(<ScheduleSettings/>)).toContain('失败，第 1 次，将在 09:11 重试：模型暂不可用')
+  // 静默的每周整理完成后不说「已送达」。
+  read({ ...list, schedules: [{ ...list.schedules[1], lastRun: { slot: '2026-11-29T20:00', at: '2026-11-29T12:00:30.000Z', status: 'delivered',
+    detail: '已完成，不发提醒' } }] })
+  const dream = renderToStaticMarkup(<ScheduleSettings/>)
+  expect(dream).toMatch(/每周经验整理.*已完成 · /s)
+  expect(dream).not.toContain('已送达')
   expect(html).toMatch(/早报.*已停用.*停用中.*系统内置/s)
   expect(html).toContain('aria-label="开启「早报」"')
   expect(html).toContain('到点在接口人对话里提醒你；配置推送地址后也会推送到手机')

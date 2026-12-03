@@ -26,7 +26,7 @@ const run = realpathSync(mkdtempSync(join(BASE, 'archive-run-')))
 const project = join(run, 'project')
 mkdirSync(project)
 
-const host = await acceptanceHost({directory: join(run, 'host'), mobile: true})
+const host = await acceptanceHost({keep, directory: join(run, 'host'), mobile: true})
 const results = []
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts)
 async function check(label, body) {

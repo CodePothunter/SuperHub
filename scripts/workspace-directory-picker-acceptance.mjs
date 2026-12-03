@@ -30,7 +30,7 @@ for (const name of ['alpha', 'Alpha2', 'beta', '.hidden-proj']) mkdirSync(join(p
 writeFileSync(join(projects, 'alpha-notes.txt'), 'not a directory')
 symlinkSync(join(projects, 'beta'), join(projects, 'beta-link'))
 
-const host = await acceptanceHost({directory: join(run, 'host'), mobile: true})
+const host = await acceptanceHost({keep, directory: join(run, 'host'), mobile: true})
 const results = []
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts)
 async function check(label, body) {

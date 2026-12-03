@@ -14,7 +14,7 @@ import { acceptanceHost, until } from './acceptance-host.mjs'
 
 const model = process.env.CHIEF_CHAT_MEDIA_MODEL ?? 'openai-codex/gpt-6.1-terra'
 const enabled = new Set((process.env.CHIEF_CHAT_MEDIA_CASES ?? 'private,group,delegate,restart,text-only').split(','))
-const host = await acceptanceHost({
+const host = await acceptanceHost({ keep: process.env.CHIEF_CHAT_MEDIA_KEEP === '1' || process.env.CHIEF_KEEP_ACCEPTANCE === '1',
   model, probe: 'liaison-core-probe.mjs', mobile: true, directory: process.env.CHIEF_ACCEPTANCE_BASE,
   extraEnv: { CHIEF_ACCEPTANCE_REAL_MODEL: '1', CHIEF_ACCEPTANCE_MEDIA: '1' },
 })

@@ -82,6 +82,8 @@ const legacyRuleReasons = new Set([
   '主人已在工单记录这项决定，可留作后续工作的依据。',
 ])
 const workspaceOf = (source: MaterialSource) => source.kind === 'liaison' ? '' : source.workspaceId
+/** Recommendations have ended; an older client adopting a legacy candidate gets this answer and nothing changes. */
+export const MATERIAL_RECOMMENDATIONS_RETIRED = '资料推荐已停用，可从原消息直接保存'
 const recentEnough = (at: string, now: Date) => Date.parse(at) >= now.getTime() - candidateAge
 
 function readJson<T>(filename: string): T | undefined {
@@ -220,8 +222,10 @@ export class WorkspaceMaterials {
   }
   private describe(row: Row): MaterialItem | undefined {
     const {digest: _digest, tagCorrection: _tagCorrection, ...publicRow} = row
+    // Legacy candidates stay in the index for a later migration but are no longer shown, counted or opened.
+    if (row.state !== 'saved') return
     const sourceState = this.options.state(row.source)
-    if (sourceState === 'unavailable' || sourceState === 'deleted' && row.state === 'candidate') return
+    if (sourceState === 'unavailable') return
     const item = {...publicRow,sourceState}
     return isMaterialItem(item) ? item : undefined
   }
@@ -271,7 +275,7 @@ export class WorkspaceMaterials {
       const item = this.describe(row)
       return item ? [{id:item.id,source:item.source,state:item.state}] : []
     })
-    return {scope:this.options.scope,items,candidates:items.filter(item => item.state === 'candidate').length}
+    return {scope:this.options.scope,items,candidates:0}
   }
   list(params: URLSearchParams): MaterialList {
     const category = params.get('state')
@@ -279,15 +283,14 @@ export class WorkspaceMaterials {
     const {sourceKind,workspaceId,tag,terms} = materialSearch(params,MATERIAL_SOURCE_LABELS)
     const offset = Number(params.get('offset') ?? '0'), limit = Number(params.get('limit') ?? '50')
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) return workspaceError(400,'资料分页参数无效')
-    const all = this.listed()
-    const facets = all.filter(row => !category || row.state === category).map(row => ({workspaceId:workspaceOf(row.source),tags:row.tags}))
+    // Only saved items are listed: `state=candidate` from an older client finds nothing.
+    const all = category === 'candidate' ? [] : this.listed()
+    const facets = all.map(row => ({workspaceId:workspaceOf(row.source),tags:row.tags}))
     const items = all.filter(row => (workspaceId === null || workspaceId === workspaceOf(row.source)) && (!sourceKind || row.source.kind === sourceKind) &&
       (!tag || row.tags?.some(value => materialTextKey(value) === tag)) && this.matchesSearch(row,terms))
-    const matches = category ? items.filter(row => row.state === category) : items
-    const saved = items.filter(row => row.state === 'saved').length
-    return {scope:this.options.scope,items:matches.slice(offset,offset+limit),saved,candidates:items.length-saved,
+    return {scope:this.options.scope,items:items.slice(offset,offset+limit),saved:items.length,candidates:0,
       filters:this.filterOptions(facets),
-      ...offset+limit < matches.length && {nextOffset:offset+limit}}
+      ...offset+limit < items.length && {nextOffset:offset+limit}}
   }
   private matchesSearch(row: MaterialItem, terms: readonly string[]) {
     return matchesMaterialText(terms,[row.title,row.sourceLabel,row.author,...row.tags ?? []].join('\n'),
@@ -298,23 +301,22 @@ export class WorkspaceMaterials {
     const file = document && {id:document.id,label:document.label,version:document.version,format:document.format}
     return {...this.describe(row)!,body, ...file && {document:file}}
   }
-  private save(requestId: unknown, source: MaterialSource | undefined, candidateId?: string) {
+  private save(requestId: unknown, source: MaterialSource) {
     if (typeof requestId !== 'string' || !validRequest.test(requestId)) return workspaceError(400, '请提供有效的资料保存请求标识')
     return this.update(async () => {
       const index = this.index(), key = 'request-' + requestId
-      const intent = workspaceFingerprint(candidateId ? ['accept',candidateId] : ['save',source])
+      const intent = workspaceFingerprint(['save',source])
       const receipt = index.receipts[key]
       if (receipt) {
         if (receipt.intent !== intent) return workspaceError(409,'本次请求标识已用于另一项资料操作')
         const prior = this.row(receipt.id)
         return this.describe(prior)!
       }
-      const candidate = candidateId ? this.row(candidateId) : undefined
-      const original = candidate?.state !== 'saved' ? await this.checked(candidate?.source ?? source!) : undefined
-      const id = original ? this.identity(original).id : candidate!.id
-      if (candidate && id !== candidate.id) return workspaceError(409,'推荐的原文已更新，请回到来源保存所需的版本')
+      const original = await this.checked(source)
+      const id = this.identity(original).id
       const previous = index.rows[id]
-      const row = previous?.state === 'saved' ? previous : this.itemOf(original!,'saved',previous)
+      // A legacy candidate of the same version is replaced by the owner's own save.
+      const row = previous?.state === 'saved' ? previous : this.itemOf(original,'saved')
       this.commit({...index,rows:{...index.rows,[id]:row},receipts:{...index.receipts,[key]:{id,intent}}})
       this.queueTag(row)
       this.schedule()
@@ -339,17 +341,6 @@ export class WorkspaceMaterials {
       return this.describe(updated)!
     })
   }
-  private dismiss(id: string) {
-    if (!isMaterialId(id)) return workspaceError(404,'当前资料库没有这一项')
-    return this.update(() => {
-      const index = this.index(), row = index.rows[id]
-      if (index.seen[id] === 'ignored') return
-      if (!row || row.state !== 'candidate') return workspaceError(409,'这项推荐已处理，请刷新资料库')
-      const rows = {...index.rows}
-      delete rows[id]
-      this.commit({...index,rows,seen:{...index.seen,[id]:'ignored'}})
-    })
-  }
   private deleteSaved(id: string, requestId: unknown) {
     if (!isMaterialId(id)) return workspaceError(404,'当前资料库没有这一项')
     if (typeof requestId !== 'string' || !validRequest.test(requestId)) return workspaceError(400,'请提供有效的资料删除请求标识')
@@ -359,7 +350,6 @@ export class WorkspaceMaterials {
       if (previous && previous.intent !== intent) return workspaceError(409,'本次请求标识已用于另一项资料操作')
       if (!previous) {
         const row = this.row(id)
-        if (row.state !== 'saved') return workspaceError(409,'此项仍待确认，可选择忽略推荐')
         if (!MATERIAL_VERSION.test(row.digest)) return workspaceError(503,'资料的保存副本不可用')
         const rows = {...index.rows}
         delete rows[id]
@@ -438,15 +428,16 @@ export class WorkspaceMaterials {
       if (!source) return workspaceError(400,'请选择原消息、工单记录或指定交付版本')
       return ok({item:await this.save(body.requestId,source)})
     }
+    // An older client may still dismiss a recommendation: nothing is left to dismiss and nothing changes.
     if (method === 'POST' && id && action === 'dismiss' && seg.length === 4) {
-      await this.dismiss(id)
+      if (!isMaterialId(id)) return workspaceError(404,'当前资料库没有这一项')
       return ok({ok:true})
     }
     if (method === 'POST' && id && action === 'delete' && seg.length === 4) {
       await this.deleteSaved(id,body.requestId)
       return ok({ok:true})
     }
-    if (method === 'POST' && id && action === 'accept' && seg.length === 4) return ok({item:await this.save(body.requestId,undefined,id)})
+    if (method === 'POST' && id && action === 'accept' && seg.length === 4) return workspaceError(410,MATERIAL_RECOMMENDATIONS_RETIRED)
     if (method === 'POST' && id && action === 'metadata' && seg.length === 4) return ok({item:await this.editMetadata(id,body)})
     if (method === 'GET' && id && seg.length === 3) return ok({item:this.detail(this.row(id))})
     if (method === 'GET' && id && action === 'document' && seg.length === 4) {
@@ -484,7 +475,7 @@ export class WorkspaceMaterials {
     this.schedule()
   }
   private canTag(row: Row | undefined): row is Row {
-    return !!row && row.tags === undefined && !row.ownerOnly && this.options.state(row.source) === 'available'
+    return !!row && row.state === 'saved' && row.tags === undefined && !row.ownerOnly && this.options.state(row.source) === 'available'
   }
   private queueTag(row: Row) {
     if (!this.options.tag || !this.canTag(row)) return
@@ -552,25 +543,17 @@ export class WorkspaceMaterials {
     }
     while (this.completedProbes.size > 1200) this.completedProbes.delete(this.completedProbes.values().next().value!)
   }
-  private storeRecommendations(live: ReadonlyMap<string,{original:MaterialOriginal}>, suggested: readonly Proposal[]) {
-    return this.update(async () => {
-      const index = this.index(), rows = {...index.rows}, seen = {...index.seen}
-      for (const proposal of suggested) {
-        const entry = live.get(proposal.id)
-        if (!entry || rows[proposal.id] || seen[proposal.id] || !entry.original.body.includes(proposal.excerpt)) continue
-        try {
-          const original = await this.checked(entry.original.source)
-          if (!original.ownerOnly && this.options.state(original.source) === 'available' && this.identity(original).id === proposal.id) {
-            rows[proposal.id] = this.itemOf(original,'candidate',proposal)
-          }
-        } catch (error) {
-          if (![404,410].includes((error as {status?:number})?.status ?? 0)) this.options.problem?.(error)
-        }
-      }
+  /**
+   * Recommendations have ended: a proposer's answer still on its way (or one passed in by an older embedding) is
+   * dropped before anything is written. Its sources only count as reviewed, so they are not offered again.
+   */
+  private storeRecommendations(live: ReadonlyMap<string,{original:MaterialOriginal}>, _suggested: readonly Proposal[]) {
+    return this.update(() => {
+      const index = this.index(), seen = {...index.seen}
       for (const [id,{original}] of live) {
-        if (!rows[id] && !seen[id] && this.options.state(original.source) === 'available') seen[id] = 'reviewed'
+        if (!index.rows[id] && !seen[id] && this.options.state(original.source) === 'available') seen[id] = 'reviewed'
       }
-      this.commit({...index,rows,seen})
+      this.commit({...index,seen})
     })
   }
   private async tagMaterials() {

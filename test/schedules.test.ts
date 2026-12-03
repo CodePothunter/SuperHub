@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { describeWhen, dueSlot, formatLocal, nextRun, validateSchedule } from '../src/core/schedules.ts'
 import { BrainRepo } from '../src/dsh/brain.ts'
 import { Outbox } from '../src/dsh/outbox.ts'
-import { openOrdersText, scheduleProducer, scheduleRoutes, scheduleRow, ScheduleRunner, ScheduleStore, SCHEDULES_FILE } from '../src/dsh/schedules.ts'
+import { dreamNotice, openOrdersText, scheduleProducer, scheduleRoutes, scheduleRow, ScheduleRunner, ScheduleStore, SCHEDULES_FILE, silentSchedule } from '../src/dsh/schedules.ts'
 import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import { liaisonUnread } from '../src/core/liaison-unread.ts'
 
@@ -158,8 +158,9 @@ function runnerFixture(options: { produce?: ScheduleRunnerProduce; start?: strin
   const store = new ScheduleStore(root, { timeZone: TZ, now: clock.now })
   const outbox = new Outbox(join(root, 'ops', 'outbox.json'))
   const produce = vi.fn(options.produce ?? (async () => '各工作区目前没有未关闭的工单。'))
-  const runner = () => new ScheduleRunner({ store, outbox, timeZone: TZ, now: clock.now, produce })
-  return { root, store, outbox, produce, runner, clock }
+  const warn = vi.fn()
+  const runner = () => new ScheduleRunner({ store, outbox, timeZone: TZ, now: clock.now, produce, silent: silentSchedule, warn })
+  return { root, store, outbox, produce, runner, clock, warn }
 }
 type ScheduleRunnerProduce = ConstructorParameters<typeof ScheduleRunner>[0]['produce']
 
@@ -286,15 +287,100 @@ describe('到点执行与投递', () => {
     expect(f.outbox.recent(5).map(row => row.text)).toEqual(['接口人跟进：看周岚给没给评审意见\n— 来自定时安排「跟进：看评审」· 2026-11-27 09:00 一次'])
   })
 
-  it('经验整理调用每周整理：本时段做过就不投递，失败给出原因', async () => {
+  it('经验整理调用每周整理：整理完成没有要说的话，失败抛出原因以便重试', async () => {
     const scheduled = vi.fn().mockResolvedValueOnce({ processed: 2, changes: 1, pending: 0, failed: 0 }).mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce({ processed: 1, changes: 0, pending: 1, failed: 1 })
     const produce = scheduleProducer({ timeZone: TZ, workspaces: { list: () => [], view: () => { throw new Error('no') } }, learning: { scheduled } })
     const dream = { id: 'weekly-dream', title: '每周经验整理', when: 'weekly sun 20:00', content: 'dream' as const, enabled: true, by: 'system' as const, createdAt: '' }
-    expect(await produce(dream, '2026-11-29T20:00', new Date())).toBe('本周经验整理已完成，新整理的候选在各工作区「经验」里等你核对。')
+    expect(await produce(dream, '2026-11-29T20:00', new Date())).toBeUndefined()
     expect(scheduled).toHaveBeenCalledWith('2026-11-29T20:00')
     expect(await produce(dream, '2026-11-29T20:00', new Date())).toBeUndefined()
     await expect(produce(dream, '2026-12-06T20:00', new Date())).rejects.toThrow('有 1 项经验没能整理')
+  })
+
+  it('每周整理静默：成功、失败重试、重试用尽都不进发件箱，只记运行结果和宿主诊断；同一时刻的普通提醒照常送达一次', async () => {
+    const outcomes: Array<string | Error> = []
+    const f = runnerFixture({ start: '2026-11-28T10:00', produce: async s => {
+      if (s.content !== 'dream') return '提醒：交周报'
+      const next = outcomes.shift()
+      if (next instanceof Error) throw next
+      return next
+    } })
+    const reminder = f.store.upsert({ title: '周日提醒', when: 'weekly sun 20:00', content: 'reminder', text: '交周报' }, 'owner').schedule
+    // 成功：整理没有要说的话，也不送达任何东西。
+    outcomes.push('旧版整理完成提醒')
+    f.clock.set('2026-11-29T20:00')
+    await f.runner().tick()
+    await f.runner().tick()
+    expect(f.outbox.recent(10).map(row => row.key)).toEqual([`schedule:${reminder.id}:2026-11-29T20:00`])
+    expect(f.store.get('weekly-dream')?.lastRun).toMatchObject({ slot: '2026-11-29T20:00', status: 'delivered', detail: '已完成，不发提醒' })
+    expect(f.store.get(reminder.id)?.lastRun).toMatchObject({ slot: '2026-11-29T20:00', status: 'delivered' })
+    // 失败后照常按时重试，重试成功也不说话。
+    outcomes.push(new Error('有 1 项经验没能整理'), undefined as unknown as string)
+    f.clock.set('2026-12-06T20:00')
+    await f.runner().tick()
+    expect(f.store.get('weekly-dream')?.lastRun).toMatchObject({ slot: '2026-12-06T20:00', status: 'failed', attempts: 1,
+      retryAt: local('2026-12-06T20:10').toISOString() })
+    f.clock.set('2026-12-06T20:10')
+    await f.runner().tick()
+    expect(f.store.get('weekly-dream')?.lastRun).toMatchObject({ slot: '2026-12-06T20:00', status: 'delivered' })
+    // 三次都失败：只写诊断与运行结果，接口人对话里没有失败说明。
+    outcomes.push(new Error('没有可用的经验整理模型'), new Error('没有可用的经验整理模型'), new Error('没有可用的经验整理模型'))
+    for (const time of ['20:00', '20:10', '20:20', '20:30', '23:00']) {
+      f.clock.set('2026-12-13T' + time)
+      await f.runner().tick()
+    }
+    expect(f.store.get('weekly-dream')?.lastRun).toEqual({ slot: '2026-12-13T20:00', at: local('2026-12-13T20:20').toISOString(), status: 'failed',
+      detail: '没有可用的经验整理模型', attempts: 3 })
+    expect(f.warn).toHaveBeenCalledWith('定时安排「每周经验整理」这次没能完成（已试 3 次）：没有可用的经验整理模型。')
+    expect(f.outbox.recent(10).map(row => row.key)).toEqual(['2026-11-29T20:00', '2026-12-06T20:00', '2026-12-13T20:00']
+      .map(slot => `schedule:${reminder.id}:${slot}`))
+    expect(f.outbox.recent(10).every(row => row.text.startsWith('提醒：交周报'))).toBe(true)
+    // 新提醒带产出时的类别，以后可按类别识别。
+    expect(f.outbox.recent(1)[0]?.schedule).toMatchObject({ id: reminder.id, content: 'reminder' })
+  })
+
+  it('冷启动先撤下旧的整理提醒（内置与自定义）再投递和推送；标题相近的普通提醒照常送达一次，重启两次也一样', async () => {
+    const root = tmp()
+    const file = join(root, 'ops', 'outbox.json')
+    const clock = () => local('2026-11-30T09:00')
+    const store = new ScheduleStore(root, { timeZone: TZ, now: () => local('2026-11-20T10:00') })
+    const custom = store.upsert({ title: '双周整理', when: 'weekly wed 20:00', content: 'dream' }, 'owner').schedule
+    const lookalike = store.upsert({ title: '每周经验整理提醒', when: 'weekly sun 21:00', content: 'reminder', text: '看看本周整理' }, 'owner').schedule
+    const tagged = store.upsert({ title: '整理三', when: 'weekly fri 20:00', content: 'reminder', text: '临时' }, 'owner').schedule
+    const old = new Outbox(file)
+    const at = local('2026-11-29T20:05')
+    old.enqueue('schedule:weekly-dream:2026-11-29T20:00', '本周经验整理已完成，新整理的候选在各工作区「经验」里等你核对。\n— 来自定时安排「每周经验整理」· 每周日 20:00', at,
+      undefined, { schedule: { id: 'weekly-dream', title: '每周经验整理', when: '每周日 20:00' } })
+    old.enqueue(`schedule:${custom.id}:2026-11-26T20:00`, '定时安排「双周整理」这次没能完成（已试 3 次）：没有可用的经验整理模型。', at,
+      undefined, { schedule: { id: custom.id, title: '双周整理', when: '每周三 20:00' } })
+    // 产出时记下的类别优先于安排记录现在的类别。
+    old.enqueue(`schedule:${tagged.id}:2026-11-28T20:00`, '本周经验整理已完成，这周没有需要更新的经验。', at,
+      undefined, { schedule: { id: tagged.id, title: '整理三', when: '每周五 20:00', content: 'dream' } })
+    old.enqueue(`schedule:${lookalike.id}:2026-11-29T21:00`, '提醒：看看本周整理\n— 来自定时安排「每周经验整理提醒」· 每周日 21:00', at,
+      undefined, { schedule: { id: lookalike.id, title: '每周经验整理提醒', when: '每周日 21:00' } })
+    const pushed: string[] = []
+    async function boot() {
+      const schedules = new ScheduleStore(root, { timeZone: TZ, now: clock })
+      const outbox = new Outbox(file)
+      const retired = outbox.retire(notice => dreamNotice(notice, schedules))
+      const visible = outbox.recent(30)
+      await new ScheduleRunner({ store: schedules, outbox, timeZone: TZ, now: clock, silent: silentSchedule,
+        produce: async () => { throw new Error('这一刻没有到点的安排') } }).tick()
+      await outbox.dispatch(async text => { pushed.push(text) }, false)
+      return { retired, visible }
+    }
+    const first = await boot()
+    expect(first.retired).toBe(3)
+    expect(first.visible.map(row => row.key)).toEqual([`schedule:${lookalike.id}:2026-11-29T21:00`])
+    const second = await boot()
+    expect(second.retired).toBe(0)
+    expect(second.visible.map(row => row.key)).toEqual([`schedule:${lookalike.id}:2026-11-29T21:00`])
+    expect(pushed).toHaveLength(1)
+    expect(pushed[0]).toContain('提醒：看看本周整理')
+    expect(pushed[0]).not.toContain('经验整理已完成')
+    expect(pushed[0]).not.toContain('没能完成')
+    expect(new Outbox(file).recent(30).map(row => [row.key, row.push])).toEqual([[`schedule:${lookalike.id}:2026-11-29T21:00`, 'pushed']])
   })
 })
 

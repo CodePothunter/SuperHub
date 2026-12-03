@@ -16,7 +16,7 @@ import {
 } from '../core/schedules.ts'
 import { orderEnded, workspaceArchived, type V2Delegation } from '../core/workspace-v2.ts'
 import type { CalendarWeek } from '../core/workspace-calendar.ts'
-import type { Outbox } from './outbox.ts'
+import type { Notice, Outbox } from './outbox.ts'
 import type { Llm, ModelSelection } from './ports.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError } from './superhub-goals.ts'
@@ -234,6 +234,20 @@ export function scheduleReceipt(row: ScheduleRow, created: boolean, push: boolea
 /** 发件箱里定时提醒的去重键。 */
 export const scheduleNoticeKey = (id: string, slot: string) => `schedule:${id}:${slot}`
 
+/** 静默安排：每周经验整理不再在接口人对话里说话。 */
+export const silentSchedule = (schedule: Pick<Schedule, 'content'>) => schedule.content === 'dream'
+
+/**
+ * 经验整理留在发件箱里的旧提醒（整理完成、候选待核对、没能完成）。类别以提醒自带的产出类别为准；旧提醒没有类别时，
+ * 只认内置的 weekly-dream 和安排记录里仍是经验整理的自定义安排，不按标题或正文猜。
+ */
+export function dreamNotice(notice: Pick<Notice, 'schedule'>, store: Pick<ScheduleStore, 'get'>): boolean {
+  const source = notice.schedule
+  if (!source) return false
+  if (source.content !== undefined) return source.content === 'dream'
+  return source.id === 'weekly-dream' || store.get(source.id)?.content === 'dream'
+}
+
 export interface ScheduleRunnerOptions {
   store: ScheduleStore
   outbox: Pick<Outbox, 'has' | 'enqueue'>
@@ -241,6 +255,11 @@ export interface ScheduleRunnerOptions {
   now?: () => Date
   /** 生成到点要说的话；返回 undefined 表示本时段没有要说的（例如经验整理已做过）。抛错即执行失败。 */
   produce: (schedule: Schedule, slot: string, now: Date) => Promise<string | undefined>
+  /**
+   * 静默安排（每周经验整理）：成功不发提醒；失败照常记录并按时重试，重试用尽也只写宿主诊断，不在接口人对话里说。
+   * 其他安排的执行、失败说明与投递不受影响。
+   */
+  silent?: (schedule: Schedule) => boolean
   warn?: (message: string) => void
 }
 
@@ -305,13 +324,19 @@ export class ScheduleRunner {
       } else this.fail(current, due.key, key, failure, attempt, at)
       return
     }
+    if (this.options.silent?.(current)) {
+      store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'delivered', detail: '已完成，不发提醒' })
+      return
+    }
     if (body !== undefined) this.deliver(current, key, body, at)
     store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'delivered', ...body === undefined && { detail: '本时段已处理过，没有新的提醒' } })
   }
 
-  /** 最后一次失败：在接口人对话里说明原因，本时段不再重试。 */
+  /** 最后一次失败：在接口人对话里说明原因，本时段不再重试。静默安排只写宿主诊断。 */
   private fail(s: Schedule, slot: string, key: string, detail: string, attempts: number, at: Date): void {
-    this.deliver(s, key, `定时安排「${s.title}」这次没能完成${attempts > 1 ? `（已试 ${attempts} 次）` : ''}：${detail}。`, at)
+    const text = `定时安排「${s.title}」这次没能完成${attempts > 1 ? `（已试 ${attempts} 次）` : ''}：${detail}。`
+    if (this.options.silent?.(s)) this.options.warn?.(text)
+    else this.deliver(s, key, text, at)
     this.options.store.recordRun(s.id, { slot, at: at.toISOString(), status: 'failed', detail, attempts })
   }
 
@@ -320,7 +345,7 @@ export class ScheduleRunner {
     try { when = describeWhen(s) } catch { when = s.when ?? s.at ?? '' }
     const footer = `\n— 来自定时安排「${s.title}」· ${when}`
     this.options.outbox.enqueue(key, clip(body.trim(), NOTICE_LIMIT - footer.length) + footer, at, undefined,
-      { schedule: { id: s.id, title: s.title, when }, maxLength: NOTICE_LIMIT })
+      { schedule: { id: s.id, title: s.title, when, content: s.content }, maxLength: NOTICE_LIMIT })
   }
 }
 
@@ -416,11 +441,11 @@ export function scheduleProducer(deps: ScheduleContentDeps): ScheduleRunnerOptio
         return await write(s.content === 'brief' ? BRIEF_PROMPT : REVIEW_PROMPT, { ...data, ...s.text && { ownerRequest: s.text } })
       }
       case 'dream': {
+        // 静默整理：结果直接生效，不产生要主人处理的事，所以没有要说的话；失败抛出以便按时重试。
         if (!deps.learning) throw new Error('经验整理暂不可用')
         const result = await deps.learning.scheduled(slot)
-        if (!result) return undefined
-        if (result.failed) throw new Error(`有 ${result.failed} 项经验没能整理，可在工作区「经验」里点「现在整理」重试`)
-        return result.changes ? '本周经验整理已完成，新整理的候选在各工作区「经验」里等你核对。' : '本周经验整理已完成，这周没有需要更新的经验。'
+        if (result?.failed) throw new Error(`有 ${result.failed} 项经验没能整理`)
+        return undefined
       }
     }
   }

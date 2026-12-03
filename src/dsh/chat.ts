@@ -471,12 +471,6 @@ export class LiaisonChat {
     return {message, traceId:this.materialTrace(message,traceId)}
   }
 
-  async recentMaterialMessages() {
-    const {history,traceId} = await this.history()
-    return history.slice(-10).flatMap(row => row.role === 'liaison' && row.text.trim().length >= 40
-      ? [{kind:'liaison' as const, sessionId:this.parts.base(), traceId:this.materialTrace(row,traceId), messageId:chatCursor(row)}] : [])
-  }
-
   /** Old commitments stored raw DSH occurrence IDs. Resolve them once the owner follows that source. */
   async source(sessionId: string, nativeMessageId: string, requestId?: string) {
     const editing = this.editing

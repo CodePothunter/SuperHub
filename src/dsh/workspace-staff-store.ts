@@ -38,7 +38,6 @@ interface ExperienceVersion { memory: ExperienceMemory; dependencies: Experience
 const empty = (): StaffState => ({schema:2, members:[], native:{}, dependencies:{}, memories:[], shares:[], generations:{},
   receipts:{}, authority:{}, deliveries:{}, feedback:{}, versions:{}, supersededPremises:{},pendingPremises:{},rejections:{}})
 const REJECTION_LIMIT = 200
-const unattendedReviewMs = 90 * 24 * 60 * 60 * 1000
 function field(value: unknown, label: string, max: number) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) return workspaceError(400, '请填写有效的' + label)
   return value.trim()
@@ -198,6 +197,22 @@ function invalidateShares(db: StaffState, drop: (share: StaffShare) => boolean) 
     return false
   })
 }
+export const EXPERIENCE_CANDIDATES_RETIRED = '待采纳经验已停用。要记住什么，直接告诉接口人。'
+
+/**
+ * Candidates no longer exist as a feature. Legacy ones stay on disk untouched (a later migration decides about them):
+ * no change may create one, adopt or flag one, maintain one, or bring a candidate snapshot back.
+ */
+function retiredCandidateChange(db: StaffState, workspaceId: string | undefined, change: Body) {
+  const {action} = change
+  if (action === 'learn') return change.proposed === true
+  if (action === 'review' || action === 'keep') return true
+  const proposed = (id: unknown) => db.memories.some(m=>m.id===id && m.workspaceId===workspaceId && m.status==='proposed')
+  if (proposed(change.memoryId) || action === 'merge' && proposed(change.duplicateId)) return true
+  return action === 'restore' && !!db.versions[String(change.memoryId)]
+    ?.some(row=>row.memory.version===change.restoreVersion && row.memory.status==='proposed')
+}
+
 function recordVersion(db: StaffState, memory: ExperienceMemory) {
   const history = db.versions[memory.id] ??= []
   history.push({memory:structuredClone(memory), dependencies:structuredClone(db.dependencies[memory.id] ?? [])})
@@ -414,16 +429,14 @@ export class WorkspaceStaffStore {
   }
 
   private projectMemory<T extends ExperienceMemory>(db: StaffState, memory: T, workspaceId?: string, current = true): T {
-    const {supports,lastDeliveredAt,...publicMemory} = memory
-    const reviewAt = Date.parse(lastDeliveredAt ?? memory.lastUsed?.at ?? memory.at)
+    // Review flags (stored notes and the 90-day reminder) asked the owner to act; they are no longer shown.
+    const {supports,lastDeliveredAt:_lastDeliveredAt,reviewNote:_reviewNote,reviewSuggested:_reviewSuggested,...publicMemory} = memory
     const replacementPending = current && memory.status!=='retired' && this.replacementPending(db,memory)
-    const reviewSuggested = current && !replacementPending && memory.status === 'active'
-      && (this.now().getTime() - reviewAt >= unattendedReviewMs || !!memory.reviewNote)
     // Legacy proof records stay readable as evidence; they no longer count toward adoption.
     const supporting = memory.status === 'proposed' ? supports?.flatMap(item=>item.evidence) : undefined
     return {...publicMemory, lastUsed: !workspaceId || memory.lastUsed?.workspaceId === workspaceId ? memory.lastUsed : undefined,
       ...(supporting?.length && {evidence:uniqueEvidence([...supporting,...memory.evidence ?? []])}),
-      ...(replacementPending && {replacementPending}), ...(reviewSuggested && {reviewSuggested})} as T
+      ...(replacementPending && {replacementPending})} as T
   }
 
   private present(db: StaffState, workspaceId?: string, sharedOnly = false): StaffView {
@@ -437,11 +450,12 @@ export class WorkspaceStaffStore {
       return {...this.projectMemory(db,m,workspaceId),
         ...(reports.length && {feedback:reports}), ...(db.versions[m.id]?.length && {previousVersions:db.versions[m.id]!.map(item=>item.memory.version)})}
     }
-    const scoped = db.memories.filter(m=>!workspaceId || m.workspaceId===workspaceId || !m.workspaceId && m.status==='active')
+    // Legacy candidates stay on disk for a later migration; the owner's views no longer list them.
+    const scoped = db.memories.filter(m=>m.status!=='proposed' && (!workspaceId || m.workspaceId===workspaceId || !m.workspaceId && m.status==='active'))
     const shares = db.shares.filter(s=>s.sourceVersion!==undefined && this.live(db,{id:s.id,version:s.sourceVersion},new Set<string>(),false))
     const received = shares.filter(s=>s.targetWorkspaceId===workspaceId)
       .map(s=>({id:s.id,staffId:s.targetStaffId,text:s.text,purpose:s.purpose,expiresAt:s.expiresAt}))
-    const sharedExperiences = db.memories.filter(m=>m.audience==='shared' && (m.workspaceId===workspaceId
+    const sharedExperiences = db.memories.filter(m=>m.audience==='shared' && m.status!=='proposed' && (m.workspaceId===workspaceId
       || !!workspaceId && !m.workspaceId && m.status==='active')).map(project)
     const sharedReceived = received.filter(s=>s.staffId===undefined).map(({staffId:_staffId,...s})=>s)
     if (sharedOnly) {
@@ -510,8 +524,17 @@ export class WorkspaceStaffStore {
 
   apply(workspaceId: string | undefined, body: Body, sharedOnly = false) {
     if (['actor','supports','supportsComplete','premise','supersedes','pendingReason','reviewNote','duplicateId','duplicateVersion']
-      .some(key=>body[key]!==undefined)
-      || ['expire','pause','support','review','keep','merge'].includes(String(body.action))) return workspaceError(400,'这里只接受主人操作')
+      .some(key=>body[key]!==undefined)) return workspaceError(400,'这里只接受主人操作')
+    // An older client may still offer to adopt or keep a legacy candidate, or restore a candidate snapshot (which would
+    // hide the entry again): the feature has ended and nothing changes.
+    if (['accept','keep','restore'].includes(String(body.action)) && typeof body.memoryId==='string') {
+      const stored = this.read()
+      if (stored.memories.some(m=>m.id===body.memoryId && m.status==='proposed') || body.action==='restore'
+        && stored.versions[body.memoryId]?.some(row=>row.memory.version===body.restoreVersion && row.memory.status==='proposed')) {
+        return workspaceError(410,EXPERIENCE_CANDIDATES_RETIRED)
+      }
+    }
+    if (['expire','pause','support','review','keep','merge'].includes(String(body.action))) return workspaceError(400,'这里只接受主人操作')
     if (workspaceId) this.workspace(workspaceId)
     const db = this.read()
     const mutation = mutationKey(['v2','staff',workspaceId ?? ''],body)
@@ -556,6 +579,8 @@ export class WorkspaceStaffStore {
     }
     for (const change of batch.changes) {
       if (change.action === 'feedback') this.addFeedback(db,workspaceId,change.feedback)
+      // A batch planned or persisted before candidates ended keeps its other changes; the receipt still covers all of it.
+      else if (retiredCandidateChange(db,workspaceId,change)) continue
       else {
         if (!['learn','revise','retire','accept','restore','support','expire','pause','review','keep','merge'].includes(String(change.action))) {
           return workspaceError(400,'整理只处理经验与反馈')
@@ -723,7 +748,7 @@ export class WorkspaceStaffStore {
         if (isRejected(db,workspaceId,staffId,text)) return workspaceError(409,'主人停用过这条经验，不能自动记回')
         const pending = body.proposed ? optional(body.pendingReason,'尚缺的依据',500) : undefined
         if (pending) memory.pendingReason = pending
-      // A member's proposal (the runtime's `propose` takes the manual path) is not the owner choosing the wording again.
+      // A member's proposal (the manual path, used by the retired member suggestions) is not the owner choosing the wording again.
       } else if (!body.proposed) unreject(db,memory)
       if (actor !== 'manual' || !body.proposed) {
         memory.maintenance = {action:actor === 'system' && !body.proposed ? 'accept' : 'learn',actor,at:now,reason}
@@ -1141,7 +1166,8 @@ export class WorkspaceStaffStore {
     const current = db.memories.find(row=>row.id===memoryId && row.workspaceId===workspaceId && row.text
       && (!sharedOnly || row.audience==='shared'))
     const record = current?.version===version ? current : db.versions[memoryId]?.find(row=>row.memory.version===version)?.memory
-    if (!current || !record || record.workspaceId!==workspaceId) return workspaceError(404,'此处没有这条经验的对应版本')
+    // A legacy candidate is not listed anywhere, so an old direct link finds nothing either.
+    if (!current || current.status==='proposed' || !record || record.workspaceId!==workspaceId) return workspaceError(404,'此处没有这条经验的对应版本')
     return this.projectMemory(db,record,workspaceId,current===record)
   }
 

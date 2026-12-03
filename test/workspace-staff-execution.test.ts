@@ -29,11 +29,10 @@ function fixture(stream:NonNullable<Llm['stream']>) {
   const job = board.createDelegation(key(),workspace,{title:'本次交付'},{id:person.id,name:person.name,token:info().token}).delegation
   const session = board.session(workspace.id,job.sessionId)
   const ctx = {get:(n:string)=>n==='llm' ? {stream} : undefined} as unknown as HostContext
-  const propose = vi.fn()
   const source = createV2DialogueSource({ctx,scope,root,staff:{context:info,current:c=>staff.assertCurrent(c),
-    used:(c:StaffContext,id)=>staff.markUsed(c,id),propose,model:()=>({provider:'fixture',model:'brief'})}})
+    used:(c:StaffContext,id)=>staff.markUsed(c,id),model:()=>({provider:'fixture',model:'brief'})}})
   const send = (text:string) => source.send(session,{id:randomUUID(),text,workOrderId:job.id,context:board.context(session,job.id)},new AbortController().signal)
-  return {staff,board,workspace,person,session,job,source,info,send,propose,revoke,entry}
+  return {staff,board,workspace,person,session,job,source,info,send,revoke,entry}
 }
 
 it('only replays same-order speech from the active staff context, retains the owner archive, and rejects stale in-flight results',async()=>{
@@ -181,5 +180,22 @@ it('names the speaker of each staff turn: the liaison hands over with the owner\
   expect(prompts[1]).toContain('帮我把会场意见归纳成三条')
   const [handover] = (await f.source.read(f.session)).messages
   expect(handover).toMatchObject({author:'接口人',role:'agent',quote:{label:'主人原话',text:'帮我把会场意见归纳成三条'}})
+  f.source.dispose()
+})
+
+it('asks a named staff member for no experience suggestion and records none, also when a reply still ends with one', async () => {
+  const systems:string[] = []
+  const f = fixture(async function*(request){
+    systems.push(request.system ?? '')
+    yield {type:'text-delta',text:'工单回报\n已整理\n经验建议：会场意见先按议题分组'}
+    yield {type:'finish',reason:{kind:'stop'}}
+  })
+  const memories = () => f.staff.experienceMemories(f.workspace.id).map(({id,version,status,text})=>({id,version,status,text}))
+  const before = memories()
+  await f.send('归纳会场意见')
+  expect(systems[0]).not.toContain('经验建议')
+  expect(memories()).toEqual(before)
+  const [reply] = (await f.source.read(f.session)).messages.filter(m=>m.role==='agent')
+  expect(reply?.text).toBe('工单回报\n已整理\n经验建议：会场意见先按议题分组')
   f.source.dispose()
 })

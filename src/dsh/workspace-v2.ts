@@ -58,7 +58,6 @@ interface LiaisonDialogueResult {
 
 interface Options {
   inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'assertReferenceScope'>>
-  observeMaterials?: (sources: readonly MaterialSource[]) => void
   learning?: ExperienceLearning
   learningProblem?: (error: unknown) => void
   liaisonTrace?: () => string
@@ -188,7 +187,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, observeMaterials }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace }: Options) {
   const scope = store.scope
   const flights = new Map<string, InFlight>()
   let disposed = false
@@ -199,10 +198,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   })
   const notices = new WorkspaceResultNotices(store, source, current, now, () => runAcceptances(),
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
-    result => {
-      learnResult(result)
-      if (observeMaterials) observeMaterials(resultMaterialSources(result))
-    })
+    result => learnResult(result))
   const reviews = new AbortController()
   const reviewing = new Set<string>()
   function submitLearning(signal: Parameters<ExperienceLearning['settle']>[0], deferred: boolean) {
@@ -667,7 +663,6 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (disposed || store.deletedReason(session.workspaceId, session.id)) return
     try { store.settleGroupOrders(session.workspaceId, session.id, engine.busyOrders()) } catch { /* shown again after the next change */ }
     try { publishGroup(session, engine.ledger.all()) } catch { /* published on the next change or collect */ }
-    if (observeMaterials) observeMaterials(groupMaterialSources(session,engine.ledger.all()))
     if (coordinate && !session.closed) {
       try { queueEngagement(session, engine.ledger.all()) } catch { /* retried on the next change or recover */ }
       runEngagement()
@@ -2049,48 +2044,6 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }))
   }
 
-  function resultMaterialSources(result: StoredResult): MaterialSource[] {
-    const {workspaceId,sessionId,orderId,messageId,traceId} = result
-    const common = {workspaceId,sessionId,orderId,traceId:traceId ?? INITIAL_WORKSPACE_TRACE}
-    if (messageId && result.attachments.length) return result.attachments.map(file => ({
-      kind:'document',...common,messageId,attachmentId:file.id,version:file.version,
-    }))
-    return result.text.trim() && result.kind !== 'partial' ? [{
-      kind:'report',...common,messageId,reportId:result.id,version:result.version,
-    }] : []
-  }
-
-  function groupMaterialSources(session: V2Session, lines: readonly GroupLine[]): MaterialSource[] {
-    const {workspaceId,id:sessionId} = session
-    return lines.slice(-35).flatMap(line => {
-      if (line.speakerId === OWNER_ID || line.speakerId === HOST_ID || line.kind === 'event') return []
-      const base = {workspaceId,sessionId,traceId:line.traceId ?? INITIAL_WORKSPACE_TRACE,
-        messageId:lineId(line.seq),orderId:messageWorkOrder(session,{at:line.at,workOrderId:line.workOrderId})}
-      const documents = (line.attachments ?? []).flatMap((file,i): MaterialSource[] => file.version ? [{
-        kind:'document',...base,attachmentId:base.messageId + '-' + i,version:file.version,
-      }] : [])
-      if (documents.length) return documents
-      return line.kind === 'message' && (line.memberCompleted || line.speakerId === LIAISON_MEMBER_ID && !line.ref)
-        && line.text.trim().length >= 40 ? [{kind:'message',...base}] : []
-    })
-  }
-
-  function recentMaterialSources(): MaterialSource[] {
-    current()
-    const workspaces = store.list().filter(space => !workspaceArchived(space))
-    const groupsToRead = groups ? store.rosterSessions().filter(session => workspaces.some(space => space.id === session.workspaceId)).slice(-20) : []
-    const groupsFound = groupsToRead.flatMap(session => {
-      try {return groupMaterialSources(session,groups!.lines(session))}
-      catch {return []}
-    })
-    const decisions: MaterialSource[] = workspaces.flatMap(workspace => store.view(workspace.id).decisions.slice(-8)).flatMap(decision =>
-      store.reference(decision.workspaceId,'order',decision.delegationId)?.deletedAt ? [] : [{
-        kind:'decision',workspaceId:decision.workspaceId,orderId:decision.delegationId,decisionId:decision.id,version:decision.version,
-      }])
-    const results = store.resultNotices().toSorted((a,b) => a.at.localeCompare(b.at)).slice(-35).flatMap(resultMaterialSources)
-    return [...groupsFound,...decisions,...results]
-  }
-
   function materialSourceState(ref: Exclude<MaterialSource,{kind:'liaison'}>) {
     current()
     const workspace = store.list().find(row => row.id === ref.workspaceId)
@@ -2717,7 +2670,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     return {workspace:store.workspace(workspaceId), delegation, session, state}
   }
   return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, follow, followup, notices,
-    materialOriginal, materialSourceState, recentMaterialSources, resolveLearningOriginals, verifyLearningOriginal, recover() {
+    materialOriginal, materialSourceState, resolveLearningOriginals, verifyLearningOriginal, recover() {
     if (disposed) return
     if (learning) for (const result of store.resultNotices()) {
       if (!archived(result.workspaceId)) learnResult(result, true)
