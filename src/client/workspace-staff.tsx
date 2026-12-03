@@ -58,11 +58,13 @@ function systemRetired(memory: ExperienceMemory) {
 }
 
 function experienceState(memory: ExperienceMemory) {
-  if (memory.conflict?.length) return memory.status === 'proposed' ? '待采纳 · 待裁决' : '暂停使用 · 待裁决'
+  if (memory.conflict?.length) return '暂停使用 · 待裁决'
   if (memory.replacementPending) return '来源已更新 · 暂停使用'
-  if (memory.status === 'proposed') return '待采纳'
   return memory.status === 'retired' ? '已停用' : '已采纳'
 }
+
+/** Candidates have ended: an older host may still list them, but they are not shown. */
+const shown = (memory: Pick<ExperienceMemory,'status'>) => memory.status !== 'proposed'
 
 function maintenanceLabel(memory: ExperienceMemory) {
   const operation = memory.maintenance
@@ -100,19 +102,17 @@ export function StaffBoard(props:Props) {
   const memories: ExperienceMemory[] = [
     ...(view?.memories.filter(belongsOnCard).map(m=>({...m,audience:'staff' as const})) ?? []),
     ...(view?.retiredMemories?.filter(belongsOnCard) ?? []),
-  ]
+  ].filter(shown)
   const received = view?.received.filter(s=>s.staffId === selected) ?? []
   const label = (id:string) => spaces.find(w=>w.id === id)?.name ?? '工作区'
   const open = (action:Action,memory?:ExperienceMemory,shared=false) => { setShowError(false); setMessage(''); setOperation({action,memory,shared}) }
   const save:Save = async (body,success,destination=path) => {
     setShowError(true)
-    const result = await write.post<StaffView & {organized?: {changes:number; pending:number; failed:number}}>(destination,body)
+    const result = await write.post<StaffView>(destination,body)
     if (!result) return false
     await query.refresh()
-    const organized = result.organized
     setOperation(undefined)
-    setMessage(organized?.failed ? `已整理 ${organized.changes} 项，${organized.pending} 项待重试。`
-      : organized ? organized.changes ? `已整理 ${organized.changes} 项经验。` : '本次整理没有需要更新的经验。' : success)
+    setMessage(success)
     if (body.action === 'leave' && workspaceId) select()
     return true
   }
@@ -143,8 +143,6 @@ export function StaffBoard(props:Props) {
         <button className="v2-link" disabled={write.busy} onClick={()=>command('restore','已恢复这条经验。',{restoreVersion:memory.previousVersions!.at(-1)})}>
           恢复停用前的版本</button></div>}
       {editable && (memory.status !== 'retired' || needsDecision || dateExpired(memory)) && <div className="v2-actions">
-        {memory.status === 'proposed' && !memory.replacementPending && <button className="v2-button" disabled={write.busy} onClick={()=>command('accept','已采纳经验。')}>
-          {needsDecision ? '采纳当前版本' : '采纳'}</button>}
         {workspaceId && memory.status === 'active' && !needsDecision && !memory.replacementPending
           && <button className="v2-link" onClick={()=>open('share',memory,shared)}>共享经验</button>}
         <button className="v2-link" onClick={()=>open('revise',memory,shared)}>{dateExpired(memory) ? '更新期限' : '更正'}</button>
@@ -167,22 +165,18 @@ export function StaffBoard(props:Props) {
     <section className="v2-staff-section" aria-label={heading}><div className="v2-section-head"><h3>{heading}</h3>
       {!readOnly && <div className="v2-actions">
         <button className="v2-link" onClick={()=>open('learn',undefined,true)}>添加共同经验</button>
-        {!experience && <button className="v2-link" disabled={write.busy} onClick={organize}>现在整理</button>}
       </div>}</div>
       {!shared.length && <p className="v2-quiet">尚未登记共同经验。</p>}
       {shared.map(showMemory)}
     </section>
-  function organize() { void save({action:'organize',...(experience && {audience:'shared'})},'已完成经验整理。') }
 
-  const sharedMemories = view?.sharedExperiences ?? []
+  const sharedMemories = view?.sharedExperiences?.filter(shown) ?? []
   const inheritedShared = sharedMemories.filter(m=>!m.workspaceId)
   return <section className="v2-staff" aria-label={scopeTitle}>
     <Issue text={query.error} retry={query.refresh}/>
     {!view && !query.error && <p role="status">{experience ? '正在读取经验…' : '正在读取幕僚…'}</p>}
     {view && (experience ? <>
-      <header className="v2-section-head"><h2>工作区经验</h2>
-        {!readOnly && <button className="v2-button" disabled={write.busy} onClick={organize}>{write.busy ? '处理中…' : '现在整理'}</button>}
-      </header>
+      <header className="v2-section-head"><h2>工作区经验</h2></header>
       <DreamScheduleNote openSchedules={openSchedules}/>
       {showShared(sharedMemories.filter(m=>m.workspaceId === workspaceId),'本区共同经验')}
       {inheritedShared.length > 0 && <section className="v2-staff-section" aria-label="全局共同经验">
@@ -291,7 +285,6 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
   memory:ExperienceMemory; openEvidence?:Props['openEvidence']; timeZone?:string
 }) {
   const reason = memory.maintenance?.reason ?? memory.reason
-  const pending = memory.pendingReason ? '还缺：' + memory.pendingReason : '下次整理时再判断'
   return <>
     <small>{memory.source === 'suggestion' ? '幕僚建议' : memory.source === 'observation' ? '结果观察' : memory.source === 'owner' ? '本人指示' : '来源未注明'} · 版本 {memory.version}
       {memory.recordedAt ? ' · 登记于 '+readableTime(memory.recordedAt) : ''}
@@ -302,10 +295,6 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
     {!!memory.taskTypes?.length && <p>任务类型 · {memory.taskTypes.join('、')}</p>}
     {memory.expiresAt && <p>有效期至 <time dateTime={memory.expiresAt}>{expiryDay(memory.expiresAt,timeZone)}</time> 当天结束</p>}
     {memory.replacementPending && <p className="v2-quiet">正在核对替代材料及适用范围。</p>}
-    {memory.status === 'proposed' && !memory.conflict?.length && !memory.replacementPending
-      && <p className="v2-quiet">{pending}。待采纳期间不会提供给后续任务。</p>}
-    {memory.reviewNote ? <p className="v2-quiet">建议复核：{memory.reviewNote.reason}</p>
-      : memory.reviewSuggested && !memory.replacementPending && <p className="v2-quiet">建议复核 · 长期未提供给任务，仍可使用。</p>}
     {reason && <p>{reason}</p>}
     {!!memory.conflict?.length && <details>
       <summary>查看冲突依据</summary>

@@ -104,7 +104,7 @@ const opened = []
 
 /** One running candidate host and everything the cases need to talk to it. */
 async function open(candidate) {
-  const host = await acceptanceHost({candidate, probe: 'workspace-order-dialogue-probe.mjs', model: MODEL, mobile: true, directory: base, extraEnv: hostEnv})
+  const host = await acceptanceHost({keep, candidate, probe: 'workspace-order-dialogue-probe.mjs', model: MODEL, mobile: true, directory: base, extraEnv: hostEnv})
   opened.push(host)
   if (MODEL.startsWith('openai-codex/')) {
     isolatedCredentials.add(join(host.home, '.credentials.yaml'))

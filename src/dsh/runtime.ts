@@ -56,7 +56,7 @@ import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { workspaceCalendarRoutes } from './workspace-calendar.ts'
 import { workspaceHistoryRoutes } from './workspace-history.ts'
-import { llmMaterialProposals, llmMaterialTags, materialTitle, WorkspaceMaterials } from './workspace-materials.ts'
+import { llmMaterialTags, materialTitle, WorkspaceMaterials } from './workspace-materials.ts'
 import { readDocumentMedia } from './workspace-document-media.ts'
 import { createV2DialogueSource } from './workspace-v2-dialogue.ts'
 import { executable } from './workspace-v2-coding.ts'
@@ -68,7 +68,7 @@ import { memberCompletionEvidenceId } from './workspace-group-ledger.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
 import { acquireLock } from './lock.ts'
 import { makeNotifier, Outbox, type Notice } from './outbox.ts'
-import { ScheduleRunner, scheduleProducer, scheduleRoutes, ScheduleStore } from './schedules.ts'
+import { dreamNotice, ScheduleRunner, scheduleProducer, scheduleRoutes, ScheduleStore, silentSchedule } from './schedules.ts'
 import { LIAISON_SEEN_FILE, LiaisonSeen } from './liaison-seen.ts'
 import { enqueueResultNotice, noticeDelivery, resultDelivery } from './result-notices.ts'
 import { situationText } from './poc-view.ts'
@@ -257,6 +257,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const outbox = new Outbox(join(root, 'ops', 'outbox.json'))
     // 定时安排：第一次启动时迁入旧 rules.yaml 的 rules 与 ops/timers.json 的跟进（之后不再读取它们）。
     const schedules = new ScheduleStore(root, { timeZone, takeLegacyRules: save => brain.takeLegacyRules(save), warn: message => ctx.logger.warn('%s', message) })
+    // 每周经验整理已改为静默：先撤下发件箱里旧的整理提醒，之后的页面投影和推送都不会再出现或补推它们。
+    const retiredDreamNotices = outbox.retire(notice => dreamNotice(notice, schedules))
+    if (retiredDreamNotices) log(`已撤下 ${retiredDreamNotices} 条旧的经验整理提醒`)
     if (schedules.migrated) log('定时安排已初始化：' + schedules.list().map(row => row.title + (row.enabled ? '' : '（停用）')).join('、'))
     else if (brain.hasLegacyRules()) ctx.logger.warn('rules.yaml 里又出现了 rules：定时规则已不再读取，请改用接口人建立定时安排（「设置 → 定时安排」可查看）。')
     const liaisonSeen = new LiaisonSeen(join(root, 'ops', LIAISON_SEEN_FILE))
@@ -992,11 +995,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           author:message.role === 'you' ? '你' : LIAISON_AUTHOR,at:new Date(message.time).toISOString(),sourceLabel:'私人接口人对话'}
       },
       state: source => source.kind === 'liaison' ? (source.sessionId === baseId() ? 'available' : 'unavailable') : v2Routes.materialSourceState(source),
-      async scan() {
-        const privateSources = hqAgent?.id === hqSession() ? await chat.recentMaterialMessages().catch(() => []) : []
-        return [...v2Routes.recentMaterialSources(),...privateSources]
-      },
-      propose:llmMaterialProposals(() => ctx.get('llm'),liaisonModel),
+      // Recommendations have ended: no background scan and no proposer. Labels for manually saved items stay automatic.
       tag:llmMaterialTags(() => ctx.get('llm'),liaisonModel),
       readMedia:(document,id) => readDocumentMedia(root,document,id),
       attach:(target,file,signal) => inputAttachments.attachMaterial(target,file,signal),
@@ -1027,12 +1026,6 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       }, staff:{
       context:(workspace,id)=>staffStore.context(workspace,id), current:context=>staffStore.assertCurrent(context),
       used:(context,order)=>staffStore.markUsed(context,order),
-      propose(context,orderId,requestId,text,selection) {
-        staffStore.assertCurrent(context)
-        if (selection) staffStore.assertExperienceCurrent(selection)
-        staffStore.apply(context.workspaceId,{action:'learn',staffId:context.staffId,orderId,text,proposed:true,witnessedToken:context.token,
-          requestId:createHash('sha256').update(JSON.stringify(['staff-suggestion',orderId,requestId])).digest('hex')})
-      },
       model(id) {
         const native = brain.staff().find(s=>s.id===id)
         const member = native ? undefined : staffStore.view().members.find(row=>row.id===id)
@@ -1060,7 +1053,6 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())
     const v2Routes = workspaceV2Routes({ staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
-      observeMaterials: sources => materials.observe(sources),
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
@@ -1086,7 +1078,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     for (const agent of ctx.agents.list?.() ?? []) rooms.attachContext(agent)
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
-    const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, warn: message => ctx.logger.warn('%s', message),
+    const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
       produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: liaisonModel, calendarWeek: day => calendarRoutes.week(day) }) })
     /** 安静时段（22:30 到 8:00，按设置的时区）不推送，攒到早上。 */
     const quietAt = (instant: Date) => { const hhmm = slotKey(instant, timeZone).slice(11); return hhmm >= '22:30' || hhmm < '08:00' }

@@ -67,9 +67,11 @@ it('reads and manages shared experience from a dedicated workspace projection',(
   const html = renderToStaticMarkup(<StaffBoard workspace={view} experience spaces={[space]} select={()=>{}}
     openOrder={()=>{}} openMembership={()=>{}} openGlobal={()=>{}}/>)
   expect(read).toHaveBeenCalledWith(path,isStaffView,10000)
-  for (const text of ['本区共同经验','复述访谈决定','以后要复述访谈决定','任务类型 · 访谈','现在整理','添加共同经验','待采纳','已停用','交接已统一','历史版本',
+  for (const text of ['本区共同经验','复述访谈决定','以后要复述访谈决定','任务类型 · 访谈','添加共同经验','已停用','交接已统一','历史版本',
     '全局共同经验','统一全局命名','到「我的幕僚」管理','获准参考实例','获准借入 · 只读','编写访谈提纲']) expect(html).toContain(text)
-  expect(html.match(/>更正<\/button>/g)).toHaveLength(2)
+  // Candidates and the manual organizer have ended: an older host's candidate is not shown.
+  for (const text of ['现在整理','待采纳','访谈前复述提纲','>采纳<']) expect(html).not.toContain(text)
+  expect(html.match(/>更正<\/button>/g)).toHaveLength(1)
   expect(html).not.toContain(member.name)
   expect(html).not.toContain(local.memories[0]!.text)
   expect(html).not.toContain(local.received[0]!.text)
@@ -80,7 +82,7 @@ it('reads and manages shared experience from a dedicated workspace projection',(
   expect(isSharedExperienceVersion({scope:'b',memory:{...local.memories[0]!,audience:'staff'}})).toBe(false)
 })
 
-it('shows the organizer\'s own reasons, what a candidate lacks, review suggestions, and leaves paused, expired and retired records manageable',()=>{
+it('shows the organizer\'s own reasons, hides candidates and review flags, and leaves paused, expired and retired records manageable',()=>{
   const expiresAt = '2026-11-25T16:00:00.000Z'
   const maintenance = (action:ExperienceMaintenance['action'],actor:ExperienceMaintenance['actor'],reason?:string) => ({action,actor,at:expiresAt,reason})
   const artifact: ExperienceEvidence = {kind:'artifact',id:'source-1',workspaceId:space.id,orderId:'first',resultId:'result-first',
@@ -104,8 +106,9 @@ it('shows the organizer\'s own reasons, what a candidate lacks, review suggestio
   ]}
   const html = card(staff,view)
   expect(html).not.toContain('独立工单')
-  for (const text of ['自动采纳','两次交付都按时间戳复核过引文','还缺：另一场访谈的同类结果','下次整理时再判断','手动采纳','仍可使用',
-    '建议复核：和主人记下的那条说的是同一件事','自动停用','一次性的测试计数，需要时可重读测试输出','恢复停用前的版本','自动更正','按新规范更正','历史版本',
+  for (const text of ['还在核对的做法','刚提出的做法','还缺：','下次整理时再判断','待采纳','建议复核','仍可使用','>采纳<'])
+    expect(html).not.toContain(text)
+  for (const text of ['自动采纳','两次交付都按时间戳复核过引文','手动采纳','很少提供的做法','与主人原话重复的做法','自动停用','一次性的测试计数，需要时可重读测试输出','恢复停用前的版本','自动更正','按新规范更正','历史版本',
     '暂停使用 · 待裁决','查看冲突依据','确认停用','是按段号引用','是按行号引用','查看交付原件','自动过期','更新期限','到达有效期',
     '来源已更新 · 暂停使用','正在核对替代材料及适用范围。',
     'dateTime="2026-11-25T16:00:00.000Z">2026-11-25</time> 当天结束']) expect(html).toContain(text)

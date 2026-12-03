@@ -64,7 +64,7 @@ exec ${JSON.stringify(realBinary)} "$@"
 `)
 chmodSync(join(wrappers, binaryName), 0o700)
 
-const host = await acceptanceHost({probe: 'workspace-run-as-owner-probe.mjs', model: REVIEW_MODEL, mobile: true, directory: base,
+const host = await acceptanceHost({keep, probe: 'workspace-run-as-owner-probe.mjs', model: REVIEW_MODEL, mobile: true, directory: base,
   extraEnv: {PATH: wrappers + delimiter + process.env.PATH}})
 evidence.host = host.work
 const patchFile = join(host.home, 'profiles/web/cordis.patch.yml')

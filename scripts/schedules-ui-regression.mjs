@@ -1,7 +1,7 @@
 /**
  * 定时安排的验收：主人原话「每周一到周五上午 9:00 检查并提醒我各工作区尚未关闭的工单」经接口人建立；回执写明下一次时间、
  * 投递位置与查看位置；「设置 → 定时安排」列出、开关、删除；到点在接口人对话里出现与实际工单一致的汇总（带来源标记，
- * 未读 +1，推送端收到同一条）；重启同一时段不重复；停用后不投；接口人自己的一次性跟进、早报、每周经验整理各投一次；
+ * 未读 +1，推送端收到同一条）；重启同一时段不重复；停用后不投；接口人自己的一次性跟进、早报各投一次，每周经验整理静默运行不投递；
  * 桌面 1440 与手机 390。
  *
  * 拨钟：隔离宿主以 CHIEF_ACCEPTANCE_SCHEDULE_CLOCK=1 启动时才有 `POST /v2/schedules/debug/tick {now}`，按给定时刻检查一遍
@@ -142,7 +142,7 @@ try {
   const footer = '\n— 来自定时安排「未关闭工单提醒」· 工作日 09:00'
   const [delivered] = await notices(created.id)
   assert.equal(delivered?.text, expected.text + footer)
-  assert.deepEqual(delivered.schedule, { id: created.id, title: '未关闭工单提醒', when: '工作日 09:00' })
+  assert.deepEqual(delivered.schedule, { id: created.id, title: '未关闭工单提醒', when: '工作日 09:00', content: 'open-orders' })
   assert.equal(await unread(), before + 1, '未读 +1')
   await until(() => pushes.some(text => text.includes(expected.text.split('\n')[0]) && text.includes('来自定时安排「未关闭工单提醒」')), '推送端收到同一条')
   assert.equal((await schedules()).find(r => r.id === created.id).lastRun.status, 'delivered')
@@ -243,7 +243,7 @@ try {
   await host.api('/v2/schedules/evening-review' + q, { action: 'disable' })
   console.log('PASS 失败重试')
 
-  // 9. 每周经验整理：「经验」面板可见，按时运行并投递。
+  // 9. 每周经验整理：「经验」面板可见，按时静默运行，不给接口人发消息（2026-12-03 起）。
   await desktop.goto(host.base + '/#v2?' + new URLSearchParams({ scope, view: 'workspace', workspace: landing.id, panel: 'experience' }))
   await desktop.getByText('每周日 20:00 自动整理', { exact: false }).waitFor()
   await button(desktop, '在设置中管理').click()
@@ -251,9 +251,14 @@ try {
   const dream = (await schedules()).find(r => r.id === 'weekly-dream')
   // An earlier tick may already have recorded this Sunday as missed (ticks jump ahead of the host's real clock).
   await tick(new Date(Date.parse(dream.next) + (dream.lastRun ? 7 * 86_400_000 : 0) + minute))
-  const [dreamt] = await notices('weekly-dream')
-  assert.match(dreamt?.text ?? '', /^本周经验整理已完成.*\n— 来自定时安排「每周经验整理」· 每周日 20:00$/s)
-  console.log('PASS 每周经验整理')
+  const dreamRun = await until(async () => {
+    const row = (await schedules()).find(r => r.id === 'weekly-dream')
+    return row?.lastRun && row.lastRun.at !== dream.lastRun?.at ? row.lastRun : undefined
+  }, '每周经验整理按时运行')
+  assert.equal(dreamRun.status, 'delivered', '整理已完成')
+  assert.equal(dreamRun.detail, '已完成，不发提醒')
+  assert.deepEqual(await notices('weekly-dream'), [], '整理不进接口人对话')
+  console.log('PASS 每周经验整理静默运行')
 
   // 10. 删除：确认后清单与运行数据里都没有。
   await desktop.goto(host.base + '/#v2?' + new URLSearchParams({ scope, view: 'settings', item: 'schedules' }))

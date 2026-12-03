@@ -492,7 +492,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
           if (attempt.signal.aborted) attempt = new AbortController()
         }
         answered = true
-        const {reply,proposal} = answer
+        const {reply} = answer
         signal.throwIfAborted()
         options.staff.current(staff.member)
         assertCurrent(picked, retained)
@@ -502,14 +502,8 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
           turn.experienceTask = picked.query.purposeTask ?? ownerTask
         }
         else options.staff.used(staff.member,job.id)
-        const borrowed = new Set(staff.member.memories.filter(memory=>memory.shared).map(memory=>memory.id))
-        const derived = proposal && (picked
-          ? picked.entries.some(memory=>memory.shareId) || retained.some(memory=>borrowed.has(memory.id))
-          : borrowed.size > 0)
-        if (proposal && !derived) options.staff.propose(staff.member,job.id,input.id,proposal,picked)
-        const output = derived ? reply + '\n\n本轮引用了可撤回的共享资料，经验建议仅保存在原工单。' : reply
         publish(journal,[{id:'m-'+dialogueKey(lead,input.id,staff.member.staffId).slice(0,32),role:'agent',author:staff.member.name,
-          speakerId:workspaceSpeakerId(lead,'staff',staff.member.staffId),workOrderId:job.id,at:new Date().toISOString(),text:output}],location.work,true)
+          speakerId:workspaceSpeakerId(lead,'staff',staff.member.staffId),workOrderId:job.id,at:new Date().toISOString(),text:reply}],location.work,true)
         for (const row of added) resolve(row.id, 'steered')
       } else if (group) {
         const instruction = '你在本工作区的具名讨论群中。需要协作者时使用本群原生团队工具，并让实际参与者自己发言。向群成员发送的文字会出现在群记录中。若交付图文，把文件写在本群工作目录，再在回复中用 Markdown 相对链接提交。纯文字可将全文放进具名围栏，首行写三个反引号、markdown、text 或 html，再写 title="文件名"。要引用本轮发言，可在消息开头单独写〔回复原话 "' + userId + '"〕。' + SPEAKER_GUIDE + '\n' + DOCUMENT_MEDIA_GUIDE + '\n' + context

@@ -114,7 +114,7 @@ function repoState(dir) {
   return {status, superhub}
 }
 
-const host = await acceptanceHost({probe: 'workspace-order-dialogue-probe.mjs', model: MODEL, mobile: true, directory: run})
+const host = await acceptanceHost({keep, probe: 'workspace-order-dialogue-probe.mjs', model: MODEL, mobile: true, directory: run})
 evidence.host = host.work
 evidence.privateHomes = {codex: host.codexHome, claude: host.claudeConfigDir}
 

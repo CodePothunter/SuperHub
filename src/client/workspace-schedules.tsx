@@ -21,6 +21,8 @@ function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
   if (run.status === 'failed' && row.retryLabel) return { text: `失败，第 ${run.attempts ?? 1} 次，将在 ${row.retryLabel} 重试：${run.detail ?? '原因未知'}`, tone: 'failed' }
   if (run.status === 'failed') return { text: `失败（${time}${run.attempts && run.attempts > 1 ? `，已试 ${run.attempts} 次` : ''}）：${run.detail ?? '原因未知'}`, tone: 'failed' }
   if (run.status === 'missed') return { text: `已错过：${run.detail ?? run.slot.replace('T', ' ')}`, tone: 'missed' }
+  // 每周经验整理静默运行，没有送达的提醒。
+  if (row.content === 'dream') return { text: `已完成 · ${time}` }
   return { text: `已送达 · ${time}${run.detail ? `（${run.detail}）` : ''}` }
 }
 

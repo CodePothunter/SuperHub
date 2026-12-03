@@ -25,16 +25,14 @@ function setup() {
 }
 
 describe('幕僚与工作区的经验',()=>{
-  it('依来源采纳、按指定版本共享并核对重置后的原始证据与重试',()=>{
+  it('依来源记下、按指定版本共享并核对重置后的原始证据与重试',()=>{
     const f = setup()
-    const original = {action:'learn',staffId:'researcher',text:'客户甲姓名及其全部访谈原文',proposed:true,orderId:'ticket-A',requestId:'learn-once'}
+    const original = {action:'learn',staffId:'researcher',text:'客户甲姓名及其全部访谈原文',orderId:'ticket-A',requestId:'learn-once'}
     const memory = f.store.apply('alpha',original).memories[0]!
-    expect(f.ctx('alpha').memories).toEqual([])
-    f.apply('alpha','accept',{memoryId:memory.id})
     expect(f.ctx('alpha').memories).toEqual([{id:memory.id,text:original.text}])
     expect(f.store.view('beta').memories).toEqual([])
     expect(()=>f.apply('beta','accept',{memoryId:memory.id})).toThrow('此处没有')
-    const shared = f.apply('alpha','share',{memoryId:memory.id,sourceVersion:2,targetWorkspaceId:'beta',text:'首屏按钮容易混淆'}).shares[0]!
+    const shared = f.apply('alpha','share',{memoryId:memory.id,sourceVersion:1,targetWorkspaceId:'beta',text:'首屏按钮容易混淆'}).shares[0]!
     const before = f.ctx('beta')
     expect(before.memories).toEqual([{id:shared.id,text:'首屏按钮容易混淆',shared:true}])
     expect(()=>f.apply('beta','learn',{text:'来自共享内容的新推论',proposed:true})).toThrow('跨区共享')
@@ -102,14 +100,21 @@ describe('幕僚与工作区的经验',()=>{
     expect(()=>f.store.assertCurrent(former)).toThrow()
   })
 
-  it('提议不改变会话上下文，采纳后可复用；纠正依据时会撤回派生经验及其共享',()=>{
+  it('旧提议不改变会话上下文且不能再采纳；派生经验可复用，纠正依据时会撤回派生经验及其共享',()=>{
     const f = setup()
     const base = f.apply('alpha','learn',{text:'原调查结论'}).memories[0]!
     const before = f.ctx('alpha')
-    const proposal = f.apply('alpha','learn',{text:'依据调查得出的做法',proposed:true,witnessedToken:before.token}).memories.at(-1)!
+    f.apply('alpha','learn',{text:'依据调查得出的做法',proposed:true,witnessedToken:before.token})
+    const proposal = f.store.experienceMemories('alpha').find(m=>m.status==='proposed')!
+    expect(f.store.view('alpha').memories.map(m=>m.id)).toEqual([base.id])
     expect(f.ctx('alpha').token).toBe(before.token)
-    f.apply('alpha','accept',{memoryId:proposal.id})
-    const granted = f.apply('alpha','share',{memoryId:proposal.id,sourceVersion:2,targetWorkspaceId:'beta',text:'只带走做法'}).shares[0]!
+    expect(()=>f.apply('alpha','accept',{memoryId:proposal.id})).toThrow(expect.objectContaining({status:410,message:'待采纳经验已停用。要记住什么，直接告诉接口人。'}))
+    expect(f.store.experienceMemories('alpha').find(m=>m.id===proposal.id)).toMatchObject({status:'proposed',version:1})
+    expect(f.ctx('alpha').token).toBe(before.token)
+    f.store.applyExperienceBatch('alpha',{id:'derived',changes:[{action:'learn',staffId:'researcher',text:'依据调查得出的做法',
+      reason:'调查结论支持这样做',dependencies:[{id:base.id,version:base.version}]}]})
+    const derived = f.store.experienceMemories('alpha').find(m=>m.status==='active' && m.text==='依据调查得出的做法')!
+    const granted = f.apply('alpha','share',{memoryId:derived.id,sourceVersion:1,targetWorkspaceId:'beta',text:'只带走做法'}).shares[0]!
     expect(f.ctx('beta').memories[0]?.id).toBe(granted.id)
     f.apply('alpha','revise',{memoryId:base.id,text:'新调查改变了结论'})
     expect(f.store.view('alpha').memories.map(m=>m.text)).toEqual(['新调查改变了结论'])
@@ -122,10 +127,9 @@ describe('幕僚与工作区的经验',()=>{
     const batch = (id: string, changes: Record<string,unknown>[]) => f.store.applyExperienceBatch('alpha',{id,changes})
     batch('learn-a',[{action:'learn',audience:'shared',text:'登录缺陷先按账号类型复测',reason:'两次交付都按账号类型复测后定位',actor:'system'}])
     const source = f.store.experienceMemories('alpha').find(m=>m.text==='登录缺陷先按账号类型复测')!
-    batch('learn-b',[{action:'learn',audience:'shared',text:'复测登录缺陷时保留各账号类型的失败截图',proposed:true,
-      reason:'只有一次交付',missing:'另一张工单的印证',dependencies:[{id:source.id,version:source.version}],actor:'system'}])
+    f.store.apply('alpha',{action:'learn',audience:'shared',text:'复测登录缺陷时保留各账号类型的失败截图',
+      dependencies:[{id:source.id,version:source.version}],requestId:randomUUID()})
     const derived = f.store.experienceMemories('alpha').find(m=>m.text.startsWith('复测登录缺陷时保留'))!
-    f.store.apply('alpha',{action:'accept',audience:'shared',memoryId:derived.id,version:derived.version,requestId:randomUUID()})
     batch('revise-a',[{action:'revise',audience:'shared',memoryId:source.id,version:source.version,
       text:'登录缺陷先按账号类型和登录方式复测',reason:'新交付表明登录方式也会影响结果',actor:'system'}])
     const kept = f.store.experienceMemories('alpha').find(m=>m.id===derived.id)!
@@ -298,46 +302,89 @@ describe('自动维护的经验版本',()=>{
   const operate = (f: ReturnType<typeof setup>, action: string, extra: Record<string,unknown>) =>
     f.store.apply('alpha',{action,audience:'shared',requestId:randomUUID(),...extra},true)
 
-  it('补充依据不升版本也不自动采纳；只有带理由的系统采纳生效，并在同一批次保存依据和历史',()=>{
+  it('补充依据不升版本，记入同一批次的回执；系统直接采纳的条目照常被选中',()=>{
     const f = setup()
-    const candidate = operate(f,'learn',{text:'访谈引文保留时间戳',proposed:true}).sharedExperiences![0]!
-    const support = (id: string, evidence: ExperienceEvidence[]) => ({id,changes:[{
-      action:'support',audience:'shared',memoryId:candidate.id,version:1,evidence,reason:'又一张工单印证',pendingReason:'还缺不同访谈的结果'}]})
-    f.store.applyExperienceBatch('alpha',support('first',[artifact('interview-a','interview-a')]))
-    f.store.applyExperienceBatch('alpha',support('second',[artifact('interview-b','interview-b')]))
-    expect(f.store.selectExperience(task).entries).toEqual([])
-    expect(f.store.view('alpha',true).sharedExperiences?.[0]).toMatchObject({version:1,status:'proposed',pendingReason:'还缺不同访谈的结果',
-      evidence:[{orderId:'interview-a'},{orderId:'interview-b'}]})
-    expect(f.store.view('alpha',true).sharedExperiences?.[0]).not.toHaveProperty('supportCount')
+    f.store.applyExperienceBatch('alpha',{id:'learn',changes:[{action:'learn',audience:'shared',text:'访谈引文保留时间戳',
+      reason:'两场访谈都按时间戳复核了引文',evidence:[artifact('interview-a','interview-a')]}]})
+    const entry = memory(f)
+    expect(entry).toMatchObject({version:1,status:'active',source:'suggestion',maintenance:{actor:'system',action:'accept'}})
+    const support = {id:'support',changes:[{action:'support',audience:'shared',memoryId:entry.id,version:1,
+      evidence:[artifact('interview-b','interview-b')],reason:'又一张工单印证'}]}
+    f.open().applyExperienceBatch('alpha',support)
+    expect(f.open().hasExperienceBatch('alpha',support.id,support.changes)).toBe(true)
+    expect(f.open().applyExperienceBatch('alpha',support)).toBe('duplicate')
+    expect(memory(f)).toMatchObject({version:1,status:'active',evidence:[{orderId:'interview-a'},{orderId:'interview-b'}]})
     const privateProof = {...artifact('private','private'),staffId:'researcher'}
-    expect(()=>f.store.applyExperienceBatch('alpha',support('private',[privateProof]))).toThrow('本范围')
-    expect(()=>operate(f,'accept',{memoryId:candidate.id,version:1,actor:'system'})).toThrow('只接受主人操作')
-    for (const action of ['review','keep','merge']) {
-      expect(()=>operate(f,action,{memoryId:candidate.id,version:1,reason:'页面不能代写'})).toThrow('只接受主人操作')
-    }
-    expect(()=>operate(f,'revise',{memoryId:candidate.id,version:1,pendingReason:'页面不能代写'})).toThrow('只接受主人操作')
-    const accept = {id:'accept',changes:[{action:'accept',audience:'shared',memoryId:candidate.id,version:1,reason:'两场访谈都按时间戳复核了引文'}]}
-    f.open().applyExperienceBatch('alpha',accept)
-    expect(f.open().hasExperienceBatch('alpha',accept.id,accept.changes)).toBe(true)
-    expect(f.open().applyExperienceBatch('alpha',accept)).toBe('duplicate')
-    expect(memory(f)).toMatchObject({version:2,status:'active',maintenance:{actor:'system',action:'accept',reason:'两场访谈都按时间戳复核了引文'}})
-    expect(memory(f)).not.toHaveProperty('pendingReason')
-    expect(f.open().experienceVersion('alpha',candidate.id,1,true)).toMatchObject({status:'proposed',pendingReason:'还缺不同访谈的结果'})
-    expect(f.open().selectExperience(task).entries).toMatchObject([{id:candidate.id,version:2}])
+    expect(()=>f.store.applyExperienceBatch('alpha',{id:'private',changes:[{...support.changes[0],evidence:[privateProof]}]})).toThrow('本范围')
+    expect(f.open().selectExperience(task).entries).toMatchObject([{id:entry.id,version:1}])
     expect(f.open().selectExperience({...task,workspaceId:'beta'}).entries).toEqual([])
   })
 
-  it('主人条目、主人手动采纳和旧版手动采纳的条目只接受系统的复核建议，复核不升版本',()=>{
+  it('旧候选不展示也不能被激活：补充、采纳、复核、保持、合并和恢复都不改变它，旧客户端采纳得到 410',()=>{
+    const f = setup()
+    operate(f,'learn',{text:'访谈引文保留时间戳',proposed:true})
+    const candidate = memory(f)
+    expect(candidate).toMatchObject({version:1,status:'proposed'})
+    expect(f.store.view('alpha',true).sharedExperiences ?? []).toEqual([])
+    expect(()=>f.store.experienceVersion('alpha',candidate.id,1,true)).toThrow('对应版本')
+    // Page writes of system fields and actions stay refused as before; adopting or keeping a candidate has ended.
+    expect(()=>operate(f,'accept',{memoryId:candidate.id,version:1,actor:'system'})).toThrow('只接受主人操作')
+    for (const action of ['review','merge']) {
+      expect(()=>operate(f,action,{memoryId:candidate.id,version:1,reason:'页面不能代写'})).toThrow('只接受主人操作')
+    }
+    expect(()=>operate(f,'revise',{memoryId:candidate.id,version:1,pendingReason:'页面不能代写'})).toThrow('只接受主人操作')
+    for (const action of ['accept','keep']) {
+      expect(()=>operate(f,action,{memoryId:candidate.id,version:1})).toThrow(expect.objectContaining({status:410}))
+    }
+    const other = f.store.applyExperienceBatch('alpha',{id:'other',changes:[{action:'learn',audience:'shared',text:'访谈引文附页码',reason:'回报写明'}]})
+    expect(other).toBe('applied')
+    const active = f.store.experienceMemories('alpha').find(m=>m.text==='访谈引文附页码')!
+    const changes = [
+      {action:'support',audience:'shared',memoryId:candidate.id,version:1,evidence:[artifact('interview-a','interview-a')],reason:'印证',pendingReason:'还缺'},
+      {action:'keep',audience:'shared',memoryId:candidate.id,version:1,pendingReason:'还缺不同访谈的结果',reason:'不够'},
+      {action:'review',audience:'shared',memoryId:candidate.id,version:1,reason:'建议复核'},
+      {action:'accept',audience:'shared',memoryId:candidate.id,version:1,reason:'两场访谈都按时间戳复核了引文'},
+      {action:'merge',audience:'shared',memoryId:active.id,version:1,duplicateId:candidate.id,duplicateVersion:1,reason:'同一件事'},
+      {action:'learn',audience:'shared',text:'新的候选做法',proposed:true,pendingReason:'还缺',reason:'只有一次'},
+    ]
+    const replay = {id:'legacy-batch',changes}
+    expect(f.open().applyExperienceBatch('alpha',replay)).toBe('applied')
+    expect(f.open().applyExperienceBatch('alpha',replay)).toBe('duplicate')
+    expect(f.open().hasExperienceBatch('alpha',replay.id,changes)).toBe(true)
+    const after = f.open().experienceMemories('alpha')
+    expect(after.find(m=>m.id===candidate.id)).toEqual(candidate)
+    expect(after.find(m=>m.id===active.id)).toMatchObject({version:1,status:'active'})
+    expect(after.map(m=>m.text)).not.toContain('新的候选做法')
+    expect(f.open().selectExperience(task).entries.map(e=>e.id)).toEqual([active.id])
+    // A retired candidate's snapshot is not brought back either.
+    operate(f,'retire',{memoryId:candidate.id,version:1})
+    const retired = f.open().experienceMemories('alpha').find(m=>m.id===candidate.id)!
+    expect(retired).toMatchObject({version:2,status:'retired'})
+    expect(f.open().applyExperienceBatch('alpha',{id:'restore',changes:[{action:'restore',audience:'shared',memoryId:candidate.id,
+      version:2,restoreVersion:1,reason:'恢复'}]})).toBe('applied')
+    expect(f.open().experienceMemories('alpha').find(m=>m.id===candidate.id)).toMatchObject({version:2,status:'retired'})
+    // Nor by an older client's owner restore, which would hide the entry as a candidate again.
+    expect(()=>operate(f,'restore',{memoryId:candidate.id,version:2,restoreVersion:1})).toThrow(expect.objectContaining({status:410}))
+    expect(f.open().experienceMemories('alpha').find(m=>m.id===candidate.id)).toMatchObject({version:2,status:'retired'})
+  })
+
+  it('主人条目、主人手动采纳和旧版手动采纳的条目不受系统改写；复核建议不再写入，旧复核标记不再展示',()=>{
     const f = setup()
     const owner = operate(f,'learn',{text:'核对访谈引文时间戳'}).sharedExperiences![0]!
-    const proposed = operate(f,'learn',{text:'访谈后复述约定',proposed:true}).sharedExperiences!.find(m=>m.status==='proposed')!
-    operate(f,'accept',{memoryId:proposed.id,version:1})
+    f.store.applyExperienceBatch('alpha',{id:'adopted',changes:[{action:'learn',audience:'shared',text:'访谈后复述约定',reason:'回报'}]})
     f.store.applyExperienceBatch('alpha',{id:'legacy',changes:[{action:'learn',audience:'shared',text:'访谈前确认录音许可',reason:'旧版'}]})
     const path = join(f.root,'ops','superhub-staff',workspaceFingerprint('my-brain') + '.json')
     const raw = JSON.parse(readFileSync(path,'utf8'))
+    // Saved before candidates ended: an owner's manual adoption (version 2) and a legacy entry without maintenance.
+    const proposed = raw.memories.find((m: {text:string})=>m.text==='访谈后复述约定')
+    Object.assign(proposed,{version:2,maintenance:{action:'accept',actor:'manual',at:'2026-11-20T13:00:00.000Z'}})
     const legacy = raw.memories.find((m: {text:string})=>m.text==='访谈前确认录音许可')
     delete legacy.maintenance
+    legacy.reviewNote = {at:'2026-11-20T13:00:00.000Z',reason:'旧版整理留下的复核建议'}
     writeFileSync(path,JSON.stringify(raw))
+    const listed = f.open().view('alpha',true).sharedExperiences?.find(m=>m.id===legacy.id)
+    expect(listed).not.toHaveProperty('reviewNote')
+    expect(listed).not.toHaveProperty('reviewSuggested')
     const system = (id: string, change: Record<string,unknown>) => ()=>f.open().applyExperienceBatch('alpha',{id,changes:[
       {audience:'shared',reason:'整理',...change}]})
     for (const [ref,version] of [[owner.id,1],[proposed.id,2],[legacy.id,1]] as const) {
@@ -347,13 +394,13 @@ describe('自动维护的经验版本',()=>{
       }
     }
     const entry = f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)!
-    f.open().applyExperienceBatch('alpha',{id:'review',changes:[{action:'review',audience:'shared',memoryId:legacy.id,version:1,
-      reason:'与主人条目说的是同一件事'}]})
-    expect(f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)).toMatchObject({version:entry.version,status:'active',
-      reviewNote:{reason:'与主人条目说的是同一件事'}})
-    expect(f.open().view('alpha',true).sharedExperiences?.find(m=>m.id===legacy.id)).toMatchObject({reviewSuggested:true})
-    expect(()=>system('review-without-reason',{action:'review',memoryId:legacy.id,version:1,reason:undefined})()).toThrow('理由')
-    // The owner acting on the entry settles the suggestion with the new version.
+    // A review flag would ask the owner to act: a replayed batch records its receipt without writing one.
+    expect(f.open().applyExperienceBatch('alpha',{id:'review',changes:[{action:'review',audience:'shared',memoryId:owner.id,version:1,
+      reason:'与主人条目说的是同一件事'}]})).toBe('applied')
+    expect(f.open().experienceMemories('alpha').find(m=>m.id===owner.id)).not.toHaveProperty('reviewNote')
+    expect(f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)).toMatchObject({version:entry.version,status:'active'})
+    expect(system('review-without-reason',{action:'review',memoryId:legacy.id,version:1,reason:undefined})()).toBe('applied')
+    // The owner acting on the entry settles the stored legacy suggestion with the new version.
     operate(f,'revise',{memoryId:legacy.id,version:1,text:'访谈前确认录音许可和用途'})
     expect(memory(f) && f.open().experienceMemories('alpha').find(m=>m.id===legacy.id)).not.toHaveProperty('reviewNote')
   })
@@ -361,24 +408,22 @@ describe('自动维护的经验版本',()=>{
   it('主人停用的正文在该受众内拒绝系统记回、采纳和改写；主人自己再记下后解除',()=>{
     const f = setup()
     const owner = operate(f,'learn',{text:'访谈引文保留时间戳'}).sharedExperiences![0]!
-    const candidate = operate(f,'learn',{text:'访谈引文保留时间戳！',proposed:true}).sharedExperiences!.find(m=>m.status==='proposed')!
-    const other = operate(f,'learn',{text:'访谈引文用页码',proposed:true}).sharedExperiences!.find(m=>m.text==='访谈引文用页码')!
+    f.store.applyExperienceBatch('alpha',{id:'other',changes:[{action:'learn',audience:'shared',text:'访谈引文用页码',reason:'回报'}]})
+    const other = f.store.experienceMemories('alpha').find(m=>m.text==='访谈引文用页码')!
     operate(f,'retire',{memoryId:owner.id,version:1})
     const batch = (id: string, change: Record<string,unknown>) => ()=>f.store.applyExperienceBatch('alpha',{id,changes:[
       {audience:'shared',reason:'整理',...change}]})
-    expect(batch('learn',{action:'learn',text:'访谈引文 保留时间戳',proposed:true})).toThrow('不能自动记回')
-    expect(batch('accept',{action:'accept',memoryId:candidate.id,version:1})).toThrow('不能自动记回')
+    expect(batch('learn',{action:'learn',text:'访谈引文 保留时间戳'})).toThrow('不能自动记回')
     expect(batch('revise',{action:'revise',memoryId:other.id,version:1,text:'访谈引文保留时间戳'})).toThrow('不能自动记回')
     expect(f.store.applyExperienceBatch(undefined,{id:'global',changes:[{action:'learn',audience:'shared',text:'访谈引文保留时间戳',
-      proposed:true}]})).toBe('applied')
+      reason:'全局'}]})).toBe('applied')
     expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(true)
-    // A member proposing the same wording (runtime `propose`, manual path) does not lift the owner's decision.
-    const proposal = operate(f,'learn',{text:'访谈引文保留时间戳。',proposed:true}).sharedExperiences!.find(m=>m.text==='访谈引文保留时间戳。')!
+    // A legacy member proposal (manual path) does not lift the owner's decision.
+    operate(f,'learn',{text:'访谈引文保留时间戳。',proposed:true})
     expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(true)
-    expect(batch('accept-proposal',{action:'accept',memoryId:proposal.id,version:1})).toThrow('不能自动记回')
     operate(f,'restore',{memoryId:owner.id,version:2,restoreVersion:1})
     expect(f.store.rejectedExperience('alpha',undefined,'访谈引文保留时间戳')).toBe(false)
-    expect(batch('accept-now',{action:'accept',memoryId:candidate.id,version:1})()).toBe('applied')
+    expect(batch('learn-now',{action:'learn',text:'访谈引文保留时间戳！'})()).toBe('applied')
   })
 
   it('跨受众合并只保留共同条目，停用本区成员的专属副本且不带走成员材料；主人条目不能被合并掉',()=>{
@@ -410,7 +455,7 @@ describe('自动维护的经验版本',()=>{
     expect(f.store.experienceMemories('alpha').find(m=>m.id===copy!.id)).toMatchObject({version:3,status:'active'})
   })
 
-  it('过期立即影响执行和旧版恢复，修改期限以新版本恢复，低频只提醒',()=>{
+  it('过期立即影响执行和旧版恢复，修改期限以新版本恢复，长期未用也不再提醒复核',()=>{
     const f = setup()
     const expiring = operate(f,'learn',{text:'核对访谈引文时间戳',experienceExpiresAt:'2026-11-21T09:00:00+08:00'}).sharedExperiences![0]!
     const prior = f.store.selectExperience(task)
@@ -424,7 +469,8 @@ describe('自动维护的经验版本',()=>{
     operate(f,'revise',{memoryId:expiring.id,version:2,experienceExpiresAt:null})
     expect(f.open().selectExperience(task).entries).toMatchObject([{id:expiring.id,version:3}])
     f.at('2027-02-20T01:00:00Z')
-    expect(f.open().view('alpha',true).sharedExperiences?.[0]).toMatchObject({version:3,status:'active',reviewSuggested:true})
+    expect(f.open().view('alpha',true).sharedExperiences?.[0]).toMatchObject({version:3,status:'active'})
+    expect(f.open().view('alpha',true).sharedExperiences?.[0]).not.toHaveProperty('reviewSuggested')
     const current = f.store.selectExperience(task)
     f.store.recordExperienceDelivery(current,{sessionId:'conversation',executorId:'liaison',turnId:'conversation-1'})
     expect(f.open().view('alpha',true).sharedExperiences?.[0]?.reviewSuggested).toBeUndefined()

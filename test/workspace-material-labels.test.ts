@@ -74,12 +74,11 @@ function fixture(onTag?: () => Promise<void>) {
   const save = async (source:MaterialSource) => (await call<{item:MaterialItem}>('/save',{source})).item
   const edit = async (item:MaterialItem,tags:string[],title = item.title) =>
     (await call<{item:MaterialItem}>(pathOf(item) + '/metadata',{title,tags})).item
-  const accept = (item:MaterialItem) => call(pathOf(item) + '/accept',{})
   const remove = (item:MaterialItem) => call(pathOf(item) + '/delete',{})
   const list = async () => (await call<MaterialList>('')).items
   const observe = (...sources:MaterialSource[]) => materials.observe(sources)
   const restart = () => {materials.dispose();materials = mount()}
-  return {states,restricted,inputs,save,edit,accept,remove,list,observe,restart}
+  return {states,restricted,inputs,save,edit,remove,list,observe,restart}
 }
 
 function messageName(source: MaterialSource) {
@@ -92,20 +91,18 @@ const liaison = (messageId:string): MaterialSource =>
   ({kind:'liaison',sessionId:'liaison',traceId:'trace',messageId})
 
 describe('资料标签从主人的实际修正学习', () => {
-  it('确认候选与重启后，两条自动路径都使用修正，且只保留去重后的前两个自动标签', async () => {
+  it('重启后自动补标签使用主人的修正，且只保留去重后的前两个自动标签；推荐路径不再写入', async () => {
     const f = fixture()
-    f.observe(message('first'),message('title-only'))
+    const first = await f.save(message('first'))
+    const titleOnly = await f.save(message('title-only'))
     await vi.advanceTimersByTimeAsync(500)
-    const candidates = await f.list()
-    const first = candidates.find(item => item.title === 'first')!
-    const titleOnly = candidates.find(item => item.title === 'title-only')!
-    expect(first).toMatchObject({state:'candidate',tags:defaultTags})
-    expect(titleOnly).toMatchObject({state:'candidate',tags:defaultTags})
-    const corrected = await f.edit(first,['成长','思考'])
+    const tagged = await f.list()
+    expect(tagged.find(item => item.id === first.id)).toMatchObject({state:'saved',tags:defaultTags})
+    expect(tagged.find(item => item.id === titleOnly.id)).toMatchObject({state:'saved',tags:defaultTags})
+    const corrected = await f.edit({...first,tags:defaultTags},['成长','思考'])
     expect(corrected).not.toHaveProperty('tagCorrection')
     await f.edit(corrected,['成长','思考'],'改过的复盘标题')
-    await f.edit(titleOnly,defaultTags,'只改标题')
-    await f.accept(first)
+    await f.edit({...titleOnly,tags:defaultTags},defaultTags,'只改标题')
     f.restart()
 
     f.observe(message('recommend-next'))
@@ -113,14 +110,13 @@ describe('资料标签从主人的实际修正学习', () => {
     await vi.advanceTimersByTimeAsync(1000)
 
     const expected = [{before:defaultTags,after:['成长','思考']}]
-    expect(f.inputs.slice(1)).toMatchObject([
-      {operation:'recommend',sources:[{title:'recommend-next'}],tagCorrections:expected},
-      {operation:'tag',sources:[{title:'tag-next'}],tagCorrections:expected},
-    ])
-    expect(await f.list()).toEqual(expect.arrayContaining([
-      expect.objectContaining({title:'recommend-next',state:'candidate',tags:['成长','思考']}),
-      expect.objectContaining({title:'tag-next',state:'saved',tags:['成长','思考']}),
+    expect(f.inputs.slice(1)).toEqual(expect.arrayContaining([
+      expect.objectContaining({operation:'tag',sources:[expect.objectContaining({title:'tag-next'})],tagCorrections:expected}),
     ]))
+    const listed = await f.list()
+    expect(listed.map(item => item.title)).not.toContain('recommend-next')
+    expect(listed.every(item => item.state === 'saved')).toBe(true)
+    expect(listed).toEqual(expect.arrayContaining([expect.objectContaining({title:'tag-next',state:'saved',tags:['成长','思考']})]))
   })
 
   it('保留清空样例，忽略已删除、受限、暂不可用和含凭据的样例，各范围独立', async () => {
@@ -141,13 +137,15 @@ describe('资料标签从主人的实际修正学习', () => {
     await f.edit(await f.save(liaison('private')),['私聊笔记'])
     f.restart()
 
-    f.observe(message('next-a'),message('next-b','workspace-b'),liaison('next-private'))
-    await vi.advanceTimersByTimeAsync(1500)
+    await f.save(message('next-a'))
+    await f.save(message('next-b','workspace-b'))
+    await f.save(liaison('next-private'))
+    await vi.advanceTimersByTimeAsync(2000)
 
     expect(f.inputs.slice(1)).toMatchObject([
-      {operation:'recommend',sources:[{title:'next-a'}],tagCorrections:[{before:defaultTags,after:[]}]},
-      {operation:'recommend',sources:[{title:'next-b'}],tagCorrections:[{before:[],after:['团队学习']}]},
-      {operation:'recommend',sources:[{title:'next-private'}],tagCorrections:[{before:[],after:['私聊笔记']}]},
+      {operation:'tag',sources:[{title:'next-a'}],tagCorrections:[{before:defaultTags,after:[]}]},
+      {operation:'tag',sources:[{title:'next-b'}],tagCorrections:[{before:[],after:['团队学习']}]},
+      {operation:'tag',sources:[{title:'next-private'}],tagCorrections:[{before:[],after:['私聊笔记']}]},
     ])
     expect((await f.list()).find(item => item.title === 'next-a')?.tags).toEqual([])
   })

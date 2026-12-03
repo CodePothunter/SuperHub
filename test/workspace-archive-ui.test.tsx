@@ -117,13 +117,14 @@ describe('已归档工作区页', () => {
   it('reads the staff panel only: no invite, create, duty, experience, portrait, reset or new order', () => {
     const member = {id:'analyst', name:'研究员', brief:'研究使用体验', homeWorkspaceId:'w', memberships:[{workspaceId:'w', duty:'整理访谈'}]}
     const staff: StaffView = {scope:'brain', workspaceId:'w', members:[member], available:[{id:'g', name:'书记官'}],
-      received:[], shares:[], memories:[{id:'m', staffId:member.id, workspaceId:'w', text:'确认下一步', status:'proposed', version:1, at}]}
+      received:[], shares:[], memories:[{id:'m', staffId:member.id, workspaceId:'w', text:'确认下一步', status:'active', version:1, at}]}
     vi.spyOn(api, 'useV2Read').mockImplementation((path, valid) => ({data: path && valid(staff, path) ? staff : undefined, refresh: async () => {}, error: undefined}))
     const panel = (archived: boolean, selected?: string) => inside(archived, <StaffBoard workspace={view(archived ? shelved : space)} spaces={[archived ? shelved : space]}
       selected={selected} select={vi.fn()} openOrder={vi.fn()} openMembership={vi.fn()} assign={vi.fn()}/>)
     expect(buttons(panel(false))).toEqual(expect.arrayContaining(['邀请幕僚', '创建专属幕僚']))
     const card = (archived: boolean) => buttons(panel(archived, member.id))
-    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '调整本区职责', '添加经验', '采纳', '更正', '停用', '重置本区记忆']) expect(card(false)).toContain(label)
+    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '调整本区职责', '添加经验', '共享经验', '更正', '停用', '重置本区记忆']) expect(card(false)).toContain(label)
+    expect(card(false)).not.toContain('采纳')
     const list = panel(true)
     expect(list).toContain('研究员')
     expect(list).toContain(ARCHIVED_NOTE)
@@ -148,13 +149,14 @@ describe('已归档工作区页', () => {
 
   it('keeps archived shared experience and evidence readable without management controls', () => {
     const staff: StaffView = {scope:'brain', workspaceId:'w', members:[], available:[], received:[], shares:[], memories:[],
-      sharedExperiences:[{id:'common',audience:'shared',workspaceId:'w',text:'用原话交接',status:'proposed',version:2,at,previousVersions:[1],
+      sharedExperiences:[{id:'common',audience:'shared',workspaceId:'w',text:'用原话交接',status:'active',version:2,at,previousVersions:[1],
         evidence:[{id:'m',kind:'group',workspaceId:'w',sessionId:'s',messageId:'m',quote:'请保留原话'}]}]}
     mockReads({'/v2/workspaces/w/staff':staff})
     const panel = (archived: boolean) => inside(archived, <StaffBoard workspace={view(archived ? shelved : space)} spaces={[archived ? shelved : space]}
       experience select={vi.fn()} openOrder={vi.fn()} openMembership={vi.fn()} openEvidence={vi.fn()}/>)
-    const controls = ['现在整理','添加共同经验','采纳','更正','停用']
+    const controls = ['添加共同经验','共享经验','更正','停用']
     expect(buttons(panel(false))).toEqual(expect.arrayContaining(controls))
+    for (const label of ['现在整理','采纳']) expect(buttons(panel(false))).not.toContain(label)
     const html = panel(true)
     for (const label of ['用原话交接','请保留原话','历史版本']) expect(html).toContain(label)
     expect(buttons(html)).toContain('打开来源')

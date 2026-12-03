@@ -15,6 +15,7 @@ import { resourceQuery, segment, useV2Read, useV2Write, V2Client } from './works
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 
 const ROOT = '/v2/library'
+/** Old direct links to the retired recommendations view open the library list instead. */
 export const MATERIAL_RECOMMENDATIONS = 'recommendations'
 const itemPath = (id: string) => ROOT + '/' + segment(id)
 const number = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -110,7 +111,6 @@ const style = `
 
 type Navigation = {
   revision: number
-  candidates: number
   byId: Map<string, MaterialMarker>
   bySource: Map<string, MaterialMarker>
   changed: (item?: MaterialItem, hiddenId?: string) => void
@@ -133,10 +133,10 @@ export function MaterialNavigation({openItem,openSource,children}: Pick<Navigati
       else byId.delete(id)
     }
   }
-  let candidates = 0
-  for (const item of byId.values()) {
-    bySource.set(materialSourceKey(item.source),item)
-    if (item.state === 'candidate') candidates++
+  // Recommendations have ended: an older host may still mark candidates, which count as unsaved here.
+  for (const [id,item] of byId) {
+    if (item.state === 'saved') bySource.set(materialSourceKey(item.source),item)
+    else byId.delete(id)
   }
   const changed: Navigation['changed'] = (item,hiddenId) => {
     const id = item?.id ?? hiddenId
@@ -150,7 +150,7 @@ export function MaterialNavigation({openItem,openSource,children}: Pick<Navigati
     }
     setRevision(value => value+1)
   }
-  return <Context.Provider value={{revision,byId,bySource,candidates,changed,openItem,openSource}}><style>{style}</style>{children}</Context.Provider>
+  return <Context.Provider value={{revision,byId,bySource,changed,openItem,openSource}}><style>{style}</style>{children}</Context.Provider>
 }
 
 export function SaveMaterialButton({source,openItem}: {source:MaterialSource;openItem?:(id:string)=>void}) {
@@ -165,38 +165,17 @@ export function SaveMaterialButton({source,openItem}: {source:MaterialSource;ope
   if (item?.state === 'saved') return <span className="v2-material-save">{open
     ? <button type="button" className="v2-link" onClick={() => open(item.id)}><V2Icon name="book"/>已保存 · 查看资料</button>
     : <small className="v2-material-status">已存为资料</small>}</span>
-  const pending = item?.state === 'candidate'
   return <span className={'v2-material-save' + (write.error ? ' err' : '')}>
     <button type="button" className="v2-link" disabled={write.busy} onClick={async () => {
-      const result = pending ? await write.post<Receipt>(itemPath(item.id) + '/accept',{}) : await write.post<Receipt>(ROOT + '/save',{source})
+      const result = await write.post<Receipt>(ROOT + '/save',{source})
       if (result) {setSaved({key,item:result.item});navigation?.changed(result.item)}
     }}><V2Icon name="book"/>{write.busy ? '正在保存…' : '存为资料'}</button>
-    {pending && open && <button type="button" className="v2-link" onClick={() => open(item.id)}>查看推荐</button>}
     {write.error && <span role="alert" className="v2-source-status">{write.error}</span>}
   </span>
 }
 
-function CandidateActions({item,changed}: {item:MaterialItem;changed:(hidden:boolean)=>void}) {
-  const navigation = useMaterials()
-  const accept = useV2Write(receiptOf)
-  const dismiss = useV2Write(value => (value as Scoped & {ok?:unknown}).ok === true)
-  return <>
-    <div className="v2-actions">
-      <button type="button" className="v2-button primary" disabled={accept.busy || dismiss.busy} onClick={async () => {
-        const result = await accept.post<Receipt>(itemPath(item.id) + '/accept',{})
-        if (result) {navigation?.changed(result.item);changed(false)}
-      }}>{accept.busy ? '正在保存…' : '存为资料'}</button>
-      <button type="button" className="v2-link" disabled={dismiss.busy || accept.busy} onClick={async () => {
-        if (await dismiss.post(itemPath(item.id) + '/dismiss',{})) {navigation?.changed(undefined,item.id);changed(true)}
-      }}>忽略推荐</button>
-    </div>
-    <Issue text={accept.error || dismiss.error}/>
-  </>
-}
-
 export interface MaterialQuery {q?:string; workspaceId?:string; tag?:string; sourceKind?:string; offset:number}
 const pageSize = 20
-const candidateTypes = {...MATERIAL_SOURCE_LABELS,document:LIBRARY_TYPE_LABELS.document}
 
 function Tags({tags}: {tags?:string[]}) {
   return tags?.length ? <ul className="v2-output-tags" aria-label="标签">{tags.map(tag =>
@@ -254,9 +233,9 @@ export function LibraryRows({items,workspaces = [],openItem}: {
 
 interface LibraryBrowseData {items:LibraryRowData[]; matched:number; filters?:MaterialFilters; nextOffset?:number}
 
-export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=false,empty}: {
+export function LibraryBrowse({query,change,data,error,refresh,openItem,empty}: {
   query:MaterialQuery; change:(query:MaterialQuery)=>void; data?:LibraryBrowseData; error?:string; refresh:()=>void;
-  openItem:(id:string)=>void; pending?:boolean; empty?:ReactNode;
+  openItem:(id:string)=>void; empty?:ReactNode;
 }) {
   const {scope} = useContext(V2Client)
   const {offset,workspaceId,sourceKind,tag} = query
@@ -278,7 +257,7 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
   },[query,offset,matched,change])
   const filtered = !!(query.q?.trim() || tag || sourceKind || workspaceId !== undefined)
   const narrow = (patch: Partial<MaterialQuery>) => change({...query,...patch,offset:0})
-  return <section aria-label={pending ? '待确认资料' : '全部资料'}>
+  return <section aria-label="全部资料">
     <div className="v2-material-tools">
       <label className="v2-people-search"><span>搜索资料</span><span><V2Icon name="search"/>
         <input type="search" value={query.q ?? ''} maxLength={MATERIAL_QUERY_MAX} placeholder="标题、标签或正文"
@@ -299,7 +278,7 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
       </span></label>
       <label>类型<select value={sourceKind ?? ''} onChange={event => narrow({sourceKind:event.currentTarget.value || undefined})}>
         <option value="">全部类型</option>
-        {Object.entries(pending ? candidateTypes : LIBRARY_TYPE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
+        {Object.entries(LIBRARY_TYPE_LABELS).map(([kind,label]) => <option key={kind} value={kind}>{label}</option>)}
       </select></label>
     </div>
     {filtered && <div className="v2-material-list-status">
@@ -309,34 +288,13 @@ export function LibraryBrowse({query,change,data,error,refresh,openItem,pending=
     <Issue text={error} retry={refresh}/>
     {!data && !error && <p role="status">正在读取资料…</p>}
     {data && !data.items.length && <div className="v2-empty">{filtered ? '没有符合条件的资料。' : offset ? '这一页没有资料。'
-      : pending ? '暂无待确认的推荐。' : empty ?? '可从对话、工单或交付文档保存资料。'}</div>}
+      : empty ?? '可从对话、工单或交付文档保存资料。'}</div>}
     {!!data?.items.length && <LibraryRows items={data.items} workspaces={workspaces} openItem={openItem}/>}
     {(offset > 0 || data?.nextOffset !== undefined) && <nav aria-label="资料翻页">
       <button type="button" className="v2-link" disabled={!offset} onClick={() => change({...query,offset:Math.max(0,offset-pageSize)})}>上一页</button>
       <button type="button" className="v2-link" disabled={data?.nextOffset === undefined} onClick={() => data?.nextOffset !== undefined && change({...query,offset:data.nextOffset})}>下一页</button>
     </nav>}
   </section>
-}
-
-export function MaterialRecommendations({query,change,openItem}: {
-  query:MaterialQuery; change:(query:MaterialQuery)=>void; openItem:(id:string)=>void;
-}) {
-  const revision = useMaterials()?.revision
-  const params = useMaterialParams(query)
-  params.set('state','candidate')
-  const list = useV2Read(resourceQuery(ROOT,params),listOf,15_000,revision)
-  const data = list.data
-  const {offset} = query
-  const items = data ? data.items.map(item => ({id:item.id,title:item.title,at:item.at,tags:item.tags,
-    workspaceId:item.source.kind === 'liaison' ? '' : item.source.workspaceId,
-    description:[MATERIAL_SOURCE_LABELS[item.source.kind],item.sourceLabel,item.author].filter(Boolean).join(' · '),
-    review:<><p>{item.excerpt}</p><p className="v2-quiet">{item.reason}</p><CandidateActions item={item} changed={() => {
-      if (offset && data.items.length === 1) change({...query,offset:Math.max(0,offset-pageSize)})
-      else void list.refresh()
-    }}/></>,
-  })) : []
-  return <LibraryBrowse pending query={query} change={change} openItem={openItem} error={list.error} refresh={list.refresh}
-    data={data && {items,matched:data.candidates,filters:data.filters,nextOffset:data.nextOffset}}/>
 }
 
 function MaterialMetadataForm({item,close,saved}: {item:MaterialItem;close:()=>void;saved:(item:MaterialItem)=>void}) {
@@ -405,9 +363,6 @@ export function MaterialRecord({id,back,removed}: {id:string;back:()=>void;remov
       {item.sourceState === 'deleted' && <p className="v2-quiet v2-library-detail-note">原来源已删除，仍可阅读保存的版本。</p>}
       {item.sourceState === 'archived' && <p className="v2-quiet v2-library-detail-note">来源工作区已归档。</p>}
       {item.ownerOnly && <p className="v2-quiet v2-library-detail-note">此资料适用原来源的权限，只供主人查看。</p>}
-      {item.state === 'candidate' && <div className="v2-library-detail-note"><blockquote className="v2-material-review"><p>{item.excerpt}</p>
-        <p className="v2-quiet">{item.reason}</p></blockquote>
-        {!editing && <CandidateActions item={item} changed={hidden => hidden ? back() : void query.refresh()}/>}</div>}
       {file && source && item.state === 'saved'
         ? <button type="button" className="v2-library-file" data-document-return onClick={event => {
           openDocument({target:{kind:'saved',itemId:id,attachmentId:file.id,version:file.version},label:file.label,

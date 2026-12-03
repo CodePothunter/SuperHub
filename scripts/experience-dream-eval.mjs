@@ -151,7 +151,7 @@ async function codexCredentials(home) {
 }
 
 async function startHost(model) {
-  const host = await acceptanceHost({ directory: process.env.CHIEF_DREAM_DIR || join(homedir(), '.cache', 'chief-acceptance'), model,
+  const host = await acceptanceHost({ keep: KEEP, directory: process.env.CHIEF_DREAM_DIR || join(homedir(), '.cache', 'chief-acceptance'), model,
     extraEnv: { CHIEF_ACCEPTANCE_REAL_MODEL: '1' } })
   const discard = async () => {
     try { await host.dispose() } finally { rmSync(join(host.home, '.credentials.yaml'), { force: true }); if (!KEEP) rmSync(host.work, { recursive: true, force: true }) }

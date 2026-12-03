@@ -1,7 +1,7 @@
 /** Real DSH host for disposable acceptance runs. Authentication stays in process. */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -30,7 +30,8 @@ export async function until(check, label, timeout = 25_000) {
  * `directory` holds the disposable DSH home and brain. DSH's workspace-write sandbox always allows /tmp and the
  * host temp directory, so a check that a write outside the session workspace is refused needs a base elsewhere.
  */
-export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_PACKAGE, probe, model, mobile = false, extraEnv = {}, directory = tmpdir() } = {}) {
+export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_PACKAGE, probe, model, mobile = false, extraEnv = {}, directory = tmpdir(),
+  keep = false } = {}) {
   assert.ok(candidate, '必须明确指定隔离候选包')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const work = mkdtempSync(join(directory, 'chief-accept-'))
@@ -81,6 +82,12 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
   tools?.onTeardown(() => {
     if (child && child.exitCode === null && child.signalCode === null) { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }
   })
+  // Most scripts end with `host.stop()` (stop also serves restarts, so it cannot delete). On process exit the host goes
+  // and this run's own directory is removed unless it is kept; `dispose()` does the same earlier.
+  process.once('exit', () => {
+    if (child && child.exitCode === null && child.signalCode === null) { try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ } }
+    if (!keep && process.env.CHIEF_KEEP_ACCEPTANCE !== '1') rmSync(work, { recursive: true, force: true })
+  })
   async function request(path, body, options = {}) {
     const { baseUrl = base, login = cookie, marked = true, raw = false } = options
     const response = await fetch(baseUrl + path, {
@@ -112,10 +119,16 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
     process.kill(-child.pid, crash ? 'SIGKILL' : 'SIGTERM')
     await until(() => child.exitCode !== null || child.signalCode !== null, '隔离宿主退出', 12_000).catch(() => process.kill(-child.pid, 'SIGKILL'))
   }
-  /** Stop the host and remove the private tool homes (writing a rotated Codex login back); also runs on process exit. */
+  /**
+   * Stop the host, remove the private tool homes (writing a rotated Codex login back; also runs on process exit) and
+   * delete this run's own directory. `keep` or `CHIEF_KEEP_ACCEPTANCE=1` keeps it for inspection.
+   */
   async function dispose() {
     await stop()
-    return tools?.teardown()
+    const result = await tools?.teardown()
+    if (keep || process.env.CHIEF_KEEP_ACCEPTANCE === '1') console.log(`保留验收现场：${work}`)
+    else rmSync(work, { recursive: true, force: true })
+    return result
   }
   return { work, home, brain, settingsFile, base, mobileBase, api, request, install, start, stop, dispose, cookie: () => cookie,
     codexHome: tools?.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'),

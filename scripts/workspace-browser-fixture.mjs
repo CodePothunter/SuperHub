@@ -1,13 +1,26 @@
 /** Shared owner-facing UI operations for the isolated packaged SuperHub acceptance hosts. */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+/** Provider directories made by this process; each run removes only its own, also when it ends early. */
+const providerDirectories = new Set()
+process.on('exit', () => { for (const directory of providerDirectories) removeProviderBinaries(directory) })
+
+/** Remove a directory made by `providerBinaries` in this process. Other runs' directories are never touched. */
+export function removeProviderBinaries(directory) {
+  if (!providerDirectories.delete(directory)) return
+  if (process.env.CHIEF_KEEP_ACCEPTANCE === '1') return
+  rmSync(directory, {recursive:true, force:true})
+}
+
+/** Returns the directory path (callers put it on PATH); remove it with `removeProviderBinaries`, or it goes on exit. */
 export function providerBinaries({documentImages = false} = {}) {
   const binaries = mkdtempSync(join(tmpdir(), 'superhub-v2-providers-'))
+  providerDirectories.add(binaries)
   for (const name of ['codex', 'claude']) {
     const file = join(binaries, name)
     copyFileSync(fileURLToPath(new URL('./workspace-v2-cli-fixture.mjs', import.meta.url)), file)

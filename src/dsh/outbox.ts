@@ -9,6 +9,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import type { ScheduleContent } from '../core/schedules.ts'
 
 export interface Notice {
   key: string
@@ -28,7 +29,13 @@ export interface Notice {
 }
 
 export interface NoticeOrder { workspaceId: string; orderId: string; orderDeletedAt?: string }
-export interface NoticeSchedule { id: string; title: string; when: string }
+export interface NoticeSchedule {
+  id: string
+  title: string
+  when: string
+  /** 产出时安排的内容类别。旧记录没有这一项。 */
+  content?: ScheduleContent
+}
 
 const KEEP = 400
 const MAX_ATTEMPTS = 5
@@ -59,6 +66,14 @@ export class Outbox {
   }
 
   recent(limit: number): Notice[] { return this.notices.slice(-limit) }
+
+  /** 撤下不再该出现的提醒（不显示、不补推）。按稳定的 key 判断，重复调用没有副作用。返回撤下的条数。 */
+  retire(predicate: (notice: Notice) => boolean): number {
+    const kept = this.notices.filter(notice => !predicate(notice))
+    const removed = this.notices.length - kept.length
+    if (removed) { this.notices = kept; this.save() }
+    return removed
+  }
 
   /**
    * 推送待发的消息。没有配置推送：直接标为 local。安静时段：留着不动。

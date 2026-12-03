@@ -63,6 +63,7 @@ interface Options {
   workspaces?: () => readonly string[]
   verifyEvidence?: (evidence: ExperienceEvidence) => boolean
   verifyOriginal?: (evidence: ExperienceEvidence, audience: {staffId?: string}) => VerifiedExperienceOriginal | undefined
+  /** Kept for callers; the dream no longer reviews legacy candidates, which were the only users. */
   resolveOriginals?: (evidence: ExperienceEvidence, audience: {staffId?: string}) => readonly ExperienceEvidence[]
   /** The host reads the original text behind a reference (same archive and deletion checks as verifyEvidence). */
   readEvidence?: (evidence: ExperienceEvidence, audience: {staffId?: string}) => {excerpt?: string} | undefined
@@ -239,7 +240,7 @@ const DREAM_PROMPT = [
 
 /** A brain has a single writer. Each material and the exact batch to retry are persisted before application. */
 export function createExperienceLearning(options: Options) {
-  const { staff, writable, verifyEvidence, verifyOriginal, resolveOriginals, workspaces, timeZone = 'Asia/Shanghai' } = options
+  const { staff, writable, verifyEvidence, verifyOriginal, workspaces, timeZone = 'Asia/Shanghai' } = options
   const now = options.now ?? (() => new Date())
   const path = join(options.root, 'ops', 'superhub-experience-learning', workspaceFingerprint(options.scope) + '.json')
   const openedAt = now().toISOString()
@@ -330,7 +331,8 @@ export function createExperienceLearning(options: Options) {
         ...(source.orderId && {orderId: source.orderId}), source: 'owner', actor: 'owner', ...deadline}]
     }
     if (!memory) return workspaceError(400, '请选择需要更正或停用的经验')
-    const current = memories.find(entry => same(entry, memory) && entry.staffId === staffId
+    // Legacy candidates are hidden and can no longer be activated, also not through an owner correction.
+    const current = memories.find(entry => same(entry, memory) && entry.staffId === staffId && entry.status !== 'proposed'
       && (entry.status !== 'retired' || !!entry.conflict?.length))
     if (!current) return workspaceError(409, '经验版本或范围已变化，请重新核对')
     const sent = staff.experienceDeliveries({workspaceId, sessionId: source.sessionId})
@@ -342,8 +344,6 @@ export function createExperienceLearning(options: Options) {
         memory: reference(current), kind: 'owner-correction', evidence, sessionId: sent.sessionId, turnId: sent.turnId}}] : []),
       {action, audience, staffId, memoryId: current.id, version: current.version, text: quote, actor: 'owner',
         evidence: [evidence], source: 'owner', reason: (input.reason ?? quote).slice(0, 500), ...deadline},
-      ...(action === 'revise' && current.status === 'proposed' ? [{action: 'accept', audience, staffId, memoryId: current.id,
-        version: current.version + 1, evidence: [evidence], actor: 'owner'}] : []),
     ]
   }
 
@@ -388,7 +388,8 @@ export function createExperienceLearning(options: Options) {
 
   async function ownerChanges(source: ExperienceOwnerSource, memories: ExperienceMemory[]) {
     const named = source.workspaceId ? staff.view(source.workspaceId).members.filter(member => source.text.includes(member.name)) : []
-    const available = related(source.text, memories).filter(entry => (entry.status !== 'retired' || !!entry.conflict?.length)
+    const available = related(source.text, memories).filter(entry => entry.status !== 'proposed'
+      && (entry.status !== 'retired' || !!entry.conflict?.length)
       && (entry.audience === 'shared' || named.some(member => member.id === entry.staffId)))
     const decision = await modelJson(OWNER_PROMPT, {text: source.text.slice(0, MAX_SUMMARY),
       staffNames: [...new Set(named.map(member => member.name))],
@@ -517,7 +518,8 @@ export function createExperienceLearning(options: Options) {
     const delivered = deliveries.flatMap(delivery => delivery.entries)
     const sourceRefs = [...delivered, ...signal.sourceExperienceRefs ?? []]
     const dependencies = [...new Map(sourceRefs.map(item => [workspaceFingerprint(reference(item)), reference(item)])).values()]
-    const inAudience = memories.filter(memory => memory.staffId === staffId)
+    // Legacy candidates stay on disk untouched: the organizer neither shows nor maintains them.
+    const inAudience = memories.filter(memory => memory.staffId === staffId && memory.status !== 'proposed')
     const reachableEvidence = new Map(evidence.map(item => [evidenceKey(item), item]))
     const originalByKey = new Map(checkedOriginals(workspaceId, staffId, evidence).map(item => [evidenceKey(item.evidence), item]))
     const replacements = new Map<string, {current: ExperienceMemory; old: Original; next: Original}>()
@@ -571,31 +573,26 @@ export function createExperienceLearning(options: Options) {
       if (replacesInput && change.action !== 'revise') continue
       const reason = string(change.reason, 500)
       if (!reason) continue
-      if (change.action === 'review') {
-        const current = available.find(entry => entry.id === change.id)
-        if (!current || current.status === 'retired' || touched.has(current.id)) continue
-        changes.push({action: 'review', ...targetOf(current), reason})
-        touched.add(current.id)
-        continue
-      }
+      // A review suggestion would be a to-do for the owner; the organizer no longer produces any.
+      if (change.action === 'review') continue
       const basis = basisOf(change.basis, reachableEvidence)
       if (!basis || !citationsHold(change.citations, basis.keys, sourceText)) continue
       const cited = [...basis.keys].flatMap(key => originalByKey.get(key) ?? [])
       const accept = change.verdict === 'accept'
-      const missing = string(change.missing, 500)
       const requestedPremise = typeof change.premise === 'string' && basis.keys.has(change.premise) ? originalByKey.get(change.premise) : undefined
       const premise = requestedPremise?.evidence.kind === 'artifact' && requestedPremise.authoritative !== false ? requestedPremise : undefined
       const next = wording(change)
       const previous = change.action === 'learn' && next.text
         ? inAudience.find(memory => normalized(memory.text) === normalized(next.text!)) : undefined
       if (change.action === 'learn' && !previous) {
+        // Only what the model adopts directly is recorded; nothing waits for the owner's adoption any more.
+        if (!accept) continue
         const key = next.text && normalized(next.text)
         if (!key || newText.has(key) || rejected(workspaceId, staffId, next.text!)) continue
         newText.add(key)
         changes.push({action: 'learn', audience, staffId, text: next.text, evidence: basis.items, situation: next.situation,
           boundary: next.boundary, domains: next.domains, taskTypes: next.taskTypes, discoveredBy: staffId,
-          orderId: signal.orderId, proposed: !accept, source: 'suggestion', dependencies, reason,
-          ...(!accept && missing && {pendingReason: missing}), ...(premise && {premise: premise.evidence})})
+          orderId: signal.orderId, source: 'suggestion', dependencies, reason, ...(premise && {premise: premise.evidence})})
         usedOriginals.push(...cited)
         continue
       }
@@ -606,16 +603,10 @@ export function createExperienceLearning(options: Options) {
       const replacement = replacements.get(current.id)
       if (change.action === 'support' || change.action === 'learn') {
         if (replacement || current.replacementPending) continue
+        // Further evidence for an entry already in use; candidates are excluded from `inAudience` above.
         const fresh = basis.items.filter(item => !(current.evidence ?? []).some(old => evidenceKey(old) === evidenceKey(item)))
-        const adopt = accept && current.status === 'proposed' && !rejected(workspaceId, staffId, current.text)
-        if (!fresh.length && !adopt) {
-          if (current.status !== 'proposed' || !missing || missing === current.pendingReason) continue
-          changes.push({action: 'keep', ...targetOf(current), pendingReason: missing, reason})
-        }
-        if (fresh.length) {
-          changes.push({action: 'support', ...targetOf(current), evidence: fresh, reason, ...(!adopt && missing && {pendingReason: missing})})
-        }
-        if (adopt) changes.push({action: 'accept', ...targetOf(current), reason, ...(premise && {premise: premise.evidence})})
+        if (!fresh.length) continue
+        changes.push({action: 'support', ...targetOf(current), evidence: fresh, reason})
         usedOriginals.push(...cited)
       } else if (change.action === 'revise') {
         if (replacement) {
@@ -673,15 +664,17 @@ export function createExperienceLearning(options: Options) {
     try { return new Map(staff.view(workspaceId).members.map(member => [member.id, member.name])) } catch { return new Map<string, string>() }
   }
 
-  /** Entries a dream may look at: everything still in use or waiting, except what waits for the owner's decision. */
-  const reviewable = (memory: ExperienceMemory) => memory.status !== 'retired' && !memory.conflict?.length
+  /**
+   * Entries a dream may look at: those in use, except what waits for the owner's decision. Legacy candidates are left
+   * untouched on disk, so that a dream can neither adopt nor flag them.
+   */
+  const reviewable = (memory: ExperienceMemory) => memory.status === 'active' && !memory.conflict?.length
     && !memory.replacementPending && !!memory.text
 
-  /** R9: candidates first, then entries recently delivered or with feedback, then the rest. */
+  /** R9: entries recently delivered or with feedback first, then the rest. */
   function dreamOrder(memories: readonly ExperienceMemory[]) {
     const at = now().getTime()
-    const rank = (memory: ExperienceMemory) => memory.status === 'proposed' ? 0
-      : memory.feedback?.length || at - Date.parse(memory.lastDeliveredAt ?? '') < RECENT_USE ? 1 : 2
+    const rank = (memory: ExperienceMemory) => memory.feedback?.length || at - Date.parse(memory.lastDeliveredAt ?? '') < RECENT_USE ? 0 : 1
     return [...memories].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
   }
 
@@ -733,13 +726,7 @@ export function createExperienceLearning(options: Options) {
     const usable = new Map<string, {item: ExperienceEvidence; text?: string}>()
     let shown = 0
     const listed = entries.map(memory => {
-      // An older candidate may only point at the delivery: its attachments are the originals to compare with.
-      const attached = memory.status !== 'proposed' ? [] : (memory.evidence ?? []).flatMap(item => {
-        if (item.kind !== 'delivery' || item.staffId && item.staffId !== memory.staffId || !evidenceAvailable(workspaceId, item)) return []
-        try { return resolveOriginals?.(item, {staffId: memory.staffId}) ?? [] } catch { return [] }
-      })
-      const sources = uniqueEvidence([...memory.evidence ?? [], ...memory.premise ? [memory.premise] : [], ...attached,
-        ...memory.status === 'proposed' ? (memory.supports ?? []).flatMap(item => item.evidence) : []]).slice(0, DREAM_EVIDENCE)
+      const sources = uniqueEvidence([...memory.evidence ?? [], ...memory.premise ? [memory.premise] : []]).slice(0, DREAM_EVIDENCE)
       const evidence = sources.map(item => {
         const key = 'e' + ++shown
         // R4: what the host can still read now; deleted, archived or out-of-scope originals are marked unreadable.
@@ -775,17 +762,13 @@ export function createExperienceLearning(options: Options) {
       const current = change && entries.find(entry => entry.id === change.id)
       if (!change || !reason || !current || touched.has(current.id)
         || typeof change.version === 'number' && change.version !== current.version) continue
-      if (change.action === 'review') {
-        changes.push({action: 'review', ...targetOf(current), reason})
-        touched.add(current.id)
-        continue
-      }
+      // No review flags: they would ask the owner to act.
+      if (change.action === 'review') continue
       if (change.action === 'merge') {
         const duplicate = entries.find(entry => entry.id === change.duplicateId) ?? others.find(entry => entry.id === change.duplicateId)
         // G4 and G5: the owner's entries are never merged away; across audiences only a shared entry absorbs a member's copy.
         if (!duplicate || duplicate.id === current.id || touched.has(duplicate.id) || readOnly(duplicate)
-          || duplicate.staffId !== current.staffId && (current.audience !== 'shared' || !others.includes(duplicate))
-          || current.status === 'proposed' && duplicate.status !== 'proposed') continue
+          || duplicate.staffId !== current.staffId && (current.audience !== 'shared' || !others.includes(duplicate))) continue
         changes.push({action: 'merge', ...targetOf(current), duplicateId: duplicate.id, duplicateVersion: duplicate.version, reason})
         touched.add(current.id).add(duplicate.id)
         continue
@@ -793,19 +776,12 @@ export function createExperienceLearning(options: Options) {
       if (readOnly(current)) continue
       if (change.action === 'retire') {
         changes.push({action: 'retire', ...targetOf(current), reason})
-      } else if (change.action === 'keep') {
-        const missing = string(change.missing, 500)
-        if (current.status !== 'proposed' || !missing || missing === current.pendingReason) continue
-        changes.push({action: 'keep', ...targetOf(current), pendingReason: missing, reason})
       } else {
         const basis = basisOf(change.basis, usable)
         if (!basis || !basis.items.some(item => item.text)
           || !citationsHold(change.citations, basis.keys, key => usable.get(key)?.text)) continue
         const items = basis.items.map(item => item.item)
-        if (change.action === 'accept') {
-          if (current.status !== 'proposed' || rejected(workspaceId, staffId, current.text)) continue
-          changes.push({action: 'accept', ...targetOf(current), reason})
-        } else if (change.action === 'revise') {
+        if (change.action === 'revise') {
           const revised = revision(current, change, items, reason)
           if (!revised) continue
           changes.push(revised)

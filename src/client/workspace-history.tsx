@@ -13,7 +13,7 @@ import { DeleteLibraryItem, LibraryDetail, LibraryProse } from './workspace-libr
 import { ChatAvatar, chatAvatarStyle } from './workspace-chat-avatar.tsx'
 import { isSpeakerId, isSpeakerPortraits, registerSpeakers } from '../core/workspace-avatars.ts'
 import { isMaterialId, MATERIAL_SOURCE_LABELS, materialTags } from '../core/workspace-materials.ts'
-import { MATERIAL_RECOMMENDATIONS, isMaterialFilters, LibraryBrowse, LibraryRows, MaterialRecommendations, MaterialRecord,
+import { MATERIAL_RECOMMENDATIONS, isMaterialFilters, LibraryBrowse, LibraryRows, MaterialRecord,
   useMaterialParams, useMaterials, type LibraryRowData, type MaterialQuery } from './workspace-materials.tsx'
 
 const ROOT = '/v2/history'
@@ -111,7 +111,6 @@ export function HistoryHome({ openLibrary, openItem }: { openLibrary: () => void
   return <section className="v2-history" aria-label="已有资料"><style>{historyStyle}</style>
     <div className="v2-section-head"><h2><V2Icon name="book"/>已有资料</h2>
       <button type="button" className="v2-link" onClick={openLibrary}>{data?.total ? '查看全部资料' : '打开资料库'}<V2Icon name="next"/></button></div>
-    {!!materials?.candidates && <button type="button" className="v2-link" onClick={() => openItem(MATERIAL_RECOMMENDATIONS)}>待确认 {materials.candidates} 项</button>}
     <Issue text={index.error} retry={index.refresh}/>
     <Issue text={data?.sourceIssue} retry={index.refresh}/>
     {data?.total ? <LibraryRows items={libraryRows(data.items)} workspaces={data.filters?.workspaces} openItem={openItem}/>
@@ -131,13 +130,12 @@ export function HistoryPanel({ itemId, openItem, back }: {
   const [removedTitle,setRemovedTitle] = useState<string>()
   const [listInvalidation,invalidateList] = useState(0)
   const [libraryQuery,setLibraryQuery] = useState<MaterialQuery>({offset:0})
-  const [candidateQuery,setCandidateQuery] = useState<MaterialQuery>({offset:0})
-  const [fromCandidates,setFromCandidates] = useState(false)
   const [lastSummary,setLastSummary] = useState<Pick<HistoryList,'scope'|'available'|'total'|'counts'|'importedAt'|'sourceIssue'>>()
   const materials = useMaterials()
-  const pending = itemId === MATERIAL_RECOMMENDATIONS
+  // An old link to the retired recommendations view shows the library list.
+  const list = !itemId || itemId === MATERIAL_RECOMMENDATIONS
   const params = useMaterialParams(libraryQuery)
-  const index = useV2Read(itemId && !pending ? undefined : resourceQuery(ROOT,params), listOf, 15_000, materials?.revision, listInvalidation)
+  const index = useV2Read(list ? resourceQuery(ROOT,params) : undefined, listOf, 15_000, materials?.revision, listInvalidation)
   const data = index.data
   useEffect(() => {
     if (!data) return
@@ -146,7 +144,7 @@ export function HistoryPanel({ itemId, openItem, back }: {
   },[data])
   const summary = data ?? (lastSummary?.scope === scope ? lastSummary : undefined)
   const write = useV2Write(receiptOf)
-  const openRecord = (id: string) => {setRemovedTitle(undefined);setFromCandidates(pending);openItem(id)}
+  const openRecord = (id: string) => {setRemovedTitle(undefined);openItem(id)}
   const importOld = async () => {
     const result = await write.post<HistoryImport>(ROOT + '/import', {})
     if (!result) return
@@ -160,32 +158,28 @@ export function HistoryPanel({ itemId, openItem, back }: {
     setLastSummary(undefined)
     setReceipt(undefined)
     setRemovedTitle(title)
-    setFromCandidates(false)
     back()
   }
   if (itemId?.startsWith('ticket:')) return <div className="v2-empty">这张工单已不可用。 <button className="v2-link" onClick={back}>返回资料库</button></div>
-  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} removed={removed}
-    back={fromCandidates ? () => openItem(MATERIAL_RECOMMENDATIONS) : back}/>
-  if (itemId && !pending) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem} removed={removed}/>
+  if (isMaterialId(itemId)) return <MaterialRecord key={itemId} id={itemId} removed={removed} back={back}/>
+  if (!list) return <HistoryRecord key={itemId} id={itemId} back={back} openItem={openItem} removed={removed}/>
   return <section className="v2-history" aria-label="资料库"><style>{historyStyle}</style>
     <div className="v2-library-head">
       <nav className="v2-history-filter" aria-label="资料库视图">
-        <button type="button" aria-pressed={!pending} onClick={() => {if (pending) back()}}>全部资料{summary ? ` ${summary.total}` : ''}</button>
-        <button type="button" aria-pressed={pending} onClick={() => {if (!pending) openItem(MATERIAL_RECOMMENDATIONS)}}>待确认{materials ? ` ${materials.candidates}` : ''}</button>
+        <button type="button" aria-pressed={true} onClick={() => {if (itemId) back()}}>全部资料{summary ? ` ${summary.total}` : ''}</button>
       </nav>
       {summary && <button type="button" className="v2-link v2-library-import"
         disabled={write.busy || (!summary.available && summary.total === (summary.counts.material ?? 0))}
         onClick={importOld}>{write.busy ? '正在导入…' : summary.importedAt ? '重新导入旧版资料' : '导入旧版资料'}</button>}</div>
-    {!pending && removedTitle && <p className="v2-feedback" role="status">已删除「{removedTitle}」。</p>}
+    {removedTitle && <p className="v2-feedback" role="status">已删除「{removedTitle}」。</p>}
     {receipt && <p className="v2-feedback" role="status">本次新增 {receipt.added} 项，更新 {receipt.updated} 项，已有 {receipt.unchanged} 项内容相同。已导入旧版资料共 {receipt.total} 项。
       {!!receipt.retained && ` 有 ${receipt.retained} 项来源已移走，保留上次导入的版本。`}
       {!!receipt.incomplete && ` 有 ${receipt.incomplete} 项来源尚待补全。`}</p>}
     <Issue text={write.error}/>
-    <Issue text={summary?.sourceIssue ?? (pending ? index.error : undefined)} retry={index.refresh}/>
-    {pending ? <MaterialRecommendations query={candidateQuery} change={setCandidateQuery} openItem={openRecord}/>
-      : <LibraryBrowse query={libraryQuery} change={setLibraryQuery} openItem={openRecord} error={index.error} refresh={index.refresh}
-        data={data && {items:libraryRows(data.items),matched:data.matched ?? data.total,filters:data.filters,nextOffset:data.nextOffset}}
-        empty={data?.available ? `有 ${data.available} 项旧版资料可导入。` : undefined}/>}
+    <Issue text={summary?.sourceIssue} retry={index.refresh}/>
+    <LibraryBrowse query={libraryQuery} change={setLibraryQuery} openItem={openRecord} error={index.error} refresh={index.refresh}
+      data={data && {items:libraryRows(data.items),matched:data.matched ?? data.total,filters:data.filters,nextOffset:data.nextOffset}}
+      empty={data?.available ? `有 ${data.available} 项旧版资料可导入。` : undefined}/>
   </section>
 }
 
