@@ -8,7 +8,7 @@
       body:'对照当时掌握的材料，回看哪一步最影响判断。下一次遇到相似选择时，要多收集哪一条依据？', state:'saved'},
   ]
   const suggestion = {id:'check', title:'上线前的回归检查', source:'群聊原话 · 发布复核 · 验收顾问', tags:['回归检查'],
-    body:'先跑一遍旧入口的通路，再核对新入口的通过条件。检查结果和原验收口径放在一起，便于交接。', state:'candidate'}
+    body:'先跑一遍旧入口的通路，再核对新入口的通过条件。检查结果和原验收口径放在一起，便于交接。', state:'saved'}
   const tabs = [...demo.querySelectorAll('[data-material-tab]')]
   const search = control('search')
   const list = control('list'), rows = control('items')
@@ -56,7 +56,7 @@
     if (!matches.length) {
       const empty = document.createElement('li')
       empty.textContent = query.length ? '没有符合搜索条件的资料。'
-        : tab === 'saved' ? '还没有已保存的资料。' : '还没有待确认的推荐。'
+        : '还没有已保存的资料。'
       rows.append(empty)
     }
   }
@@ -125,10 +125,12 @@
     const tags = correction ?? suggestion.tags
     if (previous) previous.tags = [...tags]
     else records.push({...suggestion,tags:[...tags]})
-    tab = 'candidate'
+    control('suggest').disabled = true
+    tab = 'saved'
     search.value = ''
     showList()
-    status.textContent = correction === undefined ? '有一条新的示例推荐。' : '新的示例采用了刚才修正的标签。'
+    changePicker(!picker.hidden)
+    status.textContent = correction === undefined ? '已从原话存为资料，后台补上了标签。' : '已从原话存为资料，标签沿用了你刚才的修正。'
   })
   control('save').addEventListener('click', () => {
     current.state = 'saved'

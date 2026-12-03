@@ -68,7 +68,6 @@
    <section class="library-demo-content" id="library-demo-list" aria-label="资料列表">
     <nav class="library-demo-tabs" aria-label="资料库视图">
      <button type="button" data-material-tab="saved" aria-pressed="true">全部资料</button>
-     <button type="button" data-material-tab="candidate" aria-pressed="false">待确认</button>
     </nav>
     <label class="library-demo-field">搜索资料 <input id="library-demo-search" type="search" placeholder="标题、标签或正文"></label>
     <ul class="library-demo-rows" id="library-demo-items"></ul>
@@ -99,8 +98,8 @@
   <aside class="library-demo-aside">
    <div>
     <h3>让标签逐渐贴近你的习惯</h3>
-    <p>试着把《接入排查与验证方案》的「接口排查」改成「验收」，再看同一工作区的下一条推荐。</p>
-    <button class="stage-button" id="library-demo-suggest" type="button">生成下一条示例推荐</button>
+    <p>试着把《接入排查与验证方案》的「接口排查」改成「验收」，再从一条群聊原话存一份资料，看后台补上的标签。</p>
+    <button class="stage-button" id="library-demo-suggest" type="button">从原话存为资料</button>
    </div>
    <div class="library-demo-compose">
     <h3>上线前的复核</h3>
@@ -262,7 +261,7 @@
     <p><a href="#story-sequence">在在线演示里走一遍这个用例 ↗</a></p>
   </details>
   <details><summary>怎么找回保存的交付和会话结论？</summary><p>在「今天 → 已有资料」打开资料库。可以按标题、标签或正文搜索。打开详情可查看出处、编辑标签或删除资料。同一工作区的后续自动建议会参考你调整过的标签。<a href="#library-demo">打开资料库演示 ↗</a></p></details>
-  <details id="team-faq"><summary>幕僚是固定的几个角色吗？</summary><p>你可以创建全局幕僚、邀请它加入工作区并设定本区职责，也可以创建工作区专属幕僚。专属幕僚可选由 DSH 模型（含具体模型与思考深度）、Codex 或 Claude Code 执行，也可以在群里直接让接口人加人或换执行方式。名称、职责和头像可调整，经验可以采纳、共享、撤回或重置。</p></details><details id="experience-faq"><summary>待采纳的经验如果一直不点，会怎样？</summary><p>整理模型会继续判断。每周经验整理会重读候选依据的原始记录，依据足够就采纳，还不够就写明缺什么；重复或一次性的条目会被合并或停用。每次决定都附有模型写的理由，你可以在「经验」或「成长记录」核对来源，也可以随时手动采纳，或恢复被系统停用的条目。</p></details><details><summary>工作区的上下文边界是什么？</summary><p>工作区分别组织对话、项目职责与本区经验。通用做法可以复用，跨区经验可由你选择文字、接收人、用途与有效期。这里描述的是应用中的上下文组织和授权，不是独立账号或文件系统沙箱。</p></details><details id="schedule-faq"><summary>定时提醒会发到哪里？</summary><p>对接口人说「工作日 9 点提醒我未关闭的工单」，它会建立一条定时安排，回执写明下一次时间和提醒位置。到点后提醒出现在「一句话交办」的对话里，配置推送地址时同时推送到手机。所有安排集中在「设置 → 定时安排」，可以查看、停用或删除。早报和晚报默认关闭，需要时再打开。</p></details><details><summary>红点会只提醒必须立即处理的事吗？</summary><p>目前红点表示接口人的未读回复、讨论回报和提醒。它提供集中回看的入口，不是紧急度分类，也不表示每项都要立刻处理。</p></details><details><summary>怎样把已有 AI 经验带进来、再带出去？</summary><p>把导入提示词发给常用助手，贴回它对你的了解，在 SuperHub 逐条核对、修改或采纳。导出时可以生成给 ChatGPT、Claude 的文字，或用于 Codex、Claude Code 的指令文件区块与会话背景。本机同步需由你配置；导出采用已确认的本人资料、协作约定与有效目标，标记为机密的内容会被过滤。</p></details><details><summary>可以接入哪些执行工具？</summary><p>DSH 模型成员可以与使用 Codex 或 Claude Code 的成员在工作区协作，工作区专属幕僚也能单独指定执行方式和模型。具体可用工具、模型和账号取决于你的运行环境与成员配置。</p></details><details><summary>资料存在哪里？</summary><p>工作资料保存在运行 SuperHub 的主机及你选择的资料目录中。调用模型时，相关内容按所用模型服务处理，不能把本地保存理解成全程离线。</p></details><details><summary>能完全不干预地持续工作吗？</summary><p>SuperHub 提供分工、进展、跟进和交付入口。实际推进取决于模型、工具与任务情况；缺少信息或需要决定时，仍要由你接话和确认。</p></details></div></section>
+  <details id="team-faq"><summary>幕僚是固定的几个角色吗？</summary><p>你可以创建全局幕僚、邀请它加入工作区并设定本区职责，也可以创建工作区专属幕僚。专属幕僚可选由 DSH 模型（含具体模型与思考深度）、Codex 或 Claude Code 执行，也可以在群里直接让接口人加人或换执行方式。名称、职责和头像可调整，经验可以采纳、共享、撤回或重置。</p></details><details id="experience-faq"><summary>经验需要我逐条点「采纳」吗？</summary><p>不需要。整理模型认为依据足够才记下，不够就不记，不会留下待你处理的清单。每周经验整理静默运行，会重读依据的原始记录，把重复或一次性的条目合并或停用。每次决定都附有模型写的理由，你可以在「经验」或「成长记录」核对来源，也可以随时更正、停用，或恢复被系统停用的条目。</p></details><details><summary>工作区的上下文边界是什么？</summary><p>工作区分别组织对话、项目职责与本区经验。通用做法可以复用，跨区经验可由你选择文字、接收人、用途与有效期。这里描述的是应用中的上下文组织和授权，不是独立账号或文件系统沙箱。</p></details><details id="schedule-faq"><summary>定时提醒会发到哪里？</summary><p>对接口人说「工作日 9 点提醒我未关闭的工单」，它会建立一条定时安排，回执写明下一次时间和提醒位置。到点后提醒出现在「一句话交办」的对话里，配置推送地址时同时推送到手机。所有安排集中在「设置 → 定时安排」，可以查看、停用或删除。早报和晚报默认关闭，需要时再打开。</p></details><details><summary>红点会只提醒必须立即处理的事吗？</summary><p>目前红点表示接口人的未读回复、讨论回报和提醒。它提供集中回看的入口，不是紧急度分类，也不表示每项都要立刻处理。</p></details><details><summary>怎样把已有 AI 经验带进来、再带出去？</summary><p>把导入提示词发给常用助手，贴回它对你的了解，在 SuperHub 逐条核对、修改或采纳。导出时可以生成给 ChatGPT、Claude 的文字，或用于 Codex、Claude Code 的指令文件区块与会话背景。本机同步需由你配置；导出采用已确认的本人资料、协作约定与有效目标，标记为机密的内容会被过滤。</p></details><details><summary>可以接入哪些执行工具？</summary><p>DSH 模型成员可以与使用 Codex 或 Claude Code 的成员在工作区协作，工作区专属幕僚也能单独指定执行方式和模型。具体可用工具、模型和账号取决于你的运行环境与成员配置。</p></details><details><summary>资料存在哪里？</summary><p>工作资料保存在运行 SuperHub 的主机及你选择的资料目录中。调用模型时，相关内容按所用模型服务处理，不能把本地保存理解成全程离线。</p></details><details><summary>能完全不干预地持续工作吗？</summary><p>SuperHub 提供分工、进展、跟进和交付入口。实际推进取决于模型、工具与任务情况；缺少信息或需要决定时，仍要由你接话和确认。</p></details></div></section>
 <section class="closing bound"><img src="assets/hub-small.svg" alt=""><h2>把下一件事，交给 SuperHub。</h2><p>让 AI 分头忙，让你专心做主。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 ↗</a><a class="button" href="https://github.com/CodePothunter/SuperHub">查看项目源码 ↗</a></div></section>
 </main>
 <footer><div class="bound"><p>SuperHub · MIT · 独立开源项目，非 DeepSeek 官方产品</p><p><a href="https://github.com/CodePothunter/SuperHub">GitHub ↗</a></p></div></footer>

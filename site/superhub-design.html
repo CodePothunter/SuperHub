@@ -571,7 +571,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <path class="ln-a dash" d="M115,78 L115,18 L825,18 L825,78" marker-end="url(#f6a)"/>
         <text class="tl" x="470" y="43" text-anchor="middle">主人明确的长期约定可直接生效</text>
 
-        <!-- 来源 → 整理 → 候选 → 生效 -->
+        <!-- 来源 → 整理 → 判定 → 生效 -->
         <rect class="box" x="20" y="80" width="190" height="130" rx="10"/>
         <text class="tb" x="35" y="110">可核对的来源</text>
         <text class="ts" x="35" y="137">主人明确约定</text>
@@ -581,20 +581,20 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <rect class="box" x="250" y="80" width="190" height="130" rx="10"/>
         <text class="tb" x="265" y="110">经验整理</text>
         <text class="ts" x="265" y="137">核对原话与实际结果</text>
-        <text class="ts" x="265" y="158">「现在整理」</text>
+        <text class="ts" x="265" y="158">交付后即时整理</text>
         <text class="ts" x="265" y="179">每周定时整理</text>
 
         <rect class="box-l" x="480" y="80" width="190" height="130" rx="10"/>
-        <text class="tb" x="495" y="110">待采纳</text>
+        <text class="tb" x="495" y="110">模型判定</text>
         <text class="ts" x="495" y="137">保留来源、情境与边界</text>
-        <text class="ts" x="495" y="158">模型写明还缺什么</text>
-        <text class="tl" x="495" y="179">证据不足时继续待采纳</text>
+        <text class="ts" x="495" y="158">依据足够才记</text>
+        <text class="tl" x="495" y="179">不足就不记，不留待办</text>
 
         <rect class="box-ok" x="710" y="80" width="230" height="130" rx="10"/>
         <text class="tb" x="725" y="110">已采纳</text>
         <text class="ts" x="725" y="137">模型判断依据足够</text>
         <text class="ts" x="725" y="158">理由与引用可核对</text>
-        <text class="ts" x="725" y="179">你也可手动采纳候选</text>
+        <text class="ts" x="725" y="179">无需你逐条点采纳</text>
 
         <line class="ln-a" x1="210" y1="145" x2="247" y2="145" marker-end="url(#f6a)"/>
         <line class="ln-a" x1="440" y1="145" x2="477" y2="145" marker-end="url(#f6a)"/>
@@ -607,8 +607,8 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <text class="tb" x="349" y="262">自动更正</text>
         <text class="ts" x="349" y="286">新证据确定改法，保留旧版本</text>
         <rect class="box-l" x="648" y="235" width="292" height="74" rx="10"/>
-        <text class="tb" x="663" y="262">暂停使用 · 待裁决</text>
-        <text class="ts" x="663" y="286">同一条件的证据冲突，等你决定</text>
+        <text class="tb" x="663" y="262">暂停使用</text>
+        <text class="ts" x="663" y="286">同一条件的证据冲突，可在经验页恢复</text>
 
         <text class="tl" x="20" y="355">在原页面核对</text>
         <rect class="box" x="20" y="370" width="440" height="88" rx="10"/>
@@ -627,7 +627,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <text class="ts" x="35" y="539">跨区分享另有接收对象、用途和授权期限。授权到期时，来源区仍按条目有效期管理。</text>
       </svg>
     </div>
-    <figcaption>新交付可以触发经验整理，你也可以点击「现在整理」，或在「设置 → 定时安排」开启每周整理（默认周日 20:00）。候选带着依据等待，满足采纳条件后才进入后续任务。自动过期不必等到下一次每周整理。低频经验只提示复核，你仍可手动更正、停用或恢复有效的旧版本。</figcaption>
+    <figcaption>新交付会触发经验整理，「设置 → 定时安排」里的每周整理（默认周日 20:00）静默运行、不发消息。模型认为依据足够才记下，不够就不记，不会留下要你处理的待采纳清单。自动过期不必等到下一次每周整理。你仍可手动更正、停用或恢复有效的旧版本。</figcaption>
     <div class="src">src/dsh/workspace-experience-learning.ts · src/dsh/workspace-staff-store.ts · src/dsh/runtime.ts · src/client/workspace-staff.tsx</div>
   </figure>
 </section>
