@@ -128,6 +128,8 @@ export interface MemberMemory {
   /** 这一回合的群行输入里（原样回放给它的、用到过个人记忆的群行）带着的版本：二次转述也要能过滤。 */
   inputRefs?: MemoryRef[]
   port: Pick<PersonalMemoryService, 'assertCurrent' | 'recordDelivery' | 'historyUsable'>
+  /** ④ 的 memoryInOrders 开着、这是工单回合：这场会话里的记忆可以续用（关着时工单回合换新会话、不带记忆）。 */
+  orders?: true
 }
 export type MemberReattach = Omit<MemberCall, 'prompt' | 'recap' | 'recapInputs' | 'ownerRecapInputs' | keyof MemberInputs>
 export interface MemberWords extends MemberInputs { id: string; text: string
@@ -146,9 +148,9 @@ export interface MemberCallSink {
   stepped(callId: string, text: string): void
   /**
    * 调了一个工具；`team` 是团队协作类工具（不算开工）。`detail` 是它在做什么（命令全文、文件路径、搜索词……，原样，
-   * 由引擎隐去密钥并截短后给界面看）。
+   * 由引擎隐去密钥并截短后给界面看）。`args` 是完整参数原文（④ 据此核对它有没有触及带记忆标记的文件，不显示）。
    */
-  tool(callId: string, info: { name: string; team: boolean; detail?: string }): void
+  tool(callId: string, info: { name: string; team: boolean; detail?: string; args?: string }): void
   /** 会话里的任何动静（重置 240 秒无动静计时）。 */
   touched(callId: string): void
   /** 等主人批准（`true`）或批准有了结果（`false`）。 */
@@ -269,6 +271,8 @@ export interface MemberSessionBinding {
   memory?: MemoryRef[]
   /** 群接口人在这场会话里用 chief_memory 读到或改过的版本（正文留在工具结果里）：之后的转交要挡住。 */
   memoryTool?: MemoryRef[]
+  /** ④：这场会话读到过的主人原话来源（群行）。它写出的文件按这些来源回查私事。 */
+  memorySources?: string[]
   /** 因这场会话里留着 chief_memory 的结果而挡下过一次转交：下一回合换新会话。 */
   memoryFresh?: true
 }
@@ -376,6 +380,7 @@ export class GroupMemberSessions {
       && JSON.stringify(previous.memories ?? []) === JSON.stringify(binding.memories ?? [])
       && JSON.stringify(previous.memory ?? []) === JSON.stringify(binding.memory ?? [])
       && JSON.stringify(previous.memoryTool ?? []) === JSON.stringify(binding.memoryTool ?? [])
+      && JSON.stringify(previous.memorySources ?? []) === JSON.stringify(binding.memorySources ?? [])
       && previous.memoryFresh === binding.memoryFresh) return
     const next = {...binding, at: new Date(this.now()).toISOString()}
     this.write({ ...data, members: { ...data.members, [memberId]: next }, ...next.inputScoped && {orders: {...data.orders, [orderBinding(memberId, binding.workOrderId)]: next}} })

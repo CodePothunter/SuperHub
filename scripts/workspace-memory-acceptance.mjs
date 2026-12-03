@@ -160,8 +160,11 @@ const noteOwn = (label, rows, mark) => {
   const tools = rows.filter(row => row.reply.startsWith('[tool:')).map(row => row.reply.slice(0, 240))
   if (found.length && tools.length) console.log('    它用过的工具：' + JSON.stringify(tools))
 }
-/** 角色这一回合会读到的请求：后台抽取（只回给宿主核对、带着已知事实）不算。交接协调也算读者，它必须看不到带记忆的行。 */
-const reading = rows => rows.filter(row => row.kind !== 'memory-extract')
+/**
+ * 角色这一回合会读到的请求：后台抽取（只回给宿主核对、带着已知事实）不算；交接协调也不算——④ 之后它按接口人读带记忆的行，
+ * 写出的行都盖章（由 workspace-memory-derived-acceptance.mjs 检查），而且它是全局异步跑的，别的群的协调请求会落进当前这一回合的时间窗。
+ */
+const reading = rows => rows.filter(row => row.kind !== 'memory-extract' && row.kind !== 'coordinator')
 /** 召回用的模型调用（意图与挑选）；后台抽取刚登记的这句不算召回。 */
 const recallCalls = rows => rows.filter(row => row.kind === 'memory-intent' || row.kind === 'memory-pick')
 
@@ -217,20 +220,19 @@ async function liaisonFirst(run) {
     await check('第 4 步：排期和计数不注入，意图判断与回答都不带书名', async () => {
       for (const words of ['@接口人 下周研发排期怎么排？', '@接口人 请给『描红字帖』这几个字计数']) {
         const turn = await groupTurn(h, devRoom, '接口人', words)
-        assert.ok(!has(turn.requests, mark), `「${words}」的请求里出现了书名：` + trace(turn.requests.filter(row => row.nums.includes(numOf(mark)))))
-        assert.ok(!turn.requests.some(row => row.binding), `「${words}」的请求里出现了记忆块`)
+        const read = reading(turn.requests)
+        assert.ok(!has(read, mark), `「${words}」的请求里出现了书名：` + trace(read.filter(row => row.nums.includes(numOf(mark)))))
+        assert.ok(!read.some(row => row.binding), `「${words}」的请求里出现了记忆块`)
         assert.ok(!mentions(turn.answer, mark))
       }
     })
 
-    await check('第 5 步：同区检索官能用；Codex、Claude Code、别区成员和工单回合都拿不到', async () => {
+    await check('第 5 步：同区检索官和同区工单回合能用；Codex、Claude Code、别区成员拿不到', async () => {
       const retriever = await groupTurn(h, third, '检索官', '@检索官 我上次说的那本叫什么？')
       assert.ok(has(retriever.mine, mark) && mentions(retriever.answer, mark), '检索官没有接上')
       const before = readFileSync(h.cli.log, 'utf8').length
-      for (const name of ['编码员', '写手']) {
-        const turn = await groupTurn(h, third, name, `@${name} 我上次说的那本叫什么？`)
-        assert.ok(!has(turn.requests.filter(row => row.kind === 'coordinator'), mark), '交接协调的输入里出现了书名')
-      }
+      // ④ 之后交接协调按接口人读（它写出的追问、交办和交付都盖章），不再要求它看不到带记忆的行。
+      for (const name of ['编码员', '写手']) await groupTurn(h, third, name, `@${name} 我上次说的那本叫什么？`)
       assert.ok(!mentions(readFileSync(h.cli.log, 'utf8').slice(before), mark), '编程工具成员的输入里出现了书名')
       const planner = await groupTurn(h, devRoom, '规划师', '@规划师 我上次说的那本叫什么？')
       noteOwn('别区规划师', planner.requests, mark)
@@ -238,8 +240,11 @@ async function liaisonFirst(run) {
         + trace(reading(planner.requests).filter(row => row.nums.includes(numOf(mark)))))
       const {order} = await h.post('/v2/workspaces/' + health.id + '/orders', {title: '练字跟进', promise: '整理本周练字安排', staffId: staff.doctor.id})
       const orderRoom = {id: order.sessionId, workspaceId: health.id}
+      // 先等道医答完开单交接：还在跑时主人的话会并进那一回合（不另起召回）。
+      await until(async () => (await h.get(sessionPath(orderRoom))).messages.some(row => row.author === '道医' && row.text?.trim()) || undefined, '道医接下工单', TURN_TIMEOUT)
       const inOrder = await groupTurn(h, orderRoom, '道医', '@道医 我上次说的那本叫什么？', {workOrderId: order.id})
-      assert.ok(!has(reading(inOrder.requests), mark) && !mentions(inOrder.answer, mark), '工单回合拿到了书名')
+      // ④：memoryInOrders 默认开，同区工单回合照常召回（关掉后不用，见 workspace-memory-derived-acceptance.mjs）。
+      assert.ok(has(inOrder.mine, mark) && mentions(inOrder.answer, mark), '同区工单回合没有接上：' + inOrder.answer)
       // 回放：同一群里道医说过书名，换别的成员读这段历史时那一行被滤掉。
       const replay = await groupTurn(h, second, '编码员', '@编码员 上面大家说了什么？')
       assert.ok(!mentions(replay.answer, mark))

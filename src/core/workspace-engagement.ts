@@ -1,4 +1,5 @@
 import type { ExperienceRef } from './workspace-experience.ts'
+import type { MemoryRef } from './personal-memory.ts'
 
 /** One pending request for the owner, linked to its original group message. */
 export interface OwnerAction {
@@ -72,6 +73,8 @@ export interface EngagementDecision {
   evidenceSeqs?: number[]
   /** The host stamps versions that informed a durable handoff. */
   experienceRefs?: ExperienceRef[]
+  /** ④：协调读到的个人记忆版本，并排盖到它写出的追问、交办和交付上（宿主盖章，不让模型标注）。 */
+  memoryRefs?: MemoryRef[]
 }
 
 export type EngagementCoordinator = (input: EngagementInput, signal: AbortSignal) => Promise<EngagementDecision>

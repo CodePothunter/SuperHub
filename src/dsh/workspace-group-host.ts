@@ -28,6 +28,8 @@ import type { GroupEffect, GroupLimits } from './workspace-group-scheduler.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { scopedDirectory } from './workspace-v2-dialogue.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
+import { memoryFileMarks, type MemoryFileMarks } from './memory-file-marks.ts'
+import type { MemoryRef } from '../core/personal-memory.ts'
 
 export interface GroupHostOptions {
   /** The brain root (resolved). */
@@ -39,7 +41,12 @@ export interface GroupHostOptions {
   runners: Partial<Record<GroupMemberKind, MemberRunner>>
   experience?: GroupEngineOptions['experience']
   /** 个人记忆：DSH 成员回合前准备、群账本行盖记忆来源（Codex/CC 不接入）。 */
-  memory?: GroupEngineOptions['memory']
+  /** `sourceRefs`（④）：带记忆的文件登记按主人原话来源回查私事版本。 */
+  memory?: GroupEngineOptions['memory'] & {sourceRefs?: (sourceIds: readonly string[]) => MemoryRef[]}
+  /** ④ 的 memoryInOrders 开关（每次现读）。 */
+  memoryInOrders?: GroupEngineOptions['memoryInOrders']
+  /** 拦截说明里的区名（不含正文）。 */
+  memoryZones?: GroupEngineOptions['memoryZones']
   approvals?: GroupEngineOptions['approvals']
   inputAttachments?: Pick<ChatAttachments, 'deliveryImage'>
   locks?: DirectoryLocks
@@ -70,7 +77,11 @@ export class WorkspaceGroupHost {
   private readonly runners: Partial<Record<GroupMemberKind, MemberRunner>>
   private disposed = false
 
+  /** ④：全脑共用的“带记忆的文件”登记（只有接了个人记忆时才有）。 */
+  private readonly memoryFiles: MemoryFileMarks | undefined
   constructor(private readonly options: GroupHostOptions) {
+    const memory = options.memory
+    this.memoryFiles = memory ? memoryFileMarks(join(options.root, 'ops', 'superhub-memory', 'files.json'), ids => memory.sourceRefs?.(ids) ?? []) : undefined
     this.locked = new GroupDirectoryLocks(options.locks ?? directoryLocks, group => 'dir:' + directoryKey(group.workDir), options.logger)
     this.runners = Object.fromEntries(Object.entries(options.runners).map(([kind, runner]) => [kind, runner && this.locked.wrap(runner)]))
   }
@@ -222,10 +233,14 @@ export class WorkspaceGroupHost {
       runners: this.runners,
       experience: this.options.experience,
       memory: this.options.memory,
+      ...this.options.memoryInOrders && {memoryInOrders: this.options.memoryInOrders},
+      ...this.options.memoryZones && {memoryZones: this.options.memoryZones},
+      ...this.memoryFiles && {memoryFiles: this.memoryFiles},
       orderTask: orderId => {
         const order = this.options.store.delegation(workspaceId,orderId)
+        const memoryRefs = this.options.store.orderMemoryRefs(orderId)
         return {task:[order.title,order.promise].join('\n'),
-          original:order.hasOriginal ? this.options.store.orderOriginal(workspaceId,orderId).text : undefined}
+          original:order.hasOriginal ? this.options.store.orderOriginal(workspaceId,orderId).text : undefined, ...memoryRefs && {memoryRefs}}
       },
       ...this.options.approvals && { approvals: this.options.approvals },
       onEffects: effects => { if (canStart()) this.handlers.onEffects?.(current(), effects, engine) },
@@ -263,6 +278,9 @@ export class WorkspaceGroupHost {
     const engines = [this.loaded(sessionId), ...this.retired.get(sessionId)?.values() ?? []]
     for (const engine of engines) if (engine?.started && !engine.readOnly) engine.stopOrder(orderId, text)
   }
+
+  /** 这个工作区现在的群名册（接口人 + 本区幕僚）：④ 建单时按它核对谁能读交办里的个人记忆。 */
+  roster(workspaceId: string) { return this.options.roster(workspaceId) }
 
   /** An engine already built for this group (not necessarily started). */
   loaded(sessionId: string): GroupEngine | undefined { return this.engines.get(sessionId)?.engine }

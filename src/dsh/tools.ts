@@ -23,7 +23,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Worklines } from './worklines.ts'
 import type { Agent, HostContext, SessionEventLike, ToolExecution } from './ports.ts'
 import { describeCustom, SECTION_IDS, TAB_IDS } from '../core/custom.ts'
-import { MEMORY_HANDOFF_REFUSAL, liaisonSourceId, memoryHandoff, type MemoryReader, type MemoryRef, type MemorySourceRef } from '../core/personal-memory.ts'
+import { MEMORY_HANDOFF_REFUSAL, MEMORY_RECORD_REFUSAL, liaisonSourceId, memoryHandoff, memoryHandoffCovered, memoryRecordWrite, type MemoryReader, type MemoryRef, type MemorySourceRef } from '../core/personal-memory.ts'
 import { memorySourceWorkspace } from './personal-memory.ts'
 import type { MemoryControlPort, MemoryDirectory } from './workspace-memory-control.ts'
 import { MEMORY_LIAISON_ONLY, MEMORY_OWNER_REQUIRED, MEMORY_TOOL_ACTIONS, MEMORY_TOOL_DESCRIPTION, MEMORY_WORK_ORDER_REFUSAL, MemoryChatState,
@@ -183,7 +183,13 @@ export interface GroupTurn {
   memory?: { turnId: string; source: MemorySourceRef; previous?: { source: MemorySourceRef; text: string } }
 }
 
-export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; isLiaison: (id: string) => boolean; lookup: AgentLookup; worklines?: Worklines; readOnlyExecution?: (id: string) => boolean; executionBinding?: (id: string) => { ticketId: string; assignmentId: string } | undefined; schedules: ScheduleAccess; ui: UiControl; control: ChiefControl; importer: Importer; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; groups?: Pick<WorkspaceGroupHost, 'refresh'>; groupTurn?: (agentId: string) => GroupTurn | undefined; memoryTouched?: (agentId: string) => boolean; groupMemoryUsed?: (agentId: string, refs: readonly MemoryRef[]) => void; memoryOwnerChanged?: (agentId: string, refs: readonly MemoryRef[]) => void; memory?: MemoryControlPort; memoryDirectory?: MemoryDirectory; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
+export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; isLiaison: (id: string) => boolean; lookup: AgentLookup; worklines?: Worklines; readOnlyExecution?: (id: string) => boolean; executionBinding?: (id: string) => { ticketId: string; assignmentId: string } | undefined; schedules: ScheduleAccess; ui: UiControl; control: ChiefControl; importer: Importer; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; groups?: Pick<WorkspaceGroupHost, 'refresh'>; groupTurn?: (agentId: string) => GroupTurn | undefined; memoryTouched?: (agentId: string) => boolean;
+  /** ④：这位接口人这一轮和这段上下文里用过的个人记忆版本（只读，无副作用）；核不出时 undefined。 */
+  memoryRefsOf?: (agentId: string) => MemoryRef[] | undefined
+  /** ④：这场原生会话里是否已经有个人记忆（只读，无副作用）。 */
+  memoryUsed?: (agentId: string) => boolean
+  /** ④ 的 memoryInOrders 开关（每次现读）。 */
+  memoryInOrders?: () => boolean; groupMemoryUsed?: (agentId: string, refs: readonly MemoryRef[]) => void; memoryOwnerChanged?: (agentId: string, refs: readonly MemoryRef[]) => void; memory?: MemoryControlPort; memoryDirectory?: MemoryDirectory; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
   activeLiaison?: (id: string) => boolean; workspaceDialogue?: LiaisonDialogue; workspaceDialogueStatus?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueStatus'];
   liaisonOrderDocuments?: ReturnType<typeof workspaceV2Routes>['liaisonOrderDocuments'];
   workspaceHistory?: (id: string) => readonly SessionEventLike[];
@@ -203,6 +209,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     if (write) attachmentWriteGuard(agent)
   }
   const str = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined
+  /** ④：工单交办因接收者不能用其中的私事而不带私事重拟时，回执里告诉接口人（再由它告诉主人）。 */
+  const memoryRedraftMessage = (redraft?: {receiver: string}) => redraft
+    ? '这份交办用到了主人的个人记忆，' + redraft.receiver + '不能用，已不带私事重新起草，只附主人原话；群里也给主人留了说明。请如实告诉主人，不要在后续交办里补上这些私事。' : ''
   /**
    * A project directory the liaison passes on: it must be written in the owner's words (as given, without a trailing
    * slash, or with `~` for the home). Empty means none. The store then checks that it exists and may be used.
@@ -331,12 +340,36 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     return { owner: { source: sourceOf(turn.source.requestId), text: turn.source.text }, ...previous && { previous },
       turnId: liaisonSourceId(turn.source.requestId), reader: liaisonReader(), ...workspaceId && { workspaceId }, sessionKey: agent.id }
   }
+  /** ④：这次转交调用带上的个人记忆版本（宿主按原生上下文核出），交给工单盖章、按接收者现查。 */
+  const handoffMemory = new WeakMap<object, MemoryRef[]>()
+  /** 本轮宿主核实的主人原话：群里是接手的主人行，私聊是本轮的主人发言。成员、定时回合没有。 */
+  const turnOwnerWords = (execution: ToolExecution): string | undefined => {
+    const agent = (execution as ToolExecution & { agent?: Agent }).agent
+    if (!agent) return
+    const group = deps.groupTurn?.(agent.id)
+    if (group) return group.owner?.text
+    return deps.isLiaison(agent.id) ? nativeIntakeSource(agent.session?.snapshotEvents() ?? [])?.text : undefined
+  }
   // 工具出口统一校验：DSH 只接受无损 JSON。省略 undefined 属性，其他非 JSON 值按路径报错（见 json-safe.ts）。
   const register = (definition: Parameters<HostContext['tools']['register']>[0], options?: Parameters<HostContext['tools']['register']>[1]) => ctx.tools.register({ ...definition, execute: async (args, execution) => {
     const id = (execution as ToolExecution & { agent?: { id: string } }).agent?.id
     if (id && deps.readOnlyExecution?.(id) && !(['chief_lookup', 'chief_brief'].includes(definition.name) || (definition.name === 'chief_ticket' && args.action === 'view'))) throw new Error('交付讨论只读，写操作需主人显式转为跟进工单')
-    // 本轮已带上个人记忆：建单、派单、开会话、讨论和转交执行一律停在落单之前（工单记忆由后续子任务放开）。
-    if (id && memoryHandoff(definition.name, args) && (deps.memoryTouched?.(id) || memoryToolTouched(execution))) throw new Error(MEMORY_HANDOFF_REFUSAL)
+    if (id && memoryHandoff(definition.name, args)) {
+      // ④ 接手的出口（memoryInOrders 开着）：不再拒绝，把本轮用过的记忆版本交给工单盖章，发出前按最终接收者现查、没权限就不带私事重拟。
+      const refs = memoryHandoffCovered(definition.name, args) && deps.memoryInOrders?.() === true ? deps.memoryRefsOf?.(id) : undefined
+      if (refs) handoffMemory.set(execution, refs)
+      // 其余转交（讨论、旧工单、委派、会话直发）和开关关着时：本轮或本段已带上个人记忆的，一律停在落单之前（②）。
+      else if (deps.memoryTouched?.(id) || memoryToolTouched(execution)) throw new Error(MEMORY_HANDOFF_REFUSAL)
+    }
+    // 写进第二大脑文件（花名册、承诺、会议、幕僚资料）：这些文件对所有成员可读。用过记忆时只照录主人本轮原话，否则请主人确认（④）。
+    const recordFields = id ? memoryRecordWrite(definition.name, args) : undefined
+    if (id && recordFields?.length && (deps.memoryUsed?.(id) || memoryToolTouched(execution))) {
+      const words = turnOwnerWords(execution)?.normalize('NFC')
+      if (!words || !recordFields.every(field => words.includes(field.normalize('NFC')))) {
+        try { deps.memoryTouched?.(id) } catch { /* 换段标记没记上时下一轮仍按历史核对 */ }
+        throw new Error(MEMORY_RECORD_REFUSAL)
+      }
+    }
     try { return jsonSafe(await definition.execute(args, execution), definition.name) }
     catch (error) {
       if (error instanceof WorkspaceTargetChoices) return jsonSafe(error.result(), definition.name)
@@ -817,12 +850,12 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               + recent.map(o => '「' + o.title + '」（' + o.id + '）').join('、') + '；主人说的是其中一张时，用它的 ID 再 follow_order。' : ''))
           }
           refuseArchived(store.workspace(order.workspaceId))
-          const result = await deps.follow(source.requestId,source.text,order.workspaceId,order.id,handoffArg(args.handoff),origin?.inputAttachments,reporting)
+          const result = await deps.follow(source.requestId,source.text,order.workspaceId,order.id,handoffArg(args.handoff),origin?.inputAttachments,reporting,handoffMemory.get(execution))
           const message = {
             queued:'接口人已接收补充，原会话会按接收顺序处理。', pending:'原会话正在处理这条补充。',
             sent:'这条补充已送达原会话。', unknown:'已接收这条补充，原会话是否收到仍待核对。',
             stopped:'工单授权已变更，排队中的这条补充已停止。', unsent:'这条补充已记录，执行器未能接收，请到原工单查看原因。'
-          }[result.state]
+          }[result.state] + memoryRedraftMessage('memoryRedraft' in result ? result.memoryRedraft : undefined)
           return {workspace:{id:result.workspace.id,name:result.workspace.name},delegation:{id:order.id,title:order.title,sessionId:order.sessionId},
             state:result.state,message}
         }
@@ -862,11 +895,12 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           const named = namedStaff(target)
           const handoff = handoffArg(args.handoff)
           const directory = ownerDirectory(args.directory, [source.text]) || undefined
-          const { workspace, delegation, session } = assigned
-            ? {workspace: store.workspace(assigned.workspaceId), delegation: assigned, session: store.session(assigned.workspaceId, assigned.sessionId)}
+          const { workspace, delegation, session, memoryRedraft } = assigned
+            ? {workspace: store.workspace(assigned.workspaceId), delegation: assigned, session: store.session(assigned.workspaceId, assigned.sessionId), memoryRedraft: undefined}
             : deps.assign(source.requestId, original.text, args.executor, selected, currentSession, brief, named?.id, args.permission, handoff, directory,
                 origin?.inputAttachments, reporting, {original: workspaceOwnerEvidence(original), source: workspaceOwnerEvidence(source),
-                  actionRequestId: actionRequestId === original.requestId ? undefined : actionRequestId, conversationId, orderMode, authorizationQuote})
+                  actionRequestId: actionRequestId === original.requestId ? undefined : actionRequestId, conversationId, orderMode, authorizationQuote,
+                  ...handoffMemory.has(execution) && {memoryRefs: handoffMemory.get(execution)}})
           store.markConversation(workspace.id, delegation.id, conversationId)
           const order = {id:delegation.id,title:delegation.title,sessionId:session.id}
           const workspaceActionOrigin = {originalRequestId: original.requestId, actionRequestId}
@@ -879,7 +913,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               message:'已在工作区群聊「' + session.title + '」登记工单。' + (named ? '交办将指定 @' + named.name + '。' : '接口人会在群里按分工 @ 幕僚。')
                 + (tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
                 + (place?.path ? '群里的成员在' + DIRECTORY_SOURCE_LABEL[place.source] + '目录 ' + place.path + ' 干活。' : '') + '可打开工单查看群聊、进展与成果。'
-                + '主人接着对这张单补充或改要求时（中间又交办了别的事也一样），用 follow_order，work_order_id 为本回执的 order.id。' }
+                + '主人接着对这张单补充或改要求时（中间又交办了别的事也一样），用 follow_order，work_order_id 为本回执的 order.id。'
+                + memoryRedraftMessage(memoryRedraft) }
           }
           const place = session.kind === 'coding' ? store.directoryOf(workspace.id, delegation.id) : undefined
           const where = session.kind !== 'coding' ? '' : place?.path
@@ -887,7 +922,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             : '本单在 SuperHub 工作目录运行；工作区未绑定项目目录。'
           return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, workspaceActionOrigin,
             executor:session.executor, ...(tier && {permission:tier}), ...(place?.path && {directory:{source:place.source,path:place.path}}),
-            message:'接口人已接手。' + (tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。' }
+            message:'接口人已接手。' + (tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
+              + memoryRedraftMessage(memoryRedraft) }
         }
         if (args.action !== 'create') throw new Error('请选择查询工作区或工单、创建工作区、绑定项目目录或接手工单。')
         const name = str(args.name)

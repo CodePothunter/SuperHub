@@ -18,8 +18,9 @@ import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ExperienceRef, ExperienceSelection } from '../core/workspace-experience.ts'
-import { groupLineArtifact, groupSourceId, mergeMemoryRefs, type MemoryReader, type MemoryRef, type PreparedMemory } from '../core/personal-memory.ts'
+import { groupLineArtifact, groupSourceId, memoryDerivedNote, memoryRedraftText, mergeMemoryRefs, type MemoryReader, type MemoryRef, type PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
+import { changedFiles, writesFile, type MemoryFileMarks } from './memory-file-marks.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { Logger } from './ports.ts'
@@ -79,7 +80,16 @@ export interface GroupEngineOptions {
    * 读者是这一轮请求的接收者：接口人跨区，本区 DSH 成员用本区的，Codex / Claude Code 成员永远拿不到个人私事。
    */
   memory?: GroupMemoryAccess
-  orderTask?: (orderId: string) => {task: string; original?: string}
+  /**
+   * ④ 的 `memoryInOrders` 开关（每次现读）：开着时工单回合也准备记忆、按接收者过滤带标记的行；关着时恢复 ② 的“工单回合不用、带标记的行一律不放”。
+   */
+  memoryInOrders?: () => boolean
+  /** 拦截说明里的区名：这些版本的个人私事说在哪些区（不含正文）。 */
+  memoryZones?: (refs: readonly MemoryRef[]) => string[]
+  /** ④：用过记忆的回合写出的文件登记标记；之后的回合用工具触及这些文件时并章（全脑共用一份）。 */
+  memoryFiles?: MemoryFileMarks
+  /** `memoryRefs`：工单简介的印章（④）；`[]` 表示简介不涉及私事，未定义表示不知道。 */
+  orderTask?: (orderId: string) => {task: string; original?: string; memoryRefs?: readonly MemoryRef[]}
   /** 本群待主人批准的命令（`CodingGate.pending`）。 */
   approvals?: { pending(filter: { workspaceId?: string; sessionId?: string }): V2PendingApproval[] }
   /** 调度器给出的效果（执行之后），给验收、提醒与界面刷新用。 */
@@ -326,7 +336,12 @@ export class GroupEngine {
   private readonly doing = new Map<string, { tool?: GroupMemberTool; progress?: { text: string; at: number } }>()
   private readonly callExperience = new Map<string, ExperienceSelection>()
   /** 每次成员回合的记忆：回合号与准备好的版本（盖章、发布前复核用）。 */
-  private readonly callMemory = new Map<string, {turnId: string; reader: MemoryReader; refs: readonly MemoryRef[]}>()
+  /** `reached`：回合中途经文件触及的版本——只盖章，不像注入的那样要求说话人仍能用（否则 Codex 读到文件后的回答会发不出来）。 */
+  private readonly callMemory = new Map<string, {turnId: string; reader: MemoryReader; refs: readonly MemoryRef[]; reached?: readonly MemoryRef[]}>()
+  /** 回合开始的时间：结束时据此找它在工作目录里新写或改过的文件。 */
+  private readonly callStarted = new Map<string, number>()
+  /** 回合上下文里主人亲口说的群行（原话来源 ID）：它写出的文件按这些来源回查私事。 */
+  private readonly callSources = new Map<string, string[]>()
   private readonly deliveriesPath: string
   private delivered: Record<string, GroupDelivery[]> | undefined
   private readonly sink: MemberCallSink
@@ -361,15 +376,17 @@ export class GroupEngine {
         if (said) note(callId, { progress: { text: said, at: this.now() } })
         report(s => this.experienceCurrent(s, callId) ? s.stepped(callId, text) : [])
       },
-      tool: (callId, { name, team, detail }) => {
+      tool: (callId, { name, team, detail, args }) => {
         const shown = detail === undefined ? '' : activityText(detail)
         note(callId, { tool: { name, at: this.now(), ...shown && { detail: shown } } })
+        this.toolMemory(callId, name, args ?? detail ?? '', detail)
         report(s => s.tool(callId, { team }))
       },
       touched: callId => report(s => s.touched(callId), false),
       approval: (callId, waiting) => report(s => s.approval(callId, waiting)),
       finished: (callId, result) => {
         this.doing.delete(callId)
+        this.markWrittenFiles(callId)
         report(s => {
           if (!this.experienceCurrent(s, callId)) {
             const detail = '本轮经验授权已变化，请重新叫这位成员。'
@@ -428,7 +445,10 @@ export class GroupEngine {
           else {
             alive.push(call.id)
             // 重启前这一回合放进过个人记忆：续上后的发言照样盖章。
-            if (live?.memory?.length && live.memoryTurn) this.callMemory.set(call.id, {turnId: live.memoryTurn, reader: this.memoryReader(member), refs: live.memory})
+            if (live?.memory?.length) this.callMemory.set(call.id, live.memoryTurn ? {turnId: live.memoryTurn, reader: this.memoryReader(member), refs: live.memory}
+              : {turnId: `group:${this.options.groupId}:${call.id}`, reader: this.memoryReader(member), refs: [], reached: live.memory})
+            // 重启前写出的文件只能从在跑记录最后一次更新算起（更早写的不再登记）。
+            if (live) this.callStarted.set(call.id, Date.parse(live.at) || this.now())
           }
         }
       } catch (error) { this.options.logger?.warn('群成员 %s 的回合没能续上：%s', member.name, String(error)) }
@@ -598,7 +618,7 @@ export class GroupEngine {
    * 同一 `ref` 只写一次（重启后补发不会重复）。`callAdmin`：这一行没叫到谁时，替主人叫接口人自己来回应它（附这句说明）。
    */
   liaisonSay(text: string, options: { workOrderId?: string; quote?: GroupLine['quote']; inputAttachments?: ChatInputAttachment[]; ref?: string;
-    onBehalfOfOwner?: boolean; callAdmin?: string; experienceRefs?: GroupLine['experienceRefs'] } = {}): GroupLine {
+    onBehalfOfOwner?: boolean; callAdmin?: string; experienceRefs?: GroupLine['experienceRefs']; memoryRefs?: readonly MemoryRef[] } = {}): GroupLine {
     const past = options.ref ? this.ledger.byRef(options.ref) : undefined
     if (past) return past
     const admin = this.roster.find(row => row.admin)
@@ -609,7 +629,7 @@ export class GroupEngine {
       const said = s.memberSaid(admin.id, { text, ...options.workOrderId !== undefined && { workOrderId: options.workOrderId },
         ...options.inputAttachments?.length && { inputAttachments: options.inputAttachments }, ...options.quote && { quote: options.quote },
         ...options.ref !== undefined && { ref: options.ref }, ...options.onBehalfOfOwner && { onBehalfOfOwner: true },
-        experienceRefs:options.experienceRefs })
+        experienceRefs:options.experienceRefs, ...options.memoryRefs?.length && {memoryRefs: mergeMemoryRefs(options.memoryRefs)} })
       line = said.line
       effects = said.effects
       if (options.callAdmin !== undefined && !said.line.mentions.length && !said.line.all) {
@@ -626,17 +646,18 @@ export class GroupEngine {
    * 同一 `ref` / 请求号只写一次。
    */
   note(input: { speaker: 'owner' | 'liaison'; text: string; workOrderId?: string; inputAttachments?: ChatInputAttachment[]; ref?: string; requestId?: string;
-    quote?: GroupLine['quote']; engagement?: GroupLine['engagement']; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number }): GroupLine {
+    quote?: GroupLine['quote']; engagement?: GroupLine['engagement']; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number
+    memoryRefs?: readonly MemoryRef[]; host?: true }): GroupLine {
     const past = (input.ref ? this.ledger.byRef(input.ref) : undefined) ?? (input.requestId ? this.ledger.byRequest(input.requestId) : undefined)
     if (past) return past
     if (this.viewOnly) throw new Error(WORKSPACE_ARCHIVED)
     const admin = this.roster.find(row => row.admin)
-    const speaker = input.speaker === 'owner' ? { speakerId: OWNER_ID, author: OWNER_NAME } : admin ? { speakerId: admin.id, author: admin.name } : { speakerId: HOST_ID, author: HOST_NAME }
+    const speaker = input.speaker === 'owner' ? { speakerId: OWNER_ID, author: OWNER_NAME } : admin && !input.host ? { speakerId: admin.id, author: admin.name } : { speakerId: HOST_ID, author: HOST_NAME }
     const line = this.ledger.say({ kind: 'message', ...speaker, text: input.text, mentions: [],
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId }, ...input.ref !== undefined && { ref: input.ref },
       ...input.replyTo !== undefined && { replyTo: input.replyTo },
       ...input.requestId !== undefined && { requestId: input.requestId }, ...input.quote && { quote: input.quote }, inputAttachments: input.inputAttachments,
-      engagement: input.engagement, experienceRefs: input.experienceRefs })
+      engagement: input.engagement, experienceRefs: input.experienceRefs, ...input.memoryRefs?.length && {memoryRefs: mergeMemoryRefs(input.memoryRefs)} })
     try { this.options.onChange?.() } catch (error) { this.options.logger?.warn('群聊变动的后续处理出错：%s', String(error)) }
     return line
   }
@@ -655,9 +676,10 @@ export class GroupEngine {
   }
 
   dispatchEngagement(request: string, members: string[], text: string, workOrderId?: string,
-    handoff?: {original?: string; inputAttachments?: ChatInputAttachment[]; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number; exactScope?: true}) {
+    handoff?: {original?: string; inputAttachments?: ChatInputAttachment[]; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number; exactScope?: true; memoryRefs?: readonly MemoryRef[]}) {
     if (this.viewOnly) throw new Error(WORKSPACE_ARCHIVED)
     const line = this.note({speaker: 'liaison', text, workOrderId, ref: request, inputAttachments: handoff?.inputAttachments, experienceRefs:handoff?.experienceRefs,
+      memoryRefs: handoff?.memoryRefs,
       ...(handoff?.replyTo !== undefined && {replyTo: handoff.replyTo}),
       ...(handoff?.original && {quote: {label: '主人原话', text: handoff.original}})})
     this.handle(s => s.dispatchEngagement(request, members, {triggerSeq: line.seq, note: '接口人请你继续处理这一项', workOrderId, exactScope:handoff?.exactScope}), true, true)
@@ -767,7 +789,7 @@ export class GroupEngine {
   private withFiles(input: GroupLineInput): GroupLineInput {
     const memory = input.memberCallId ? this.callMemory.get(input.memberCallId) : undefined
     if (memory && this.options.memory) {
-      const refs = mergeMemoryRefs(memory.refs, this.options.memory.turnRefs(memory.turnId), input.memoryRefs)
+      const refs = mergeMemoryRefs(memory.refs, memory.reached, this.options.memory.turnRefs(memory.turnId), input.memoryRefs)
       if (refs.length) input = {...input, memoryRefs: refs}
     }
     if (this.options.experience && input.memberCallId) {
@@ -781,6 +803,7 @@ export class GroupEngine {
     try { workDir = this.options.workDir() } catch { return input }
     const links = linkedGroupFiles(input.text, workDir)
     if (!links.length) return input
+    if (input.memberCallId) this.markFiles(links.map(file => file.path), input.memoryRefs ?? [], this.sourcesOf(input.memberCallId))
     if (!this.options.archiveFiles) return {...input, attachments: links}
     const trigger = input.replyTo
     // The member's trigger and already-delivered messages determine which inputs may become inline evidence.
@@ -808,10 +831,60 @@ export class GroupEngine {
    * 工单回合（② 里不用记忆）一律不放；没有记忆服务时核对不了，也不放。
    */
   memoryVisible(line: GroupLine, member: Pick<GroupRosterMember, 'id' | 'kind'>, workOrderId?: string): boolean {
-    if (!line.memoryRefs?.length) return true
+    return this.refsVisible(line.memoryRefs, member, workOrderId)
+  }
+  private refsVisible(refs: readonly MemoryRef[] | undefined, member: Pick<GroupRosterMember, 'id' | 'kind'>, workOrderId?: string): boolean {
+    if (!refs?.length) return true
     const memory = this.options.memory
-    if (!memory || workOrderId) return false
-    try { return memory.usable(line.memoryRefs, this.memoryReader(member)) } catch { return false }
+    if (!memory || workOrderId && !this.memoryInOrders) return false
+    try { return memory.usable(refs, this.memoryReader(member)) } catch { return false }
+  }
+
+  /** ④ 的开关：工单回合用不用个人记忆（每次现读，缺省开）。 */
+  get memoryInOrders(): boolean {
+    try { return !!this.options.memory && (this.options.memoryInOrders?.() ?? true) } catch { return false }
+  }
+
+  /**
+   * 给主人留一条拦截说明：只写区名和接收者，不写私事；带上同一来源标记（无权的成员回放时连说明一起隐去）。
+   * 按“产物 ID + 接收者”去重：同一产物重读、重试只留一次。
+   */
+  memoryNote(input: {artifactId: string; artifact: string; receiver: Pick<GroupRosterMember, 'id' | 'name'>; refs: readonly MemoryRef[];
+    outcome: 'redraft' | 'stop' | 'hidden'; workOrderId?: string}): GroupLine | undefined {
+    if (this.viewOnly || this.disposed) return
+    const ref = `memory-note:${input.artifactId}:${input.receiver.id}`
+    const past = this.ledger.byRef(ref)
+    if (past) return past
+    let zones: string[] = []
+    try { zones = this.options.memoryZones?.(input.refs) ?? [] } catch { zones = [] }
+    try {
+      // 直接记账、不叫人、不触发后续处理（可能正处在调度效果的执行当中）。
+      return this.ledger.say({kind: 'message', speakerId: HOST_ID, author: HOST_NAME, mentions: [], ref,
+        text: memoryDerivedNote({artifact: input.artifact, zones, receiver: input.receiver.name, outcome: input.outcome}),
+        ...input.workOrderId !== undefined && {workOrderId: input.workOrderId}, ...input.refs.length && {memoryRefs: mergeMemoryRefs(input.refs)}})
+    } catch (error) { this.options.logger?.warn('拦截说明没记下：%s', String(error)); return }
+  }
+
+  /**
+   * 叫这位成员的那一行用到了它不能用的个人记忆：只按主人的原话重拟（回复链上它能看到的主人发言、交办附的主人原话、工单原话）。
+   * 主人原话本身是授权来源，目标可读；原稿、受限引文、工具结果与带私事的历史都不进新稿。找不到主人原话时返回 undefined（停下）。
+   */
+  private redraftWords(trigger: GroupLine, member: Pick<GroupRosterMember, 'id' | 'kind'>, workOrderId?: string): string | undefined {
+    const seen = new Set<number>()
+    for (let seq = trigger.replyTo; seq !== undefined && !seen.has(seq);) {
+      seen.add(seq)
+      const line = this.ledger.get(seq)
+      if (!line) break
+      if (line.speakerId === OWNER_ID && line.kind === 'message' && line.text.trim() && !line.memoryRefs?.length) return line.text.trim()
+      seq = line.replyTo
+    }
+    if (trigger.quote?.label === '主人原话' && trigger.quote.text.trim()) return trigger.quote.text.trim()
+    if (!workOrderId) return
+    let order: ReturnType<NonNullable<GroupEngineOptions['orderTask']>> | undefined
+    try { order = this.options.orderTask?.(workOrderId) } catch { return }
+    if (order?.original?.trim()) return order.original.trim()
+    // 没有主人原文的工单（主人在页面上建的、或协调按主人原话起的简介）：简介对它可用时按简介办。
+    if (order?.task.trim() && order.memoryRefs && this.refsVisible(order.memoryRefs, member, workOrderId)) return order.task.trim()
   }
 
   /** 回合用过的记忆在发布前仍然可用（运行到一半被忘记、收窄时不发出）。 */
@@ -955,8 +1028,10 @@ export class GroupEngine {
 
   /** 接口人可读的历史，读不到原文的成员成果换成宿主说明行：交接协调用它。 */
   projectLiaisonGaps(lines: readonly GroupLine[], triggerSeq: number, workOrderId?: string): {lines: GroupLine[]; gaps: LiaisonGap[]} {
-    // 交接协调只排下一步，不需要个人记忆；它写出的追问、交办行不带记忆标记，所以带记忆标记的行一律不进它的输入（④ 前的派生防护）。
-    lines = lines.filter(line => !line.memoryRefs?.length)
+    // 交接协调的结果（追问、交办、交付）并排带上输入行的 memoryRefs（`memoryRefsOf`），下游按接收者现查；
+    // 所以输入按接口人这位读者过滤。开关关着时退回 ② 的做法：带记忆标记的行一律不进它的输入。
+    const liaisonMember = {id: LIAISON_MEMBER_ID, kind: 'dsh' as const}
+    lines = this.memoryInOrders ? lines.filter(line => this.memoryVisible(line, liaisonMember, workOrderId)) : lines.filter(line => !line.memoryRefs?.length)
     const liaison = this.roster.find(member => member.id === LIAISON_MEMBER_ID)
     if (!liaison) return {lines: this.projectLiaisonHistory(lines,triggerSeq,workOrderId), gaps: []}
     const scope = this.liaisonScope(triggerSeq,workOrderId)
@@ -992,6 +1067,8 @@ export class GroupEngine {
       const remaining = new Set(scheduler.calls.map(call => call.id))
       for (const callId of this.callExperience.keys()) if (!remaining.has(callId)) this.callExperience.delete(callId)
       for (const callId of this.callMemory.keys()) if (!remaining.has(callId)) this.callMemory.delete(callId)
+      for (const callId of this.callStarted.keys()) if (!remaining.has(callId)) this.callStarted.delete(callId)
+      for (const callId of this.callSources.keys()) if (!remaining.has(callId)) this.callSources.delete(callId)
       this.persist(save || effects.length > 0, strict)
     } catch (error) {
       if (before) scheduler.restore(before)
@@ -1068,14 +1145,99 @@ export class GroupEngine {
   }
 
   /** A delegation carries the owner's material along its reply chain. Other orders and other addressees have no handles here. */
-  private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[]): {materials: MemberInputs; note: string} {
-    if (!this.ledger.hasInputs) return {materials: {}, note: ''}
+  /**
+   * 回合中途接触到带记忆的内容（插进来的群行、带标记的文件）：并进这一回合的印章。`persist` 时也记进它的原生会话
+   * （之后同一会话的回合照样盖章；DSH 成员撤权或忘记后换新会话），重启后由在跑记录接上。
+   */
+  private reachMemory(callId: string, member: Pick<GroupRosterMember, 'id' | 'kind'>, refs: readonly MemoryRef[], persist = true) {
+    if (!refs.length) return
+    const current = this.callMemory.get(callId)
+    const base = {turnId: current?.turnId ?? `group:${this.options.groupId}:${callId}`, reader: current?.reader ?? this.memoryReader(member)}
+    this.callMemory.set(callId, persist ? {...base, refs: current?.refs ?? [], reached: mergeMemoryRefs(current?.reached, refs)}
+      : {...base, refs: mergeMemoryRefs(current?.refs, refs), ...current?.reached && {reached: current.reached}})
+    if (!persist) return
+    try {
+      const live = this.sessions.live(callId)
+      if (live) this.sessions.setLive(callId, {...live, memory: mergeMemoryRefs(live.memory, refs)})
+      const binding = this.sessions.member(member.id)
+      if (binding && (!live || binding.session === live.session)) this.sessions.setMember(member.id, {...binding, memory: mergeMemoryRefs(binding.memory, refs)})
+    } catch (error) { this.options.logger?.warn('群成员 %s 读到的带标记文件没记进会话：%s', member.id, String(error)) }
+  }
+
+  /** 这一回合到目前为止带着的版本（本轮注入、回放、读到的文件，加上工具当场用到的）。 */
+  private callRefs(callId: string): MemoryRef[] {
+    const memory = this.callMemory.get(callId)
+    if (!memory) return []
+    let used: readonly MemoryRef[] = []
+    try { used = this.options.memory?.turnRefs(memory.turnId) ?? [] } catch { used = [] }
+    return mergeMemoryRefs(memory.refs, memory.reached, used)
+  }
+
+  private markFiles(paths: readonly string[], refs: readonly MemoryRef[], sources: readonly string[] = []) {
+    if (!this.options.memoryFiles || !paths.length || !refs.length && !sources.length) return
+    try { this.options.memoryFiles.mark(paths, refs, sources) } catch (error) { this.options.logger?.warn('带记忆的文件没登记上：%s', String(error)) }
+  }
+
+  /** 这一回合可能带着的主人原话来源：本轮上下文里的，加上它的原生会话以前读到过的。 */
+  private sourcesOf(callId: string): string[] {
+    const own = this.callSources.get(callId) ?? []
+    const call = this.scheduler?.calls.find(row => row.id === callId)
+    let earlier: readonly string[] = []
+    try { earlier = call ? this.sessions.native(call.memberId, call.workOrderId)?.memorySources ?? [] : [] } catch { earlier = [] }
+    return [...new Set([...earlier, ...own])]
+  }
+
+  private ownerSources(lines: readonly GroupLine[]): string[] {
+    return lines.flatMap(line => line.speakerId === OWNER_ID && line.kind === 'message' ? [groupSourceId(this.options.groupId, line.seq)] : [])
+  }
+
+  /** 工具调用：触及带标记的文件就并章；用过记忆的回合写文件就登记。 */
+  private toolMemory(callId: string, name: string, args: string, detail?: string) {
+    const files = this.options.memoryFiles
+    if (!files) return
+    let workDir: string
+    try { workDir = this.options.workDir() } catch { return }
+    const call = this.scheduler?.calls.find(row => row.id === callId)
+    const member = call && this.roster.find(row => row.id === call.memberId)
+    if (!member) return
+    try {
+      const reached = files.reached(args, workDir, name)
+      if (reached.length) this.reachMemory(callId, member, reached)
+    } catch (error) { this.options.logger?.warn('核对带标记的文件失败：%s', String(error)) }
+    if (detail && writesFile(name)) this.markFiles([resolve(workDir, detail)], this.callRefs(callId), this.sourcesOf(callId))
+  }
+
+  /** 回合结束：用过记忆的回合在工作目录里新写或改过的文件都登记（同时在跑的别的回合写的也算进去，宁可多并）。 */
+  private markWrittenFiles(callId: string) {
+    const started = this.callStarted.get(callId)
+    if (!this.options.memoryFiles || started === undefined) return
+    const refs = this.callRefs(callId), sources = this.sourcesOf(callId)
+    // 主人原话来源记进原生会话：之后同一会话的回合写的文件照样按它们回查（会话里留着这些原话）。
+    const call = this.scheduler?.calls.find(row => row.id === callId)
+    if (call && sources.length) {
+      try {
+        const binding = this.sessions.member(call.memberId)
+        if (binding) this.sessions.setMember(call.memberId, {...binding, memorySources: sources.slice(-200)})
+      } catch (error) { this.options.logger?.warn('原话来源没记进会话：%s', String(error)) }
+    }
+    if (!refs.length && !sources.length) return
+    let workDir: string
+    try { workDir = this.options.workDir() } catch { return }
+    try { this.markFiles(changedFiles(workDir, started - 2000), refs, sources) } catch (error) { this.options.logger?.warn('扫描回合写出的文件失败：%s', String(error)) }
+  }
+
+  private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[]): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
+    if (!this.ledger.hasInputs) return {materials: {}, note: '', memoryRefs: []}
     const sequences = new Set<number>()
     let primary: ChatInputAttachment[] | undefined
+    const receiver = this.roster.find(row => row.id === memberId) ?? {id: memberId, kind: this.kinds.get(memberId) ?? 'dsh'}
+    const hidden = new Set<number>()
     const include = (seq: number | undefined, trigger = false) => {
-      while (seq !== undefined && !sequences.has(seq)) {
+      while (seq !== undefined && !sequences.has(seq) && !hidden.has(seq)) {
         const line = this.ledger.get(seq)
         if (!line || line.workOrderId !== workOrderId) break
+        // 用到它不能用的个人记忆的行：这一行带的材料也不给它（回复链照常往上找主人的原件）。
+        if (!this.memoryVisible(line, receiver, workOrderId)) { hidden.add(seq); seq = line.replyTo; continue }
         sequences.add(seq)
         if (trigger && !primary && line.inputAttachments?.length) primary = line.inputAttachments
         seq = line.replyTo
@@ -1087,15 +1249,18 @@ export class GroupEngine {
     }
     const inputs = new Map<string, ChatInputAttachment>()
     const sources: string[] = []
+    // ④：交出去的材料来自哪些行，这些行带的个人记忆版本并进这一回合的印章（回复链上的行可能不在回放里）。
+    const carried: (readonly MemoryRef[] | undefined)[] = []
     for (const seq of [...sequences].sort((a, b) => a - b)) {
       const files = this.ledger.get(seq)?.inputAttachments
       if (!files?.length) continue
+      carried.push(this.ledger.get(seq)?.memoryRefs)
       sources.push(`#${seq} ${files === primary ? '本次材料' : '相关历史材料'} ${JSON.stringify(files.map(({id, name}) => ({id, name})))}`)
       for (const file of files) inputs.set(file.id, file)
     }
     for (const ref of primary ?? []) inputs.delete(ref.id)
     return {materials: {...primary?.length && {inputAttachments: primary}, ...inputs.size && {readAttachments: [...inputs.values()]}},
-      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') + '\n' + GROUP_DOCUMENT_INPUT_GUIDE : ''}
+      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') + '\n' + GROUP_DOCUMENT_INPUT_GUIDE : '', memoryRefs: mergeMemoryRefs(...carried)}
   }
 
   /**
@@ -1139,13 +1304,11 @@ export class GroupEngine {
     }
     let sent: Promise<MemberSteer>
     const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, lines)
-    const steerRefs = mergeMemoryRefs(...lines.map(line => line.memoryRefs))
-    if (steerRefs.length) {
-      // 插进来的群行用过个人记忆：这一回合之后的发言同样盖章。
-      const current = this.callMemory.get(effect.callId)
-      const reader = current?.reader ?? this.memoryReader(receiver)
-      this.callMemory.set(effect.callId, {turnId: current?.turnId ?? `group:${this.options.groupId}:${effect.callId}`, reader, refs: mergeMemoryRefs(current?.refs, steerRefs)})
-    }
+    const steerRefs = mergeMemoryRefs(refs.memoryRefs, ...lines.map(line => line.memoryRefs))
+    // 插进来的群行用过个人记忆：这一回合之后的发言同样盖章。
+    if (steerRefs.length) this.reachMemory(effect.callId, receiver, steerRefs, false)
+    const steered = this.ownerSources(lines)
+    if (steered.length) this.callSources.set(effect.callId, [...new Set([...this.callSources.get(effect.callId) ?? [], ...steered])])
     try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text: steerText(lines) + refs.note, ...refs.materials, ...steerRefs.length && {memoryRefs: steerRefs} }, this.groupIdentity) }
     catch (error) { sent = Promise.reject(error) }
     const done = sent.then(outcome => {
@@ -1187,26 +1350,31 @@ export class GroupEngine {
     if (experience) this.callExperience.set(effect.callId,experience)
     const memory = this.options.memory
     if (!memory) { this.launch(effect, member, runner, group, experience, liaisonScope); return }
-    // 个人记忆：回合开始前异步准备一次（只给 DSH 成员、非工单回合），结果绑定到这一轮、这位接收者。
+    // 个人记忆：回合开始前异步准备一次（只给 DSH 成员；工单回合要 ④ 的开关开着），结果绑定到这一轮、这位接收者。
     const reader = this.memoryReader(member)
     const turnId = `group:${this.options.groupId}:${effect.callId}`
-    if (member.kind !== 'dsh' || effect.workOrderId) {
+    const orders = !!effect.workOrderId && this.memoryInOrders
+    if (member.kind !== 'dsh' || effect.workOrderId && !orders) {
       this.launch(effect, member, runner, group, experience, liaisonScope, {reader, turnId, port: memory})
       return
     }
     const trigger = this.ledger.get(effect.triggerSeq)
-    const ownerText = trigger?.speakerId === OWNER_ID ? trigger.text : trigger?.quote?.text ?? trigger?.text ?? ''
-    const recent = this.ledger.all().filter(line => line.seq < effect.triggerSeq && !line.workOrderId && line.kind === 'message'
+    // 召回只看它有权读到的那句话：叫它的行用到了它不能用的记忆时，按重拟用的主人原话来判断。
+    const triggerVisible = !trigger || this.memoryVisible(trigger, member, effect.workOrderId)
+    const ownerText = !triggerVisible ? this.redraftWords(trigger!, member, effect.workOrderId) ?? ''
+      : trigger?.speakerId === OWNER_ID ? trigger.text : trigger?.quote?.text ?? trigger?.text ?? ''
+    const recent = this.ledger.all().filter(line => line.seq < effect.triggerSeq && line.workOrderId === effect.workOrderId && line.kind === 'message'
       && !line.memoryRefs?.length).slice(-6).map(lineText)
     const currentSource = trigger?.speakerId === OWNER_ID ? {sourceId: groupSourceId(this.options.groupId, trigger.seq), channel: 'group' as const,
       revision: trigger.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: this.options.workspaceId, sessionId: this.options.groupId,
       ...trigger.traceId ? {traceId: trigger.traceId} : {}, messageId: 'g-' + trigger.seq} : undefined
-    memory.prepareTurn({reader, turnId, sessionId: this.options.groupId, ownerText, recentLines: recent, ...currentSource && {currentSource}})
+    memory.prepareTurn({reader, turnId, sessionId: this.options.groupId, ownerText, recentLines: recent, ...currentSource && {currentSource},
+      ...orders && {workOrderId: effect.workOrderId, allowWorkOrder: true}})
       .catch((): PreparedMemory => ({turnId, reader, epoch: 0, facts: [], refs: [], text: '', outcome: 'unavailable'}))
       .then(prepared => {
         // 准备期间回合可能已被叫停、群已换版本：不再开始。
         if (this.disposed || this.retired || !this.scheduler?.calls.some(call => call.id === effect.callId && RUNNING.includes(call.status))) return
-        this.launch(effect, member, runner, group, experience, liaisonScope, {reader, turnId, port: memory, prepared})
+        this.launch(effect, member, runner, group, experience, liaisonScope, {reader, turnId, port: memory, prepared, ...orders && {orders: true as const}})
       })
       .catch(error => this.fail(effect.callId, error instanceof Error ? error.message : String(error)))
   }
@@ -1224,8 +1392,27 @@ export class GroupEngine {
       const other = this.roster.find(item => item.id === row.memberId)
       return other ? [{ name: other.name, status: row.status as GroupCallStatus, ...minutesSince(now, row.since) !== undefined && { minutes: minutesSince(now, row.since) } }] : []
     })
+    // ④：叫它的这一行（派单、交接、转述）用到了它不能用的个人记忆：只按主人原话重拟；做不出独立任务就停下。都给主人留说明。
+    const called = this.ledger.get(effect.triggerSeq)
+    let redrafted: GroupLine | undefined
+    if (called?.memoryRefs?.length && !this.memoryVisible(called, member, effect.workOrderId)) {
+      const artifactId = groupLineArtifact(this.options.groupId, called.traceId ?? INITIAL_WORKSPACE_TRACE, called.seq)
+      const note = {artifactId, artifact: called.workOrderId ? '工单交办' : '交办', receiver: member, refs: called.memoryRefs, workOrderId: called.workOrderId}
+      const words = called.speakerId === OWNER_ID ? called.text.trim() || undefined : this.redraftWords(called, member, effect.workOrderId)
+      if (!words) {
+        this.memoryNote({...note, outcome: 'stop'})
+        this.fail(effect.callId, '这项交办用到了它不能用的个人背景，去掉后没有可以独立执行的要求，已停下，等主人重新交代')
+        return
+      }
+      this.memoryNote({...note, outcome: 'redraft'})
+      const mention = called.mentions.includes(member.id) ? '@' + member.name + ' ' : ''
+      redrafted = {seq: called.seq, at: called.at, kind: called.kind, speakerId: called.speakerId, author: called.author, text: mention + memoryRedraftText(words),
+        mentions: called.mentions.filter(id => id === member.id), ...called.replyTo !== undefined && {replyTo: called.replyTo},
+        ...called.workOrderId !== undefined && {workOrderId: called.workOrderId}, ...called.batchId !== undefined && {batchId: called.batchId},
+        ...called.ref !== undefined && {ref: called.ref}, ...called.traceId !== undefined && {traceId: called.traceId}}
+    }
     const promptFor = (asFresh: boolean, authorizedOnly = false) => {
-      const visible = (line: GroupLine) => !this.memoryVisible(line, member, effect.workOrderId) ? undefined : liaisonScope
+      const visible = (line: GroupLine) => redrafted && line.seq === redrafted.seq ? redrafted : !this.memoryVisible(line, member, effect.workOrderId) ? undefined : liaisonScope
         ? this.liaisonLine(line, liaisonScope, effect.triggerSeq, effect.workOrderId, undefined, authorizedOnly)
         : this.replayAllowed(line,experience,authorizedOnly) ? line : undefined
       const lines = (asFresh ? this.ledger.all() : this.ledger.unseen(member.id)).flatMap(line =>
@@ -1242,9 +1429,9 @@ export class GroupEngine {
       const shown = new Set(lines.map(line => line.seq))
       const results = (effect.results ?? []).filter(seq => !shown.has(seq)).flatMap(seq => this.ledger.get(seq) ?? [])
         .flatMap(line => line.workOrderId === effect.workOrderId && visible(line) || [])
-      const {materials, note} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results])
+      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results])
       return {text: memberPrompt({ member, members: this.roster, info, start: effect, lines, results, busy, fresh: asFresh }) + note, inputs: materials,
-        memoryRefs: mergeMemoryRefs(...[...lines, ...results].map(line => line.memoryRefs))}
+        memoryRefs: mergeMemoryRefs(materialRefs, ...[...lines, ...results].map(line => line.memoryRefs)), sources: this.ownerSources([...lines, ...results])}
     }
     const initial = promptFor(isFresh)
     const recap = isFresh ? initial : promptFor(true)
@@ -1253,13 +1440,20 @@ export class GroupEngine {
       // 这一回合的发言要盖上它上下文里可能有的全部个人记忆：本轮注入的、回放进来的群行带着的、
       // 以及这场原生会话以前放进过且仍可续用的（不可续用时运行器会换新会话）。二次转述因此也能按读者过滤。
       const inputRefs = mergeMemoryRefs(initial.memoryRefs, recap.memoryRefs, ownerRecap ? ownerRecap.memoryRefs : [])
-      const earlier = !effect.workOrderId ? this.sessions.native(member.id, effect.workOrderId)?.memory ?? [] : []
+      const earlier = !effect.workOrderId || memory.orders ? this.sessions.native(member.id, effect.workOrderId)?.memory ?? [] : []
       let kept: readonly MemoryRef[] = []
       try { kept = earlier.length && memory.port.historyUsable(earlier, memory.reader) ? earlier : [] } catch { kept = [] }
       const refs = mergeMemoryRefs(memory.prepared?.outcome === 'used' ? memory.prepared.refs : [], inputRefs, kept)
       this.callMemory.set(effect.callId, {turnId: memory.turnId, reader: memory.reader, refs})
       if (inputRefs.length) memory = {...memory, inputRefs}
+    } else {
+      // Codex、Claude Code（以及没接记忆的 DSH）从不注入私事；但它们的原生会话以前读到过带标记的文件时，
+      // 这一回合说的话照样盖章（不核权：它们的会话不换新）。
+      const earlier = this.sessions.native(member.id, effect.workOrderId)?.memory ?? []
+      if (earlier.length) this.callMemory.set(effect.callId, {turnId: `group:${this.options.groupId}:${effect.callId}`, reader: this.memoryReader(member), refs: [], reached: earlier})
     }
+    this.callStarted.set(effect.callId, this.now())
+    this.callSources.set(effect.callId, [...new Set([...initial.sources, ...recap.sources])])
     const identity = memberIdentity(experience ? {...member, memories: undefined} : member, info, group.workDir)
     const call: MemberCall = { callId: effect.callId, group, member, identity, prompt: initial.text, recap: authorizedOnly => authorizedOnly && ownerRecap ? ownerRecap.text : recap.text,
       ...initial.inputs, recapInputs: recap.inputs, ownerRecapInputs: ownerRecap?.inputs, experience,

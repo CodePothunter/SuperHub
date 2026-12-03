@@ -163,7 +163,7 @@ export class DshMemberRunner implements MemberRunner {
       ? !!binding?.memories?.length || experienceRevoked(call.experience, binding?.experience)
       : memoriesRevoked(binding, call.member)
     // 这场会话里放进过的个人记忆：失效了、换到工单回合（② 里不用记忆）或没有记忆服务可核对时，换新会话。
-    const memoryStale = !!binding?.memory?.length && (!call.memory || !!call.workOrderId || !call.memory.port.historyUsable(binding.memory, call.memory.reader)
+    const memoryStale = !!binding?.memory?.length && (!call.memory || !!call.workOrderId && !call.memory.orders || !call.memory.port.historyUsable(binding.memory, call.memory.reader)
       // 上一回合因会话里留着 chief_memory 的结果挡下过转交：换一场不带这些历史的新会话。
       || binding.memoryFresh === true)
     const revoked = !!known && (invalidHistory || memoryStale)
@@ -434,9 +434,8 @@ export class DshMemberRunner implements MemberRunner {
   }
 
   /**
-   * 这个会话当前这一轮已经把个人记忆发给了成员，或群接口人以前在这场原生会话里用 chief_memory 读到过记忆（结果正文留在历史里）：
-   * 建单、派单等转交要挡住。因留存的工具结果被挡时，下一回合换一场新会话（与私聊接口人挡下后换段一致）。
-   * 只是回放进来的群行不挡（② 的约定，回放已按读者过滤）。
+   * 这场原生会话里已经有个人记忆：本轮发给了成员，或以前回合注入过、回放进来过、用 chief_memory 读到过（正文留在历史里）。
+   * 与私聊接口人“本段用过”同一口径（④）：建单、派单等 ④ 尚未接手的转交要挡住；挡下后下一回合换一场不带这些历史的新会话。
    */
   memoryTouched(sessionId: string): boolean {
     const tracker = this.bySession.get(sessionId)
@@ -444,9 +443,18 @@ export class DshMemberRunner implements MemberRunner {
     if (tracker.memorySent) return true
     const {call} = tracker
     const binding = call.group.sessions.member(call.member.id)
-    if (binding?.session !== sessionId || !binding.memoryTool?.length) return false
+    if (binding?.session !== sessionId || !binding.memoryTool?.length && !binding.memory?.length) return false
     if (!binding.memoryFresh) call.group.sessions.setMember(call.member.id, {...binding, memoryFresh: true})
     return true
+  }
+
+  /** 同 `memoryTouched` 的口径，但只读：不标记下一回合换新会话（写第二大脑前的核对用）。 */
+  memoryUsed(sessionId: string): boolean {
+    const tracker = this.bySession.get(sessionId)
+    if (!tracker || tracker.cancelled || this.byCall.get(tracker.key) !== tracker) return false
+    if (tracker.memorySent) return true
+    const binding = tracker.call.group.sessions.member(tracker.call.member.id)
+    return binding?.session === sessionId && !!(binding.memoryTool?.length || binding.memory?.length)
   }
 
   /** 群接口人这一回合用 chief_memory 读到或改过的记忆版本：记进这场会话（之后的转交照样挡住；撤权或忘记后下一回合换新会话）。 */
@@ -572,7 +580,8 @@ export class DshMemberRunner implements MemberRunner {
         this.flush(tracker)
         tracker.toolCalls += 1
         const detail = toolDetail(data.arguments)
-        tracker.sink.tool(callId, { name, team: this.options.teamTools?.has(name) ?? false, ...detail && { detail } })
+        const args = typeof data.arguments === 'string' ? data.arguments : data.arguments === undefined ? undefined : JSON.stringify(data.arguments)
+        tracker.sink.tool(callId, { name, team: this.options.teamTools?.has(name) ?? false, ...detail && { detail }, ...args && { args } })
         this.advance(tracker)
         break
       }

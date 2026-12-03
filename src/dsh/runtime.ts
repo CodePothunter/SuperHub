@@ -53,7 +53,7 @@ import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
 import { commandExperienceEvidence, readExperienceEvidence } from './workspace-experience-evidence.ts'
 import { NativeExperience } from './workspace-native-experience.ts'
-import { groupSourceId, liaisonSourceId, memoryBindingLine, stripMemoryBlocks, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
+import { groupSourceId, liaisonSourceId, memoryBindingLine, mergeMemoryRefs, stripMemoryBlocks, type MemoryRef, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
 import { createPersonalMemory, llmMemoryModel, memorySourceWorkspace } from './personal-memory.ts'
 import { NativePersonalMemory } from './personal-memory-native.ts'
 import type { MemoryDirectory } from './workspace-memory-control.ts'
@@ -613,6 +613,22 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (refs !== undefined && !refs.length) return false
       memoryCleanRotation = true
       return true
+    }
+    /**
+     * ④：接口人这一轮和这段上下文（含换段交接）里用过的个人记忆版本：本轮召回送进去的、历史里留着的、chief_memory 读到的。
+     * 只读，不触发换段。标记行坏了返回 undefined（按“含未知记忆”处理，转交照 ② 拒绝）。
+     */
+    const liaisonMemoryRefs = (agentId: string): MemoryRef[] | undefined => {
+      if (!isLiaison(agentId)) return undefined
+      const agent = hqAgent?.id === agentId ? hqAgent : ctx.agents?.get?.(agentId) as unknown as Agent | undefined
+      const events = agent?.session?.snapshotEvents() ?? []
+      const history = nativeMemory.historyRefs(events, [handoffOf(agentId)])
+      if (history === undefined) return undefined
+      const source = nativeIntakeSource(events)
+      const current = nativeMemory.touched('liaison') ? nativeMemory.current('liaison')?.refs ?? [] : []
+      let turn: MemoryRef[] = []
+      try { turn = source ? personalMemory.turnRefs(liaisonSourceId(source.requestId)) : [] } catch { return undefined }
+      return mergeMemoryRefs(history, current, turn)
     }
     const maybeRotate = async (restricted = false) => {
       const agent = hqAgent
@@ -1186,14 +1202,21 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       executable: () => executable(tool === 'codex' ? opts.codex?.executable || 'codex' : 'claude'), ...tool === 'codex' && opts.codex?.model && { model: opts.codex.model } })
     const codexMembers = codingMembers('codex'), claudeMembers = codingMembers('claude-code')
     releases.push(() => codexMembers.dispose(), () => claudeMembers.dispose())
+    /** ④ 的开关：工单回合用个人记忆、转交按接收者现查（缺省开，只存 false）。 */
+    const memoryInOrders = () => settings.get().memoryInOrders !== false
+    /** 拦截说明里的区名：只给区名，不给私事；没有区的写“私聊”。 */
+    const memoryZones = (refs: readonly MemoryRef[]) => personalMemory.refWorkspaces(refs).map(id => {
+      if (!id) return '私聊'
+      try { return workspaceStore.workspace(id).name } catch { return '另一个工作区' }
+    })
     const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
-      memory: personalMemory,
+      memory: personalMemory, memoryInOrders, memoryZones,
       runners: { dsh: dshMembers, codex: codexMembers, 'claude-code': claudeMembers },
       roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: brain.staff(), defaults: modelDefaults(),
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())
     const v2Routes = workspaceV2Routes({ staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
-      memory: personalMemory,
+      memory: personalMemory, memoryInOrders,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
@@ -1213,6 +1236,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
       liaisonSource: chat.source.bind(chat),
       memoryTouched: agentId => liaisonMemoryTouched(agentId) || dshMembers.memoryTouched(agentId),
+      memoryRefsOf: liaisonMemoryRefs,
+      memoryUsed: agentId => {
+        if (isLiaison(agentId)) { const refs = liaisonMemoryRefs(agentId); return refs === undefined || refs.length > 0 }
+        return dshMembers.memoryUsed(agentId)
+      },
+      memoryInOrders,
       groupMemoryUsed: (agentId, refs) => dshMembers.noteMemory(agentId, refs),
       memoryOwnerChanged: (agentId, refs) => nativeMemory.ownerChange(agentId, refs),
       memory: personalMemory, memoryDirectory,

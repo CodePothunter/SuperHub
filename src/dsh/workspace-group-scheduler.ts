@@ -395,7 +395,7 @@ export class GroupScheduler {
    * 管理员说全员词叫全员。`onBehalfOfOwner`：这是主人的交办，像主人发言一样解除空转暂停。同一 `ref` 只写一次。
    */
   memberSaid(memberId: string, input: { text: string; workOrderId?: string; quote?: GroupLine['quote']; inputAttachments?: GroupLine['inputAttachments'];
-    ref?: string; onBehalfOfOwner?: boolean; experienceRefs?: GroupLine['experienceRefs'] }): { line: GroupLine; effects: GroupEffect[] } {
+    ref?: string; onBehalfOfOwner?: boolean; experienceRefs?: GroupLine['experienceRefs']; memoryRefs?: GroupLine['memoryRefs'] }): { line: GroupLine; effects: GroupEffect[] } {
     if (input.inputAttachments?.length) this.state.inputScoped = true
     const member = this.member(memberId)
     if (!member) throw new Error(`群里没有这位成员：${memberId}`)
@@ -409,6 +409,7 @@ export class GroupScheduler {
       ...input.inputAttachments?.length && { inputAttachments: input.inputAttachments },
       ...input.ref !== undefined && { ref: input.ref },
       ...input.experienceRefs && { experienceRefs:input.experienceRefs },
+      ...input.memoryRefs?.length && { memoryRefs: input.memoryRefs },
     })
     if (input.onBehalfOfOwner) {
       this.state.idle = { streak: 0, bodies: {} }

@@ -9,7 +9,7 @@ import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
 import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-members.ts'
-import { GROUP_COMMANDS_FILE, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
+import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
@@ -25,7 +25,7 @@ import { slotKey, zonedInstant } from '../core/clock.ts'
 import { completionCandidate, judgeCommand, type CommandJudge } from './workspace-order-command.ts'
 import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceReviewer } from './workspace-acceptance.ts'
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
-import type { OrderBrief } from './workspace-order-brief.ts'
+import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { ExperienceEvidence, ExperienceMemory } from '../core/workspace-experience.ts'
 import type { ExperienceLearning, VerifiedExperienceOriginal } from './workspace-experience-learning.ts'
@@ -39,7 +39,7 @@ import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
 import { readDocumentMedia, sendDocumentImage } from './workspace-document-media.ts'
 import type { MaterialSource } from '../core/workspace-materials.ts'
 import { materialTitle, type MaterialOriginal } from './workspace-materials.ts'
-import { groupSourceId } from '../core/personal-memory.ts'
+import { groupSourceId, memoryDerivedNote, memoryVisibleTo, mergeMemoryRefs, orderArtifact, type MemoryReader, type MemoryRef } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
 
 /** Owner approvals of the command gate (pending cards and decisions). */
@@ -63,7 +63,9 @@ interface Options {
   learning?: ExperienceLearning
   learningProblem?: (error: unknown) => void
   /** 个人记忆：主人在群里说的话在成功返回前登记原话来源；改稿作废旧来源；删除会话收回其中的来源。 */
-  memory?: Pick<PersonalMemoryService, 'recordOwnerSource' | 'retractSession' | 'supersedeOwnerSource'>
+  memory?: Pick<PersonalMemoryService, 'recordOwnerSource' | 'retractSession' | 'supersedeOwnerSource'> & Partial<Pick<PersonalMemoryService, 'usable' | 'refWorkspaces' | 'stampArtifact'>>
+  /** ④ 的 memoryInOrders 开关（每次现读，缺省开）。 */
+  memoryInOrders?: () => boolean
   liaisonTrace?: () => string
   staff?:WorkspaceStaffStore; store: WorkspaceV2Store; source: V2DialogueSource; timeZone?: string; now?: () => Date; approvals?: WorkspaceApprovals
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
@@ -191,7 +193,12 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders }: Options) {
+  /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
+  const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
+  const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
+  /** 一份带标记的产物能否进这位读者的请求：没有标记直接放行，有标记按读者现查（不缓存结论）。 */
+  const memoryReadable = (refs: readonly MemoryRef[] | undefined, reader: MemoryReader) => !refs?.length || memoryVisibleTo(memory?.usable ? {usable: (list, who) => memory.usable!(list, who)} : undefined, refs, reader)
   const scope = store.scope
   const flights = new Map<string, InFlight>()
   let disposed = false
@@ -213,7 +220,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   }
 
   function learnResult(result: StoredResult, deferred = false) {
-    if (!learning || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' ||
+    // 用到个人记忆的回报不进经验整理：经验会发给别的成员，私事不能借此流出去（④）。
+    if (!learning || result.memoryRefs?.length || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' ||
       store.deletedReason(result.workspaceId, result.sessionId, result.orderId)) return
     const evidence: ExperienceEvidence = {kind: 'delivery', id: result.id, workspaceId: result.workspaceId,
       sessionId: result.sessionId, traceId: result.traceId, orderId: result.orderId, messageId: result.messageId, version: result.version}
@@ -710,7 +718,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const outcomes = lines.flatMap(line => {
       const delivery = formal.get(lineId(line.seq))
       const isDelivery = !!delivery && delivery.workspaceId === workspaceId && delivery.sessionId === sessionId && delivery.orderId === line.workOrderId
-      if (line.at < learning.startedAt || !line.memberCallId || !line.memberCompleted && !isDelivery
+      if (line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
         || line.seq <= from && !isDelivery || [LIAISON_MEMBER_ID, OWNER_ID, HOST_ID].includes(line.speakerId)) return []
       const id = memberCompletionEvidenceId(sessionId, line, isDelivery)
       return id ? [{line, id, callId: line.memberCallId}] : []
@@ -801,6 +809,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const rows: GroupResultLine[] = lines.flatMap(line => line.seq > from && (since === undefined || Date.parse(line.at) >= since)
       && (line.kind === 'message' || line.kind === 'progress') && line.ref === undefined && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID
       && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId, deliveryIssues: line.deliveryIssues,
+        ...line.memoryRefs?.length && {memoryRefs: line.memoryRefs},
         files: (line.attachments ?? []).flatMap((file, index) => {
           const id = lineId(line.seq) + '-' + index
           const version = file.version ?? (oldVersions ??= groupVersions(session)).get(id)
@@ -1032,11 +1041,15 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       engine.refreshMembers()
       const named = start.staffId ? engine.members().find(member => member.id === start.staffId)?.name : undefined
       // Preserve the named owner recipient and original input with the same durable dispatch path as later handoffs.
+      // ④：交办已不带私事重拟：先给主人留说明（不写私事，带同一来源标记，按“工单 + 这次交办”去重）。
+      if (start.memoryNote) engine.memoryNote({artifactId: orderArtifact(order.id) + ':' + start.requestId, artifact: start.kind === 'follow' ? '工单补充' : '工单',
+        receiver: {id: 'order', name: start.memoryNote.receiver}, refs: start.memoryNote.refs, outcome: 'redraft', workOrderId: order.id})
       if (coordinated) {
         const members = named && start.staffId ? [start.staffId] : [LIAISON_MEMBER_ID]
         const text = (named ? '@' + named + ' ' : '') + start.handoff
-        engine.dispatchEngagement(start.requestId, members, text, order.id, {original: start.original, inputAttachments: start.inputAttachments})
+        engine.dispatchEngagement(start.requestId, members, text, order.id, {original: start.original, inputAttachments: start.inputAttachments, memoryRefs: start.memoryRefs})
       } else engine.liaisonSay((named ? '@' + named + ' ' : '') + start.handoff, {workOrderId: order.id, ref: start.requestId, onBehalfOfOwner: true, inputAttachments: start.inputAttachments,
+        memoryRefs: start.memoryRefs,
         ...start.original !== undefined && {quote: {label: ORIGINAL_LABEL, text: start.original}},
         ...!named && {callAdmin: start.kind === 'follow' ? '主人在「一句话交办」补充了这张工单的要求：转给在做的人，或按分工 @ 对应的成员'
           : '主人在「一句话交办」交给你这张工单：能直接答就答，需要动手的按成员分工 @ 对应的人派活'}})
@@ -1141,6 +1154,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const readableRefs = [...new Map(history.flatMap(row => row.experienceRefs ?? [])
         .map(ref=>[JSON.stringify(ref),ref] as const)).values()]
       const experienceRefs = engine.liaisonExperienceRefs(history, triggerSeq, job.orderId)
+      // ④：协调读到的群行用过的个人记忆，并排盖到它写出的追问、交办和交付上；下游按最终接收者现查。
+      const readRefs = mergeMemoryRefs(...history.map(row => row.memoryRefs))
+      // 工单的结果约定也在它的输入里（可能是以前按带记忆的判断改写过的），印章一并带上工单的。
+      // 只用来盖章、不参与下面的现查：工单印章里的旧版本被更正或忘记后永远不可用，拿它卡住协调会让工单停摆。
+      const memoryRefs = mergeMemoryRefs(order ? store.orderMemoryRefs(order.id) : undefined, readRefs)
       const gapSeqs = new Set(gaps.map(gap => lineId(gap.seq)))
       const evidence = new Map((order ? store.groupEvidence(order.id) : []).filter(row => !gapSeqs.has(row.messageId!)).map(row => [row.messageId!, row]))
       const sourceLine = engagementMessage(session, source, visibleLine ? evidence : new Map())
@@ -1172,12 +1190,14 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       }
       if (disposed || !store.engagementActive(job.id) || (job.turn !== 'owner' && ownerSeen !== latestOwnerSeq())) return
       if (!engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId)) return
+      // 判断期间主人收回了接口人对其中记忆的权限：这次判断作废，按当前权限重来。
+      if (!memoryReadable(readRefs, liaisonReader(session.workspaceId))) return
       if (ownerQuestionCheck) {
         // Ordinary group scheduling already handled the mentions. Check only the owner's question, anchored to the member's reply.
         if (!engine.projectLiaisonHistory([line], triggerSeq, job.orderId).length) { store.closeEngagement(job.id); return }
         const text = decision.kind === 'ask' && decision.text?.trim()
         const alreadyPending = pending.some(row => decision.sourceSeq !== undefined && row.messageId === lineId(decision.sourceSeq))
-        if (text && !alreadyPending) store.recordEngagement(job, {kind: 'ask', text, experienceRefs}, line)
+        if (text && !alreadyPending) store.recordEngagement(job, {kind: 'ask', text, experienceRefs, ...memoryRefs.length && {memoryRefs}}, line)
         else store.recordEngagement(job, {kind: 'none'})
         store.closeEngagement(job.id)
         return
@@ -1211,9 +1231,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const proposed = decision.sourceSeq ? engine.ledger.get(decision.sourceSeq) : undefined
       const ownerSource = trigger && trigger.speakerId === OWNER_ID && trigger.requestId ? trigger :
         proposed && proposed.seq === job.triggerSeq && proposed.speakerId === OWNER_ID && proposed.requestId ? proposed : undefined
+      // 协调读过带个人记忆的行时，它写的标题和承诺可能转述了私事：改用主人原话起简介（④，简介会成为群公告）。
+      const ownerBrief = memoryRefs.length && ownerSource ? interimOrderBrief(ownerSource.text) : undefined
       const intake = !job.orderId && ownerSource && job.turn === 'liaison' && decision.kind === 'continue' &&
-        decision.title && decision.promise ? {source: ownerSource.seq, text: ownerSource.text, title: decision.title.slice(0, 500),
-          promise: decision.promise.slice(0, 8000), reporting: decision.reporting ?? 'final' as const} : undefined
+        decision.title && decision.promise ? {source: ownerSource.seq, text: ownerSource.text, title: (ownerBrief?.title ?? decision.title).slice(0, 500),
+          promise: (ownerBrief?.promise ?? decision.promise).slice(0, 8000), reporting: decision.reporting ?? 'final' as const} : undefined
       if (decision.kind === 'continue' && !order && !intake && !answer) decision = {kind: 'none'}
       if (decision.kind === 'continue' && order && decision.text &&
         store.repeatedEngagement(order.id, order.generation, decision, line.text, seq => engine.ledger.get(seq)?.text, job.traceId)) {
@@ -1247,9 +1269,9 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const existingQuestion = pending.find(row => row.id !== answer?.id && (row.question === decision.text || lineSeq(row.messageId) === decision.sourceSeq))
       const sameMessage = line.speakerId === LIAISON_MEMBER_ID && decision.text && line.text.includes(decision.text)
       const question = decision.kind === 'ask' && decision.text && !existingQuestion ? sameMessage ? line :
-        engine.note({speaker: 'liaison', text: decision.text, workOrderId: job.orderId, ref: job.id + '-question', experienceRefs}) : undefined
+        engine.note({speaker: 'liaison', text: decision.text, workOrderId: job.orderId, ref: job.id + '-question', experienceRefs, memoryRefs}) : undefined
       const revised = order && ownerSource && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
-      const recorded = store.recordEngagement(job, {...decision, experienceRefs}, question, intake, answer, revised)
+      const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake, answer, revised)
       if (!recorded) return
       if (recorded.generation !== job.generation && job.orderId) engine.stopOrder(job.orderId, '主人更新了交办范围，按新约定继续。')
       routed = recorded
@@ -1275,20 +1297,22 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         item.speakerId !== OWNER_ID && item.speakerId !== HOST_ID && (cited.size ? cited.has(item.seq) : final && !!item.engagement))
       const index = refs.slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
       const text = index.length ? report + '\n\n**核对记录**\n' + index.join('\n') : report
-      const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs})
+      const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...refs.map(item => item.memoryRefs))
+      const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs, memoryRefs: deliveredRefs})
       const allowed = new Set(visible.map(item=>lineId(item.seq)))
       const attachments = [...new Map(store.groupEvidence(order.id).filter(row => row.messageId && allowed.has(row.messageId) &&
         (!cited.size || cited.has(lineSeq(row.messageId) ?? 0))).flatMap(row => row.attachments).map(file => [file.version,file])).values()]
       result = {id, workspaceId: session.workspaceId, sessionId: session.id, traceId, orderId: order.id, messageId: lineId(delivered.seq),
         title: final ? '工单回报' : '阶段回报', at: delivered.at, read: false, kind: final ? 'report' : 'partial',
-        requestId: 'checkpoint:' + order.generation + ':' + checkpoint, version: workspaceFingerprint([text,attachments]), text, attachments}
+        requestId: 'checkpoint:' + order.generation + ':' + checkpoint, version: workspaceFingerprint([text,attachments]), text, attachments,
+        ...deliveredRefs.length && {memoryRefs: deliveredRefs}}
     }
     if (decision.kind === 'continue' && decision.text && decision.memberIds?.length) {
       if (store.engagementActive(job.id)) {
         const original = routed.intakeSeq ? engine.ledger.get(routed.intakeSeq) : undefined
         if (original && original.speakerId === OWNER_ID) grantGroupFiles(session, routed.orderId, original.inputAttachments)
         engine.dispatchEngagement(job.id, decision.memberIds, decision.text, routed.orderId, {
-          experienceRefs: decision.experienceRefs,
+          experienceRefs: decision.experienceRefs, memoryRefs: decision.memoryRefs,
           ...(original?.speakerId === OWNER_ID && {original: original.text, inputAttachments: original.inputAttachments}),
         })
       }
@@ -1301,7 +1325,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     const waitUntil = decision.kind === 'wait' && decision.reviewAt && Date.parse(decision.reviewAt) > +(now?.() ?? new Date()) ? decision.reviewAt : undefined
     if (decision.kind === 'wait' && !order && (!waitUntil || (job.attempts ?? 0) >= 2)) {
-      engine.note({speaker: 'liaison', text: decision.reason ?? decision.text ?? '等待依赖更新后继续。', ref: job.id + '-wait', experienceRefs:decision.experienceRefs})
+      engine.note({speaker: 'liaison', text: decision.reason ?? decision.text ?? '等待依赖更新后继续。', ref: job.id + '-wait', experienceRefs:decision.experienceRefs, memoryRefs: decision.memoryRefs})
     }
     store.closeEngagement(job.id, result, waitUntil, decision.waitForMember)
     if (result && store.resultNotices().some(row => row.id === result.id)) learnResult(result)
@@ -1362,8 +1386,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         const verdict = await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
           results: resultSummary(evidence)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
         const refs = [...history,...results].flatMap(line=>line.experienceRefs ?? [])
-        outcome = engine.canUseLiaisonExperience(refs,trigger,row.orderId) ?
-          {kind: 'verdict', ...verdict} : {kind:'skipped',reason:'本批成果的经验授权已变更'}
+        const memoryRefs = mergeMemoryRefs(...[...history, ...results].map(line => line.memoryRefs))
+        outcome = !engine.canUseLiaisonExperience(refs,trigger,row.orderId) ? {kind:'skipped',reason:'本批成果的经验授权已变更'}
+          : !memoryReadable(memoryRefs, liaisonReader(row.workspaceId)) ? {kind:'skipped',reason:'本批成果用到的个人记忆权限已变更'}
+          : {kind: 'verdict', ...verdict}
       }
     } catch (error) {
       if (disposed) return
@@ -1405,13 +1431,16 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (row.pass) tell('done', order, turnId, '「' + order.title + '」已完成，接口人验收通过。打开工单查看成果。')
     const originalRows = engine.ledger.all().filter(line => line.workOrderId === row.orderId && line.seq <= Math.max(...row.group?.results ?? []))
     const trigger = originalRows.find(line => line.seq === row.group?.results[0])?.replyTo ?? row.group?.results[0] ?? 0
-    const experienceRefs = engine.liaisonExperienceRefs(engine.projectLiaisonHistory(originalRows, trigger, row.orderId), trigger, row.orderId)
+    const readable = engine.projectLiaisonHistory(originalRows, trigger, row.orderId)
+    const experienceRefs = engine.liaisonExperienceRefs(readable, trigger, row.orderId)
+    // 验收结论依据的是这些可读的成果和工单约定：并排带上它们用过的个人记忆，@ 回去时按被叫成员现查（④）。
+    const memoryRefs = mergeMemoryRefs(store.orderMemoryRefs(row.orderId), ...readable.map(item => item.memoryRefs))
     let line: GroupLine
     if (row.followUp === 'group') {
       engine.refreshMembers()
       const names = (row.group?.done ?? []).flatMap(id => engine.members().find(member => member.id === id)?.name ?? [])
-      line = engine.liaisonSay((names.length ? names.map(name => '@' + name).join(' ') + ' ' : '') + row.note, {workOrderId: row.orderId, ref: 'acceptance-' + turnId, experienceRefs})
-    } else line = engine.note({speaker: 'liaison', text: row.note, workOrderId: row.orderId, ref: 'acceptance-' + turnId, experienceRefs})
+      line = engine.liaisonSay((names.length ? names.map(name => '@' + name).join(' ') + ' ' : '') + row.note, {workOrderId: row.orderId, ref: 'acceptance-' + turnId, experienceRefs, memoryRefs})
+    } else line = engine.note({speaker: 'liaison', text: row.note, workOrderId: row.orderId, ref: 'acceptance-' + turnId, experienceRefs, memoryRefs})
     store.acceptancePosted(turnId, lineId(line.seq))
   }
   /** Held words the owner hands on in a group: the line already in the group calls whom it addresses (once, by request). */
@@ -1693,7 +1722,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     let reading = judging.get(mutation.key)
     if (!reading) {
       let latest: string | undefined
-      try { latest = store.resultNotices().filter(row => row.orderId === order.id && row.kind !== 'weekly').sort((a, b) => b.at.localeCompare(a.at))[0]?.text.trim().slice(0, 600) }
+      try { latest = store.resultNotices().filter(row => row.orderId === order.id && row.kind !== 'weekly' && memoryReadable(row.memoryRefs, liaisonReader(order.workspaceId)))
+        .sort((a, b) => b.at.localeCompare(a.at))[0]?.text.trim().slice(0, 600) }
       catch { /* read without the latest results */ }
       reading = judgeCommand(judge, {text: text.trim(), title: order.title, promise: order.promise, ...(latest && {latest})}, reviews.signal)
         .finally(() => judging.delete(mutation.key))
@@ -1854,7 +1884,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         try { later = laterOwnerWords((await source.read(structuredClone(session))).messages, session, order.id, original) } catch { /* reviewed on the terms alone */ }
         if (disposed) return
         let earlier = ''
-        try { earlier = earlierResults(store.resultNotices(), order.id, row.turnId) } catch { /* reviewed on this turn alone */ }
+        try { earlier = earlierResults(store.resultNotices().filter(item => memoryReadable(item.memoryRefs, liaisonReader(order.workspaceId))), order.id, row.turnId) } catch { /* reviewed on this turn alone */ }
         const verdict = await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
           results: resultSummary(evidence)},
           AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
@@ -2088,6 +2118,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   function materialOwnerOnly(session: V2Session, traceId: string, messageId?: string, line?: GroupLine) {
     if (!roster(session)) return source.materialOwnerOnly?.(store.traceBinding(session,traceId),messageId) === true
     if (!line || !groups) return true
+    // 用到个人记忆的行（④）：资料只给主人，不给任何会话引用或检索。
+    if (line.memoryRefs?.length) return true
     if (line.speakerId === OWNER_ID) return false
     return line.experienceRefs !== undefined ? line.experienceRefs.length > 0
       : new GroupMemberSessions(groups.paths(session,line.traceId ?? INITIAL_WORKSPACE_TRACE).dir).hasLegacyExperience()
@@ -2115,7 +2147,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const author = line ? line.author : native ? native.author : result.kind === 'weekly' ? LIAISON_AUTHOR : '工单回报'
       const nativeRefs = !roster(session) && result.requestId && source.experienceSource?.(store.traceBinding(session,traceId),result.requestId)?.refs
       return {source:{...ref,traceId,messageId:result.messageId},body:result.text,title:result.title,author,at:result.at,sourceLabel:label(ref.orderId),
-        ...(materialOwnerOnly(session,traceId,result.messageId,line) || nativeRefs && nativeRefs.length) && {ownerOnly:true}}
+        ...(result.memoryRefs?.length || materialOwnerOnly(session,traceId,result.messageId,line) || nativeRefs && nativeRefs.length) && {ownerOnly:true}}
     }
     const selected = store.traceBinding(session,ref.traceId).traceId
     const traceLines = groups && roster(session) ? groups.lines(session,selected) : undefined
@@ -2130,7 +2162,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (ref.orderId && ref.orderId !== orderId) return workspaceError(404,'这条原话不属于所选工单')
     if (orderId) store.delegation(workspaceId,orderId)
     const traceId = message.traceId ?? selected ?? INITIAL_WORKSPACE_TRACE
-    const ownerOnly = message.role === 'agent' && materialOwnerOnly(session,traceId,ref.messageId,line)
+    const ownerOnly = (message.role === 'agent' || !!line?.memoryRefs?.length) && materialOwnerOnly(session,traceId,ref.messageId,line)
     const common = {author:message.author,at:message.at,sourceLabel:label(orderId,session.title),...ownerOnly && {ownerOnly:true as const}}
     if (ref.kind === 'document') {
       const params = new URLSearchParams({trace:traceId,message:ref.messageId,version:ref.version})
@@ -2650,8 +2682,34 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
    * the order goes to the focused group or a new one, and the liaison's hand-over is posted there, @-mentioning the staff
    * member the owner named, or calling the liaison member to decide whom to @.
    */
+  /**
+   * ④：接口人起草的交办（handoff）和简介（标题、承诺、会话名）带着它这一轮用过的个人记忆时，按最终接收者现查。
+   * - 简介进群公告和原生会话名，全群可见、撤权后也收不回：只要带记忆就按主人原话重拟（不另给说明，标题本来就由主人原话生成）。
+   * - 交办给点名的幕僚，没点名时给本区全体幕僚（之后由群接口人 @ 派活）。有人不能用：只按主人原话重拟，并给主人留说明；
+   *   都能用：原稿照发，群行带上印章，真正叫到成员时引擎再按当时的权限核一次。
+   * 旧会话（不是群）的执行者无法按名册核对，一律重拟。
+   */
+  function orderMemoryPlan(workspaceId: string | undefined, refs: readonly MemoryRef[] | undefined, staffId: string | undefined) {
+    if (!refs?.length) return {refs: refs ? [] : undefined, handoff: false, brief: false}
+    const space = workspaceId ? store.list().find(row => row.id === workspaceId) : undefined
+    let members: ReturnType<NonNullable<typeof groups>['roster']> = []
+    try { members = space && store.rosterGroups && groups ? groups.roster(space.id) : [] } catch { members = [] }
+    if (!space || !members.length) return {refs: [] as MemoryRef[], handoff: true, brief: true, note: {receiver: '执行这张工单的成员', refs: [...refs]}}
+    const readable = (member: (typeof members)[number]) => memoryReadable(refs, groupMemoryReader(member, space.id))
+    const staffMembers = members.filter(member => member.id !== LIAISON_MEMBER_ID)
+    const targets = staffId ? members.filter(member => member.id === staffId) : staffMembers.length ? staffMembers : members
+    const blocked = targets.filter(member => !readable(member))
+    if (!blocked.length) return {refs: [...refs], handoff: false, brief: true}
+    const receiver = !staffId && blocked.length > 1 && blocked.length === staffMembers.length ? '「' + space.name + '」的成员' : blocked.map(member => member.name).join('、')
+    return {refs: [] as MemoryRef[], handoff: true, brief: true, note: {receiver, refs: [...refs]}}
+  }
   function assign(sourceId: string, text: string, executor?: V2Executor, selected?: string, selectedSession?: string, brief?:Partial<OrderBrief>, staffId?:string, permission?: V2CodingPermission, handoff?: string, directory?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting, ownerContext?: LiaisonOrderContext) {
     current()
+    if (ownerContext?.memoryRefs?.length && !ordersMemory()) return workspaceError(409, '这一轮用到了主人的个人记忆，工单里不能带上，请主人在新对话里重新交办。')
+    const plan = orderMemoryPlan(selected, ownerContext?.memoryRefs, staffId)
+    if (plan.handoff) handoff = undefined
+    if (plan.brief) brief = undefined
+    if (ownerContext && ownerContext.memoryRefs) ownerContext = {...ownerContext, memoryRefs: plan.refs, ...plan.note && {memoryNote: plan.note}}
     if (refs?.length) inputAttachments?.assertReferenceScope?.(selected,refs)
     const dialogue = ownerContext && store.liaisonDialogue(ownerContext.actionRequestId ?? ownerContext.original.requestId)
     if (dialogue?.liaisonTraceId && liaisonTrace && liaisonTrace() !== dialogue.liaisonTraceId) {
@@ -2662,12 +2720,13 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (staffId && (!selected || (!grouped && executor && executor !== 'dsh'))) return workspaceError(400,'请从幕僚加入的工作区交办，具名幕僚使用 DSH 受限会话')
     const member = staffId && selected ? activeMember(selected,staffId) : undefined
     const { firstRequestId, ...job } = store.assign(sourceId,text,member && !grouped ? 'dsh' : executor,selected,selectedSession,brief,member,permission,handoff,directory,refs,grouped ? reporting ?? (coordinate ? 'final' : undefined) : undefined,ownerContext)
+    const redrafted = plan.note && {memoryRedraft: {receiver: plan.note.receiver}}
     if (roster(job.session)) {
       void postGroupStarts(job.session.id)
-      return job
+      return {...job, ...redrafted}
     }
     void startWork({workspaceId:job.workspace.id,sessionId:job.session.id,requestId:firstRequestId,text,staffToken:member?.token,delegationId:job.delegation.id,generation:job.delegation.generation})
-    return job
+    return {...job, ...redrafted}
   }
   function startWork({workspaceId,sessionId,requestId,text,delegationId:workOrderId,generation,kind,staffToken,hash,merged}:AssignmentStart): Promise<unknown> {
     if (store.deletedReason(workspaceId, sessionId, workOrderId)) return Promise.resolve()
@@ -2680,17 +2739,20 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       // The session's issue and the delegation's stored reason are the user-facing failure record.
     })
   }
-  async function follow(sourceId:string, text:string, workspaceId:string, workOrderId:string, handoff?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting) {
+  async function follow(sourceId:string, text:string, workspaceId:string, workOrderId:string, handoff?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[]) {
     current()
     if (refs?.length) inputAttachments?.assertReferenceScope?.(workspaceId,refs)
+    if (memoryRefs?.length && !ordersMemory()) return workspaceError(409, '这一轮用到了主人的个人记忆，补充里不能带上，请主人在新对话里重新说一次。')
     const delegation = store.delegation(workspaceId,workOrderId)
     const session = store.session(workspaceId,delegation.sessionId)
+    const plan = orderMemoryPlan(roster(session) ? workspaceId : undefined, memoryRefs, delegation.staffId)
+    if (plan.handoff) handoff = undefined
     if (roster(session)) {
       const nextReporting = reporting ?? (coordinate && !delegation.reporting ? 'each' : undefined)
-      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting)
+      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note)
       if (store.delegation(workspaceId, workOrderId).generation !== delegation.generation) groups?.loaded(session.id)?.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
       void postGroupStarts(session.id)
-      return {workspace:store.workspace(workspaceId), delegation, session, state}
+      return {workspace:store.workspace(workspaceId), delegation, session, state, ...plan.note && {memoryRedraft: {receiver: plan.note.receiver}}}
     }
     if (refs?.length) return workspaceError(409, '请在工作区群聊补充这些材料')
     const state = store.queueFollow(sourceId,text,workspaceId,workOrderId,delegation.staffId ? activeMember(workspaceId,delegation.staffId).token : undefined,handoff)

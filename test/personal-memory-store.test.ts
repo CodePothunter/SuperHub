@@ -54,6 +54,18 @@ describe('个人记忆库', () => {
     } finally { store.close() }
   })
 
+  it('按原话来源回查抽出的私事版本（④ 带记忆的文件）：只含个人私事，没抽出私事的来源为空', () => {
+    const root = tempRoot(dirs)
+    const store = new PersonalMemoryStore(root, {now: () => now})
+    try {
+      store.registerSource(source('我有一本青岚谱字帖', 'group:g1:3'))
+      const {refs} = store.commitExtraction('group:g1:3', 'v1', 'p1', [checked('主人有一本青岚谱字帖')])
+      expect(store.sourceFactRefs(['group:g1:3', 'group:g1:9'])).toEqual(refs)
+      expect(store.sourceFactRefs(['group:g1:9'])).toEqual([])
+      expect(store.sourceFactRefs([])).toEqual([])
+    } finally { store.close() }
+  })
+
   it('重启后来源、事实、代次和档位都在，已有的抽取不会重复写', () => {
     const root = tempRoot(dirs)
     let store = new PersonalMemoryStore(root, {now: () => now})

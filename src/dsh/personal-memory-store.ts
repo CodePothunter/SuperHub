@@ -750,6 +750,14 @@ export class PersonalMemoryStore {
     const at = this.at()
     this.tx(() => { for (const ref of refs) this.run('INSERT OR IGNORE INTO tool_refs(turn_id,fact_id,revision,at) VALUES(?,?,?,?)', [turnId, ref.factId, ref.revision, at]) })
   }
+  /** ④：从这些原话来源抽出的个人私事的全部版本（含已忘记、已替代的：文件里写下的原文不会因此消失）。 */
+  sourceFactRefs(sourceIds: readonly string[]): MemoryRef[] {
+    if (!sourceIds.length) return []
+    const marks = sourceIds.map(() => '?').join(',')
+    return this.all(`SELECT DISTINCT fs.fact_id, fs.revision FROM fact_sources fs JOIN facts f ON f.fact_id=fs.fact_id AND f.revision=fs.revision
+      WHERE fs.source_id IN (${marks}) AND f.kind IN ('self','preference','state')`, [...sourceIds])
+      .map(row => ({factId: str(row.fact_id)!, revision: num(row.revision)}))
+  }
   toolRefs(turnId: string): MemoryRef[] {
     return this.all('SELECT fact_id, revision FROM tool_refs WHERE turn_id=?', [turnId]).map(row => ({factId: str(row.fact_id)!, revision: num(row.revision)}))
   }

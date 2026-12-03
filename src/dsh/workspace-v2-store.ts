@@ -1,4 +1,5 @@
 import { isEngagementReporting, type EngagementDecision, type EngagementReporting, type OwnerAction } from '../core/workspace-engagement.ts'
+import { mergeMemoryRefs, type MemoryRef } from '../core/personal-memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -68,6 +69,13 @@ export interface GroupStart {
   inputAttachments?: ChatInputAttachment[]
   /** The staff member the owner named: the line @-mentions them. Absent: the liaison member decides whom to @. */
   staffId?: string
+  /**
+   * ④：交办里可能带着的个人记忆版本（起草它的接口人回合用过的）。群行照样盖上，发给成员前按接收者现查。
+   * 已按接收者核对、不带私事重拟过的交办没有这一项。
+   */
+  memoryRefs?: MemoryRef[]
+  /** ④：交办因接收者不能用其中的私事而不带私事重拟过：贴出交办前先给主人留一条说明（不写私事）。 */
+  memoryNote?: {receiver: string; refs: MemoryRef[]}
 }
 
 export interface LiaisonOwnerTurn { requestId: string; messageId: string; text: string }
@@ -91,6 +99,10 @@ export interface LiaisonDialogueRequest {
 }
 
 export interface LiaisonOrderContext {
+  /** ④：起草这张工单的接口人回合用过的个人记忆版本（宿主按原生上下文核出，不由模型标注），按接收者核对后留下的部分。 */
+  memoryRefs?: MemoryRef[]
+  /** ④：交办已不带私事重拟（给主人的说明）。 */
+  memoryNote?: {receiver: string; refs: MemoryRef[]}
   actionRequestId?: string
   original: LiaisonOwnerTurn
   source: LiaisonOwnerTurn
@@ -387,6 +399,11 @@ interface Board {
   commands?: Record<string, OwnerCommand>
   /** Liaison work for roster groups whose group line is not posted yet. */
   groupStarts?: GroupStart[]
+  /**
+   * ④：工单产物（交办说明、简介）的个人记忆印章，按工单 ID。`[]` 是已核实不带私事；没有这一项的是 ② 之前或未接入的旧单。
+   * 与订单记录分开存，不进工单视图。
+   */
+  orderMemory?: Record<string, MemoryRef[]>
   liaisonDialogues?: Record<string, LiaisonDialogueRecord>
   /** Bound, changed and removed project directories of workspaces, oldest first. */
   directoryChanges?: { workspaceId: string; at: string; from?: string; to?: string }[]
@@ -1254,6 +1271,8 @@ export class WorkspaceV2Store {
         row.orderId = id
         row.intakeSeq = intake.source
         row.generation = order.generation
+        // 协调写的工单标题和承诺可能转述了它读到的私事：工单印章取这次判断的输入（④）。
+        if (!existing) (board.orderMemory ??= {})[id] = mergeMemoryRefs(decision.memoryRefs)
       }
       if (answer?.orderId && !job.orderId) {
         row.orderId = answer.orderId
@@ -1280,6 +1299,8 @@ export class WorkspaceV2Store {
           advance(board, order)
           row.generation = order.generation
           order.promise = promise.slice(0, 8000)
+          // 改写后的结果约定出自这次判断：它读过的个人记忆版本并进工单印章（④），重拟时不再把它当作干净简介。
+          if (decision.memoryRefs?.length) (board.orderMemory ??= {})[order.id] = mergeMemoryRefs(board.orderMemory?.[order.id], decision.memoryRefs)
           for (const action of Object.values(actions)) {
             if (action.orderId === order.id && !action.resolved && action.generation !== order.generation) action.resolved = true
           }
@@ -2038,6 +2059,8 @@ export class WorkspaceV2Store {
         }
         session.delegationIds.push(delegation.id)
         board.delegations.push(delegation)
+        // 主人在页面上亲手填的简介不涉及私事（④：群里重新起草时可以按它办）。
+        ;(board.orderMemory ??= {})[delegation.id] = []
         return { delegation }
       }
       if (requested !== undefined && session.kind !== 'coding') return workspaceError(400, CODING_ONLY)
@@ -2127,6 +2150,7 @@ export class WorkspaceV2Store {
       // The liaison speaks the first turn in its own words; the first hand-over of this owner turn is kept on a retry.
       const liaisonTurns = board.liaisonTurns ??= {}
       liaisonTurns['start-' + mutation.id] = {handoff: handoff ?? assignHandoff(delegation.title, delegation.promise)}
+      if (ownerContext?.memoryRefs) (board.orderMemory ??= {})[delegation.id] = structuredClone(ownerContext.memoryRefs)
       return { workspace, delegation, session }
     })
     const current = this.delegation(result.workspace.id,result.delegation.id)
@@ -2173,9 +2197,41 @@ export class WorkspaceV2Store {
     ;(board.liaisonTurns ??= {})['start-' + mutation.id] = {handoff: said}
     const quoted = source && authorization && source.requestId !== authorization.requestId
       ? text + '\n\n〔主人本次授权〕\n' + authorization.text : text
+    const memoryRefs = ownerContext?.memoryRefs
+    if (memoryRefs) (board.orderMemory ??= {})[delegation.id] = structuredClone(memoryRefs)
     ;(board.groupStarts ??= []).push({kind: 'assign', requestId: 'start-' + mutation.id, workspaceId: workspace.id, sessionId: session.id, orderId: delegation.id, generation: delegation.reporting ? delegation.generation : undefined,
-      handoff: said, original: quoted, ...(staff && {staffId: staff.id}), ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)}})
+      handoff: said, original: quoted, ...(staff && {staffId: staff.id}), ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)},
+      ...memoryRefs?.length && {memoryRefs: structuredClone(memoryRefs)}, ...ownerContext?.memoryNote && {memoryNote: structuredClone(ownerContext.memoryNote)}})
     return { workspace, delegation, session }
+  }
+
+  /** ④：工单产物的个人记忆印章。`undefined` 是 ② 之前或未接入的旧单（未核实），`[]` 是已核实不带私事。 */
+  orderMemoryRefs(orderId: string): MemoryRef[] | undefined {
+    this.current()
+    const refs = this.board.orderMemory?.[orderId]
+    return refs && structuredClone(refs)
+  }
+  /** 兜底补标（只加不减，可以重复执行）：返回补上之后的印章。 */
+  addOrderMemory(orderId: string, refs: readonly MemoryRef[]): MemoryRef[] {
+    this.current()
+    const before = this.board.orderMemory?.[orderId]
+    const next = mergeMemoryRefs(before, refs)
+    if (before && JSON.stringify(before) === JSON.stringify(next)) return structuredClone(next)
+    this.commit(board => { (board.orderMemory ??= {})[orderId] = next })
+    return structuredClone(next)
+  }
+  /** 兜底补标结果通知（只加不减）。 */
+  addResultMemory(resultId: string, refs: readonly MemoryRef[]): boolean {
+    this.current()
+    const row = this.board.resultNotices?.[resultId] ?? this.board.groupEvidence?.[resultId]
+    if (!row || !refs.length) return false
+    const next = mergeMemoryRefs(row.memoryRefs, refs)
+    if (JSON.stringify(row.memoryRefs ?? []) === JSON.stringify(next)) return false
+    this.commit(board => {
+      const target = board.resultNotices?.[resultId] ?? board.groupEvidence?.[resultId]
+      if (target) target.memoryRefs = next
+    })
+    return true
   }
 
   /** Roster groups' liaison work whose line is not in the group yet. */
@@ -2195,7 +2251,8 @@ export class WorkspaceV2Store {
    * group line is the delivery). The owner's words come first: a review in flight will not follow up; new terms allow a
    * new follow-up. Replays return the saved state.
    */
-  groupFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, handoffInput?: string, inputAttachments?: ChatInputAttachment[], reporting?: EngagementReporting): 'queued' | 'sent' {
+  groupFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, handoffInput?: string, inputAttachments?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[],
+    memoryNote?: GroupStart['memoryNote']): 'queued' | 'sent' {
     this.current()
     const handoff = handoffOf(handoffInput)
     const job = this.delegation(workspaceId, workOrderId)
@@ -2218,8 +2275,10 @@ export class WorkspaceV2Store {
       delete order.autoFollowUps
       if (reporting) order.reporting = reporting
       if (order.reporting) advance(board, order)
+      if (memoryRefs?.length) (board.orderMemory ??= {})[job.id] = mergeMemoryRefs(board.orderMemory?.[job.id], memoryRefs)
       ;(board.groupStarts ??= []).push({kind: 'follow', requestId, workspaceId, sessionId: session.id, orderId: job.id, generation: order.reporting ? order.generation : undefined, handoff: said, original: text,
-        ...(job.staffId && {staffId: job.staffId}), ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)}})
+        ...(job.staffId && {staffId: job.staffId}), ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)},
+        ...memoryRefs?.length && {memoryRefs: mergeMemoryRefs(memoryRefs)}, ...memoryNote && {memoryNote: structuredClone(memoryNote)}})
 
       return 'queued' as const
     })

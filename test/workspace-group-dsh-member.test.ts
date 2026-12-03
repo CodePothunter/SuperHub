@@ -664,7 +664,7 @@ describe('DSH 成员与个人记忆', () => {
     expect(t.sessions.member('res')?.memory).toBeUndefined()
   })
 
-  it('回放进来的群行带着记忆：会话记下这些版本，之后撤回时换新会话；本轮没注入记忆就不挡转交', async () => {
+  it('回放进来的群行带着记忆：会话记下这些版本，之后撤回时换新会话；与私聊“本段用过”同一口径，④ 未接手的转交照样挡住', async () => {
     const t = setup(), { sink } = sinkLog(), m = memoryPort()
     const refs = [{ factId: 'f-2', revision: 3 }]
     await t.runner.run(t.call('c1', { workOrderId: undefined, memory: { reader, turnId: 't1', port: m.port, inputRefs: refs } }), sink)
@@ -673,7 +673,10 @@ describe('DSH 成员与个人记忆', () => {
     expect(t.sessions.member('res')?.memory).toEqual(refs)
     expect(t.sessions.live('c1')?.memory).toEqual(refs)
     expect(m.deliveries).toEqual([])
-    expect(t.runner.memoryTouched(sent.sessionId)).toBe(false)
+    // 只读的核对不改会话；真正挡下转交时才标记下一回合换新会话。
+    expect(t.runner.memoryUsed(sent.sessionId)).toBe(true)
+    expect(t.sessions.member('res')?.memoryFresh).toBeUndefined()
+    expect(t.runner.memoryTouched(sent.sessionId)).toBe(true)
     t.host.turn(sent.sessionId, sent.requestId, emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
     m.revoke()
     await t.runner.run(t.call('c2', { workOrderId: undefined, memory: { reader, turnId: 't2', port: m.port } }), sink)
