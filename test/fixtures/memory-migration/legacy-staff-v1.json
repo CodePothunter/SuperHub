@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "members": [
+    {
+      "id": "daoyi",
+      "name": "道医",
+      "brief": "健康问答",
+      "memberships": [
+        {
+          "workspaceId": "ws-health",
+          "duty": "答疑"
+        }
+      ],
+      "executor": "dsh"
+    }
+  ],
+  "native": {},
+  "dependencies": {},
+  "generations": {},
+  "receipts": {},
+  "memories": [
+    {
+      "id": "v1-exp",
+      "version": 1,
+      "staffId": "daoyi",
+      "workspaceId": "ws-health",
+      "text": "道医先问清练字时长",
+      "status": "active",
+      "at": "2026-11-01T08:00:00.000Z",
+      "source": "owner"
+    }
+  ],
+  "shares": [
+    {
+      "id": "v1-share",
+      "memoryId": "v1-exp",
+      "workspaceId": "ws-health",
+      "targetWorkspaceId": "ws-dev",
+      "targetStaffId": "planner",
+      "text": "先问清时长"
+    }
+  ]
+}

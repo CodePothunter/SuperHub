@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "scope": "__SCOPE__",
+  "receipts": {},
+  "rows": {
+    "material:saved-1": {
+      "id": "material:saved-1",
+      "source": {
+        "kind": "group",
+        "workspaceId": "ws-health",
+        "sessionId": "g-health",
+        "messageId": "g-1"
+      },
+      "sourceLabel": "群聊",
+      "title": "字帖练习记录",
+      "author": "主人",
+      "at": "2026-11-02T08:00:00.000Z",
+      "version": "v1",
+      "state": "saved",
+      "savedAt": "2026-11-03T08:00:00.000Z",
+      "tags": [
+        "字帖"
+      ],
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "material:candidate-1": {
+      "id": "material:candidate-1",
+      "source": {
+        "kind": "group",
+        "workspaceId": "ws-health",
+        "sessionId": "g-health",
+        "messageId": "g-2"
+      },
+      "sourceLabel": "群聊",
+      "title": "推荐：练习周报",
+      "author": "道医",
+      "at": "2026-11-04T08:00:00.000Z",
+      "version": "v1",
+      "state": "candidate",
+      "reason": "模型推荐",
+      "tags": [
+        "周报"
+      ],
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "seen": {
+    "material:old-ignored": "ignored",
+    "material:old-reviewed": "reviewed"
+  }
+}

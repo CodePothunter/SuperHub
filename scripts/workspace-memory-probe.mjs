@@ -3,10 +3,14 @@
  *
  * - 记录每一次实际发出的模型请求：属于哪个会话、是个人记忆的哪一步还是回合请求、里面有没有测试标记和记忆版本标记、模型的答复。
  * - 屏障：`hold` 打开时，到达的“抽取”请求先停住，`release` 才放行（模拟后台还没跑完）；关掉后新的抽取照常（前台补查）。
+ * - `CHIEF_MEMORY_PROBE_HOLD_FILE=<文件>`：宿主启动时该文件存在，屏障一开始就打开（启动即开始的历史回填也会停在抽取前）。
+ * - `CHIEF_MEMORY_PROBE_WATCH=甲|乙`：每条请求另记系统放进去的内容里出现了哪些给定片段（`watched`），供核对做法有没有送到。
  * - `CHIEF_MEMORY_PROBE_FAKE=1`：不连真实模型，按固定脚本作答（合成脑套件）。不设时一律透传，只记录。
  *   主人对接口人说“你记得我什么”“记住：……”“忘掉……那件事”时，脚本按原话调用 chief_memory（记忆页验收用，子任务 ③）。
  * - 每条回合请求另记本轮记忆块里的事实行（`facts`），供“下一轮立即生效”的核对。
  */
+import { existsSync } from 'node:fs'
+
 export const inject = ['llm', 'webServer', 'connection']
 
 const MARK = /MEMTEST-[^\s\-，。、；：（）「」『』"'\\]+-\d+/g
@@ -17,6 +21,7 @@ const PROMPTS = {
   pick: '从候选里挑出回答主人这句话真正需要的个人背景',
 }
 const fake = process.env.CHIEF_MEMORY_PROBE_FAKE === '1'
+const WATCH = (process.env.CHIEF_MEMORY_PROBE_WATCH ?? '').split('|').filter(Boolean)
 const said = message => (Array.isArray(message?.content) ? message.content : []).filter(b => b?.type === 'text').map(b => b.text ?? '').join('\n')
 const systemText = request => (typeof request.system === 'string' ? request.system : JSON.stringify(request.system ?? ''))
   + '\n' + (request.messages ?? []).filter(m => m.role === 'system').map(said).join('\n')
@@ -148,7 +153,7 @@ function fakeResponse(request) {
 
 export function apply(ctx) {
   const rows = []
-  let serial = 0, hold = false
+  let serial = 0, hold = !!process.env.CHIEF_MEMORY_PROBE_HOLD_FILE && existsSync(process.env.CHIEF_MEMORY_PROBE_HOLD_FILE)
   let releaseHeld = () => {}, held = new Promise(resolve => { releaseHeld = resolve })
   ctx.on('llm/stream', (request, next) => {
     const kind = kindOf(request)
@@ -157,7 +162,7 @@ export function apply(ctx) {
     const own = JSON.stringify((request.messages ?? []).filter(m => m.role !== 'system' && m.role !== 'user'))
     const identity = /〔群成员身份〕你是「([^」]+)」/.exec(whole)?.[1]
     const row = {id: ++serial, at: new Date().toISOString(), sessionId: request.sessionId ?? null, kind, identity: identity ?? null,
-      marks: [...new Set(whole.match(MARK) ?? [])], nums: [...new Set(whole.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], ownNums: [...new Set(own.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], binding: whole.includes(BINDING), contextBinding: contextBinding(request), facts: kind === 'turn' ? boundFacts(request).slice(0, 10) : [],
+      marks: [...new Set(whole.match(MARK) ?? [])], nums: [...new Set(whole.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], ownNums: [...new Set(own.match(/(?<![0-9])[0-9]{6}(?![0-9])/g) ?? [])], binding: whole.includes(BINDING), watched: WATCH.filter(piece => whole.includes(piece)), contextBinding: contextBinding(request), facts: kind === 'turn' ? boundFacts(request).slice(0, 10) : [],
       lastUser: said((request.messages ?? []).findLast(m => m.role === 'user' && m.source?.kind !== 'runtime-context')).slice(0, 600),
       held: false, reply: ''}
     // 测试标记在系统内容里第一次出现的位置附近，供失败时判断是哪一段带进来的。

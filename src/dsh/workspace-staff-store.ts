@@ -1091,6 +1091,23 @@ export class WorkspaceStaffStore {
       authorized:entries.map(({id,version})=>({id,version})),scope:this.scope,authority}
   }
 
+  /**
+   * 经验查询的准入，与 selectExperience 开头同一关：工作区存在且未归档，具名成员仍在该区且没有退役。
+   * ⑤ 新库的做法入口不调用旧选择器，但名册仍在这里，所以先过这一关，已移出的成员和旧版一样拿不到做法。
+   */
+  admitExperienceQuery(query: Pick<ExperienceQuery,'workspaceId'|'staffId'>) {
+    if (query.workspaceId) {
+      this.workspace(query.workspaceId)
+      if (this.archived(query.workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
+    }
+    this.authorityFor(this.read(),query.workspaceId,query.staffId)
+  }
+
+  /** 成员是否仍在该区（不给工作区时只看是否退役）。⑤ 新入口判断转交来源和“成员本人专属”时用，与旧选择器的名册判断相同。 */
+  experienceMemberActive(staffId: string, workspaceId?: string) {
+    return activeMembers(this.read(),workspaceId).some(member=>member.id===staffId)
+  }
+
   staffOwnExperience(workspaceId: string, staffId: string): ExperienceRef[] {
     const db = this.read()
     if (!activeMembers(db,workspaceId).some(member=>member.id===staffId)) return []

@@ -53,11 +53,13 @@ import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
 import { commandExperienceEvidence, readExperienceEvidence } from './workspace-experience-evidence.ts'
 import { NativeExperience } from './workspace-native-experience.ts'
-import { groupSourceId, liaisonSourceId, memoryBindingLine, mergeMemoryRefs, stripMemoryBlocks, type MemoryRef, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
+import { groupSourceId, liaisonSourceId, memoryBindingLine, mergeMemoryRefs, stripMemoryBlocks, type MemoryExecutor, type MemoryRef, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
 import { createPersonalMemory, llmMemoryModel, memorySourceWorkspace } from './personal-memory.ts'
 import { NativePersonalMemory } from './personal-memory-native.ts'
 import type { MemoryDirectory } from './workspace-memory-control.ts'
 import { workspaceMemoryRoutes } from './workspace-memory-routes.ts'
+import { diskHistory, legacyPaths, legacySync, runLegacyBackfill } from './memory-legacy-migration.ts'
+import { practiceExperience, shadowStats, switchingExperience } from './memory-practice-experience.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import { isRosterGroup, workspaceScope, WorkspaceV2Store } from './workspace-v2-store.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -246,14 +248,14 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       }) })
     releases.push(() => learning.dispose())
     const brainDocument = (name: string) => { try { return readFileSync(join(root, name), 'utf8') } catch { return undefined } }
-    const experience: WorkspaceExperiencePort = {
-      selectExperience: query => ({...staffStore.selectExperience(query),
-        behavior: confirmedWorkBehavior({me: brainDocument('me.md'), agents: brainDocument('AGENTS.md')})}),
+    const workBehavior = () => confirmedWorkBehavior({me: brainDocument('me.md'), agents: brainDocument('AGENTS.md')})
+    /** 旧选择器（legacy / both 档的供给方）。⑤ 切到 memory 档后不再调用。 */
+    const legacyExperience: WorkspaceExperiencePort = {
+      selectExperience: query => ({...staffStore.selectExperience(query), behavior: workBehavior()}),
       assertExperienceCurrent: selection => staffStore.assertExperienceCurrent(selection),
       recordExperienceDelivery: (selection, target, entries) => staffStore.recordExperienceDelivery(selection, target, entries),
       staffOwnExperience: (workspaceId, staffId) => staffStore.staffOwnExperience(workspaceId, staffId),
     }
-    const nativeExperience = new NativeExperience(experience, learningProblem)
 
     // ───────────── 个人记忆 ─────────────
     /**
@@ -297,6 +299,19 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       problem: (message, detail) => ctx.logger.info('个人记忆：%s %s', message, detail ? JSON.stringify(detail).slice(0, 300) : ''),
     })
     releases.push(() => personalMemory.close())
+    // ⑤ 工作做法的供给方按 personalMemory.mode() 每轮现读：legacy 旧选择器；both 旧选择器供给、新库影子比对；memory 只用新库。
+    const experience: WorkspaceExperiencePort = switchingExperience({mode: () => personalMemory.mode(), legacy: legacyExperience,
+      memory: practiceExperience({memory: personalMemory, scope: brainScope, behavior: workBehavior, problem: learningProblem,
+        sync: legacySync(personalMemory, legacyPaths(root, brainScope).staff),
+        // 名册仍由旧 staff 存储管：已移出、已退役的成员和归档区，与旧选择器一样拒绝。
+        admit: query => staffStore.admitExperienceQuery(query),
+        memberActive: (staffId, workspaceId) => staffStore.experienceMemberActive(staffId, workspaceId),
+        executor: (workspaceId, staffId) => {
+          if (!workspaceId) return undefined
+          try { return memoryRoster(workspaceId).find(member => member.id === staffId)?.kind as MemoryExecutor | undefined } catch { return undefined }
+        }}),
+      stats: shadowStats(personalMemory), problem: learningProblem})
+    const nativeExperience = new NativeExperience(experience, learningProblem)
     {
       const state = personalMemory.diagnostics()
       if (!state.available) ctx.logger.warn('个人记忆库没有打开（%s），本次运行不登记、不召回。', state.reason ?? 'unknown')
@@ -367,6 +382,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     let titled: string | undefined
     /** 最近一次拿到的接口人 Agent（插话打断和换段检查用）。 */
     let hqAgent: Agent | undefined
+    /** 接口人会话第一次打开（启动时在续写恢复之后异步打开）。历史回填等它，才读得到当前绑定段里的原生输入。 */
+    let liaisonOpened: () => void = () => {}
+    const liaisonOpen = new Promise<void>(resolve => { liaisonOpened = resolve })
     /** 已经带上接口人设定的 Agent 实例（会话卸载后重新加载会是新实例）。 */
     const briefed = new WeakSet<Agent>()
     const liaisonDir = join(chiefHome, 'liaison')
@@ -518,7 +536,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         toolVisibility.attach(agent)
         applyModel(agent)
       }
-      if (sessionId === hqSession()) hqAgent = agent
+      if (sessionId === hqSession()) { hqAgent = agent; liaisonOpened() }
       return agent
     }
     const hq = () => openLiaison(hqSession(), !traces.binding)
@@ -1216,7 +1234,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())
     const v2Routes = workspaceV2Routes({ staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
-      memory: personalMemory, memoryInOrders,
+      memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
@@ -1228,6 +1246,27 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     v2Routes.recover()
     // 运行时接好了：开始处理待抽取的原话（含重启前登记、尚未处理完的）。
     personalMemory.resume()
+    // ⑤ 迁移命令留下的历史回填请求：后台按来源流续跑（只登记来源，抽取在记忆队列里排在实时来源之后）。
+    // 主人关掉了个人记忆时不回填：实时发言此时也不登记，历史原话同样不该悄悄进库；重新打开后下次启动接着跑。
+    if (settings.get().personalMemory !== false) {
+      const backfill = runLegacyBackfill(personalMemory, () => ({
+        ...diskHistory(root, brainScope, () => {
+          const rows = superhub.receipts().map(({source}) => ({requestId: source.requestId, text: source.text, at: source.receivedAt,
+            ...source.context && {context: source.context}}))
+          // 接口人当前绑定的原生会话里认出的主人输入（不带当时的页面上下文，按无区处理，只给接口人）。
+          const native = (hqAgent?.session?.snapshotEvents() ?? []).flatMap(event => nativeIntakeSource([event]) ?? [])
+          return [...rows, ...native.flatMap(source => source.at ? [{requestId: source.requestId, text: source.text, at: source.at}] : [])]
+        }, context => {
+          const focus = workspaceStore.focus(context, true)
+          if (focus && workspaceArchived(focus.workspace)) return null
+          return memorySourceWorkspace(context, () => focus)
+        }),
+        liaisonSessionId: baseId(),
+      }), (message, detail) => ctx.logger.info('个人记忆：%s %s', message, detail ? JSON.stringify(detail).slice(0, 300) : ''),
+      // 不在这里主动打开接口人：启动流程要先恢复续写再打开，抢先打开可能绑错段。最多等一分钟，打不开就只用收件回执。
+      () => new Promise<void>(resolve => { const timer = setTimeout(resolve, 60_000); timer.unref?.(); void liaisonOpen.then(() => { clearTimeout(timer); resolve() }) }))
+      releases.push(backfill.stop)
+    }
     materials.refresh()
     releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
       activeLiaison: id => liaisonActive && id === hqSession(),

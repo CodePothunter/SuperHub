@@ -844,7 +844,8 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
       if (limit?.exclude?.some(p => samePrincipal(p, me)) || limit?.only && !limit.only.some(p => samePrincipal(p, me))) continue
       const base: MemoryPractice = {...view(fact), audience, sourceLabel: (fact.sourceLabel ?? 'unsourced') as MemoryPractice['sourceLabel'],
         ...fact.purpose ? {purpose: fact.purpose} : {}, ...fact.evidence ? {evidence: fact.evidence as MemoryPractice['evidence']} : {},
-        ...fact.domains ? {domains: fact.domains} : {}, ...fact.taskTypes ? {taskTypes: fact.taskTypes} : {}}
+        ...fact.domains ? {domains: fact.domains} : {}, ...fact.taskTypes ? {taskTypes: fact.taskTypes} : {},
+        ...fact.situation ? {situation: fact.situation} : {}, ...fact.boundary ? {boundary: fact.boundary} : {}}
       const legacyId = memory.legacyLinksOfFact(fact.factId, fact.revision)
       if (legacyId) base.legacyId = legacyId
       const own = audience.kind === 'shared'
@@ -885,11 +886,14 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
         return conflict('主人驳回过这条做法')
       }
       const previous = memory.legacyFact(item.legacyId)
+      // 主人在记忆页忘掉过这条做法：旧存储后来的版本不能把它带回来。
+      if (previous && memory.latestFact(previous.factId)?.forgotten) return conflict('主人忘记过这条做法')
       const fact = memory.insertPractice({...previous ? {factId: previous.factId} : {}, text: item.text.trim(), topic: topicOf(item.text),
         ...item.audience.workspaceId ? {workspaceId: item.audience.workspaceId} : {}, ...item.audience.kind === 'staff' ? {staffId: item.audience.staffId} : {},
         audience: JSON.stringify(item.audience), sourceLabel: item.sourceLabel, ...item.purpose ? {purpose: item.purpose} : {},
         ...item.domains ? {domains: item.domains} : {}, ...item.taskTypes ? {taskTypes: item.taskTypes} : {}, ...item.evidence ? {evidence: item.evidence} : {},
         ...item.dependsOn ? {dependsOn: item.dependsOn} : {}, ...item.expiresAt ? {expiresAt: item.expiresAt} : {},
+        ...item.situation ? {situation: item.situation} : {}, ...item.boundary ? {boundary: item.boundary} : {},
         observedAt: isoDay(item.observedAt) ? new Date(item.observedAt).toISOString() : now().toISOString(), status: item.status})
       for (const ref of item.sources ?? []) {
         const row = memory.sourceRow(ref.sourceId, ref.revision)

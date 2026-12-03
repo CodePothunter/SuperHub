@@ -145,6 +145,22 @@ npm pack
 
 经验默认保留在原工作区。需要跨区复用时，由你选择共享文字、接收范围、用途和有效期。这个有效期控制接收方的使用授权，条目的状态仍在来源区管理。接收方只看到获准的摘录。共享撤回或来源停用后，后续任务会重新核对可用版本。
 
+### 把旧经验和历史聊天迁入个人记忆
+
+升级到带个人记忆的版本后，已有的经验和过去的聊天要用一条命令迁进记忆库（`ops/superhub-memory/`）。命令只输出计数和清单标识，不输出正文；迁移期间不改动旧文件，旧文件会先备份。
+
+```sh
+# 先停掉 SuperHub 宿主（宿主运行时旧文件随时会变，清单标识也跟着变）：
+superhub memory-migrate --brain <第二大脑> --check            # 只看：各类经验、整理队列、资料库和历史聊天的数量，以及清单标识
+superhub memory-migrate --brain <第二大脑> --apply <清单标识>  # 导入经验、写下历史回填请求，进入新旧并行比对
+# 重新启动宿主，后台按会话回填历史聊天里你说过的话；等它跑完：
+superhub memory-migrate --brain <第二大脑> --verify           # 核对映射、回填进度和并行比对结果
+# 确认无误后，再停一次宿主：
+superhub memory-migrate --brain <第二大脑> --finish            # 切到只用新记忆库，清掉资料库候选，删除迁移备份
+```
+
+`--check` 在宿主运行时也能跑，只是那时拿到的标识可能在停宿主前就过期了；`--apply` 遇到这种情况会拒绝，重新 `--check` 即可。宿主运行后旧文件会变，`--check` 和 `--verify` 显示的 `manifest` 也随之改变。`--apply` 当时用的清单标识会记在记忆库里，`--verify` 输出中的 `appliedManifest` 就是它。`--finish` 不带标识时，直接使用这个记下的标识。如果带上标识，必须与它一致。中途中断的 `--apply` 也用原来的标识重跑。每一步中途被打断都可以原样重跑，结果相同。切换前后都能用 `--rollback` 回到旧的经验选择；默认同时关掉个人记忆召回，加 `--keep-recall` 则保留。
+
 ### 在手机上接着做
 
 已登录 DSH Web 时，可以打开同一站点的 `/chief/m/`。也可以在桌面的「设置」启用独立手机访问并设置密码，再从手机浏览器打开显示的地址。独立端口使用 HTTP，跨公网访问时请配置 HTTPS 反向代理。
@@ -231,7 +247,7 @@ npm pack
 
 ## 数据存放
 
-业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，定时安排位于 `ops/superhub-schedules.json`。已存资料及图文交付的配图分别位于 `ops/superhub-library/` 与 `ops/superhub-v2-document-media/`，备份第二大脑时一并保留。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
+业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，个人记忆（含迁入的工作做法）位于 `ops/superhub-memory/`，定时安排位于 `ops/superhub-schedules.json`。已存资料及图文交付的配图分别位于 `ops/superhub-library/` 与 `ops/superhub-v2-document-media/`，备份第二大脑时一并保留。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
 
 链接器的方案、绑定和回执保存在第二大脑的 `ops/superhub-connector-studio/`。密钥原文由 DSH 主机的凭据服务保存，默认使用 `$DSH_HOME/.credentials.yaml`。备份该文件时应按凭据文件保护。[链接器的数据流向与安全边界](docs/connectors.md)
 
