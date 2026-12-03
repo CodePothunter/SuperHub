@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS facts(
   topic TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]', text TEXT NOT NULL, subject_key TEXT, aspect_key TEXT,
   workspace_id TEXT, staff_id TEXT, audience TEXT, source_label TEXT, purpose TEXT, domains TEXT, task_types TEXT,
   evidence TEXT, depends_on TEXT, expires_at TEXT, observed_at TEXT NOT NULL, valid_from TEXT, status TEXT NOT NULL,
-  replaces_revision INTEGER, forgotten_at TEXT, dependency_broken INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+  replaces_revision INTEGER, forgotten_at TEXT, dependency_broken INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, extra TEXT,
   UNIQUE(fact_id, revision));
 CREATE INDEX IF NOT EXISTS facts_identity ON facts(workspace_id, kind, subject_key, aspect_key);
 CREATE INDEX IF NOT EXISTS facts_visible ON facts(status, workspace_id, observed_at);
@@ -190,6 +190,8 @@ export class PersonalMemoryStore {
       const found = this.metaTableExists() ? this.meta('format') : undefined
       if (found && found !== MEMORY_FORMAT) throw new MemoryFormatError(found)
       this.db.exec(SCHEMA)
+      // ⑤ 加的列：旧经验的适用情形与边界。②③ 建的库没有这一列，补上即可（只增不改）。
+      if (!(this.db.prepare(`SELECT 1 AS hit FROM pragma_table_info('facts') WHERE name='extra'`).get())) this.db.exec('ALTER TABLE facts ADD COLUMN extra TEXT')
       // 密钥只在全新空库时生成；已有数据而密钥丢失或损坏时拒绝打开，不让旧的忘记标记悄悄失效。
       const readKey = () => {
         try {
@@ -830,12 +832,14 @@ export class PersonalMemoryStore {
     return this.all(`SELECT s.*, fs.quote_start, fs.quote_end FROM fact_sources fs JOIN sources s ON s.source_id=fs.source_id AND s.revision=fs.source_revision
       WHERE fs.fact_id=? AND fs.revision=? ORDER BY s.seq`, [factId, revision]).map(row => ({...this.source(row), quoteStart: num(row.quote_start), quoteEnd: num(row.quote_end)}))
   }
-  activeGrants(factId: string): {principal: MemoryPrincipal; workspaceId: string; purpose?: string; expiresAt?: string; grantId: string; sourceRevision?: string; shareText?: string; dependsOn?: {id: string; version: string}[]}[] {
+  activeGrants(factId: string): {principal: MemoryPrincipal; workspaceId: string; purpose?: string; expiresAt?: string; grantId: string; sourceRevision?: string; shareText?: string;
+    dependsOn?: {id: string; version: string}[]; legacyShareId?: string}[] {
     return this.all(`SELECT * FROM grants WHERE fact_id=? AND state='active' ORDER BY id`, [factId]).flatMap(row => {
       const principal = principalFromKey(str(row.principal) ?? '')
       if (!principal) return []
       const grant: ReturnType<PersonalMemoryStore['activeGrants']>[number] = {principal, workspaceId: str(row.workspace_id)!, grantId: `grant_${num(row.id)}`}
-      for (const [field, column] of [['purpose', 'purpose'], ['expiresAt', 'expires_at'], ['sourceRevision', 'source_revision'], ['shareText', 'share_text']] as const) {
+      for (const [field, column] of [['purpose', 'purpose'], ['expiresAt', 'expires_at'], ['sourceRevision', 'source_revision'], ['shareText', 'share_text'],
+        ['legacyShareId', 'legacy_share_id']] as const) {
         const value = str(row[column])
         if (value !== undefined) grant[field] = value
       }
@@ -845,7 +849,8 @@ export class PersonalMemoryStore {
     })
   }
   /** 工作做法的全部当前可用版本（只做状态和到期的粗筛，受众由服务判断）。 */
-  practiceRows(): (StoredFact & {audience?: string; sourceLabel?: string; purpose?: string; domains?: string[]; taskTypes?: string[]; evidence?: unknown[]; dependsOn?: {id: string; version: string}[]})[] {
+  practiceRows(): (StoredFact & {audience?: string; sourceLabel?: string; purpose?: string; domains?: string[]; taskTypes?: string[]; evidence?: unknown[];
+    dependsOn?: {id: string; version: string}[]; situation?: string; boundary?: string})[] {
     return this.all(`SELECT f.* FROM facts f WHERE f.kind='practice' AND f.status='active' AND f.forgotten_at IS NULL AND f.dependency_broken=0
       AND (f.expires_at IS NULL OR f.expires_at>?) ORDER BY f.row`, [this.at()]).map(row => {
       const fact = this.fact(row) as ReturnType<PersonalMemoryStore['practiceRows']>[number]
@@ -859,6 +864,9 @@ export class PersonalMemoryStore {
       if (types?.length) fact.taskTypes = types
       if (evidence?.length) fact.evidence = evidence
       if (depends?.length) fact.dependsOn = depends
+      const extra = json<{situation?: unknown; boundary?: unknown} | null>(row.extra, null)
+      if (typeof extra?.situation === 'string' && extra.situation) fact.situation = extra.situation
+      if (typeof extra?.boundary === 'string' && extra.boundary) fact.boundary = extra.boundary
       return fact
     })
   }
@@ -875,6 +883,67 @@ export class PersonalMemoryStore {
 
   legacyLinksOfFact(factId: string, revision: number): string | undefined {
     return str(this.get(`SELECT legacy_id FROM legacy_ids WHERE fact_id=? AND revision=? AND kind='practice' LIMIT 1`, [factId, revision])?.legacy_id)
+  }
+  /** ⑤：这个事实版本对应的旧经验 ID 与旧版本（回放里的旧 experienceRefs 由此翻译）。 */
+  legacyAliases(factId: string, revision: number): {legacyId: string; legacyVersion: string}[] {
+    return this.all(`SELECT legacy_id, legacy_version FROM legacy_ids WHERE fact_id=? AND revision=? AND kind='practice' ORDER BY legacy_id`, [factId, revision])
+      .map(row => ({legacyId: str(row.legacy_id)!, legacyVersion: str(row.legacy_version)!}))
+  }
+  /** ⑤：某类映射里出现过的全部旧 ID（增量对账找已消失的旧对象）。 */
+  legacyIds(kind: MemoryLegacyLink['kind']): string[] {
+    return this.all('SELECT DISTINCT legacy_id FROM legacy_ids WHERE kind=? ORDER BY legacy_id', [kind]).map(row => str(row.legacy_id)!)
+  }
+  /** ⑤：旧分享被撤销、过期或来源已变：对应授权停用。返回停用条数，有变化时推进代次。 */
+  revokeLegacyGrant(legacyShareId: string): number {
+    return this.tx(() => {
+      const changed = num(this.run(`UPDATE grants SET state='revoked' WHERE legacy_share_id=? AND state='active'`, [legacyShareId]).changes)
+      if (changed) this.bumpEpoch()
+      return changed
+    })
+  }
+  /**
+   * ⑤：旧存储里的状态变化（过期、停用、依赖失效或恢复）落到工作做法的当前版本上。只改最新版本，返回是否有变化；
+   * 恢复可用时补回检索索引，停用时移出。
+   */
+  setPracticeStatus(factId: string, revision: number, status: 'active' | 'stopped'): boolean {
+    return this.tx(() => {
+      const latest = this.latestFact(factId)
+      if (!latest || latest.kind !== 'practice' || latest.revision !== revision || latest.forgotten || latest.status === status) return false
+      if (latest.status === 'superseded') return false
+      this.run('UPDATE facts SET status=? WHERE fact_id=? AND revision=?', [status, factId, revision])
+      if (status === 'active') this.run('INSERT INTO fact_fts(rowid,topic,aliases,text) VALUES(?,?,?,?)', [latest.row, indexText(latest.topic), '', indexText(latest.text)])
+      else this.run('DELETE FROM fact_fts WHERE rowid=?', [latest.row])
+      this.bumpEpoch()
+      return true
+    })
+  }
+  /** ⑤：授权 ID（grant_N）对应的事实。 */
+  grantFact(grantId: string): string | undefined {
+    const id = /^grant_(\d+)$/.exec(grantId)?.[1]
+    return id ? str(this.get('SELECT fact_id FROM grants WHERE id=?', [Number(id)])?.fact_id) : undefined
+  }
+  /** ⑤：仍有效的旧分享 ID。 */
+  activeLegacyGrantIds(): string[] {
+    return this.all(`SELECT DISTINCT legacy_share_id FROM grants WHERE state='active' AND legacy_share_id IS NOT NULL ORDER BY legacy_share_id`)
+      .map(row => str(row.legacy_share_id)!)
+  }
+  /**
+   * ⑤：旧存储里已经没有的驳回（主人在幕僚页重新记下或恢复同样的话时，旧存储会解除驳回）：导入的驳回指纹一并解除，
+   * 否则主人重新记下的做法永远迁不进来。同时删掉这条映射，主人以后再驳回时能重新导入。`keep` 是旧存储当前仍有的驳回 ID。
+   */
+  liftLegacyRejections(keep: ReadonlySet<string>): number {
+    return this.tx(() => {
+      let lifted = 0
+      for (const row of this.all(`SELECT fingerprint_id, legacy_id FROM tombstones WHERE algorithm='legacy-rejection' AND lifted_at IS NULL`)) {
+        const legacyId = str(row.legacy_id)
+        if (!legacyId || keep.has(legacyId)) continue
+        this.run('UPDATE tombstones SET lifted_at=? WHERE fingerprint_id=?', [this.at(), str(row.fingerprint_id)!])
+        this.run(`DELETE FROM legacy_ids WHERE legacy_id=? AND kind='tombstone'`, [legacyId])
+        lifted++
+      }
+      if (lifted) this.bumpEpoch()
+      return lifted
+    })
   }
   linkFactSource(factId: string, revision: number, sourceId: string, sourceRevision: string, quote: [number, number] = [0, 0]) {
     this.run(`INSERT OR IGNORE INTO fact_sources(fact_id,revision,source_id,source_revision,quote_start,quote_end) VALUES(?,?,?,?,?,?)`,
@@ -903,7 +972,7 @@ export class PersonalMemoryStore {
   /** 迁移的工作做法：新事实或同一旧 ID 的新版本。 */
   insertPractice(fields: {factId?: string; text: string; topic: string; workspaceId?: string; staffId?: string; audience: string; sourceLabel: string;
     purpose?: string; domains?: readonly string[]; taskTypes?: readonly string[]; evidence?: readonly unknown[]; dependsOn?: readonly {id: string; version: string}[];
-    expiresAt?: string; observedAt: string; status: MemoryStatus}): StoredFact {
+    expiresAt?: string; observedAt: string; status: MemoryStatus; situation?: string; boundary?: string}): StoredFact {
     return this.tx(() => {
       const current = fields.factId ? this.latestFact(fields.factId) : undefined
       const factId = current?.factId ?? `mem_${randomUUID().replaceAll('-', '').slice(0, 16)}`
@@ -911,15 +980,17 @@ export class PersonalMemoryStore {
       // 较早的旧版本补进来时只作历史，不替代较新的现状。
       const older = !!current && fields.observedAt < current.observedAt
       const status: MemoryStatus = older && fields.status === 'active' ? 'superseded' : fields.status
-      if (current?.status === 'active' && status === 'active') this.setFactStatus(current.factId, current.revision, 'superseded')
+      // 较新的停用版本（旧经验过期、被主人停用、依赖失效）同样让当前可用版本退场。
+      if (current?.status === 'active' && !older && (status === 'active' || status === 'stopped')) this.setFactStatus(current.factId, current.revision, 'superseded')
       const result = this.run(`INSERT INTO facts(fact_id,revision,kind,topic,aliases,text,subject_key,aspect_key,workspace_id,staff_id,audience,source_label,
-          purpose,domains,task_types,evidence,depends_on,expires_at,observed_at,status,replaces_revision,created_at)
-          VALUES(?,?,'practice',?,'[]',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          purpose,domains,task_types,evidence,depends_on,expires_at,observed_at,status,replaces_revision,created_at,extra)
+          VALUES(?,?,'practice',?,'[]',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [factId, revision, fields.topic, fields.text, memoryFingerprintText(fields.topic), 'practice', fields.workspaceId ?? null, fields.staffId ?? null,
         fields.audience, fields.sourceLabel, fields.purpose ?? null, fields.domains?.length ? JSON.stringify(fields.domains) : null,
         fields.taskTypes?.length ? JSON.stringify(fields.taskTypes) : null, fields.evidence?.length ? JSON.stringify(fields.evidence) : null,
         fields.dependsOn?.length ? JSON.stringify(fields.dependsOn) : null, iso(fields.expiresAt) ?? null, fields.observedAt, status,
-        current?.revision ?? null, this.at()])
+        current?.revision ?? null, this.at(), fields.situation || fields.boundary
+          ? JSON.stringify({...fields.situation ? {situation: fields.situation} : {}, ...fields.boundary ? {boundary: fields.boundary} : {}}) : null])
       if (status === 'active') this.run('INSERT INTO fact_fts(rowid,topic,aliases,text) VALUES(?,?,?,?)',
         [num(result.lastInsertRowid), indexText(fields.topic), '', indexText(fields.text)])
       this.bumpEpoch()

@@ -27,7 +27,7 @@ import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceRe
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
 import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import type { ExperienceEvidence, ExperienceMemory } from '../core/workspace-experience.ts'
+import type { ExperienceEvidence, ExperienceMemory, WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ExperienceLearning, VerifiedExperienceOriginal } from './workspace-experience-learning.ts'
 import { WorkspaceFollowup } from './workspace-followup.ts'
 import { fileVersion, groupResults, WorkspaceResultNotices, type GroupResultLine, type StoredResult } from './workspace-notices.ts'
@@ -67,6 +67,8 @@ interface Options {
   /** ④ 的 memoryInOrders 开关（每次现读，缺省开）。 */
   memoryInOrders?: () => boolean
   liaisonTrace?: () => string
+  /** 执行器共用的做法入口（⑤ 按档位切换供给方）。学习核对引用用它，没给时用旧选择器。 */
+  experience?: Pick<WorkspaceExperiencePort, 'selectExperience'>
   staff?:WorkspaceStaffStore; store: WorkspaceV2Store; source: V2DialogueSource; timeZone?: string; now?: () => Date; approvals?: WorkspaceApprovals
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
   review?: AcceptanceReviewer
@@ -193,7 +195,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -865,10 +867,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (!refs?.length) return true
     if (!staff) return false
     const local = [...staff.experienceMemories(workspaceId), ...staff.experienceMemories()]
-    const authorized = staff.selectExperience({workspaceId, staffId, task: ''}).authorized
+    const authorized = (experience ?? staff).selectExperience({workspaceId, staffId, task: ''}).authorized
     return refs.every(ref => {
       const memory = local.find(item => item.id === ref.id && (!item.staffId || item.staffId === staffId))
-      if (!memory) return false
+      // 新记忆库里的做法（⑤ memory 档盖的是新 ID）：只按当前授权判断。
+      if (!memory) return ref.id.startsWith('mem_') && authorized.some(entry => entry.id === ref.id && entry.version === ref.version)
       if (authorized.some(entry => entry.id === ref.id && entry.version === ref.version)) return true
       if (!replacementOf || memory.workspaceId !== workspaceId) return false
       // Only a file that is itself the replacement can still reference the version it supersedes.

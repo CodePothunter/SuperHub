@@ -29,7 +29,8 @@ function fixture(stream:NonNullable<Llm['stream']>) {
   const job = board.createDelegation(key(),workspace,{title:'本次交付'},{id:person.id,name:person.name,token:info().token}).delegation
   const session = board.session(workspace.id,job.sessionId)
   const ctx = {get:(n:string)=>n==='llm' ? {stream} : undefined} as unknown as HostContext
-  const source = createV2DialogueSource({ctx,scope,root,staff:{context:info,current:c=>staff.assertCurrent(c),
+  // 具名工单的做法只经执行器共用的入口送达（⑤ 去掉了直接读旧条目的兜底）。
+  const source = createV2DialogueSource({ctx,scope,root,experience:staff,staff:{context:info,current:c=>staff.assertCurrent(c),
     used:(c:StaffContext,id)=>staff.markUsed(c,id),model:()=>({provider:'fixture',model:'brief'})}})
   const send = (text:string) => source.send(session,{id:randomUUID(),text,workOrderId:job.id,context:board.context(session,job.id)},new AbortController().signal)
   return {staff,board,workspace,person,session,job,source,info,send,revoke,entry}
@@ -47,7 +48,7 @@ it('only replays same-order speech from the active staff context, retains the ow
     yield {type:'text-delta',text:n===1 ? '工单回报\n蓝纸鹤交付成功' : n===2 ? '应丢弃的结果' : '工单回报\n新的无关结果'}
     yield {type:'finish',reason:{kind:'stop'}}
   })
-  await f.send('首次')
+  await f.send('首次处理蓝纸鹤')
   expect(prompts[0]).toContain('甲的蓝纸鹤')
   expect(f.staff.view(f.workspace.id).memories[0]?.lastUsed?.orderId).toBe(f.job.id)
   const pending = f.send('继续')

@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "startedAt": "2026-11-01T08:00:00.000Z",
+  "receipts": {},
+  "slots": {},
+  "pending": [
+    {
+      "id": "owner-1",
+      "hash": "h1",
+      "workspaceId": "ws-health",
+      "material": {
+        "kind": "owner",
+        "source": {
+          "id": "group:g-health:1",
+          "text": "我有一本青岚谱字帖",
+          "workspaceId": "ws-health"
+        }
+      }
+    },
+    {
+      "id": "outcome-1",
+      "hash": "h2",
+      "workspaceId": "ws-dev",
+      "material": {
+        "kind": "outcome",
+        "signal": {
+          "id": "outcome-1",
+          "kind": "delivery",
+          "workspaceId": "ws-dev",
+          "summary": "交付",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "dream-1",
+      "hash": "h3",
+      "material": {
+        "kind": "dream",
+        "fingerprint": "f",
+        "ids": [],
+        "others": []
+      }
+    }
+  ]
+}

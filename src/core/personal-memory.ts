@@ -126,6 +126,8 @@ export interface MemoryImportPractice {
   evidence?: readonly ExperienceEvidence[]; dependsOn?: readonly { id: string; version: string }[]
   purpose?: string; expiresAt?: string; observedAt: string; sources?: MemorySourceRef[]
   domains?: readonly string[]; taskTypes?: readonly string[]
+  /** 旧经验的适用情形与边界（随做法一起送给执行器）。 */
+  situation?: string; boundary?: string
 }
 export type MemoryImportTombstone = { legacyId: string; at: string } & (
   | { origin: 'rejected'; legacyAudienceKey: string; legacyContentKey: string }
@@ -138,6 +140,7 @@ export interface MemoryImportGrant {
 export interface MemoryPractice extends MemoryFactView {
   audience: MemoryPracticeAudience; sourceLabel: MemoryImportPractice['sourceLabel']; purpose?: string
   evidence?: readonly ExperienceEvidence[]; domains?: readonly string[]; taskTypes?: readonly string[]
+  situation?: string; boundary?: string
   /** 仅靠分享取得时返回 grantId，text 限为原 shareText。 */
   legacyId?: string; grantId?: string
 }

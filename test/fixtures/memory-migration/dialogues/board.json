@@ -1,0 +1,88 @@
+{
+  "workspaces": [
+    {
+      "id": "ws-health",
+      "name": "健康",
+      "goal": "",
+      "owner": "工作区负责人",
+      "createdAt": "2026-11-01T08:00:00.000Z"
+    },
+    {
+      "id": "ws-dev",
+      "name": "研发",
+      "goal": "",
+      "owner": "工作区负责人",
+      "createdAt": "2026-11-01T08:00:00.000Z"
+    },
+    {
+      "id": "ws-old",
+      "name": "旧区",
+      "goal": "",
+      "owner": "工作区负责人",
+      "createdAt": "2026-11-01T08:00:00.000Z",
+      "archivedAt": "2026-11-20T08:00:00.000Z"
+    }
+  ],
+  "sessions": [
+    {
+      "id": "g-health",
+      "workspaceId": "ws-health",
+      "title": "健康群",
+      "kind": "group",
+      "engine": "roster",
+      "delegationIds": [],
+      "createdAt": "2026-11-01T08:00:00.000Z",
+      "executor": "dsh",
+      "closed": false
+    },
+    {
+      "id": "g-dev",
+      "workspaceId": "ws-dev",
+      "title": "研发群",
+      "kind": "group",
+      "engine": "roster",
+      "delegationIds": [],
+      "createdAt": "2026-11-01T08:00:00.000Z",
+      "executor": "dsh",
+      "closed": false
+    },
+    {
+      "id": "g-deleted",
+      "workspaceId": "ws-health",
+      "title": "删掉的群",
+      "kind": "group",
+      "engine": "roster",
+      "delegationIds": [],
+      "createdAt": "2026-11-01T08:00:00.000Z",
+      "deletedAt": "2026-11-15T08:00:00.000Z",
+      "executor": "dsh",
+      "closed": false
+    },
+    {
+      "id": "g-old",
+      "workspaceId": "ws-old",
+      "title": "旧区群",
+      "kind": "group",
+      "engine": "roster",
+      "delegationIds": [],
+      "createdAt": "2026-11-01T08:00:00.000Z",
+      "executor": "dsh",
+      "closed": false
+    }
+  ],
+  "dialogueTraces": {
+    "g-health": {
+      "active": "edit-1",
+      "traces": [
+        {
+          "id": "initial"
+        },
+        {
+          "id": "edit-1",
+          "parentId": "initial",
+          "beforeSeq": 3
+        }
+      ]
+    }
+  }
+}

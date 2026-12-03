@@ -1,0 +1,350 @@
+{
+  "schema": 2,
+  "members": [
+    {
+      "id": "daoyi",
+      "name": "道医",
+      "brief": "健康问答",
+      "memberships": [
+        {
+          "workspaceId": "ws-health",
+          "duty": "答疑"
+        }
+      ],
+      "executor": "dsh"
+    },
+    {
+      "id": "retriever",
+      "name": "检索官",
+      "brief": "查资料",
+      "memberships": [
+        {
+          "workspaceId": "ws-health",
+          "duty": "检索"
+        }
+      ],
+      "executor": "dsh"
+    },
+    {
+      "id": "engineer",
+      "name": "工程师",
+      "brief": "写代码",
+      "memberships": [
+        {
+          "workspaceId": "ws-health",
+          "duty": "实现"
+        },
+        {
+          "workspaceId": "ws-dev",
+          "duty": "实现"
+        }
+      ],
+      "executor": "codex"
+    },
+    {
+      "id": "planner",
+      "name": "排期官",
+      "brief": "排期",
+      "memberships": [
+        {
+          "workspaceId": "ws-dev",
+          "duty": "排期"
+        }
+      ],
+      "executor": "dsh"
+    }
+  ],
+  "native": {},
+  "memories": [
+    {
+      "id": "exp-owner",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-health",
+      "text": "青岚谱字帖的练习记录要写明日期",
+      "status": "active",
+      "at": "2026-11-01T08:00:00.000Z",
+      "source": "owner"
+    },
+    {
+      "id": "exp-manual",
+      "version": 2,
+      "audience": "staff",
+      "staffId": "daoyi",
+      "workspaceId": "ws-health",
+      "text": "道医回答字帖问题前先列出依据",
+      "status": "active",
+      "at": "2026-11-05T08:00:00.000Z",
+      "source": "suggestion",
+      "situation": "回答字帖练习问题时",
+      "boundary": "不替主人下结论",
+      "maintenance": {
+        "action": "revise",
+        "actor": "manual",
+        "at": "2026-11-05T08:00:00.000Z"
+      }
+    },
+    {
+      "id": "exp-system",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-dev",
+      "text": "研发发布前先跑回归清单再合并",
+      "status": "active",
+      "at": "2026-11-03T08:00:00.000Z",
+      "source": "observation",
+      "taskTypes": [
+        "发布"
+      ],
+      "evidence": [
+        {
+          "kind": "delivery",
+          "id": "notice-1",
+          "workspaceId": "ws-dev",
+          "sessionId": "g-dev",
+          "orderId": "o-1",
+          "version": "v1"
+        }
+      ],
+      "maintenance": {
+        "action": "accept",
+        "actor": "system",
+        "at": "2026-11-03T08:00:00.000Z",
+        "reason": "多次交付都这样做"
+      }
+    },
+    {
+      "id": "exp-codex",
+      "version": 1,
+      "audience": "staff",
+      "staffId": "engineer",
+      "workspaceId": "ws-health",
+      "text": "工程师提交代码前先跑单元测试",
+      "status": "active",
+      "at": "2026-11-02T08:00:00.000Z",
+      "source": "suggestion"
+    },
+    {
+      "id": "exp-proposed",
+      "version": 1,
+      "audience": "staff",
+      "staffId": "engineer",
+      "workspaceId": "ws-health",
+      "text": "候选：工程师每天汇报进度",
+      "status": "proposed",
+      "at": "2026-11-06T08:00:00.000Z",
+      "source": "suggestion"
+    },
+    {
+      "id": "exp-retired-owner",
+      "version": 2,
+      "audience": "shared",
+      "workspaceId": "ws-health",
+      "text": "健康区每周日整理字帖练习",
+      "status": "retired",
+      "at": "2026-11-07T08:00:00.000Z",
+      "source": "owner",
+      "maintenance": {
+        "action": "retire",
+        "actor": "owner",
+        "at": "2026-11-07T08:00:00.000Z"
+      }
+    },
+    {
+      "id": "exp-retired-system",
+      "version": 2,
+      "audience": "staff",
+      "staffId": "engineer",
+      "workspaceId": "ws-health",
+      "text": "工程师只用旧版构建脚本",
+      "status": "retired",
+      "at": "2026-11-08T08:00:00.000Z",
+      "source": "observation",
+      "maintenance": {
+        "action": "expire",
+        "actor": "system",
+        "at": "2026-11-08T08:00:00.000Z"
+      }
+    },
+    {
+      "id": "exp-expired",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-health",
+      "text": "本月练字帖时先热身",
+      "status": "active",
+      "at": "2026-11-04T08:00:00.000Z",
+      "source": "owner",
+      "expiresAt": "2026-11-30T16:00:00.000Z"
+    },
+    {
+      "id": "exp-expires-later",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-health",
+      "text": "年底前字帖练习按周汇总",
+      "status": "active",
+      "at": "2026-11-04T08:00:00.000Z",
+      "source": "owner",
+      "expiresAt": "2026-12-31T16:00:00.000Z"
+    },
+    {
+      "id": "exp-dependent",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-health",
+      "text": "按练习记录的日期提醒主人复习字帖",
+      "status": "active",
+      "at": "2026-11-09T08:00:00.000Z",
+      "source": "observation",
+      "maintenance": {
+        "action": "learn",
+        "actor": "system",
+        "at": "2026-11-09T08:00:00.000Z"
+      }
+    },
+    {
+      "id": "exp-global",
+      "version": 1,
+      "audience": "shared",
+      "text": "所有回复先给结论再给理由",
+      "status": "active",
+      "at": "2026-11-01T08:00:00.000Z",
+      "source": "owner"
+    },
+    {
+      "id": "exp-wiped",
+      "version": 3,
+      "audience": "staff",
+      "staffId": "planner",
+      "workspaceId": "ws-dev",
+      "text": "",
+      "status": "retired",
+      "at": "2026-11-10T08:00:00.000Z",
+      "reason": "已重置"
+    },
+    {
+      "id": "exp-dev-same-text",
+      "version": 1,
+      "audience": "shared",
+      "workspaceId": "ws-dev",
+      "text": "健康区每周日整理字帖练习",
+      "status": "active",
+      "at": "2026-11-11T08:00:00.000Z",
+      "source": "owner"
+    }
+  ],
+  "shares": [
+    {
+      "id": "share-live",
+      "memoryId": "exp-system",
+      "workspaceId": "ws-dev",
+      "targetWorkspaceId": "ws-health",
+      "targetStaffId": "daoyi",
+      "targetAudience": "staff",
+      "sourceVersion": 1,
+      "text": "发布前先跑回归清单",
+      "purpose": "发布"
+    },
+    {
+      "id": "share-expired",
+      "memoryId": "exp-system",
+      "workspaceId": "ws-dev",
+      "targetWorkspaceId": "ws-health",
+      "targetStaffId": "retriever",
+      "targetAudience": "staff",
+      "sourceVersion": 1,
+      "text": "回归清单",
+      "expiresAt": "2026-11-20T00:00:00.000Z"
+    },
+    {
+      "id": "share-workspace",
+      "memoryId": "exp-system",
+      "workspaceId": "ws-dev",
+      "targetWorkspaceId": "ws-health",
+      "targetAudience": "shared",
+      "sourceVersion": 1,
+      "text": "合并前先跑回归"
+    }
+  ],
+  "generations": {},
+  "receipts": {
+    "req-old-1": "x"
+  },
+  "authority": {},
+  "deliveries": {
+    "d-1": {
+      "turnId": "t",
+      "executorId": "daoyi",
+      "sessionId": "s",
+      "workspaceId": "ws-health",
+      "entries": [
+        {
+          "id": "exp-owner",
+          "version": 1
+        }
+      ],
+      "at": "2026-11-02T08:00:00.000Z"
+    }
+  },
+  "feedback": {},
+  "versions": {
+    "exp-manual": [
+      {
+        "memory": {
+          "id": "exp-manual",
+          "version": 1,
+          "audience": "staff",
+          "staffId": "daoyi",
+          "workspaceId": "ws-health",
+          "text": "道医回答前先列依据",
+          "status": "active",
+          "at": "2026-11-02T08:00:00.000Z",
+          "source": "suggestion",
+          "situation": "回答字帖练习问题时",
+          "boundary": "不替主人下结论",
+          "maintenance": {
+            "action": "learn",
+            "actor": "manual",
+            "at": "2026-11-02T08:00:00.000Z"
+          }
+        },
+        "dependencies": []
+      }
+    ],
+    "exp-retired-owner": [
+      {
+        "memory": {
+          "id": "exp-retired-owner",
+          "version": 1,
+          "audience": "shared",
+          "workspaceId": "ws-health",
+          "text": "健康区每周日整理字帖练习",
+          "status": "active",
+          "at": "2026-11-01T08:00:00.000Z",
+          "source": "owner"
+        },
+        "dependencies": []
+      }
+    ],
+    "exp-proposed": []
+  },
+  "supersededPremises": {},
+  "pendingPremises": {},
+  "dependencies": {
+    "exp-dependent": [
+      {
+        "id": "exp-owner",
+        "version": 0
+      }
+    ]
+  },
+  "rejections": {
+    "ac3f1d0b44d16f3d87c5fe8e86d5f3fcacef7ee323b5841a727c48df2ecca982": [
+      "e00ee1ec49a60766da587c42b7dba33fa38585f8aefb57c5ff7460f2119912b0"
+    ],
+    "3fb4ffc38b9d98c2301f0d94bd0391e4ca0606262bdfed00e1e4d5ee0dcd449a": [
+      "d415c4cc5ee7e8044325ae9cd4745f45149b81b7686c624601ebb3d9b336b4e0"
+    ]
+  }
+}

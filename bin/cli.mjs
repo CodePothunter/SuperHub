@@ -13,6 +13,9 @@ import { createHash, randomUUID } from 'node:crypto'
  *   superhub cleanup-legacy-orders --brain <目录> [--apply <清单标识>]
  *   superhub memory-backfill-derived --brain <目录> [--apply]
  *                                 给 ② 上线后、④ 上线前生成的工单与回报补上个人记忆标记（只加不减，可重复执行；需先停 dsh-web）
+ *   superhub memory-migrate --brain <目录> [--check | --apply <清单标识> | --verify | --finish [清单标识] | --rollback [--keep-recall]] [--json] [--since <日期>]
+ *                                 旧经验与历史聊天迁入个人记忆：先 --check 看计数和清单标识；apply / finish / rollback 要先停 dsh-web。
+ *                                 输出只有计数和标识，不含正文
  *
  * 配置从 $DSH_HOME/chief/config.json 读（缺省 ~/.dsh/chief），可以用 CHIEF_HOME 指定别的位置。
  */
@@ -247,6 +250,42 @@ async function memoryBackfillDerivedCommand() {
   }
 }
 
+const MEMORY_MIGRATE_USAGE = '用法：superhub memory-migrate --brain <目录> [--check | --apply <清单标识> | --verify | --finish [清单标识] | --rollback [--keep-recall]] [--json] [--since <日期>]'
+
+async function memoryMigrateCommand() {
+  const args = process.argv.slice(3)
+  let location, action, manifest, json = false, since, keepRecall = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--brain' && args[i + 1] && !args[i + 1].startsWith('--')) location = args[++i]
+    else if (arg === '--json') json = true
+    else if (arg === '--keep-recall') keepRecall = true
+    else if (arg === '--since' && /^\d{4}-\d{2}-\d{2}/.test(args[i + 1] ?? '') && Number.isFinite(Date.parse(args[i + 1]))) since = new Date(args[++i]).toISOString()
+    else if (['--check', '--verify', '--rollback'].includes(arg) && !action) action = arg.slice(2)
+    else if (arg === '--apply' && !action && /^[a-f0-9]{64}$/.test(args[i + 1] ?? '')) { action = 'apply'; manifest = args[++i] }
+    // --finish 的标识可省略：省略时用 --apply 记下的那个（宿主跑过后 --check 的标识会变，不能拿来收尾）。
+    else if (arg === '--finish' && !action) { action = 'finish'; if (/^[a-f0-9]{64}$/.test(args[i + 1] ?? '')) manifest = args[++i] }
+    else die(MEMORY_MIGRATE_USAGE)
+  }
+  if (!location || keepRecall && action !== 'rollback') die(MEMORY_MIGRATE_USAGE)
+  let report
+  try {
+    const { memoryMigrate } = await import('../lib/memory-migrate.js')
+    report = memoryMigrate(resolve(expand(location)), { action: action ?? 'check', ...manifest && { manifest } },
+      { chiefHome: chiefHome(), ...since && { since }, ...keepRecall && { keepRecall } })
+  } catch (error) {
+    die(error instanceof Error ? error.message : String(error), 1)
+  }
+  if (json) { console.log(JSON.stringify(report, null, 2)); return }
+  const lines = []
+  const walk = (value, prefix) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) for (const [key, child] of Object.entries(value)) walk(child, prefix ? `${prefix}.${key}` : key)
+    else lines.push(`${prefix}: ${value}`)
+  }
+  walk(report, '')
+  console.log(lines.join('\n'))
+}
+
 const command = process.argv[2]
 if (command === 'bridge') await bridge()
 else if (command === 'runner') { const { main } = await import('./runner.mjs'); await main() }
@@ -255,7 +294,8 @@ else if (command === 'doctor') doctor()
 else if (command === 'export') await exportCommand()
 else if (command === 'cleanup-legacy-orders') await cleanupLegacyOrdersCommand()
 else if (command === 'memory-backfill-derived') await memoryBackfillDerivedCommand()
+else if (command === 'memory-migrate') await memoryMigrateCommand()
 else {
-  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | cleanup-legacy-orders --brain 目录 [--apply 清单标识] | memory-backfill-derived --brain 目录 [--apply]>')
+  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | cleanup-legacy-orders --brain 目录 [--apply 清单标识] | memory-backfill-derived --brain 目录 [--apply] | memory-migrate --brain 目录 [--check | --apply 清单标识 | --verify | --finish [清单标识] | --rollback [--keep-recall]] [--json] [--since 日期]>')
   process.exit(command ? 2 : 0)
 }

@@ -1,0 +1,25 @@
+[
+  {
+    "requestId": "req-health",
+    "text": "在健康区私聊：我最近每天练青岚谱半小时。",
+    "receivedAt": "2026-11-06T08:00:00.000Z",
+    "context": {
+      "surface": "workspace",
+      "selectedId": "ws-health"
+    }
+  },
+  {
+    "requestId": "req-none",
+    "text": "没有工作区上下文：我喜欢用狼毫笔。",
+    "receivedAt": "2026-11-07T08:00:00.000Z"
+  },
+  {
+    "requestId": "req-old",
+    "text": "旧区私聊：我有一本竹影谱字帖。",
+    "receivedAt": "2026-11-08T08:00:00.000Z",
+    "context": {
+      "surface": "workspace",
+      "selectedId": "ws-old"
+    }
+  }
+]
