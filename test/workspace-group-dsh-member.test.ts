@@ -680,6 +680,40 @@ describe('DSH 成员与个人记忆', () => {
     expect(t.host.prompts[1]!.sessionId).not.toBe(sent.sessionId)
   })
 
+  it('群接口人用 chief_memory 读到的版本记进会话：之后同一会话的转交照样挡住，挡下后下一回合换新会话；忘记后也换新会话', async () => {
+    const t = setup(), { sink } = sinkLog(), m = memoryPort()
+    const said = (index: number) => t.host.turn(t.host.prompts[index]!.sessionId, t.host.prompts[index]!.requestId,
+      emit => emit('assistant/message', { message: { content: [{ type: 'text', text: '好' }] } }))
+    const shown = [{ factId: 'f-9', revision: 2 }]
+    await t.runner.run(t.call('c1', { workOrderId: undefined, memory: { reader, turnId: 't1', port: m.port } }), sink)
+    const first = t.host.prompts[0]!.sessionId
+    expect(t.runner.memoryTouched(first)).toBe(false)
+    t.runner.noteMemory(first, shown)
+    expect(t.sessions.member('res')).toMatchObject({ session: first, memory: shown, memoryTool: shown })
+    // 同一回合：工具结果已在上下文里，转交挡住。
+    expect(t.runner.memoryTouched(first)).toBe(true)
+    said(0)
+    // 挡下过一次：下一回合换新会话，新会话不带这些版本。
+    await t.runner.run(t.call('c2', { workOrderId: undefined, memory: { reader, turnId: 't2', port: m.port } }), sink)
+    const second = t.host.prompts[1]!.sessionId
+    expect(second).not.toBe(first)
+    expect(t.sessions.member('res')?.memoryTool).toBeUndefined()
+    expect(t.sessions.member('res')?.memoryFresh).toBeUndefined()
+    expect(t.runner.memoryTouched(second)).toBe(false)
+    t.runner.noteMemory(second, shown)
+    said(1)
+    // 没挡过：同一会话续用，之后的转交照样挡住（不是只挡 show 的那一回合）。
+    await t.runner.run(t.call('c3', { workOrderId: undefined, memory: { reader, turnId: 't3', port: m.port } }), sink)
+    expect(t.host.prompts[2]!.sessionId).toBe(second)
+    expect(t.sessions.member('res')?.memoryTool).toEqual(shown)
+    said(2)
+    // 主人忘掉了读到的那条：下一回合换新会话，旧的工具结果不再进请求。
+    m.revoke()
+    await t.runner.run(t.call('c4', { workOrderId: undefined, memory: { reader, turnId: 't4', port: m.port } }), sink)
+    expect(t.host.prompts[3]!.sessionId).not.toBe(second)
+    expect(t.sessions.member('res')?.memory).toBeUndefined()
+  })
+
   it('任何成员会话碰记忆库目录：执行前拒绝，执行时拦截兜底', async () => {
     const t = setup({ gate: false })
     await t.runner.run(t.call('c1'), sinkLog().sink)

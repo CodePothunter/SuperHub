@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as client from '../src/client/workspace-v2-api.ts'
-import { isOrderOriginal } from '../src/client/workspace-v2-response.ts'
+import { isMemoryList, isMemoryReceipt, isMemorySource, isOrderOriginal } from '../src/client/workspace-v2-response.ts'
+import { SETTINGS_GROUPS, SETTINGS_SECTIONS } from '../src/client/workspace-settings-sections.ts'
 import { isWorkspaceSettings, WorkspaceSettings } from '../src/client/workspace-settings.tsx'
 
 const safe = {scope:'brain', timeZone:'Asia/Shanghai', concurrency:2, activeModel:'local/model'}
@@ -70,4 +71,46 @@ it('requires the original message to come from the opened work order and preserv
   expect(isOrderOriginal({...saved,orderId:'c'},path)).toBe(false)
   expect(isOrderOriginal({...saved,workspaceId:'other'},path)).toBe(false)
   expect(isOrderOriginal({...saved,original:{text:'丢失来源'}},path)).toBe(false)
+})
+
+/** 记忆页：合成的虚构数据（字帖、练字），不碰真实脑。 */
+const memoryRow = {factId:'f1', revision:2, kind:'state', topic:'字帖', text:'主人有一本青岚谱字帖', observedAt:'2026-12-01T08:00:00.000Z',
+  workspaceId:'ws-health', workspaceName:'健康区', readersLabel:'接口人和「健康区」的 DSH 成员能用（不含检索官）', status:'active',
+  limit:{exclude:['staff:retriever']}, limitNames:{exclude:[{key:'staff:retriever',name:'检索官'}]},
+  sources:[{sourceId:'liaison:r1', channel:'liaison', revision:'r1'}]}
+const memoryList = {scope:'brain', epoch:4, items:[memoryRow], workspaces:[{id:'ws-health',name:'健康区',archived:false},{id:'ws-old',name:'旧区',archived:true}],
+  members:[{id:'retriever',name:'检索官',kind:'dsh',workspaceIds:['ws-health']}], forgotten:[{fingerprintId:'fp1',kind:'state',at:'2026-12-02T08:00:00.000Z'}]}
+function renderMemory(value: { scope: string } & Record<string, unknown>) {
+  vi.spyOn(client, 'useV2Read').mockImplementation((path,valid) => ({
+    data: path?.startsWith('/v2/memory') && valid(value,path) ? value : undefined, error:undefined, refresh:async () => {},
+  }) as never)
+  return renderToStaticMarkup(<WorkspaceSettings configure={false} openStaff={()=>{}} openConnectors={()=>{}}
+    reloadBrain={async () => {}} section="memory" selectSection={()=>{}}/>)
+}
+it('puts 记忆 in the 工作区 group right after the team, the same entry on desktop and phone', () => {
+  expect(SETTINGS_GROUPS.map(group => [group.title, group.ids])).toEqual([
+    ['工作区',['team','memory','time','schedules']], ['连接与维护',['mobile','connectors','data']]])
+  expect(SETTINGS_GROUPS.flatMap(group => group.ids).sort()).toEqual(SETTINGS_SECTIONS.map(entry => entry.id).sort())
+  const html = renderMemory(memoryList)
+  expect(html).toContain('>记忆<')
+  expect(html).toContain('查看记忆「主人有一本青岚谱字帖」')
+  expect(html).toContain('（不含检索官）')
+  expect(html).toContain('健康区')
+  expect(html).toContain('旧区（已归档）')
+  expect(html).toContain('记住一件事')
+  expect(html).toContain('重新记住')
+  expect(html).not.toContain('正在读取记忆')
+})
+it('shows one quiet line when nothing is remembered and only accepts well-formed memory replies', () => {
+  const empty = renderMemory({...memoryList, items:[], forgotten:[]})
+  expect(empty).toContain('还没有记住你的私事。')
+  expect(empty).not.toContain('aria-label="记忆"')
+  expect(isMemoryList(memoryList)).toBe(true)
+  expect(isMemoryList({...memoryList, items:[{...memoryRow, kind:'secret'}]})).toBe(false)
+  expect(isMemoryList({...memoryList, members:[{...memoryList.members[0], kind:'shell'}]})).toBe(false)
+  expect(isMemoryList({...memoryList, epoch:undefined})).toBe(false)
+  expect(isMemorySource({scope:'brain', factId:'f1', originals:[{sourceId:'liaison:r1', channel:'liaison', text:'我有一本青岚谱字帖', quote:'青岚谱字帖', quoteStart:4, quoteEnd:9}]})).toBe(true)
+  expect(isMemorySource({scope:'brain', factId:'f1', originals:[{sourceId:'liaison:r1', text:'缺频道'}]})).toBe(false)
+  expect(isMemoryReceipt({scope:'brain', epoch:5, receipt:{action:'forget', epoch:5, fingerprintId:'fp2'}})).toBe(true)
+  expect(isMemoryReceipt({scope:'brain', epoch:5, receipt:{action:'correct', epoch:5}, item:{...memoryRow, sources:undefined}})).toBe(false)
 })

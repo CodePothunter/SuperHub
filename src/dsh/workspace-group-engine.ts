@@ -43,11 +43,12 @@ export const GROUP_REPLY = '直接写正文，不要加自己的名字前缀。�
  */
 export const GROUP_DELIVERY = '交付文件时在回复里写成 `[名字](相对路径)` 链接（相对于你干活的目录；.md、.txt、.html，单个不超过 512 KB），主人能直接打开。亲手为工单交出最终的纯文字结果时第一行写「工单回报」，只交了一部分、还有事没做完时写「阶段回报」；汇总或转述别人交回的结果不用这两个开头。'
 /** 管理员（接口人）的说明（DS-Bot groups.js:186-191 `adminNote`）。 */
-export const GROUP_ADMIN_NOTE = '你是本群管理员。主人没有 @ 人的话先交给你：能直接回答就答，需要动手的按成员在本工作区的分工 @ 对应成员派活（主人点了名的照点名）；@所有人 会叫起全员。你派出的活全部交回后，SuperHub 会再叫你一次，那时核对结果、替主人汇总；结果不够就 @ 原来的人追问。主人在群里要求给本工作区加幕僚，或改幕僚的执行方式（DSH、Codex、Claude Code）、模型时，直接用 chief_staff 的 create 或 update，workspace 可不填，不用请主人去私聊。'
+export const GROUP_ADMIN_NOTE = '你是本群管理员。主人没有 @ 人的话先交给你：能直接回答就答，需要动手的按成员在本工作区的分工 @ 对应成员派活（主人点了名的照点名）；@所有人 会叫起全员。你派出的活全部交回后，SuperHub 会再叫你一次，那时核对结果、替主人汇总；结果不够就 @ 原来的人追问。主人在群里要求给本工作区加幕僚，或改幕僚的执行方式（DSH、Codex、Claude Code）、模型时，直接用 chief_staff 的 create 或 update，workspace 可不填，不用请主人去私聊。主人在群里问你记得他什么、要你记住、更正、忘掉或改谁能用他的私事时，用 chief_memory，读到的内容只回答主人。'
 
 export interface GroupInfo { workspaceName: string; goal: string; title: string }
 
 export type GroupMemoryAccess = Pick<PersonalMemoryService, 'prepareTurn' | 'assertCurrent' | 'recordDelivery' | 'usable' | 'historyUsable' | 'turnRefs' | 'stampArtifact'>
+  & Partial<Pick<PersonalMemoryService, 'toolRefs'>>
 /** 一次成员回合的记忆读者：接口人按接口人，其余按名册里的成员与执行器，区是本群所在的区。 */
 export function groupMemoryReader(member: Pick<GroupRosterMember, 'id' | 'kind'>, workspaceId: string): MemoryReader {
   return member.id === LIAISON_MEMBER_ID ? {principal: {kind: 'liaison'}, executor: 'dsh', workspaceId}
@@ -682,6 +683,11 @@ export class GroupEngine {
       : call.by === HOST_ID && trigger?.speakerId === LIAISON_MEMBER_ID && trigger.replyTo !== undefined ? owner(this.ledger.get(trigger.replyTo)) : undefined
   }
 
+  /** 这一行之前、最近的一句主人原话（chief_memory 的“刚才那句”）。工单里的行不算。 */
+  previousOwnerLine(seq: number): GroupLine | undefined {
+    return this.ledger.all().findLast(line => line.seq < seq && line.speakerId === OWNER_ID && line.kind === 'message' && !!line.requestId && !line.workOrderId)
+  }
+
   workInFlight() {
     return this.schedule.calls.filter(call => this.schedule.currentEngagement(call))
       .map(({memberId, workOrderId, triggerSeq}) => ({id: memberId, workOrderId, triggerSeq}))
@@ -814,7 +820,13 @@ export class GroupEngine {
     if (!memory?.refs.length) return true
     const access = this.options.memory
     if (!access) return false
-    try { return access.historyUsable(memory.refs, memory.reader) } catch { return false }
+    try {
+      if (access.historyUsable(memory.refs, memory.reader)) return true
+      // 失效的版本全是这一回合主人亲口要求（chief_memory）忘掉或收窄的：确认语照常发给主人，
+      // 这一行带着这些版本的 memoryRefs，回放给成员时按权限隐去。
+      const own = new Set(access.toolRefs?.(memory.turnId).map(ref => ref.factId) ?? [])
+      return own.size > 0 && memory.refs.every(ref => own.has(ref.factId) || access.historyUsable([ref], memory.reader))
+    } catch { return false }
   }
 
   private useRoster(next: GroupRosterMember[]) {

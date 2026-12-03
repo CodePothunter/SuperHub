@@ -34,8 +34,16 @@ describe('个人记忆库', () => {
       const off = store.onEpoch(epoch => seen.push(epoch))
       store.registerSource(source('我有一本青岚谱字帖'))
       expect(seen).toEqual([])
+      // 新事实不会让已准备的记忆失效：不推进代次（后台抽取不让主人页面上的范围操作无故 409）。
+      const before = store.epoch()
       store.commitExtraction('liaison:r1', 'v1', 'p1', [checked('主人有一本青岚谱字帖')])
+      expect(store.epoch()).toBe(before)
+      expect(seen).toEqual([])
+      // 同一命题出新版本（旧版本被替代）才推进。
+      store.registerSource(source('我那本青岚谱字帖送人了', 'liaison:r2'))
+      store.commitExtraction('liaison:r2', 'v1', 'p1', [checked('主人的青岚谱字帖已送人')])
       expect(seen).toEqual([store.epoch()])
+      expect(store.epoch()).toBe(before + 1)
       expect(() => store.tx(() => { store.bumpEpoch(); throw new Error('回滚') })).toThrow('回滚')
       expect(seen).toHaveLength(1)
       store.tx(() => { store.bumpEpoch(); store.tx(() => store.bumpEpoch()) })

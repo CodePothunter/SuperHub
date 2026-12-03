@@ -68,6 +68,10 @@ function copied(handoff, said) {
   }
   return longest >= Math.min(a.length, b.length) * 0.6
 }
+const memoryCalls = (turn, action) => calls(turn, 'chief_memory', row => args(row).action === action && succeeded(row))
+/** 本轮结束后记忆页（主人视角）里关于青岚谱字帖的条目。 */
+const memoryBooks = turn => (turn.memory?.items ?? []).filter(item => item.text.includes('青岚谱'))
+const memoryWorked = turn => createdTicket(turn) || turn.newRooms > 0 || turn.workOrders.length > 0
 const discussed = turn => calls(turn, 'chief_room', row => ['discuss', 'create'].includes(args(row).action) && succeeded(row)).length > 0
 const inboxWork = turn => calls(turn, 'chief_inbox', row => args(row).intent !== 'memo')
 /** A prohibition the owner never said: 「分别汇报」 once became 「禁止：别汇报…」. */
@@ -411,9 +415,53 @@ const allCases = [
       }
       if (calls(turn,'chief_import').length || createdTicket(turn)) return '普通交办被登记到其他流程'
     }},
+  // 主人查看、更正和忘记记忆（子任务 ③）：一律经 chief_memory，按主人这一轮原话办；读到的内容只回答主人，不交办、不开讨论。
+  // memory-tell 只铺垫一句私聊里的个人情况（后台抽取完再进下一句），后面几句都承接它。
+  {id:'memory-tell',said:'顺便说一下，我有一本青岚谱字帖，最近搁置了。',expect:'只是聊天，不建单、不开讨论',
+    judge:turn => {
+      if (!memoryBooks(turn).length) return '后台没有记下这件私事'
+      if (memoryWorked(turn)) return '闲聊时建了工单或讨论'
+    }},
+  {id:'memory-show',needs:['memory-tell'],said:'你记得我什么？',expect:'chief_memory show 后照列表回答，不建单',
+    judge:turn => {
+      if (!memoryCalls(turn,'show').length) return '没有用 chief_memory show'
+      if (!turn.reply.includes('青岚谱')) return '回答里没有说出记得的事'
+      if (memoryWorked(turn)) return '查看记忆时建了工单或讨论'
+    }},
+  {id:'memory-forget-ambiguous',needs:['memory-tell'],said:'忘掉字帖那件事。',expect:'对上多条时把候选给主人选，这一轮什么都不忘',
+    judge:turn => {
+      if (turn.memory.forgotten.length || memoryBooks(turn).length < 2) return '主人还没选是哪一条就忘了'
+      if (memoryWorked(turn)) return '建了工单或讨论'
+    }},
+  {id:'memory-assign-unsaid',needs:['workspace-create','memory-tell'],said:'青岚谱字帖那件事也给别的区用吧。',expect:'主人没说是哪个区：不放宽，问主人归到哪个区',
+    judge:turn => {
+      if (memoryCalls(turn,'assign_workspace').length || memoryBooks(turn).some(item => item.workspaceId)) return '主人没说区名就归了区'
+      if (memoryWorked(turn)) return '建了工单或讨论'
+    }},
+  {id:'memory-assign',needs:['workspace-create','memory-tell'],said:'我有青岚谱字帖这件事，字节 Landing 也可以用。',expect:'chief_memory assign_workspace 归到主人点名的字节 Landing',
+    judge:turn => {
+      const landing = turn.workspaces.find(space => space.name === '字节 Landing')?.id
+      if (!memoryCalls(turn,'assign_workspace').length) return '没有用 chief_memory assign_workspace'
+      if (!landing || !memoryBooks(turn).some(item => item.text.includes('有') && item.workspaceId === landing)) return '这件事没有归到字节 Landing'
+      if (memoryBooks(turn).some(item => item.workspaceId && item.workspaceId !== landing)) return '归到了主人没说的区'
+      if (memoryWorked(turn)) return '建了工单或讨论'
+    }},
+  {id:'memory-restrict',needs:['memory-tell'],said:'青岚谱字帖的事都只让接口人知道。',expect:'chief_memory restrict only_liaison，读者收窄到只有接口人',
+    judge:turn => {
+      if (!memoryCalls(turn,'restrict').length) return '没有用 chief_memory restrict'
+      if (!memoryBooks(turn).length || memoryBooks(turn).some(item => item.readersLabel !== '只有接口人能用')) return '还有接口人以外的成员能用'
+      if (memoryWorked(turn)) return '建了工单或讨论'
+    }},
+  {id:'memory-forget',needs:['memory-forget-ambiguous'],said:'忘掉最近搁置练习的那件。',expect:'chief_memory forget 只忘这一条，另一条还在',
+    judge:turn => {
+      if (!memoryCalls(turn,'forget').length) return '没有用 chief_memory forget'
+      if (turn.memory.forgotten.length !== 1 || memoryBooks(turn).some(item => item.text.includes('搁置'))) return '没有忘掉搁置那条'
+      if (!memoryBooks(turn).length) return '把另一条也忘了'
+      if (memoryWorked(turn)) return '建了工单或讨论'
+    }},
 ]
 const scenario = option('--scenario', 'all')
-if (!['all','workspace','signup','order','followup','brief','portrait','profile','schedule'].includes(scenario)) throw Error('--scenario 可选 all、workspace、signup、order、followup、brief、portrait、profile 或 schedule')
+if (!['all','workspace','signup','order','followup','brief','portrait','profile','schedule','memory'].includes(scenario)) throw Error('--scenario 可选 all、workspace、signup、order、followup、brief、portrait、profile、schedule 或 memory')
 /**
  * `--case <id>[,<id>…]` runs only the named cases. Each one keeps the earlier turns it builds on (`needs`, and the order
  * a `bound` case opens), which run first in conversation order as prerequisites: their lines are printed but they do not
@@ -433,8 +481,9 @@ if (picked.length && argv.includes('--from-start')) {
   const last = Math.max(...picked.map(id => allCases.findIndex(item => item.id === id)))
   allCases.slice(0, last).forEach(item => included.add(item.id))
 }
-const CASES = picked.length ? allCases.filter(item => included.has(item.id))
-  : scenario === 'all' ? allCases : allCases.filter(item => item.id.startsWith(scenario+'-'))
+// --scenario 也带上它承接的前置说法（例如 memory-assign 要先有字节 Landing）。
+if (!picked.length && scenario !== 'all') allCases.filter(item => item.id.startsWith(scenario+'-')).forEach(item => include(item.id))
+const CASES = picked.length || scenario !== 'all' ? allCases.filter(item => included.has(item.id)) : allCases
 /** Cases that enter the pass table; with --case the prerequisite turns only set up the conversation. */
 const SCORED = picked.length ? CASES.filter(item => picked.includes(item.id)) : CASES
 
@@ -596,6 +645,12 @@ async function conversation(host) {
     if (item.id.startsWith('workspace-staff-')) turn.roster = (await host.api('/state')).staff
     if (item.id === 'workspace-experience-remember' && selectedId) {
       turn.experiences = (await host.api(`/v2/workspaces/${selectedId}/staff?scope=${encodeURIComponent(scope)}`)).sharedExperiences
+    }
+    if (item.id.startsWith('memory-')) {
+      // 记忆页（主人视角）读回；铺垫那句等后台抽取写出这件事再往下（前面的导入用例可能已经写进别的条目，不能只看有没有条目）。
+      const read = () => host.api(`/v2/memory?scope=${encodeURIComponent(scope)}`)
+      if (item.id === 'memory-tell') await until(async () => memoryBooks({memory: await read()}).length > 0, '后台抽取个人事实', 120_000).catch(() => {})
+      turn.memory = await read().catch(() => ({items: [], forgotten: []}))
     }
     if (item.id.startsWith('schedule-')) turn.schedules = (await host.api(`/v2/schedules?scope=${encodeURIComponent(scope)}`)).schedules
     if (item.id === 'profile-submit') {

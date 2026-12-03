@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { MemoryReader } from '../src/core/personal-memory.ts'
+import type { MemoryDirectory } from '../src/dsh/workspace-memory-control.ts'
 import { createPersonalMemory, type MemoryExtractInput, type MemoryIntentInput, type MemoryModel, type MemoryPickInput,
   type PersonalMemoryOptions } from '../src/dsh/personal-memory.ts'
 
 export const HEALTH = 'ws-health'
 export const DEV = 'ws-dev'
+export const ARCHIVED = 'ws-old'
 export const liaison: MemoryReader = {principal: {kind: 'liaison'}, executor: 'dsh'}
 export const staff = (staffId: string, workspaceId: string, executor: MemoryReader['executor'] = 'dsh'): MemoryReader =>
   ({principal: {kind: 'staff', staffId}, executor, workspaceId})
@@ -85,4 +87,12 @@ export function barrier() {
   let release!: () => void
   const promise = new Promise<void>(resolve => { release = resolve })
   return {promise, release}
+}
+
+/** ③ 用的合成名册：健康区（道医、检索官、Codex 工程师、Claude Code 写手）、研发区（规划师）和一个已归档的区。 */
+export const memoryDirectory: MemoryDirectory = {
+  workspaces: () => [{id: HEALTH, name: '健康区', archived: false}, {id: DEV, name: '研发区', archived: false}, {id: ARCHIVED, name: '旧区', archived: true}],
+  members: workspaceId => workspaceId === HEALTH ? [{id: 'daoyi', name: '道医', kind: 'dsh'}, {id: 'retriever', name: '检索官', kind: 'dsh'},
+    {id: 'engineer', name: '工程师', kind: 'codex'}, {id: 'claude-writer', name: '写手', kind: 'claude-code'}]
+    : workspaceId === DEV ? [{id: 'planner', name: '规划师', kind: 'dsh'}] : [],
 }

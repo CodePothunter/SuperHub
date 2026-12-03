@@ -273,6 +273,12 @@ export class WorkspaceGroupHost {
     return held && !held.readOnly ? held.engine.ownerSourceOf(callId) : undefined
   }
 
+  /** The owner line before `seq` in this group (chief_memory's 「刚才那句」). */
+  previousOwnerLine(groupId: string, seq: number) {
+    const held = this.engines.get(groupId)
+    return held && !held.readOnly ? held.engine.previousOwnerLine(seq) : undefined
+  }
+
   /**
    * On host start: every roster group that still has work in flight (running, queued or parked calls, open batches,
    * a delivered call) gets its engine now, so members mid-call are gated again and their turns resumed.

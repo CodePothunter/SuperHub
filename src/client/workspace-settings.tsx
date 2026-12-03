@@ -7,7 +7,8 @@ import { ConnectorDrawer, ConnectorKeyPanel } from './workspace-connector-keys.t
 import { CONNECTORS, isConnectorList, isConnectorMutation } from './workspace-connectors-api.ts'
 import { CONNECTOR_STYLE } from './workspace-connectors-style.ts'
 import { SCHEDULE_STYLE, ScheduleSettings } from './workspace-schedules.tsx'
-import { SETTINGS_SECTIONS, type SettingsSection } from './workspace-settings-sections.ts'
+import { SETTINGS_GROUPS, SETTINGS_SECTIONS, type SettingsSection } from './workspace-settings-sections.ts'
+import { MEMORY_STYLE, MemorySettings } from './workspace-memory.tsx'
 import { SETTINGS_STYLE } from './workspace-settings-style.ts'
 import { clearV2PrivateCache, scopedResource, segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { executorName, Issue, V2Icon } from './workspace-v2-elements.tsx'
@@ -100,7 +101,7 @@ const equalNumber = (left:string,right:string) => Number(left) === Number(right)
 
 function SettingsNav({ section, select }: { section:SettingsSection; select:(section:SettingsSection) => void }) {
   return <nav className="v2-settings-nav" aria-label="设置分区">
-    {[{ title:'工作区', entries:SETTINGS_SECTIONS.slice(0,3) }, { title:'连接与维护', entries:SETTINGS_SECTIONS.slice(3) }].map(group =>
+    {SETTINGS_GROUPS.map(group => ({ title:group.title, entries:group.ids.flatMap(id => SETTINGS_SECTIONS.filter(entry => entry.id === id)) })).map(group =>
       <div key={group.title}><p>{group.title}</p>
         <ul>{group.entries.map(entry => <li key={entry.id}>
           <button type="button" onClick={() => select(entry.id)} aria-current={section === entry.id ? 'page' : undefined}>
@@ -221,8 +222,8 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
   const tools = page?.liaisonTools
   const entry = SETTINGS_SECTIONS.find(item => item.id === section) ?? SETTINGS_SECTIONS[0]
   const titleId = section === 'schedules' ? 'v2-schedules-title' : 'v2-settings-title'
-  const needsSettings = section !== 'connectors' && section !== 'schedules'
-  return <div className="v2-settings"><style>{CONNECTOR_STYLE + SCHEDULE_STYLE + SETTINGS_STYLE}</style>
+  const needsSettings = section !== 'connectors' && section !== 'schedules' && section !== 'memory'
+  return <div className="v2-settings"><style>{CONNECTOR_STYLE + SCHEDULE_STYLE + MEMORY_STYLE + SETTINGS_STYLE}</style>
     <div className="v2-settings-rail"><SettingsNav section={section} select={selectSection}/></div>
     <button type="button" className="v2-button v2-settings-menu" aria-haspopup="dialog" onClick={event => openDrawer('sections',event.currentTarget)}>
       <V2Icon name="list"/>设置分区
@@ -240,6 +241,9 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
             settings={page} save={save} state={draftState('team')}/>}
           <StaffCard staff={admin?.staff} open={openStaff}/>
         </div>
+      </div>
+      <div hidden={section !== 'memory'}>
+        <MemorySettings active={section === 'memory'}/>
       </div>
       <div hidden={section !== 'time'}>
         {page && <TimeSettings key={draftRevision.time} settings={page} active={section === 'time'}

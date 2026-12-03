@@ -25,7 +25,11 @@ import { publicSettings, type Settings } from '../src/dsh/settings.ts'
 import { SuperhubIntake } from '../src/dsh/superhub.ts'
 import { registerTools, type GroupTurn } from '../src/dsh/tools.ts'
 import { liaisonGuard } from '../src/dsh/liaison.ts'
-import { MEMORY_HANDOFF_REFUSAL, MEMORY_STORE_REFUSAL } from '../src/core/personal-memory.ts'
+import { MEMORY_BINDING, MEMORY_HANDOFF_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../src/core/personal-memory.ts'
+import { NativePersonalMemory } from '../src/dsh/personal-memory-native.ts'
+import type { PersonalMemoryService } from '../src/dsh/personal-memory.ts'
+import type { MemoryDirectory } from '../src/dsh/workspace-memory-control.ts'
+import { HEALTH, fakeModel, holdingFacts, liaison as liaisonReader, memoryDirectory, openMemory } from './personal-memory-fixtures.ts'
 import { workspaceHistoryRoutes } from '../src/dsh/workspace-history.ts'
 import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
@@ -51,7 +55,8 @@ const settings: Settings = { timeZone: 'Asia/Shanghai', concurrency: 2, mobile: 
 /** 周三上午 10 点（上海）：定时安排的回执按这个时刻算下一次。 */
 const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
-function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean } = {}) {
+function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
+  memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -155,7 +160,8 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
-    activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched,
+    activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched, memoryOwnerChanged: options.memoryOwnerChanged,
+    ...options.memory && { memory: options.memory, memoryDirectory: options.memoryDirectory },
   } as unknown as Parameters<typeof registerTools>[1])
 
   /** 主人本轮原话：宿主确认的人类 RPC 输入。 */
@@ -1692,3 +1698,148 @@ describe('个人记忆的边界', () => {
     expect(guard({ name: 'read', agent: { id: 'other' }, arguments: { path: 'ops/superhub-memory/key' } })).toBeUndefined()
   })
 })
+
+describe('chief_memory（主人查看、更正和忘记记忆）', () => {
+  function withMemory(options: { memoryTouched?: (id: string) => boolean; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void } = {}) {
+    const {model} = fakeModel({extract: input => {
+      const book = /我有一本(\S+?)字帖/.exec(input.text)?.[1]
+      return {noRecord: false, facts: book ? holdingFacts(input.text, book) : []}
+    }})
+    const root = mkdtempSync(join(tmpdir(), 'chief-liaison-memory-'))
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }))
+    const memory = openMemory(root, model)
+    cleanup.push(() => memory.close())
+    const f = host({ memory, memoryDirectory, ...options.memoryTouched && { memoryTouched: options.memoryTouched },
+      ...options.memoryOwnerChanged && { memoryOwnerChanged: options.memoryOwnerChanged } })
+    /** 入口登记主人原话（私聊按 rpcId）。 */
+    const register = (rpcId: string, text: string, workspaceId?: string) =>
+      memory.recordOwnerSource({sourceId: 'liaison:' + rpcId, channel: 'liaison', revision: 'r1', text, at: new Date().toISOString(), ...workspaceId && {workspaceId}})
+    return { f, memory, register }
+  }
+
+  it('只给接口人：私聊接口人和群接口人能看到这个工具，群成员看不到；没有记忆服务时不注册', () => {
+    expect(host().registered.has('chief_memory')).toBe(false)
+    const { f } = withMemory()
+    const when = f.admissions.get('chief_memory')!.when!
+    expect(when({ agent: { id: 'hq' } } as never)).toBe(true)
+    f.groupTurns.set('group-liaison', { workspaceId: HEALTH, liaison: true, callId: 'c1' })
+    f.groupTurns.set('group-member', { workspaceId: HEALTH, liaison: false, callId: 'c2' })
+    expect(when({ agent: { id: 'group-liaison' } } as never)).toBe(true)
+    expect(when({ agent: { id: 'group-member' } } as never)).toBe(false)
+    expect(when({ agent: { id: 'stranger' } } as never)).toBe(false)
+  })
+
+  it('授权只认本轮主人原话：上一轮已结束、群成员、工单回合、没有主人原话的群回合都拒绝；结果是无损 JSON，不含 refs', async () => {
+    const { f, memory, register } = withMemory()
+    const said = '记住我周末在家练字'
+    register('mem-1', said)
+    const ended = f.liaison([...f.ownerTurn(said, 'mem-1'), { type: 'turn/end', seq: 3, time: 3, data: {} }])
+    await expect(f.call('chief_memory', { action: 'remember', text: '我周末在家练字' }, ended)).rejects.toThrow('需要主人本轮亲口说')
+    const member = (id: string, turn: GroupTurn) => { f.groupTurns.set(id, turn); return { agent: { id, session: { snapshotEvents: () => [] } }, signal: new AbortController().signal } as never }
+    await expect(f.call('chief_memory', { action: 'show' }, member('g-member', { workspaceId: HEALTH, liaison: false, callId: 'c2' }))).rejects.toThrow('只有接口人')
+    await expect(f.call('chief_memory', { action: 'show' }, member('g-order', { workspaceId: HEALTH, liaison: true, callId: 'c3', workOrderId: 'o1',
+      owner: { requestId: 'r', text: '你记得我什么' } }))).rejects.toThrow('工单回合不使用个人记忆')
+    await expect(f.call('chief_memory', { action: 'show' }, member('g-wake', { workspaceId: HEALTH, liaison: true, callId: 'c4' }))).rejects.toThrow('需要主人本轮亲口说')
+
+    const turn = f.liaison(f.ownerTurn(said, 'mem-1'))
+    await expect(f.call('chief_memory', { action: 'remember', text: '我周末练字' }, turn)).rejects.toThrow('逐字')
+    const saved = plain(await f.call('chief_memory', { action: 'remember', text: '我周末在家练字' }, turn))
+    expect(saved).toMatchObject({ done: true, message: expect.stringContaining('我周末在家练字') })
+    expect(saved).not.toHaveProperty('refs')
+    expect(memory.turnRefs('liaison:mem-1')).toEqual([{ factId: saved.fact_id, revision: 1 }])
+    await expect(f.call('chief_memory', { action: 'launch' }, turn)).rejects.toThrow('action 只能是')
+  })
+
+  it('改动成功后通知宿主本轮豁免这些条目（否则“已忘记”的回复发不出去）；查看和被拒的改动不通知', async () => {
+    const changed: string[] = []
+    const { f, memory, register } = withMemory({ memoryOwnerChanged: (id, refs) => changed.push(`${id}:${refs.map(ref => ref.factId).join(',')}`) })
+    register('mem-10', '我有一本青岚谱字帖。', HEALTH)
+    memory.resume(); await memory.drain(); memory.pause()
+    register('mem-11', '忘掉字帖那件事')
+    const turn = f.liaison(f.ownerTurn('忘掉字帖那件事', 'mem-11'))
+    const shown = plain(await f.call('chief_memory', { action: 'show', query: '字帖' }, turn))
+    expect(changed).toEqual([])
+    await expect(f.call('chief_memory', { action: 'forget', fact_id: 'mem_unknown' }, turn)).rejects.toThrow()
+    expect(changed).toEqual([])
+    const id = (shown.items as { fact_id: string }[])[0]!.fact_id
+    expect(plain(await f.call('chief_memory', { action: 'forget', fact_id: id }, turn))).toMatchObject({ done: true })
+    expect(changed).toEqual([`hq:${id}`])
+  })
+
+  it('show 之后同一轮的转交工具停在落单之前；群接口人用群里的主人行授权并把读到的版本记进本回合', async () => {
+    const { f, memory, register } = withMemory()
+    register('mem-2', '我有一本青岚谱字帖，最近搁置了。', HEALTH)
+    memory.resume(); await memory.drain(); memory.pause()
+    register('mem-3', '你记得我什么')
+    const turn = f.liaison(f.ownerTurn('你记得我什么', 'mem-3'))
+    const shown = plain(await f.call('chief_memory', { action: 'show' }, turn))
+    expect(shown.items).toHaveLength(2)
+    await expect(f.call('chief_inbox', { text: '研究字帖', intent: 'execute' }, turn)).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    // 工具自己的“本轮”标记不跨轮（之后几轮由历史里的版本标记挡住，见下一个用例）。
+    const next = f.liaison(f.ownerTurn('帮我把采购比价交给研究员', 'mem-4'))
+    const normal = await f.call('chief_inbox', { text: '采购比价', intent: 'execute' }, next).catch((error: Error) => error)
+    expect(normal instanceof Error ? normal.message : '').not.toBe(MEMORY_HANDOFF_REFUSAL)
+
+    const source = { sourceId: 'group:g1:7', channel: 'group' as const, revision: 'initial', workspaceId: HEALTH, sessionId: 'g1', messageId: 'g-7' }
+    memory.recordOwnerSource({ ...source, text: '关于字帖你记得什么', at: new Date().toISOString() })
+    f.groupTurns.set('group-liaison', { workspaceId: HEALTH, liaison: true, callId: 'c9', owner: { requestId: 'rq-7', text: '关于字帖你记得什么' },
+      memory: { turnId: 'group:g1:c9', source } })
+    const inGroup = plain(await f.call('chief_memory', { action: 'show', query: '字帖' },
+      { agent: { id: 'group-liaison', session: { snapshotEvents: () => [] } }, signal: new AbortController().signal } as never))
+    expect(inGroup.items).toHaveLength(2)
+    expect(memory.turnRefs('group:g1:c9')).toHaveLength(2)
+  })
+
+  it('show 的结果第一行是记忆版本标记：留在私聊历史里，之后几轮的转交照样挡住；忘记后这段历史失效、要换段', async () => {
+    let history: SessionEventLike[] = []
+    let native: NativePersonalMemory | undefined
+    // 与 runtime 的 liaisonMemoryTouched 相同：这段历史里有记忆版本就挡转交。
+    const { f, memory, register } = withMemory({ memoryTouched: () => (native!.historyRefs(history) ?? [null]).length > 0 })
+    native = new NativePersonalMemory(memory, id => id === 'hq' ? 'liaison' : undefined, () => liaisonReader)
+    const book = `MEMTEST-青岚谱-${Math.floor(Math.random() * 900_000 + 100_000)}`
+    register('mem-5', `我有一本${book}字帖，最近搁置了。`, HEALTH)
+    memory.resume(); await memory.drain(); memory.pause()
+    let seq = 0
+    const owner = (text: string, rpcId: string): SessionEventLike[] => [
+      { type: 'turn/start', seq: ++seq, time: seq, data: {} },
+      { type: 'user/message', seq: ++seq, time: seq, data: { id: `msg-${rpcId}`, source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] } },
+    ]
+    const tool = (name: string, callId: string, content: unknown): SessionEventLike[] => [
+      { type: 'tool/call', seq: ++seq, time: seq, data: { callId, name } },
+      { type: 'tool/result', seq: ++seq, time: seq, data: { message: { toolCallId: callId, content } } },
+    ]
+    const end = (): SessionEventLike => ({ type: 'turn/end', seq: ++seq, time: seq, data: {} })
+
+    register('mem-6', '你记得我什么')
+    history = owner('你记得我什么', 'mem-6')
+    const args = { action: 'show' }
+    const shown = plain(await f.call('chief_memory', args, f.liaison(history)))
+    const rendered = f.registered.get('chief_memory')!.output.render(args, shown) as { type: string; text: string }[]
+    const [binding, body] = rendered[0]!.text.split('\n')
+    expect(binding!.startsWith(MEMORY_BINDING)).toBe(true)
+    expect(body).toContain(book)
+    expect(body).not.toContain(MEMORY_BINDING)
+    history = [...history, ...tool('chief_memory', 'm-1', rendered), end()]
+    const refs = native.historyRefs(history)!
+    expect(refs).toHaveLength(2)
+    expect(native.needsFreshHistory(history, liaisonReader)).toBe(false)
+
+    // 下一轮：主人要交办别的事。历史里还有 show 的正文，转交停在落单之前。
+    register('mem-7', '帮我把采购比价交给研究员')
+    history = [...history, ...owner('帮我把采购比价交给研究员', 'mem-7')]
+    await expect(f.call('chief_inbox', { text: '采购比价', intent: 'execute' }, f.liaison(history))).rejects.toThrow(MEMORY_HANDOFF_REFUSAL)
+    history.push(end())
+
+    // 别的工具结果里转义过的标记（例如读到的会话记录）不算这段放进来的记忆，也不会被当成坏标记逼着换段。
+    expect(native.historyRefs([...tool('chief_lookup', 'l-1', [{ type: 'text', text: JSON.stringify({ text: `${MEMORY_BINDING}[["mem_x",1]]` }) }])])).toEqual([])
+
+    // 主人忘掉其中一条：这段历史对接口人失效，宿主换段（不再把旧的 show 正文带进请求）。
+    const self = (shown.items as { fact_id: string; kind: string }[]).find(row => row.kind === '自述')!
+    register('mem-8', '忘掉那本字帖')
+    history = [...history, ...owner('忘掉那本字帖', 'mem-8')]
+    const forgot = plain(await f.call('chief_memory', { action: 'forget', fact_id: self.fact_id }, f.liaison(history)))
+    expect(forgot).toMatchObject({ done: true })
+    expect(native.needsFreshHistory(history, liaisonReader)).toBe(true)
+  })
+})
+

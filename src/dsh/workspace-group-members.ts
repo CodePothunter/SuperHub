@@ -267,6 +267,10 @@ export interface MemberSessionBinding {
   inputScoped?: true
   /** 这场原生会话里可能已经放进过的个人记忆版本（含没能确认送达的）。失效、换到工单回合或关掉个人记忆时换新会话。 */
   memory?: MemoryRef[]
+  /** 群接口人在这场会话里用 chief_memory 读到或改过的版本（正文留在工具结果里）：之后的转交要挡住。 */
+  memoryTool?: MemoryRef[]
+  /** 因这场会话里留着 chief_memory 的结果而挡下过一次转交：下一回合换新会话。 */
+  memoryFresh?: true
 }
 
 /** 经验的指纹（只存指纹，不在映射里再存一份原文）。 */
@@ -370,7 +374,9 @@ export class GroupMemberSessions {
       && JSON.stringify(previous.experience) === JSON.stringify(binding.experience)
       && JSON.stringify(previous.experienceSeen) === JSON.stringify(binding.experienceSeen)
       && JSON.stringify(previous.memories ?? []) === JSON.stringify(binding.memories ?? [])
-      && JSON.stringify(previous.memory ?? []) === JSON.stringify(binding.memory ?? [])) return
+      && JSON.stringify(previous.memory ?? []) === JSON.stringify(binding.memory ?? [])
+      && JSON.stringify(previous.memoryTool ?? []) === JSON.stringify(binding.memoryTool ?? [])
+      && previous.memoryFresh === binding.memoryFresh) return
     const next = {...binding, at: new Date(this.now()).toISOString()}
     this.write({ ...data, members: { ...data.members, [memberId]: next }, ...next.inputScoped && {orders: {...data.orders, [orderBinding(memberId, binding.workOrderId)]: next}} })
   }
