@@ -29,7 +29,8 @@ import { LiaisonTraces, liaisonEditError, workspaceCarryEvents } from './liaison
 import { chatAttachmentError, ChatAttachments } from './chat-attachments.ts'
 import { registerCodexApprovals, type CodexApprovalConfig } from './codex-approvals.ts'
 import { contextTokens, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
-import { applySelection, canonicalSelection, contextWindow, liaisonSelection } from './models.ts'
+import { applySelection, backgroundSelection, canonicalSelection, contextWindow, liaisonSelection } from './models.ts'
+import type { BackgroundRole } from '../core/model-roles.ts'
 import { Worklines } from './worklines.ts'
 import { NativeRooms } from './rooms.ts'
 import { executorOnly, staffForMember, teammateSelection, type ModelDefaults } from './staff-models.ts'
@@ -166,6 +167,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const liaisonModel = () => {
       try { return liaisonSelection(settings.get(), ctx.get('agentDefaultModel')?.currentSelection()) } catch { return undefined }
     }
+    /** 后台槽位的模型（见 src/core/model-roles.ts）：设置了就用它，否则沿用接口人的。每次现取，改设置后下一次调用即生效。 */
+    const backgroundModel = (role: BackgroundRole) => () => backgroundSelection(settings.get(), role, liaisonModel())
     const groupLineText = (evidence: ExperienceEvidence) => {
       const {workspaceId, sessionId, traceId, messageId} = evidence
       if (!workspaceId || !sessionId || !/^g-[1-9]\d*$/.test(messageId ?? '')) return
@@ -236,7 +239,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       return true
     }
     const learning = createExperienceLearning({ root, scope: brainScope, staff: staffStore, llm: () => ctx.get('llm'),
-      model: liaisonModel, timeZone, writable: id => { workspaceStore.writable(id) },
+      model: backgroundModel('extract'), dreamModel: backgroundModel('consolidate'), timeZone, writable: id => { workspaceStore.writable(id) },
       workspaces: () => workspaceStore.list().filter(row => !workspaceArchived(row)).map(row => row.id),
       verifyOriginal: (evidence, audience) => v2Routes.verifyLearningOriginal(evidence, audience),
       resolveOriginals: (evidence, audience) => v2Routes.resolveLearningOriginals(evidence, audience),
@@ -282,7 +285,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       return line && line.speakerId === 'owner' ? {current: true as const, text: line.text} : {current: false as const}
     }
     const personalMemory = createPersonalMemory({ root, paused: true,
-      model: () => llmMemoryModel(() => ctx.get('llm'), liaisonModel),
+      model: () => llmMemoryModel(() => ctx.get('llm'), backgroundModel('extract'), backgroundModel('quick')),
       enabled: () => settings.get().personalMemory !== false,
       readOriginal: readMemoryOriginal,
       resolveStaff: (workspaceId, name) => {
@@ -1082,9 +1085,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         try { original = order.hasOriginal ? workspaceStore.orderOriginal(workspaceId, orderId).text : undefined } catch { original = undefined }
         return { permission: order.permission, title: order.title, promise: order.promise, ...original ? { original } : {} }
       },
-      review: llmReviewer(() => ctx.get('llm'), () => {
-        try { return liaisonSelection(settings.get(), ctx.get('agentDefaultModel')?.currentSelection()) } catch { return undefined }
-      }) })
+      review: llmReviewer(() => ctx.get('llm'), backgroundModel('review')) })
     try { await gate.start() }
     catch (error) { engine.report(`SuperHub 命令把关服务未启动，编程会话的高危命令将一律拒绝：${(error as Error).message}`) }
     workspaceApproval = id => gate.status(id)
@@ -1119,7 +1120,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       status: () => ({ build: typeof __BUILD__ === 'string' ? __BUILD__ : 'dev', dev, deploying, recent: deploys().slice(-5).map(({ ok, title, detail, at }) => ({ ok, title, detail, at })) }),
     }
     const profileImports = createProfileImportService({ root, scope: brainScope, goals, committed: commitPaths,
-      organize: llmProfileOrganizer(() => ctx.get('llm'), () => modelDefaults().liaison),
+      organize: llmProfileOrganizer(() => ctx.get('llm'), backgroundModel('extract')),
     })
     releases.push(() => profileImports.dispose())
     const importer = { prompt: IMPORT_PROMPT, submit: profileImports.submit }
@@ -1162,7 +1163,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       },
       state: source => source.kind === 'liaison' ? (source.sessionId === baseId() ? 'available' : 'unavailable') : v2Routes.materialSourceState(source),
       // Recommendations have ended: no background scan and no proposer. Labels for manually saved items stay automatic.
-      tag:llmMaterialTags(() => ctx.get('llm'),liaisonModel),
+      tag:llmMaterialTags(() => ctx.get('llm'),backgroundModel('extract')),
       readMedia:(document,id) => readDocumentMedia(root,document,id),
       attach:(target,file,signal) => inputAttachments.attachMaterial(target,file,signal),
       problem:() => ctx.logger.warn('资料后台整理暂未完成，下次检查会重试。'),
@@ -1238,9 +1239,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
-      review: llmAcceptanceReviewer(() => ctx.get('llm'), liaisonModel),
+      review: llmAcceptanceReviewer(() => ctx.get('llm'), backgroundModel('review')),
       // It also reads the owner's short words about an order itself (可以收单) before they go to the executor.
-      judge: llmCommandJudge(() => ctx.get('llm'), liaisonModel),
+      judge: llmCommandJudge(() => ctx.get('llm'), backgroundModel('quick')),
       remind: (key, text, order, options) => { outbox.enqueue(key, text, new Date(), undefined, { ...order && { order }, ...options?.localOnly && { localOnly: true } }) } })
     releases.push(() => v2Routes.dispose())
     v2Routes.recover()
@@ -1303,7 +1304,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
     const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
-      produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: liaisonModel, calendarWeek: day => calendarRoutes.week(day) }) })
+      produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'), calendarWeek: day => calendarRoutes.week(day) }) })
     /** 安静时段（22:30 到 8:00，按设置的时区）不推送，攒到早上。 */
     const quietAt = (instant: Date) => { const hhmm = slotKey(instant, timeZone).slice(11); return hhmm >= '22:30' || hhmm < '08:00' }
     const schedulesRoute = scheduleRoutes({ scope: brainScope, timeZone, store: schedules, push: () => notifier() !== undefined,

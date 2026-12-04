@@ -29,6 +29,9 @@ it('can read only the current runtime settings or its properly formed admin deta
   expect(isWorkspaceSettings(remote)).toBe(true)
   expect(isWorkspaceSettings(desktop)).toBe(true)
   expect(isWorkspaceSettings({...remote,notifyUrl:1})).toBe(false)
+  expect(isWorkspaceSettings({...remote,backgroundModels:{quick:{model:'deepseek/flash',effort:'low'},review:{model:'zhipu/glm'}}})).toBe(true)
+  expect(isWorkspaceSettings({...remote,backgroundModels:{nightly:{model:'a/b'}}})).toBe(false)
+  expect(isWorkspaceSettings({...remote,backgroundModels:{quick:{model:1}}})).toBe(false)
   expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,sessions:[{sessionId:'x'}]}})).toBe(false)
   expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,guardInstalled:'false'}})).toBe(false)
   expect(isWorkspaceSettings({...remote,liaisonTools:{...liaisonTools,requestAudit:'unknown'}})).toBe(false)
@@ -56,6 +59,11 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
     expect(mobile).toContain('local/model')
     expect(mobile).toContain('Asia/Shanghai')
     expect(mobile).toContain('保存团队设置')
+    for (const name of ['快速判断','提取与摘要','整合','审查']) {
+      expect(mobile).toContain(`aria-label="${name}模型"`)
+      expect(mobile).toContain(`aria-label="${name}思考深度"`)
+    }
+    expect(mobile).toContain('>沿用接口人模型<')
     expect(mobile).toContain('保存时间与提醒')
     expect(mobile).toContain('https://push.example/topic')
     expect(mobile).toContain('查看诊断')

@@ -1,5 +1,5 @@
 export const SETTINGS_SECTIONS = [
-  {id:'team', title:'接口人与团队', icon:'group', summary:'选择接口人的模型，并安排幕僚如何协作。'},
+  {id:'team', title:'接口人与团队', icon:'group', summary:'选择接口人和后台使用的模型，并安排幕僚如何协作。'},
   {id:'memory', title:'记忆', icon:'book', summary:'看系统记住了你什么、谁能用，可以更正或忘记。'},
   {id:'time', title:'时间与提醒', icon:'clock', summary:'设置工作区时区和接收提醒的方式。'},
   {id:'schedules', title:'定时安排', icon:'calendar', summary:'查看下一次提醒，停用或恢复已有安排。'},

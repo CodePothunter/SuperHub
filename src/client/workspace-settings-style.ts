@@ -77,6 +77,11 @@ export const SETTINGS_STYLE = `
 .wv2 .v2-settings-rule>summary { width:fit-content; padding:0 0 7px; font-size:14px; }
 .wv2 .v2-settings-rule:not([open])>summary { padding-bottom:0; }
 .wv2 .v2-settings-card-row small { display:block; }
+.wv2 .v2-settings-background { display:grid; gap:14px; }
+.wv2 .v2-settings-background strong { font-size:14px; font-weight:620; }
+.wv2 .v2-settings-background small { display:block; }
+.wv2 .v2-settings-role { display:grid; gap:7px; padding-left:12px; border-left:2px solid var(--v-soft); }
+.wv2 .v2-settings-role strong { font-size:13px; }
 .wv2 .v2-settings-counter { display:flex; gap:5px; align-items:center; flex:none; }
 .wv2 .v2-settings-counter .v2-button { width:36px; min-height:36px; padding:0; }
 .wv2 .v2-settings .v2-settings-counter input { appearance:textfield; width:49px; padding-inline:4px; text-align:center; font-variant-numeric:tabular-nums; }

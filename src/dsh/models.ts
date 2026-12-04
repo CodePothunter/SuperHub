@@ -5,6 +5,7 @@
  * 默认模型改掉（dsh-api-session-controller 的 selectModel 会后台 saveSelection），
  * 而接口人的模型只该影响接口人自己。
  */
+import type { BackgroundModels, BackgroundRole } from '../core/model-roles.ts'
 import type { Llm, ModelReasoning, ModelSelection } from './ports.ts'
 
 export interface ModelChoice { provider: string; model: string }
@@ -46,6 +47,17 @@ export function liaisonSelection(s: { liaisonModel?: string; liaisonReasoningEff
   if (!want?.provider || !want.model) return undefined
   const effort = s.liaisonModel ? s.liaisonReasoningEffort : fallback?.reasoningEffort
   return { provider: want.provider, model: want.model, ...effort ? { reasoningEffort: effort } : {} }
+}
+
+/**
+ * 某个后台槽位用的模型选择：设置里给这个槽位指定了模型就用它，档位只取槽位自己的（不设时由适配器用模型默认）；
+ * 没指定或写法坏了时整个沿用接口人的选择（含档位）。
+ */
+export function backgroundSelection(s: { backgroundModels?: BackgroundModels }, role: BackgroundRole, liaison: ModelSelection | undefined): ModelSelection | undefined {
+  const entry = s.backgroundModels?.[role]
+  const want = entry ? split(entry.model) : undefined
+  if (!want?.provider || !want.model) return liaison
+  return { provider: want.provider, model: want.model, ...entry?.effort ? { reasoningEffort: entry.effort } : {} }
 }
 
 /** 会话当前的选择和想要的不一样时才 select（含思考深度）；返回是否换了。 */

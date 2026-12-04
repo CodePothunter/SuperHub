@@ -1,6 +1,7 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
 import { api, ApiError, type SettingsView } from './api.ts'
-import { ModelPicker, type ModelValue } from './model-select.tsx'
+import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
+import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { ConnectorDrawer, ConnectorKeyPanel } from './workspace-connector-keys.tsx'
@@ -15,7 +16,7 @@ import { executorName, Issue, V2Icon } from './workspace-v2-elements.tsx'
 
 type StaffEntry = {id:string; name:string; executor:string; brief:string}
 /** 主人在任一入口（DSH 或手机密码入口）都能看和改的设置，对应服务端的 REMOTE_SETTINGS_FIELDS 与诊断。 */
-type Editable = Pick<SettingsView,'timeZone'|'concurrency'|'notifyUrl'|'liaisonModel'|'liaisonReasoningEffort'|'liaisonTools'>
+type Editable = Pick<SettingsView,'timeZone'|'concurrency'|'notifyUrl'|'liaisonModel'|'liaisonReasoningEffort'|'backgroundModels'|'liaisonTools'>
 interface SettingsPage extends Scoped, Editable {
   activeModel?:string
   /** 入口自身（手机访问端口、密码）和主机目录：只在电脑上的 DSH 里给。 */
@@ -29,10 +30,14 @@ const validTools = (tools:unknown) => tools === undefined || object(tools) && ty
   Array.isArray(tools.sessions) && tools.sessions.every(row => object(row) && typeof row.sessionId === 'string' &&
     texts(row.maskedGlobal) && texts(row.maskFailed) &&
     ['registeredDenied','requestDenied','historyDenied'].every(key => row[key] == null || texts(row[key])))
+/** 后台槽位表：只认识四个槽位，每项是 {model, effort?} 的字符串。 */
+const validRoles = (roles:unknown) => roles === undefined || object(roles) && Object.entries(roles).every(([role,entry]) =>
+  (BACKGROUND_ROLES as readonly string[]).includes(role) && object(entry) && typeof entry.model === 'string' && optionalTexts(entry,['effort']))
 function isEditableSettings(value: Record<string,unknown>): value is Record<string,unknown> & Editable {
   return typeof value.timeZone === 'string' && !!value.timeZone &&
     typeof value.concurrency === 'number' && Number.isInteger(value.concurrency) && value.concurrency >= 1 && value.concurrency <= 6 &&
-    optionalTexts(value, ['notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(value.liaisonTools)
+    optionalTexts(value, ['notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(value.liaisonTools) &&
+    validRoles(value.backgroundModels)
 }
 function isHostSettings(value: unknown): value is SettingsView {
   if (!object(value) || !isEditableSettings(value)) return false
@@ -52,11 +57,12 @@ export function isWorkspaceSettings(value: unknown): value is SettingsPage {
 }
 
 type SettingsChange =
-  | {name:'team'; data:Partial<Pick<Editable,'liaisonModel'|'liaisonReasoningEffort'|'concurrency'>>}
+  | {name:'team'; data:Partial<Pick<Editable,'liaisonModel'|'liaisonReasoningEffort'|'concurrency'>> & {backgroundModels?:RoleChanges}}
   | {name:'time'; data:Partial<Pick<Editable,'timeZone'|'notifyUrl'>>}
   | {name:'mobile'; data:{mobile:Partial<Pick<SettingsView['mobile'],'port'|'enabled'>>}}
   | {name:'password'; data:{password:string}}
   | {name:'brain'; data:{dir:string}}
+type RoleChanges = Partial<Record<BackgroundRole,{model:string; effort:string}>>
 type Change = SettingsChange['name']
 type DraftChange = Exclude<Change,'password'|'brain'>
 type Save = (change:SettingsChange, message:string, onSaved?:() => void) => Promise<boolean>
@@ -69,15 +75,16 @@ type OpenDrawer = (drawer:Drawer, opener:HTMLElement) => void
 function settingsAfterSave(page:SettingsPage, change:Exclude<SettingsChange,{name:'brain'}>, receipt:unknown): SettingsPage {
   const editable = change.name === 'team' || change.name === 'time' ? change.data : {}
   const {admin} = page
-  let next = {...page,...editable}
+  let next:SettingsPage = {...page,...editable,backgroundModels:'backgroundModels' in editable && editable.backgroundModels
+    ? mergeBackgroundModels(page.backgroundModels,editable.backgroundModels) : page.backgroundModels}
   if (admin) {
-    let settings = {...admin.settings,...editable}
+    let settings:SettingsView = {...admin.settings,...editable,backgroundModels:next.backgroundModels}
     if (isHostSettings(receipt)) settings = receipt
     else if (change.name === 'mobile') settings.mobile = {...settings.mobile,...change.data.mobile}
     else if (change.name === 'password') settings.mobile = {...settings.mobile,hasPassword:true}
-    const {timeZone,concurrency,notifyUrl,liaisonModel,liaisonReasoningEffort,liaisonTools} = settings
+    const {timeZone,concurrency,notifyUrl,liaisonModel,liaisonReasoningEffort,backgroundModels,liaisonTools} = settings
     next = {...next,timeZone,concurrency,notifyUrl,liaisonModel:liaisonModel ?? '',
-      liaisonReasoningEffort:liaisonReasoningEffort ?? '',liaisonTools,admin:{...admin,settings}}
+      liaisonReasoningEffort:liaisonReasoningEffort ?? '',backgroundModels:backgroundModelsOf(backgroundModels),liaisonTools,admin:{...admin,settings}}
   }
   return next.liaisonModel === page.liaisonModel ? next : {...next,activeModel:undefined}
 }
@@ -96,6 +103,10 @@ function useSettingsField<T>(saved:T, equal:(left:T,right:T) => boolean = Object
   ] as const
 }
 const equalModel = (left:ModelValue,right:ModelValue) => left.model === right.model && left.effort === right.effort
+type RoleValues = Record<BackgroundRole,ModelValue>
+const roleValues = (roles:BackgroundModels | undefined): RoleValues =>
+  Object.fromEntries(BACKGROUND_ROLES.map(role => [role,{model:roles?.[role]?.model ?? '',effort:roles?.[role]?.effort ?? ''}])) as RoleValues
+const equalRoles = (left:RoleValues,right:RoleValues) => BACKGROUND_ROLES.every(role => equalModel(left[role],right[role]))
 const equalText = (left:string,right:string) => left.trim() === right.trim()
 const equalNumber = (left:string,right:string) => Number(left) === Number(right)
 
@@ -307,6 +318,10 @@ function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save;
   const form = useId()
   const savedModel = {model:settings.liaisonModel ?? '',effort:settings.liaisonReasoningEffort ?? ''}
   const [model,setModel,resetModel] = useSettingsField(savedModel,equalModel)
+  const savedRoles = roleValues(settings.backgroundModels)
+  const [roles,setRoles,resetRoles] = useSettingsField(savedRoles,equalRoles)
+  const roleChanges:RoleChanges = Object.fromEntries(BACKGROUND_ROLES.flatMap(role =>
+    equalModel(roles[role],savedRoles[role]) ? [] : [[role,roles[role]]]))
   const [concurrency,setConcurrency,resetConcurrency] = useSettingsField(String(settings.concurrency),equalNumber)
   const number = Number(concurrency)
   const valid = Number.isInteger(number) && number >= 1 && number <= 6
@@ -315,6 +330,7 @@ function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save;
     ...(number !== settings.concurrency && {concurrency:number}),
     ...(modelChanged && {liaisonModel:model.model}),
     ...((modelChanged || model.effort !== savedModel.effort) && {liaisonReasoningEffort:model.effort}),
+    ...(Object.keys(roleChanges).length > 0 && {backgroundModels:roleChanges}),
   }
   const dirty = Object.keys(changes).length > 0
   function step(by: number) {
@@ -326,6 +342,7 @@ function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save;
       event.preventDefault()
       if (dirty && valid) void save({name:'team',data:changes},'接口人与团队设置已保存。',() => {
         resetModel()
+        resetRoles()
         resetConcurrency()
       })
     }}>
@@ -333,6 +350,20 @@ function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save;
       {!settings.liaisonModel && settings.activeModel && <p className="v2-settings-hint">当前接口人模型 · {settings.activeModel}</p>}
       <div className="v2-settings-fields">
         <ModelPicker layout="form" label="接口人模型" effortLabel="思考深度" value={model} savedValue={savedModel} onChange={setModel} disabled={state.saving}/>
+      </div>
+      <div className="v2-settings-rule v2-settings-background">
+        <div><strong>后台模型</strong>
+          <small>接口人之外的模型调用按时效和难度分成四类，可以各选一个模型。未设置的沿用接口人模型。</small></div>
+        {BACKGROUND_ROLES.map(role => {
+          const {name,uses,hint} = BACKGROUND_ROLE_INFO[role]
+          return <div key={role} className="v2-settings-role">
+            <div><strong>{name}</strong><small>{uses}。{hint}。</small></div>
+            <div className="v2-settings-fields">
+              <ModelPicker layout="form" label={`${name}模型`} effortLabel={`${name}思考深度`} follow={FOLLOW_LIAISON}
+                value={roles[role]} savedValue={savedRoles[role]} onChange={value => setRoles({...roles,[role]:value})} disabled={state.saving}/>
+            </div>
+          </div>
+        })}
       </div>
       <div className="v2-settings-card-row v2-settings-rule">
         <div><label htmlFor="v2-settings-concurrency">同时工作的幕僚</label>

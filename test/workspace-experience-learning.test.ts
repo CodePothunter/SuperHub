@@ -30,6 +30,8 @@ function setup(now?: () => Date) {
   const root = mkdtempSync(join(tmpdir(), 'chief-experience-learning-'))
   dirs.push(root)
   const requests: ModelInput[] = []
+  /** 每次请求用的模型，和 requests 一一对应。 */
+  const models: string[] = []
   const workspace = (id: string) => { if (id !== 'alpha' && id !== 'beta') throw new Error('unknown workspace') }
   const store = new WorkspaceStaffStore(root, 'brain', () => [], workspace, now)
   function open(answer: Answer, extra: Partial<Parameters<typeof createExperienceLearning>[0]> = {}) {
@@ -37,6 +39,7 @@ function setup(now?: () => Date) {
       expect(request.tools).toEqual([])
       const input = JSON.parse(request.messages[0]!.content[0]!.text) as ModelInput
       requests.push(input)
+      models.push(request.model)
       yield {type: 'text-delta', text: JSON.stringify(await answer(input))}
     }} satisfies Pick<Llm, 'stream'>
     return createExperienceLearning({root, scope: 'brain', staff: store, writable: workspace, now,
@@ -50,7 +53,7 @@ function setup(now?: () => Date) {
   const system = (id: string, changes: Record<string, unknown>[], workspaceId = 'alpha') =>
     store.applyExperienceBatch(workspaceId, {id, changes})
   const dreams = () => requests.filter(input => input.entries)
-  return {root, store, open, edit, system, requests, dreams}
+  return {root, store, open, edit, system, requests, models, dreams}
 }
 
 const resultText = 'pnpm test -- version cache: 3 tests passed'
@@ -673,5 +676,18 @@ describe('SuperHub 经验学习', () => {
     expect(await learning.flush('alpha')).toMatchObject({processed: 2, changes: 1, pending: 0, failed: 0})
     expect(f.store.experienceMemories('alpha')).toEqual([expect.objectContaining({staffId: member.id, audience: 'staff'})])
     expect(f.dreams().map(input => input.audience)).toEqual([{workspaceId: 'alpha', member: '雪松'}])
+  })
+
+  it('交付后提炼用 model，每周整理（dream）用 dreamModel', async () => {
+    const f = setup()
+    const member = f.store.apply('alpha', {action: 'create', name: '雪松', brief: '测试', requestId: 'dream-model-member'}).members[0]!
+    const learning = f.open(observe, {dreamModel: () => ({provider: 'fixture', model: 'consolidate'})})
+    const privateResult = result('private')
+    learning.observe({...privateResult, staffId: member.id,
+      evidence: privateResult.evidence.map(item => ({...item, staffId: member.id}))})
+    await learning.flush('alpha')
+    expect(f.dreams()).toHaveLength(1)
+    expect(f.requests.map((input, index) => [input.entries ? 'dream' : 'organize', f.models[index]]))
+      .toEqual([['organize', 'fixture'], ['dream', 'consolidate']])
   })
 })

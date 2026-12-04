@@ -58,7 +58,10 @@ interface Options {
   staff: Pick<WorkspaceStaffStore, 'experienceMemories' | 'experienceDeliveries' | 'applyExperienceBatch' | 'view'>
     & Partial<Pick<WorkspaceStaffStore, 'hasExperienceBatch' | 'rejectedExperience'>>
   llm: () => Pick<Llm, 'stream'> | undefined
+  /** 交付后提炼、主人指示整理用的模型。 */
   model: () => ModelSelection | undefined
+  /** 每周整理（dream）用的模型；缺省同 model。 */
+  dreamModel?: () => ModelSelection | undefined
   writable: (workspaceId: string) => void
   workspaces?: () => readonly string[]
   verifyEvidence?: (evidence: ExperienceEvidence) => boolean
@@ -367,8 +370,8 @@ export function createExperienceLearning(options: Options) {
     return {recorded: apply(entry, batch) > 0}
   }
 
-  async function modelJson(system: string, input: unknown, timeout = ORGANIZE_TIMEOUT, limit = 16_000) {
-    const llm = options.llm(), model = options.model()
+  async function modelJson(system: string, input: unknown, timeout = ORGANIZE_TIMEOUT, limit = 16_000, pick = options.model) {
+    const llm = options.llm(), model = pick()
     if (!llm?.stream || !model) throw new Error('没有可用的经验整理模型')
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeout)])
     let text = ''
@@ -750,7 +753,7 @@ export function createExperienceLearning(options: Options) {
       ...(others.length && {otherAudiences: others.map(memory => ({id: memory.id, version: memory.version,
         audience: 'staff:' + (members.get(memory.staffId!) ?? memory.staffId), text: memory.text,
         situation: memory.situation, boundary: memory.boundary}))}),
-    }, DREAM_TIMEOUT, 48_000)
+    }, DREAM_TIMEOUT, 48_000, options.dreamModel ?? options.model)
     // G7: an unreadable answer writes nothing and is retried next time.
     if (!Array.isArray(response.changes) || response.changes.length > DREAM_CHANGES) throw new Error('经验整理答复包含无效变更列表')
     const changes: Change[] = []

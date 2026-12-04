@@ -374,6 +374,19 @@ describe('接口人模型与归区', () => {
     await expect(llmMemoryModel(() => undefined, () => undefined).pick({question: 'q', recent: [], candidates: []}, AbortSignal.timeout(1000))).rejects.toThrow()
   })
 
+  it('llmMemoryModel：抽取用后台“提取与摘要”，召回的判断与挑选用“快速判断”', async () => {
+    const used: string[] = []
+    const llm = {async *stream(request) {
+      used.push(request.model)
+      yield {type: 'text-delta', text: '{}'}
+    }} satisfies Pick<Llm, 'stream'>
+    const model = llmMemoryModel(() => llm, () => ({provider: 'p', model: 'extract'}), () => ({provider: 'p', model: 'quick'}))
+    await model.extract({text: '原话', at: '2026-12-03', known: []}, AbortSignal.timeout(1000))
+    await model.intent({question: 'q', recent: []}, AbortSignal.timeout(1000))
+    await model.pick({question: 'q', recent: [], candidates: []}, AbortSignal.timeout(1000))
+    expect(used).toEqual(['extract', 'quick', 'quick'])
+  })
+
   it('memorySourceWorkspace：有工作区上下文就归该区，没有就留空', () => {
     const focus = (context: {selectedId?: string} | undefined) => context?.selectedId ? {workspace: {id: context.selectedId}} : undefined
     expect(memorySourceWorkspace({surface: 'workspace', selectedId: HEALTH}, focus)).toBe(HEALTH)

@@ -8,6 +8,7 @@ import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
 
 export interface MobileSettings {
   /** 是否开启公网密码访问（插件自己开的端口）。 */
@@ -36,6 +37,8 @@ export interface Settings {
   liaisonModel?: string
   /** 接口人的思考深度（所选模型 reasoning.efforts 里的 id）；不设时用模型默认。只在指定了模型时有效。 */
   liaisonReasoningEffort?: string
+  /** 后台模型槽位（快速判断、提取与摘要、整合、审查，见 src/core/model-roles.ts）；没设的槽位沿用接口人的模型和思考深度。 */
+  backgroundModels?: BackgroundModels
   /** 个人记忆总开关：只存 false（关闭）；缺省为开。关闭时不登记、不抽取、不召回，库里的数据和忘记指纹保留。 */
   personalMemory?: false
   /**
@@ -89,12 +92,13 @@ function normalize(raw: unknown): Settings {
     } } : {},
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') ? { liaisonModel: r.liaisonModel } : {},
     ...typeof r.liaisonModel === 'string' && r.liaisonModel.includes('/') && typeof r.liaisonReasoningEffort === 'string' && r.liaisonReasoningEffort ? { liaisonReasoningEffort: r.liaisonReasoningEffort } : {},
+    ...Object.keys(backgroundModelsOf(r.backgroundModels)).length ? { backgroundModels: backgroundModelsOf(r.backgroundModels) } : {},
     ...r.personalMemory === false ? { personalMemory: false as const } : {},
     ...r.memoryInOrders === false ? { memoryInOrders: false as const } : {},
   }
 }
 
-export type SettingsPatch = Partial<Omit<Settings, 'mobile' | 'personalMemory' | 'memoryInOrders'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined; personalMemory?: boolean; memoryInOrders?: boolean }
+export type SettingsPatch = Partial<Omit<Settings, 'mobile' | 'personalMemory' | 'memoryInOrders'>> & { mobile?: Partial<MobileSettings> } & { notifyUrl?: string | undefined; liaisonModel?: string | undefined; liaisonReasoningEffort?: string | undefined; backgroundModels?: Partial<Record<BackgroundRole, { model: string; effort?: string }>>; personalMemory?: boolean; memoryInOrders?: boolean }
 
 export class SettingsStore {
   readonly file: string
@@ -124,6 +128,7 @@ export class SettingsStore {
     if (patch.notifyUrl === '') delete merged.notifyUrl
     if (patch.liaisonModel === '') delete merged.liaisonModel
     if (patch.liaisonReasoningEffort === '') delete merged.liaisonReasoningEffort
+    if (patch.backgroundModels) merged.backgroundModels = mergeBackgroundModels(prev.backgroundModels, patch.backgroundModels)
     if (patch.personalMemory === true) delete merged.personalMemory
     if (patch.memoryInOrders === true) delete merged.memoryInOrders
     if (patch.notifyUrl && !/^https?:\/\//.test(patch.notifyUrl)) throw new Error('推送地址要以 http:// 或 https:// 开头')
@@ -191,7 +196,7 @@ export async function verifyPasswordAsync(password: string, stored: string | und
  * 手机密码入口（独立端口）能改的设置。接口人在对话里本来就能改这些；
  * 入口自身的开关、端口、密码和第二大脑目录只在电脑上的 DSH 里改。
  */
-export const REMOTE_SETTINGS_FIELDS: readonly string[] = ['timeZone', 'concurrency', 'notifyUrl', 'liaisonModel', 'liaisonReasoningEffort']
+export const REMOTE_SETTINGS_FIELDS: readonly string[] = ['timeZone', 'concurrency', 'notifyUrl', 'liaisonModel', 'liaisonReasoningEffort', 'backgroundModels']
 
 /** 手机密码入口的 POST /settings：带了白名单外的字段就整单拒绝，返回原因；全部允许时返回 undefined。 */
 export function remoteSettingsRejection(body: Record<string, unknown>): string | undefined {
@@ -205,6 +210,7 @@ export function publicSettings(s: Settings) {
     // 工具返回值须是无损 JSON：没设的项省略，不写成 undefined。
     ...s.brain ? { brain: s.brain } : {}, timeZone: s.timeZone, concurrency: s.concurrency, ...s.notifyUrl ? { notify: maskUrl(s.notifyUrl)! } : {},
     liaisonModel: s.liaisonModel ?? '', liaisonReasoningEffort: s.liaisonReasoningEffort ?? '',
+    backgroundModels: s.backgroundModels ?? {},
     mobile: { enabled: s.mobile.enabled, port: s.mobile.port, host: s.mobile.host, hasPassword: Boolean(s.mobile.passwordHash) },
   }
 }

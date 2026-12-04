@@ -1,4 +1,5 @@
 /** 作战台接口客户端：同源请求，写操作带 x-chief-request 标记（见 src/dsh/http.ts）。 */
+import type { BackgroundModels } from '../core/model-roles.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LiaisonToolStatus } from '../dsh/liaison.ts'
 import type { Custom } from '../core/custom.ts'
@@ -36,6 +37,8 @@ export interface SettingsView {
   liaisonModel?: string
   /** 接口人的思考深度（所选模型的档位 id），空串表示模型默认。 */
   liaisonReasoningEffort?: string
+  /** 后台模型槽位（见 src/core/model-roles.ts）；没出现的槽位沿用接口人的模型。 */
+  backgroundModels?: BackgroundModels
   liaisonTools?: LiaisonToolStatus
   dev: boolean
   git: boolean

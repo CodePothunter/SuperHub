@@ -230,7 +230,7 @@ describe('接口挂载方式', () => {
 
   it('手机密码入口改设置只认白名单字段，带入口或目录字段整单拒绝', () => {
     expect(remoteSettingsRejection({})).toBeUndefined()
-    expect(remoteSettingsRejection({ timeZone: 'Asia/Tokyo', concurrency: 3, notifyUrl: '', liaisonModel: 'a/b', liaisonReasoningEffort: 'high' })).toBeUndefined()
+    expect(remoteSettingsRejection({ timeZone: 'Asia/Tokyo', concurrency: 3, notifyUrl: '', liaisonModel: 'a/b', liaisonReasoningEffort: 'high', backgroundModels: { quick: { model: 'c/d', effort: 'low' } } })).toBeUndefined()
     for (const body of [{ mobile: { enabled: false } }, { timeZone: 'Asia/Tokyo', mobile: { port: 30000 } }, { password: '12345678' }, { dir: '/tmp/x' }, { brain: '/tmp/x' }]) {
       expect(remoteSettingsRejection(body), JSON.stringify(body)).toMatch(/电脑上的 DSH/)
     }

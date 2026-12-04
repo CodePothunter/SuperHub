@@ -3,12 +3,13 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { effortAfterModelChange, effortChoices, modelOptions } from '../src/client/model-select.tsx'
+import { effortAfterModelChange, effortChoices, FOLLOW_LIAISON, modelOptions } from '../src/client/model-select.tsx'
 import { runtimeRoutes, serveApi } from '../src/dsh/http.ts'
 import { DshExecutors } from '../src/dsh/executors.ts'
-import { applySelection, canonicalEffort, canonicalModel, canonicalSelection, liaisonSelection, modelCatalog, type ModelCatalog, type ModelEntry } from '../src/dsh/models.ts'
+import { applySelection, backgroundSelection, canonicalEffort, canonicalModel, canonicalSelection, liaisonSelection, modelCatalog, type ModelCatalog, type ModelEntry } from '../src/dsh/models.ts'
 import type { Llm, ModelSelection } from '../src/dsh/ports.ts'
 import { SettingsStore, publicSettings } from '../src/dsh/settings.ts'
+import { backgroundModelsOf } from '../src/core/model-roles.ts'
 
 const EFFORTS = [
   { id: 'off', name: 'Off', description: 'Use for simple tasks that do not need reasoning.' },
@@ -176,6 +177,42 @@ describe('接口人的模型与思考深度', () => {
     ])
     // 模型跟随默认时不用设置里残留的档位
     expect(liaisonSelection({ liaisonReasoningEffort: 'max' }, { provider: 'zhipu', model: 'glm-5.3' })).toEqual({ provider: 'zhipu', model: 'glm-5.3' })
+  })
+})
+
+describe('后台模型槽位', () => {
+  const liaison = { provider: 'zhipu', model: 'glm-5.3', reasoningEffort: 'high' }
+
+  it('没设的槽位整个沿用接口人的选择（含档位），设了就只用该槽位自己的档位', () => {
+    const s = { backgroundModels: { quick: { model: 'deepseek/deepseek-v4.1-flash' }, consolidate: { model: 'zhipu/glm-5.3-max', effort: 'max' } } }
+    expect(backgroundSelection({}, 'extract', liaison)).toBe(liaison)
+    expect(backgroundSelection({}, 'review', undefined)).toBeUndefined()
+    expect(backgroundSelection(s, 'quick', liaison)).toEqual({ provider: 'deepseek', model: 'deepseek-v4.1-flash' })
+    expect(backgroundSelection(s, 'consolidate', liaison)).toEqual({ provider: 'zhipu', model: 'glm-5.3-max', reasoningEffort: 'max' })
+    expect(backgroundSelection(s, 'extract', liaison)).toBe(liaison)
+    // 写法坏了不让后台活停摆：退回接口人的选择
+    expect(backgroundSelection({ backgroundModels: { review: { model: 'no-provider' } } }, 'review', liaison)).toBe(liaison)
+  })
+
+  it('各槽位独立保存和清空，不认识的槽位和没写厂商的模型读配置时丢掉', () => {
+    const store = new SettingsStore(mkdtempSync(join(tmpdir(), 'chief-model-')))
+    store.update({ liaisonModel: 'zhipu/glm-5.3', backgroundModels: { quick: { model: 'deepseek/deepseek-v4.1-flash', effort: 'low' }, review: { model: 'zhipu/glm-5.3', effort: '' } } })
+    expect(publicSettings(store.get()).backgroundModels).toEqual({ quick: { model: 'deepseek/deepseek-v4.1-flash', effort: 'low' }, review: { model: 'zhipu/glm-5.3' } })
+    expect(new SettingsStore(store.dir).get().backgroundModels).toEqual(store.get().backgroundModels)
+    store.update({ backgroundModels: { review: { model: '' } } })
+    expect(store.get().backgroundModels).toEqual({ quick: { model: 'deepseek/deepseek-v4.1-flash', effort: 'low' } })
+    store.update({ liaisonModel: '' })
+    expect(store.get().backgroundModels?.quick?.model).toBe('deepseek/deepseek-v4.1-flash')
+    store.update({ backgroundModels: { quick: { model: '' } } })
+    expect(store.get()).not.toHaveProperty('backgroundModels')
+    expect(publicSettings(store.get()).backgroundModels).toEqual({})
+    expect(backgroundModelsOf({ quick: { model: 'flash' }, nightly: { model: 'a/b' }, extract: { model: 'a/b', effort: 3 } })).toEqual({ extract: { model: 'a/b' } })
+  })
+
+  it('留空的说法是“沿用接口人模型”', () => {
+    expect(effortChoices('', '', undefined, undefined, FOLLOW_LIAISON)).toMatchObject({ disabled: true, options: [{ value: '', label: '沿用接口人模型' }], note: expect.stringContaining('沿用接口人') })
+    expect(effortAfterModelChange('', 'low', undefined, FOLLOW_LIAISON).notice).toContain('改为沿用接口人模型')
+    expect(modelOptions('', undefined, '未知接口', '', FOLLOW_LIAISON).note).toContain('“沿用接口人模型”')
   })
 })
 

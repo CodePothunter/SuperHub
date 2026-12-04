@@ -84,10 +84,13 @@ export const PICK_PROMPT = `从候选里挑出回答主人这句话真正需要�
 - 只挑直接相关的，最多 3 条；都不相关就返回空 picks。
 - 主人用“那本”“那套”等指代，而候选里有多个不同对象都说得通时，把这些对象的 topic 写进 ambiguous，picks 留空。`
 
-/** 用接口人的模型（与经验整理相同的 ctx.get('llm') + liaisonModel）实现三个调用。 */
-export function llmMemoryModel(llm: () => Pick<Llm, 'stream'> | undefined, model: () => ModelSelection | undefined): MemoryModel {
-  async function json(system: string, input: unknown, signal: AbortSignal) {
-    const client = llm(), selection = model()
+/**
+ * 三个调用：抽取用 model（后台槽位“提取与摘要”），召回的判断与挑选用 recall（“快速判断”，在回复前同步调用）。
+ * recall 缺省时三个调用用同一个模型。
+ */
+export function llmMemoryModel(llm: () => Pick<Llm, 'stream'> | undefined, model: () => ModelSelection | undefined, recall = model): MemoryModel {
+  async function json(system: string, input: unknown, signal: AbortSignal, pick = model) {
+    const client = llm(), selection = pick()
     if (!client?.stream || !selection) throw new Error('没有可用的个人记忆模型')
     let text = ''
     for await (const chunk of client.stream({...selection, system, tools: [],
@@ -104,8 +107,8 @@ export function llmMemoryModel(llm: () => Pick<Llm, 'stream'> | undefined, model
   }
   return {
     extract: (input, signal) => json(EXTRACT_PROMPT, input, signal),
-    intent: (input, signal) => json(INTENT_PROMPT, input, signal),
-    pick: (input, signal) => json(PICK_PROMPT, input, signal),
+    intent: (input, signal) => json(INTENT_PROMPT, input, signal, recall),
+    pick: (input, signal) => json(PICK_PROMPT, input, signal, recall),
   }
 }
 

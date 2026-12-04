@@ -37,6 +37,7 @@ import { nativeAttachmentOnlyTurn, nativeIntakeSource, previousNativeOwnerText, 
 import { renderChatDocument, type ChatAttachments } from './chat-attachments.ts'
 import { featureAnchors, featureMenu } from '../core/superhub-intake.ts'
 import { canonicalSelection } from './models.ts'
+import { BACKGROUND_ROLES, isBackgroundRole, type BackgroundRole } from '../core/model-roles.ts'
 import { jsonSafe } from './json-safe.ts'
 import { CALENDAR_TOOL, ORDER_FOLLOWUP_TOOL, SUPERHUB_SURFACES, WORKSPACE_TOOL } from '../core/workspace-product.ts'
 import { ENGAGEMENT_REPORTING, isEngagementReporting } from '../core/workspace-engagement.ts'
@@ -161,7 +162,7 @@ export interface Exporter {
 /** 机器级的设置，由 src/index.ts 实现（改时区、并发会重建运行时）。 */
 export interface ChiefControl {
   show(): Record<string, unknown>
-  update(patch: { timeZone?: string; concurrency?: number; notifyUrl?: string; mobileEnabled?: boolean; mobilePort?: number; liaisonModel?: string; liaisonReasoningEffort?: string }): Promise<string>
+  update(patch: { timeZone?: string; concurrency?: number; notifyUrl?: string; mobileEnabled?: boolean; mobilePort?: number; liaisonModel?: string; liaisonReasoningEffort?: string; backgroundModels?: Partial<Record<BackgroundRole, { model?: string; effort?: string }>> }): Promise<string>
 }
 
 const clipTitle = (text: string) => text.length > 40 ? text.slice(0, 39) + '…' : text
@@ -1653,8 +1654,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       description: [
         '看和改幕僚团的设置。主人说"时区改成……""推送发到……""打开手机访问""该联系了这个提醒关掉"时用。定时提醒、早报晚报的时间不在这里，用 chief_schedule。',
         'action=show：当前设置和来源档位。',
-        'action=set：time_zone（IANA 时区，例如 Asia/Shanghai）、concurrency（同时干活的幕僚数，1~6）、notify_url（推送地址，空串表示不推送）、mobile_enabled（手机访问开关）、mobile_port（手机访问端口）、liaison_model（你自己——接口人——用的模型，写 模型名 或 厂商/模型，空串表示跟随 DSH 默认；下一句话起生效）、liaison_reasoning_effort（接口人的思考深度，取所选模型支持的档位，空串表示模型默认；只换模型不给档位时回到模型默认）。',
-        '  主人说"接口人换成某某模型""你用某某模型"指的是 liaison_model；幕僚（含研判官）的模型用 chief_staff 改。',
+        'action=set：time_zone（IANA 时区，例如 Asia/Shanghai）、concurrency（同时干活的幕僚数，1~6）、notify_url（推送地址，空串表示不推送）、mobile_enabled（手机访问开关）、mobile_port（手机访问端口）、liaison_model（你自己——接口人——用的模型，写 模型名 或 厂商/模型，空串表示跟随 DSH 默认；下一句话起生效）、liaison_reasoning_effort（接口人的思考深度，取所选模型支持的档位，空串表示模型默认；只换模型不给档位时回到模型默认）、background_role + background_model + background_reasoning_effort（后台模型槽位，一次改一个；background_role 取 quick 快速判断：记忆召回与命令判定 / extract 提取与摘要：记忆抽取、经验提炼、资料标签、早晚报、助手导入 / consolidate 整合：每周经验整理 / review 审查：验收与高危命令审核；模型写法同 liaison_model，空串表示该槽位沿用接口人的模型；下一次后台调用起生效）。',
+        '  主人说"接口人换成某某模型""你用某某模型"指的是 liaison_model；"记忆/摘要/整理/审查用某某模型"指的是对应槽位的 background_model；幕僚（含研判官）的模型用 chief_staff 改。',
         '  手机访问的密码不能在对话里设：对话内容会发给模型。没设密码时请主人到作战台的"设置"里填。',
         'action=source：调整事件来源的档位，source_id 取 meeting-prep / commitment-due / stale-contact，mode 取 auto（自动处理）/ observe（只记录，等主人放行）/ off（关闭）。',
       ].join('\n'),
@@ -1663,7 +1664,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         properties: {
           action: { type: 'string', enum: ['show', 'set', 'source'] },
           time_zone: { type: 'string' }, concurrency: { type: 'integer' }, notify_url: { type: 'string' },
-          mobile_enabled: { type: 'boolean' }, mobile_port: { type: 'integer' }, liaison_model: { type: 'string' }, liaison_reasoning_effort: { type: 'string' },
+          mobile_enabled: { type: 'boolean' }, mobile_port: { type: 'integer' }, liaison_model: { type: 'string' }, liaison_reasoning_effort: { type: 'string' }, background_role: { type: 'string', enum: [...BACKGROUND_ROLES] }, background_model: { type: 'string' }, background_reasoning_effort: { type: 'string' },
           source_id: { type: 'string' }, mode: { type: 'string', enum: ['auto', 'observe', 'off'] },
         },
       },
@@ -1680,6 +1681,12 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             ...typeof args.mobile_port === 'number' ? { mobilePort: args.mobile_port } : {},
             ...typeof args.liaison_model === 'string' ? { liaisonModel: args.liaison_model.trim() } : {},
             ...typeof args.liaison_reasoning_effort === 'string' ? { liaisonReasoningEffort: args.liaison_reasoning_effort.trim() } : {},
+          }
+          const roleModel = { ...typeof args.background_model === 'string' ? { model: args.background_model.trim() } : {},
+            ...typeof args.background_reasoning_effort === 'string' ? { effort: args.background_reasoning_effort.trim() } : {} }
+          if (Object.keys(roleModel).length) {
+            if (!isBackgroundRole(args.background_role)) throw new Error(`改后台模型要写 background_role：${BACKGROUND_ROLES.join(' / ')}`)
+            Object.assign(patch, { backgroundModels: { [args.background_role]: roleModel } })
           }
           if (!Object.keys(patch).length) throw new Error('没有要改的设置')
           return { message: await deps.control.update(patch) }

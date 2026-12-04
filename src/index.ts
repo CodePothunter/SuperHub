@@ -21,6 +21,7 @@ import type { HostContext } from './dsh/ports.ts'
 import { createRuntime, type Runtime } from './dsh/runtime.ts'
 import { installConnectorIsolation } from './dsh/connector-studio-native.ts'
 import { canonicalSelection } from './dsh/models.ts'
+import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, isBackgroundRole } from './core/model-roles.ts'
 import { classify, devCheckout, hasGit, resolveBrainDir, scaffoldBrain, SUGGESTED_BRAIN } from './dsh/scaffold.ts'
 import { chiefHomeOf, expandHome, hashPassword, publicSettings, remoteSettingsRejection, SettingsStore, type Settings, type SettingsPatch } from './dsh/settings.ts'
 import type { ChiefControl } from './dsh/tools.ts'
@@ -147,13 +148,36 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     const next = await canonicalSelection(ctx.get('llm'), patch, { model: s.liaisonModel, effort: s.liaisonReasoningEffort })
     return { liaisonModel: next.model, liaisonReasoningEffort: next.effort }
   }
+  /**
+   * 后台模型槽位：{ 槽位: { model?, effort? } }，每个槽位的校验规则同接口人；model 空串表示该槽位沿用接口人的模型。
+   * 不认识的槽位整单拒绝；返回值只含实际要改的槽位（规范化后的 provider/model 和档位）。
+   */
+  const resolveBackground = async (wanted: unknown): Promise<SettingsPatch> => {
+    if (wanted === undefined) return {}
+    if (!wanted || typeof wanted !== 'object' || Array.isArray(wanted)) throw new Error('backgroundModels 要写成 { 槽位: { model, effort } }')
+    const s = settings.get()
+    const out: NonNullable<SettingsPatch['backgroundModels']> = {}
+    for (const [role, raw] of Object.entries(wanted as Record<string, unknown>)) {
+      if (!isBackgroundRole(role)) throw new Error(`没有叫 ${role} 的后台模型槽位。可选：${BACKGROUND_ROLES.join('、')}`)
+      const entry = (raw && typeof raw === 'object' ? raw : {}) as { model?: unknown; effort?: unknown }
+      const patch = { ...typeof entry.model === 'string' ? { model: entry.model } : {}, ...typeof entry.effort === 'string' ? { effort: entry.effort } : {} }
+      if (patch.model === undefined && patch.effort === undefined) continue
+      const saved = s.backgroundModels?.[role], name = BACKGROUND_ROLE_INFO[role].name
+      if (!(patch.model ?? saved?.model ?? '').trim() && patch.effort?.trim()) throw new Error(`「${name}」沿用接口人模型时，思考深度也沿用接口人的，不能单独指定`)
+      try { out[role] = await canonicalSelection(ctx.get('llm'), patch, { model: saved?.model, effort: saved?.effort }) }
+      catch (error) { throw new Error(`「${name}」：${error instanceof Error ? error.message : String(error)}`) }
+    }
+    return Object.keys(out).length ? { backgroundModels: out } : {}
+  }
   const control: ChiefControl = {
     show: showSettings,
     update: async patch => {
       const before = settings.get()
       const liaison = await resolveLiaison({ model: patch.liaisonModel, effort: patch.liaisonReasoningEffort })
+      const background = await resolveBackground(patch.backgroundModels)
       const next: SettingsPatch = {
         ...liaison,
+        ...background,
         ...patch.timeZone !== undefined ? { timeZone: patch.timeZone } : {},
         ...patch.concurrency !== undefined ? { concurrency: patch.concurrency } : {},
         ...patch.notifyUrl !== undefined ? { notifyUrl: patch.notifyUrl } : {},
@@ -171,6 +195,11 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (liaison.liaisonModel !== undefined) {
         const effort = s.liaisonReasoningEffort ? `，思考深度 ${s.liaisonReasoningEffort}` : before.liaisonReasoningEffort && patch.liaisonReasoningEffort === undefined && s.liaisonModel ? '，思考深度回到模型默认（原档位不一定适用于新模型）' : s.liaisonModel ? '，思考深度用模型默认' : ''
         said.push(s.liaisonModel ? `接口人改用 ${s.liaisonModel}${effort}，下一句话起生效（幕僚各自的模型不受影响）` : '接口人改回跟随 DSH 的默认模型和思考深度')
+      }
+      for (const role of BACKGROUND_ROLES) {
+        if (!background.backgroundModels?.[role]) continue
+        const now = s.backgroundModels?.[role], name = BACKGROUND_ROLE_INFO[role].name
+        said.push(now ? `后台「${name}」改用 ${now.model}，思考深度${now.effort ? ` ${now.effort}` : '用模型默认'}，下一次调用起生效` : `后台「${name}」改回沿用接口人的模型`)
       }
       if (patch.timeZone !== undefined || patch.concurrency !== undefined) said.push('幕僚团已按新设置重启（几秒钟）')
       return `${said.join('；')}。`
@@ -218,6 +247,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       return json(res, 200, { scope:runtime.scope, timeZone:s.timeZone, concurrency:s.concurrency,
         ...(activeModel && {activeModel}),
         liaisonModel:s.liaisonModel ?? '', liaisonReasoningEffort:s.liaisonReasoningEffort ?? '',
+        backgroundModels:s.backgroundModels ?? {},
         ...(s.notifyUrl && {notifyUrl:s.notifyUrl}), liaisonTools:runtime.liaisonToolStatus(),
         ...(via === 'dsh' && {admin:{settings:showSettings(true), staff:runtime.settingsStaff()}}) }), true
     }
@@ -247,9 +277,11 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const m = (body.mobile && typeof body.mobile === 'object' ? body.mobile : {}) as Record<string, unknown>
       // 下拉框里保留的旧值（可能已不在目录里）原样存回，不因改别的设置而报错
       const liaison = await resolveLiaison({ ...typeof body.liaisonModel === 'string' ? { model: body.liaisonModel } : {}, ...typeof body.liaisonReasoningEffort === 'string' ? { effort: body.liaisonReasoningEffort } : {} })
+      const background = await resolveBackground(body.backgroundModels)
       if (requestedScope !== null && stale()) return changedScope(), true
       settings.update({
         ...liaison,
+        ...background,
         ...typeof body.timeZone === 'string' ? { timeZone: body.timeZone } : {},
         ...typeof body.concurrency === 'number' ? { concurrency: body.concurrency } : {},
         ...typeof body.notifyUrl === 'string' ? { notifyUrl: body.notifyUrl.trim() } : {},
