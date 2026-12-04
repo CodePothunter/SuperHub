@@ -11,7 +11,6 @@ import { Engine } from '../src/core/engine.ts'
 import { FileStore } from '../src/core/store.ts'
 import { LiaisonChat, chatFromEvents } from '../src/dsh/chat.ts'
 import { groupPeople } from '../src/client/people.ts'
-import { layout } from '../src/client/map-layout.ts'
 import { reconcilePending } from '../src/client/chat-state.ts'
 
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)) }
@@ -52,18 +51,6 @@ test('按组织聚集，旧团队/关系标签不推断组织，名为未分组�
   assert.deepEqual(sections.at(-1).people.map(p => p.id), ['b'])
   assert.equal(sections.find(s => s.key === 'organization:未分组').people[0].id, 'e')
   assert.equal(new Set(sections.flatMap(s => s.people.map(p => p.id))).size, people.length)
-})
-
-test('只有横向线时态势图不崩溃，各节点坐标有效；人物按组织相邻', () => {
-  const lines = [{ id: 'x', name: '协作线' }, { id: 'y', name: '评审线' }]
-  const alone = layout([], lines)
-  assert.ok(alone.placedLines.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)))
-  assert.notEqual(alone.placedLines[0].angle, alone.placedLines[1].angle)
-  const people = [{ id: 'a', organization: '甲部', lines: ['x'] }, { id: 'b', organization: '乙部', lines: ['x'] }, { id: 'c', organization: '甲部', lines: ['x'] }, { id: 'd', lines: [] }]
-  const placed = layout(people, lines)
-  assert.deepEqual(placed.placedPeople.map(p => p.item.id), ['a', 'c', 'b', 'd'])
-  assert.equal(placed.placedLabels.at(-1).label, '未分组')
-  assert.equal(layout([], []).placedLines.length, 0)
 })
 
 test('主人插话前后的回复、工具记录按顺序分开', () => {

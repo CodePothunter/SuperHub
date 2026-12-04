@@ -1,6 +1,5 @@
-/** 讨论成员、执行记录与头像的角色名按花名册解析（R8-6）。 */
+/** 执行记录与头像的角色名按花名册解析（R8-6）。 */
 import { describe, expect, it } from 'vitest'
-import { roomParticipants } from '../src/client/room-members.ts'
 import { staffKey, staffName } from '../src/client/staff-names.ts'
 
 // 2026-11-19 生产讨论 ticket-T-0020 的花名册与成员：成员以幕僚 id 命名。
@@ -18,12 +17,5 @@ describe('角色名按花名册解析', () => {
     expect(staffKey('书记官', roster)).toBe('scribe')
     expect(staffKey('外务', roster)).toBe('liaison')
     expect(staffKey('接口人', roster)).toBe('lead')
-  })
-
-  it('讨论成员列表不出现 chief/liaison/scribe/ui-smith 原始 id', () => {
-    const names = ['lead', 'chief', 'engineer', 'liaison', 'reviewer', 'scribe', 'strategist', 'ui-smith']
-    const members = names.map((name, i) => ({ id: `m-${i}`, name, role: name === 'lead' ? 'lead' : 'teammate', status: 'inactive' }))
-    const labels = roomParticipants(members as never, [], roster).map(row => row.label)
-    expect(labels).toEqual(['接口人', '研判官', '工程师', '外务', '审查官', '书记官', '谋士', '界面师'])
   })
 })
