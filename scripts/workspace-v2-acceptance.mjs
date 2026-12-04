@@ -235,7 +235,7 @@ try {
   await button(messages,'打开报名表').click()
   const preview = desktop.getByRole('main', {name:'文档阅读页'})
   await preview.getByText('请填写姓名和邮箱。', {exact:true}).waitFor()
-  await button(preview,'返回').click()
+  await button(preview,'返回对话').click()
   assert.equal(await messages.getByText('fixture-internal-only').count(), 0)
   const codingHash = new URL(desktop.url()).hash
   await picture(desktop, 'web-coding')
@@ -323,7 +323,7 @@ try {
   await button(mobile,'打开报名表').click()
   const mobilePreview = mobile.getByRole('main',{name:'文档阅读页'})
   await mobilePreview.getByText('请填写姓名和邮箱。',{exact:true}).waitFor()
-  await button(mobilePreview,'返回').click()
+  await button(mobilePreview,'返回对话').click()
   await button(mobile,'设置').click()
   await mobile.getByRole('heading',{name:'设置',exact:true}).waitFor()
   await chooseSettingsSection(mobile,'手机访问')

@@ -148,7 +148,7 @@ try {
   const document = desktop.getByRole('main',{name:'文档阅读页'})
   // The page the member linked opens as a static, script-free document.
   assert.equal(await document.locator('iframe').getAttribute('sandbox'),'')
-  await button(document,'返回').click()
+  await button(document,'返回对话').click()
   await picture(desktop,'coding-delivery-desktop')
   passed('Codex 群成员在群的工作目录里写出报名页并在回复里链接，网页附件以无脚本的静态文档打开')
   const own = await get(jobPath + '/outputs')
