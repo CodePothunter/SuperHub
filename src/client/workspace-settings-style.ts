@@ -82,6 +82,12 @@ export const SETTINGS_STYLE = `
 .wv2 .v2-settings-background small { display:block; }
 .wv2 .v2-settings-role { display:grid; gap:7px; padding-left:12px; border-left:2px solid var(--v-soft); }
 .wv2 .v2-settings-role strong { font-size:13px; }
+.wv2 .v2-settings-role-head { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
+.wv2 .v2-settings-tier {
+  padding:1px 8px; border-radius:999px; font-size:12px; line-height:1.6; color:var(--v-muted); background:var(--v-tint);
+}
+.wv2 .v2-settings-tier[data-tier=light] { color:var(--v-green); }
+.wv2 .v2-settings-tier[data-tier=strong] { color:var(--v-amber); }
 .wv2 .v2-settings-counter { display:flex; gap:5px; align-items:center; flex:none; }
 .wv2 .v2-settings-counter .v2-button { width:36px; min-height:36px; padding:0; }
 .wv2 .v2-settings .v2-settings-counter input { appearance:textfield; width:49px; padding-inline:4px; text-align:center; font-variant-numeric:tabular-nums; }

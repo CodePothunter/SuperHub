@@ -9,11 +9,15 @@ export type BackgroundRole = typeof BACKGROUND_ROLES[number]
 export interface RoleModel { model: string; effort?: string }
 export type BackgroundModels = Partial<Record<BackgroundRole, RoleModel>>
 
-export const BACKGROUND_ROLE_INFO: Record<BackgroundRole, { name: string; uses: string; hint: string }> = {
-  quick: { name: '快速判断', uses: '记忆召回的判断与挑选、工单命令判定', hint: '在接口人回复前同步调用，限时 8 秒，宜选快的模型' },
-  extract: { name: '提取与摘要', uses: '记忆抽取、交付后的经验提炼、资料标签、早报晚报、助手资料导入', hint: '后台异步运行，宜选性价比高的模型' },
-  consolidate: { name: '整合', uses: '每周经验整理（合并、更正、淘汰经验）', hint: '后台定时运行，要通盘权衡，宜选强的模型' },
-  review: { name: '审查', uses: '接口人验收审核、编程工具的高危命令审核', hint: '判断出错代价大，宜选强的模型' },
+/** 建议的模型档次：light 轻量快速，medium 中等，strong 强。只作提示，不影响默认（默认一律沿用接口人模型）。 */
+export type ModelTier = 'light' | 'medium' | 'strong'
+export const MODEL_TIER_LABEL: Record<ModelTier, string> = { light: '轻量快速模型', medium: '中等性能模型', strong: '强模型' }
+
+export const BACKGROUND_ROLE_INFO: Record<BackgroundRole, { name: string; uses: string; tier: ModelTier; hint: string }> = {
+  quick: { name: '快速判断', uses: '记忆召回的判断与挑选、工单命令判定', tier: 'light', hint: '在接口人回复前同步调用，限时 8 秒，慢了会拖慢每一轮回复' },
+  extract: { name: '提取与摘要', uses: '记忆抽取、交付后的经验提炼、资料标签、早报晚报、助手资料导入', tier: 'medium', hint: '后台异步运行、调用量大，用不着最强的模型' },
+  consolidate: { name: '整合', uses: '每周经验整理（合并、更正、淘汰经验）', tier: 'strong', hint: '后台定时运行，要通盘比较几十条经验再取舍' },
+  review: { name: '审查', uses: '接口人验收审核、编程工具的高危命令审核', tier: 'strong', hint: '判断出错代价大' },
 }
 
 export const isBackgroundRole = (value: unknown): value is BackgroundRole => BACKGROUND_ROLES.includes(value as BackgroundRole)

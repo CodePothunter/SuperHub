@@ -64,6 +64,9 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
       expect(mobile).toContain(`aria-label="${name}思考深度"`)
     }
     expect(mobile).toContain('>沿用接口人模型<')
+    expect(mobile).toContain('建议：轻量快速模型')
+    expect(mobile).toContain('建议：中等性能模型')
+    expect(mobile.match(/建议：强模型/g)).toHaveLength(2)
     expect(mobile).toContain('保存时间与提醒')
     expect(mobile).toContain('https://push.example/topic')
     expect(mobile).toContain('查看诊断')

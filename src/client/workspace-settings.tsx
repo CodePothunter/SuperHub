@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
 import { api, ApiError, type SettingsView } from './api.ts'
-import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
+import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, MODEL_TIER_LABEL, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
@@ -355,9 +355,11 @@ function TeamForm({ settings, save, state }: { settings:SettingsPage; save:Save;
         <div><strong>后台模型</strong>
           <small>接口人之外的模型调用按时效和难度分成四类，可以各选一个模型。未设置的沿用接口人模型。</small></div>
         {BACKGROUND_ROLES.map(role => {
-          const {name,uses,hint} = BACKGROUND_ROLE_INFO[role]
+          const {name,uses,tier,hint} = BACKGROUND_ROLE_INFO[role]
           return <div key={role} className="v2-settings-role">
-            <div><strong>{name}</strong><small>{uses}。{hint}。</small></div>
+            <div><div className="v2-settings-role-head"><strong>{name}</strong>
+              <span className="v2-settings-tier" data-tier={tier}>建议：{MODEL_TIER_LABEL[tier]}</span></div>
+              <small>{uses}。{hint}。</small></div>
             <div className="v2-settings-fields">
               <ModelPicker layout="form" label={`${name}模型`} effortLabel={`${name}思考深度`} follow={FOLLOW_LIAISON}
                 value={roles[role]} savedValue={savedRoles[role]} onChange={value => setRoles({...roles,[role]:value})} disabled={state.saving}/>
