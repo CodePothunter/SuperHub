@@ -6,9 +6,9 @@
   <text x="32" y="44" font-size="15" font-weight="700" fill="#1E293B">私事跟着内容走：先盖章，交出去之前按接收者现查</text>
   <g font-size="12" fill="#475569">
     <rect x="32" y="70" width="210" height="96" rx="12" fill="#FFF7ED" stroke="#F08C00"/>
-    <text x="52" y="100" font-size="15" font-weight="700" fill="#1E293B">道医用到了私事</text>
+    <text x="52" y="100" font-size="15" font-weight="700" fill="#1E293B">标书顾问用到了私事</text>
     <text x="52" y="122">这一轮的回复带上印章</text>
-    <text x="52" y="140" fill="#B45309">印章：[[字帖, 版本 1]]</text>
+    <text x="52" y="140" fill="#B45309">印章：[[青岚谱, 版本 1]]</text>
     <text x="52" y="158" fill="#94A3B8">印章只有版本号，没有正文</text>
     <rect x="290" y="62" width="250" height="112" rx="12" fill="#F8FAFC" stroke="#94A3B8"/>
     <text x="310" y="92" font-size="15" font-weight="700" fill="#1E293B">它变成了别的东西</text>
@@ -45,7 +45,7 @@
     <text x="680" y="328">带印章的资料只给你</text>
   </g>
   <rect x="320" y="378" width="608" height="66" rx="12" fill="#F8FAFC" stroke="#94A3B8" stroke-dasharray="5 4"/>
-  <text x="340" y="404" font-size="13" fill="#334155">（SuperHub 说明）这份工单涉及「健康区」的私事，规划师不能用，</text>
+  <text x="340" y="404" font-size="13" fill="#334155">（SuperHub 说明）这份工单涉及「投标区」的私事，规划师不能用，</text>
   <text x="340" y="426" font-size="13" fill="#334155">已不带私事重新起草，只按你的原话交办。</text>
   <path d="M470,352 L470,374" stroke="#64748B" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
   <text x="32" y="404" font-size="12" fill="#64748B">说明只写区名和接收者，</text>

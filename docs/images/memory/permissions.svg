@@ -5,15 +5,15 @@
   <g font-size="13" font-weight="700" fill="#334155">
     <rect x="32" y="64" width="896" height="44" rx="8" fill="#F1F5F9"/>
     <text x="52" y="92">读者</text>
-    <text x="300" y="92">在健康区说的私事</text>
+    <text x="300" y="92">在投标区说的私事</text>
     <text x="510" y="92">无区私聊里说的私事</text>
     <text x="730" y="92">工作做法（旧经验迁来）</text>
   </g>
   <g font-size="13" fill="#334155">
     <text x="52" y="146" font-weight="700">接口人</text>
     <text x="52" y="164" font-size="11" fill="#64748B">私聊与群里的接口人</text>
-    <text x="52" y="208" font-weight="700">健康区的 DSH 成员</text>
-    <text x="52" y="226" font-size="11" fill="#64748B">道医、检索官……</text>
+    <text x="52" y="208" font-weight="700">投标区的 DSH 成员</text>
+    <text x="52" y="226" font-size="11" fill="#64748B">标书顾问、检索官……</text>
     <text x="52" y="270" font-weight="700">研发区的 DSH 成员</text>
     <text x="52" y="288" font-size="11" fill="#64748B">规划师……</text>
     <text x="52" y="332" font-weight="700">Codex / Claude Code 成员</text>
