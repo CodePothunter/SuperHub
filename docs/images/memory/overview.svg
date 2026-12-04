@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748B"/></marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="428" rx="18" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="32" y="44" font-size="15" font-weight="700" fill="#4C6EF5">写入：说过的话先登记，再在后台整理成事实</text>
+  <g font-size="12" fill="#475569">
+    <rect x="32" y="62" width="190" height="84" rx="12" fill="#EEF2FF" stroke="#4C6EF5"/>
+    <text x="52" y="94" font-size="15" font-weight="700" fill="#1E293B">你说了一句</text>
+    <text x="52" y="116">私聊、群里、工单里都算</text>
+    <text x="52" y="134">“这句别记”就不记</text>
+    <rect x="262" y="62" width="190" height="84" rx="12" fill="#EEF2FF" stroke="#4C6EF5"/>
+    <text x="282" y="94" font-size="15" font-weight="700" fill="#1E293B">登记原话</text>
+    <text x="282" y="116">发言成功返回前完成</text>
+    <text x="282" y="134">按发言时的工作区归区</text>
+    <rect x="492" y="62" width="190" height="84" rx="12" fill="#EEF2FF" stroke="#4C6EF5"/>
+    <text x="512" y="94" font-size="15" font-weight="700" fill="#1E293B">后台抽取 + 逐字核对</text>
+    <text x="512" y="116">模型只给候选</text>
+    <text x="512" y="134">宿主核对引文是你的原话</text>
+    <rect x="722" y="62" width="206" height="84" rx="12" fill="#FFF7ED" stroke="#F08C00"/>
+    <text x="742" y="94" font-size="15" font-weight="700" fill="#1E293B">个人记忆库</text>
+    <text x="742" y="116" font-size="11">ops/superhub-memory/memory.db</text>
+    <text x="742" y="134">一个命题只有一个有效版本</text>
+  </g>
+  <g stroke="#64748B" stroke-width="1.6" fill="none">
+    <path d="M222,104 L258,104" marker-end="url(#a)"/>
+    <path d="M452,104 L488,104" marker-end="url(#a)"/>
+    <path d="M682,104 L718,104" marker-end="url(#a)"/>
+    <path d="M825,146 C825,205 640,205 607,258" marker-end="url(#a)" stroke-dasharray="5 4"/>
+  </g>
+  <text x="836" y="214" font-size="12" fill="#B45309">新一轮对话时检索</text>
+  <text x="32" y="236" font-size="15" font-weight="700" fill="#2F9E44">读取：每一轮先判断要不要用，用多少，给谁</text>
+  <g font-size="12" fill="#475569">
+    <rect x="32" y="262" width="190" height="84" rx="12" fill="#ECFDF3" stroke="#2F9E44"/>
+    <text x="52" y="294" font-size="15" font-weight="700" fill="#1E293B">新一轮对话</text>
+    <text x="52" y="316">接收者是谁、在哪个区</text>
+    <text x="52" y="334">决定这一轮的“读者”</text>
+    <rect x="262" y="262" width="190" height="84" rx="12" fill="#ECFDF3" stroke="#2F9E44"/>
+    <text x="282" y="294" font-size="15" font-weight="700" fill="#1E293B">要不要用记忆</text>
+    <text x="282" y="316">排期、计数这类工作问题</text>
+    <text x="282" y="334">不注入私事</text>
+    <rect x="492" y="262" width="190" height="84" rx="12" fill="#ECFDF3" stroke="#2F9E44"/>
+    <text x="512" y="294" font-size="15" font-weight="700" fill="#1E293B">检索并挑选</text>
+    <text x="512" y="316">全文检索后最多挑 3 条</text>
+    <text x="512" y="334">后台没跑完就现场补查</text>
+    <rect x="722" y="262" width="206" height="84" rx="12" fill="#ECFDF3" stroke="#2F9E44"/>
+    <text x="742" y="294" font-size="15" font-weight="700" fill="#1E293B">核权后放进请求</text>
+    <text x="742" y="316">第一行是记忆版本行</text>
+    <text x="742" y="334">模型开始回应才记“已送达”</text>
+  </g>
+  <g stroke="#64748B" stroke-width="1.6" fill="none">
+    <path d="M222,304 L258,304" marker-end="url(#a)"/>
+    <path d="M452,304 L488,304" marker-end="url(#a)"/>
+    <path d="M682,304 L718,304" marker-end="url(#a)"/>
+  </g>
+  <rect x="32" y="370" width="896" height="40" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="52" y="395" font-size="13" fill="#334155">记忆不写进提示文件、不进项目目录和脑 Git；忘记的内容按指纹挡住，以后不会从旧消息里学回来。</text>
+</svg>
