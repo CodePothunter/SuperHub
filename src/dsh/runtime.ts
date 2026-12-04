@@ -296,7 +296,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         if (!reader.workspaceId) return false
         try { return memoryRoster(reader.workspaceId).find(member => member.id === staffId)?.kind === reader.executor } catch { return false }
       },
-      problem: (message, detail) => ctx.logger.info('个人记忆：%s %s', message, detail ? JSON.stringify(detail).slice(0, 300) : ''),
+      problem: (message, detail, level) => ctx.logger[level === 'warn' ? 'warn' : 'info']('个人记忆：%s %s', message, detail ? JSON.stringify(detail).slice(0, 300) : ''),
     })
     releases.push(() => personalMemory.close())
     // ⑤ 工作做法的供给方按 personalMemory.mode() 每轮现读：legacy 旧选择器；both 旧选择器供给、新库影子比对；memory 只用新库。

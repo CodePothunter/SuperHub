@@ -30,6 +30,16 @@ const FRONTLINE_TIMEOUT = 15_000
 const EXTRACT_TIMEOUT = 30_000
 const BATCH = 8
 const SUSPEND_AFTER = 5
+/** 连续失败暂停后多久自动再试一句（2026-12-04 真实脑回填：暂停后没有自检，卡了半小时直到重启）。 */
+const SUSPEND_COOLDOWN = 15 * 60_000
+
+/**
+ * 后台抽取的时限随原话长度放宽：基础时限 × (1 + 字数/1500)，最多 4 倍（30 秒基础时约每千字加 20 秒，封顶 120 秒）。
+ * 真实脑回填时失败过的原话平均 245 字、从没失败的平均 64 字，长原话在 30 秒内答不完。前台现场补查另有 15 秒预算，不用这个。
+ */
+export function backgroundExtractTimeout(base: number, chars: number): number {
+  return Math.min(base * 4, Math.round(base * (1 + Math.max(0, chars) / 1500)))
+}
 const MAX_FACTS_PER_SOURCE = 8
 
 /** 私聊原话归哪个区。实时登记和 ⑤ 的回填都只用这一个函数：上下文里有工作区就归那个区，没有才留空（只有接口人能用）。 */
@@ -113,11 +123,13 @@ export interface PersonalMemoryOptions {
   readOriginal?: (source: MemorySourceRef) => OriginalRead | Promise<OriginalRead>
   /** 把主人说的成员称呼解析成该区稳定成员 ID。解析不出时宿主按“只给接口人”收窄。 */
   resolveStaff?: (workspaceId: string | undefined, name: string) => string | undefined
-  /** 诊断：只含 ID、数量和耗时。 */
-  problem?: (message: string, detail?: Record<string, unknown>) => void
+  /** 诊断：只含 ID、数量、字数和耗时。`warn` 用于需要主人或运维看到的状态变化（暂停、自动恢复）。 */
+  problem?: (message: string, detail?: Record<string, unknown>, level?: 'info' | 'warn') => void
   /** 创建时就暂停后台（测试和验收的屏障）。 */
   paused?: boolean
   timeouts?: {intent?: number; pick?: number; frontline?: number; extract?: number}
+  /** 连续失败暂停后自动再试的冷却时间（毫秒），默认 15 分钟。 */
+  suspendCooldown?: number
 }
 
 export type OriginalRead = {current: true; text: string} | {current: false} | undefined
@@ -265,7 +277,10 @@ export function maskSpans(text: string, spans: readonly (readonly [number, numbe
 export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMemoryService {
   const now = options.now ?? (() => new Date())
   const enabled = () => options.enabled?.() ?? true
-  const problem = (message: string, detail?: Record<string, unknown>) => { try { options.problem?.(message, detail) } catch { /* 诊断不影响聊天 */ } }
+  const problem = (message: string, detail?: Record<string, unknown>, level?: 'info' | 'warn') => {
+    try { options.problem?.(message, detail, level) } catch { /* 诊断不影响聊天 */ }
+  }
+  const cooldown = options.suspendCooldown ?? SUSPEND_COOLDOWN
   const readerValid = (reader: MemoryReader) => validMemoryReader(reader)
     && (reader.principal.kind === 'liaison' || !!reader.workspaceId) && (options.readerValid?.(reader) ?? true)
   const timeouts = {intent: INTENT_TIMEOUT, pick: PICK_TIMEOUT, frontline: FRONTLINE_TIMEOUT, extract: EXTRACT_TIMEOUT, ...options.timeouts}
@@ -278,7 +293,8 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
   }
 
   // ---------- 后台抽取 ----------
-  let paused = !!options.paused, suspended = false, failures = 0, closed = false
+  // probing：冷却期满放行的那一次试抽，成功就记“已恢复”，失败立刻重新暂停。
+  let paused = !!options.paused, suspended = false, probing = false, failures = 0, closed = false
   let running: Promise<{processed: number; failed: number}> | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   const claimed = new Set<string>()
@@ -332,19 +348,31 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
         if (paused || closed) break
         const key = sourceKey(source.sourceId, source.revision)
         claimed.add(key)
+        const chars = source.text?.length ?? 0
+        const limit = backgroundExtractTimeout(timeouts.extract, chars)
+        const deadline = AbortSignal.timeout(limit)
+        const started = Date.now()
         try {
-          await extractSource(source, AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeouts.extract)]))
+          await extractSource(source, AbortSignal.any([shutdown.signal, deadline]))
           processed++
           failures = 0
-        } catch {
+          if (probing) { probing = false; problem('个人记忆抽取已恢复，继续自动轮询', {sourceId: source.sourceId}, 'warn') }
+        } catch (error) {
           failed++
           failures++
           if (!closed) {
             const delay = Math.min(3600_000, 30_000 * 2 ** Math.min(source.attempts, 7))
             store.noteFailure(source.sourceId, source.revision, new Date(now().getTime() + delay).toISOString())
           }
-          problem('个人记忆抽取失败，稍后重试', {sourceId: source.sourceId, attempts: source.attempts + 1})
-          if (failures >= SUSPEND_AFTER) { suspended = true; problem('个人记忆抽取连续失败，已暂停自动轮询', {failures}) }
+          // 只记 ID、字数和耗时，不记原话；reason 区分超时与其他错误，便于判断是不是该再放宽时限。
+          const reason = deadline.aborted && !shutdown.signal.aborted ? 'timeout' : error instanceof Error ? error.name : 'unknown'
+          problem('个人记忆抽取失败，稍后重试', {sourceId: source.sourceId, attempts: source.attempts + 1, reason, chars, limitMs: limit, ms: Date.now() - started})
+          // 关库时的中断不算模型失败，不进暂停（否则关机时会留一条误导的“已暂停”警告）。
+          if (!closed && (failures >= SUSPEND_AFTER || probing)) {
+            suspended = true
+            probing = false
+            problem('个人记忆抽取连续失败，已暂停自动轮询', {failures, retryInMs: cooldown}, 'warn')
+          }
         } finally { claimed.delete(key) }
         if (suspended) break
       }
@@ -354,7 +382,21 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
 
   function schedule() {
     if (timer) { clearTimeout(timer); timer = undefined }
-    if (!store || paused || suspended || closed) return
+    if (!store || paused || closed) return
+    if (suspended) {
+      // 暂停不是永久的：冷却期满放行一次试抽（probing），成功恢复轮询，失败回到暂停再等一个冷却期。
+      // 排队为空时也照样定时：暂停期间新登记的来源 kick() 不会处理，不定时就只能等前台补查或重启。
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!suspended || paused || closed) return
+        suspended = false
+        probing = true
+        problem('个人记忆抽取暂停期满，自动再试', {pending: store?.counts().pending ?? 0}, 'warn')
+        kick()
+      }, cooldown)
+      timer.unref?.()
+      return
+    }
     const next = store.nextRetryAt()
     if (!next) return
     const delay = Math.max(1_000, Date.parse(next) - now().getTime())
@@ -391,7 +433,11 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
       try { await extractSource(source, signal) }
       catch { failed++ }
     }))
-    if (failed < sources.length && suspended) { suspended = false; failures = 0; kick() }
+    if (failed < sources.length && suspended) {
+      suspended = false; probing = false; failures = 0
+      problem('个人记忆抽取已恢复，继续自动轮询', {via: 'frontline'}, 'warn')
+      kick()
+    }
     return failed
   }
 
@@ -1082,7 +1128,7 @@ export function createPersonalMemory(options: PersonalMemoryOptions): PersonalMe
     },
     onChange(listener) { return store?.onEpoch(() => listener()) ?? (() => {}) },
     pause() { paused = true; if (timer) { clearTimeout(timer); timer = undefined } },
-    resume() { paused = false; suspended = false; failures = 0; kick() },
+    resume() { paused = false; suspended = false; probing = false; failures = 0; kick() },
     async drain() {
       const earlier = running ? await running : {processed: 0, failed: 0}
       if (!store || paused || closed) return earlier

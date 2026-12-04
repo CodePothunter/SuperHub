@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MemoryOwnerSource, MemoryReader } from '../src/core/personal-memory.ts'
 import type { Llm } from '../src/dsh/ports.ts'
-import { EXTRACT_PROMPT, checkExtraction, llmMemoryModel, memorySourceWorkspace } from '../src/dsh/personal-memory.ts'
+import { EXTRACT_PROMPT, backgroundExtractTimeout, checkExtraction, llmMemoryModel, memorySourceWorkspace } from '../src/dsh/personal-memory.ts'
 import {
   DEV, HEALTH, cleanup, daoyi, fakeModel, holdingFacts, liaison, openMemory, randomBook, retriever, said, staff, tempRoot,
 } from './personal-memory-fixtures.ts'
@@ -246,6 +246,101 @@ describe('登记和后台抽取', () => {
       await memory.drain()
       expect(memory.diagnostics()).toMatchObject({suspended: false, pending: 0})
       expect(memory.store!.allFacts()).toHaveLength(2)
+    } finally { memory.close() }
+  })
+
+  it('暂停后冷却期满自动试一句：模型恢复了就继续轮询并清空排队', async () => {
+    let failing = 5
+    const book = randomBook()
+    const logs: {message: string; level?: string}[] = []
+    const {model, calls} = fakeModel({extract: input => {
+      if (failing-- > 0) throw new Error('model down')
+      return {facts: holdingFacts(input.text, book)}
+    }})
+    const memory = openMemory(tempRoot(dirs), model, {now, suspendCooldown: 20, problem: (message, _detail, level) => { logs.push({message, level}) }})
+    try {
+      for (let index = 0; index < 6; index++) memory.recordOwnerSource(ownerSource(`我有一本${book}字帖，最近搁置了。`, {sourceId: `liaison:c${index}`}))
+      memory.resume()
+      await memory.drain()
+      expect(calls.extract).toHaveLength(5)
+      expect(memory.diagnostics()).toMatchObject({suspended: true, pending: 6})
+      expect(logs).toContainEqual({message: '个人记忆抽取连续失败，已暂停自动轮询', level: 'warn'})
+      // 单句退避（30 秒起）过了，冷却期满的试抽才有句子可做。
+      clock = new Date(clock.getTime() + 2 * 3600_000)
+      await vi.waitFor(() => expect(memory.diagnostics()).toMatchObject({suspended: false, pending: 0}), {timeout: 3000})
+      expect(logs).toContainEqual({message: '个人记忆抽取暂停期满，自动再试', level: 'warn'})
+      expect(logs).toContainEqual({message: '个人记忆抽取已恢复，继续自动轮询', level: 'warn'})
+      expect(memory.store!.allFacts()).toHaveLength(2)
+    } finally { memory.close() }
+  })
+
+  it('冷却期满的试抽仍失败：立刻回到暂停、等下一个冷却期；pause 之后不再自试', async () => {
+    const book = randomBook()
+    const logs: string[] = []
+    const {model, calls} = fakeModel({extract: () => { throw new Error('model down') }})
+    const memory = openMemory(tempRoot(dirs), model, {now, suspendCooldown: 20, problem: message => { logs.push(message) }})
+    try {
+      for (let index = 0; index < 8; index++) memory.recordOwnerSource(ownerSource(`我有一本${book}字帖，最近搁置了。`, {sourceId: `liaison:p${index}`}))
+      memory.resume()
+      await memory.drain()
+      expect(calls.extract).toHaveLength(5)
+      clock = new Date(clock.getTime() + 2 * 3600_000)
+      // 每次试抽只试一句就回到暂停，不会一口气把排队打一遍。
+      await vi.waitFor(() => expect(logs.filter(message => message === '个人记忆抽取暂停期满，自动再试').length).toBeGreaterThanOrEqual(2), {timeout: 3000})
+      const probes = logs.filter(message => message === '个人记忆抽取暂停期满，自动再试').length
+      expect(calls.extract.length).toBeLessThanOrEqual(5 + probes)
+      expect(memory.diagnostics()).toMatchObject({suspended: true})
+      expect(logs).not.toContain('个人记忆抽取已恢复，继续自动轮询')
+      memory.pause()
+      const frozen = calls.extract.length
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(calls.extract).toHaveLength(frozen)
+    } finally { memory.close() }
+  })
+
+  it('暂停时排队已空也定时自试：暂停期间新登记的来源不会一直卡住', async () => {
+    let failing = 5
+    const book = randomBook()
+    const {model} = fakeModel({extract: input => {
+      if (failing-- > 0) throw new Error('model down')
+      return {facts: holdingFacts(input.text, book)}
+    }})
+    const memory = openMemory(tempRoot(dirs), model, {now, suspendCooldown: 20})
+    try {
+      for (let index = 0; index < 5; index++) memory.recordOwnerSource(ownerSource(`我有一本${book}字帖，最近搁置了。`, {sourceId: `liaison:e${index}`}))
+      memory.resume()
+      await memory.drain()
+      expect(memory.diagnostics()).toMatchObject({suspended: true, pending: 5})
+      // 失败的原话被主人删掉后排队为空；再排一次（drain → schedule）时也要定好冷却期满的自试。
+      for (let index = 0; index < 5; index++) memory.store!.retireSourceRevision(`liaison:e${index}`, 'r1', 'deleted')
+      await memory.drain()
+      expect(memory.diagnostics()).toMatchObject({suspended: true, pending: 0})
+      memory.recordOwnerSource(ownerSource(`我有一本${book}字帖，最近搁置了。`, {sourceId: 'liaison:e-new'}))
+      await vi.waitFor(() => expect(memory.diagnostics()).toMatchObject({suspended: false, pending: 0}), {timeout: 3000})
+      expect(memory.store!.allFacts().length).toBeGreaterThan(0)
+    } finally { memory.close() }
+  })
+
+  it('后台抽取时限随原话长度放宽，最多 4 倍；失败诊断写明超时、字数与时限，不含原话', async () => {
+    expect(backgroundExtractTimeout(30_000, 0)).toBe(30_000)
+    expect(backgroundExtractTimeout(30_000, 1626)).toBe(62_520)
+    expect(backgroundExtractTimeout(30_000, 100_000)).toBe(120_000)
+    const details: Record<string, unknown>[] = []
+    const {model} = fakeModel({extract: () => new Promise(() => {})})
+    const memory = openMemory(tempRoot(dirs), model, {now, timeouts: {extract: 20},
+      problem: (message, detail) => { if (message === '个人记忆抽取失败，稍后重试' && detail) details.push(detail) }})
+    try {
+      const long = '我最近在练字。'.repeat(430)
+      memory.recordOwnerSource(ownerSource('我有一本字帖。', {sourceId: 'liaison:short'}))
+      memory.recordOwnerSource(ownerSource(long, {sourceId: 'liaison:long'}))
+      memory.resume()
+      await memory.drain()
+      expect(details).toEqual([
+        expect.objectContaining({sourceId: 'liaison:short', reason: 'timeout', chars: 7, limitMs: 20}),
+        expect.objectContaining({sourceId: 'liaison:long', reason: 'timeout', chars: long.length, limitMs: backgroundExtractTimeout(20, long.length)}),
+      ])
+      expect(backgroundExtractTimeout(20, long.length)).toBeGreaterThan(20)
+      expect(JSON.stringify(details)).not.toContain('字帖')
     } finally { memory.close() }
   })
 
