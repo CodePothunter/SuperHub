@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748B"/></marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="468" rx="18" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="32" y="44" font-size="15" font-weight="700" fill="#1E293B">私事跟着内容走：先盖章，交出去之前按接收者现查</text>
+  <g font-size="12" fill="#475569">
+    <rect x="32" y="70" width="210" height="96" rx="12" fill="#FFF7ED" stroke="#F08C00"/>
+    <text x="52" y="100" font-size="15" font-weight="700" fill="#1E293B">道医用到了私事</text>
+    <text x="52" y="122">这一轮的回复带上印章</text>
+    <text x="52" y="140" fill="#B45309">印章：[[字帖, 版本 1]]</text>
+    <text x="52" y="158" fill="#94A3B8">印章只有版本号，没有正文</text>
+    <rect x="290" y="62" width="250" height="112" rx="12" fill="#F8FAFC" stroke="#94A3B8"/>
+    <text x="310" y="92" font-size="15" font-weight="700" fill="#1E293B">它变成了别的东西</text>
+    <text x="310" y="114">工单简介、派单说明、交接摘要</text>
+    <text x="310" y="132">验收结论、报告、结果提醒</text>
+    <text x="310" y="150">附件、存成的资料、写出的文件</text>
+    <text x="310" y="166" fill="#B45309">印章都跟着走（文件也登记）</text>
+    <rect x="590" y="70" width="338" height="96" rx="12" fill="#EEF2FF" stroke="#4C6EF5"/>
+    <text x="610" y="100" font-size="15" font-weight="700" fill="#1E293B">交给谁之前，按“最终接收者”现查</text>
+    <text x="610" y="122">不读缓存的结论：撤权、忘记之后</text>
+    <text x="610" y="140">下一次回放、引用、复用就生效</text>
+  </g>
+  <g stroke="#64748B" stroke-width="1.6" fill="none">
+    <path d="M242,118 L286,118" marker-end="url(#a)"/>
+    <path d="M540,118 L586,118" marker-end="url(#a)"/>
+    <path d="M700,166 C700,200 200,200 150,236" marker-end="url(#a)"/>
+    <path d="M760,166 L760,236" marker-end="url(#a)"/>
+    <path d="M760,166 C760,200 470,200 470,236" marker-end="url(#a)"/>
+  </g>
+  <g font-size="12" fill="#475569">
+    <rect x="32" y="240" width="250" height="112" rx="12" fill="#ECFDF3" stroke="#2F9E44"/>
+    <text x="52" y="270" font-size="15" font-weight="700" fill="#166534">能用：照常送达</text>
+    <text x="52" y="292">同区的检索官、接口人</text>
+    <text x="52" y="310">拿到的内容和原来一样</text>
+    <rect x="320" y="240" width="300" height="112" rx="12" fill="#FEF2F2" stroke="#DC2626"/>
+    <text x="340" y="270" font-size="15" font-weight="700" fill="#991B1B">不能用 · 交办类</text>
+    <text x="340" y="292">只用你的原话重新起草（不调模型）</text>
+    <text x="340" y="310">找不到能独立执行的原话 → 停下</text>
+    <text x="340" y="328">等你重新交代</text>
+    <rect x="660" y="240" width="268" height="112" rx="12" fill="#FEF2F2" stroke="#DC2626"/>
+    <text x="680" y="270" font-size="15" font-weight="700" fill="#991B1B">不能用 · 其他内容</text>
+    <text x="680" y="292">回放、更早结果、附件</text>
+    <text x="680" y="310">对这个接收者隐去，其余照常</text>
+    <text x="680" y="328">带印章的资料只给你</text>
+  </g>
+  <rect x="320" y="378" width="608" height="66" rx="12" fill="#F8FAFC" stroke="#94A3B8" stroke-dasharray="5 4"/>
+  <text x="340" y="404" font-size="13" fill="#334155">（SuperHub 说明）这份工单涉及「健康区」的私事，规划师不能用，</text>
+  <text x="340" y="426" font-size="13" fill="#334155">已不带私事重新起草，只按你的原话交办。</text>
+  <path d="M470,352 L470,374" stroke="#64748B" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+  <text x="32" y="404" font-size="12" fill="#64748B">说明只写区名和接收者，</text>
+  <text x="32" y="422" font-size="12" fill="#64748B">不写私事；同一产物对同一</text>
+  <text x="32" y="440" font-size="12" fill="#64748B">接收者只提示一次。</text>
+</svg>
