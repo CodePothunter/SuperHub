@@ -75,7 +75,7 @@ try {
     }
     await page.setViewportSize({width:to,height:844})
     if (to === 390) await page.goBack()
-    else await button(reader,'返回').click()
+    else await button(reader,'返回对话').click()
     await liaison.waitFor()
     const after = await visibleMessage(history)
     assert.equal(after?.id,before.id,'return to the same message after reflow')
