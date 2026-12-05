@@ -262,6 +262,34 @@ describe('接口人在当前回合关闭或完成可核实的工作区工单', (
     expect(judge).not.toHaveBeenCalled()
   })
 
+  it.each(['工单页标为完成', '工单会话确认收单'])('拒绝用纯文字旧提醒关闭已重新打开的工单（%s）', async entry => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const job = createOrder(f, '核对交接材料与页码')
+    emitLegacy(f, job.title)
+    const completedAt = new Date(Number(at) + 1_000)
+    const complete = mutationKey(['finish'], {requestId: 'finish-after-legacy-notice'})
+    if (entry === '工单页标为完成') {
+      f.workspaceStore.act(complete, job.workspaceId, job.id, {action: 'complete'}, completedAt)
+    } else {
+      const session = f.workspaceStore.session(job.workspaceId, job.sessionId)
+      f.workspaceStore.recordCommand(complete, session, job.id, '可以收单', {judged: 'complete', expectedGeneration: job.generation}, completedAt)
+    }
+    const source = {kind: 'schedule', id: key} as const
+    const reply = {source, trace: 'initial', resolve: async () => ({source, author: '接口人', text: f.orderNotices.get(key)!.text, at: at.toISOString()})}
+    await f.intake.submit({scope, requestId: 'legacy-before-reopen', text, replySource: source}, {channel: 'chat', sessionId: 'hq', reply})
+    expect(await send(f, text, 'legacy-before-reopen', {}, Number(at) + 1_500)).toMatchObject({order: {id: job.id, status: 'done'}})
+
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'reopen-after-legacy-notice'}), job.workspaceId, job.id, {action: 'reopen'}, new Date(Number(at) + 2_000))
+    await f.intake.submit({scope, requestId: 'legacy-after-reopen', text, replySource: source}, {channel: 'chat', sessionId: 'hq', reply})
+    await expect(send(f, text, 'legacy-after-reopen')).rejects.toThrow('提醒发出后这张工单已变更')
+    expect(f.workspaceStore.delegation(job.workspaceId, job.id)).toMatchObject({status: 'waiting', generation: job.generation + 2})
+    expect(judge).not.toHaveBeenCalled()
+
+    const closeCurrent = `关闭工单 ${job.id}`
+    expect(await send(f, closeCurrent, 'close-current-generation')).toMatchObject({order: {id: job.id, status: 'closed'}})
+  })
+
   it('已完成工单的只读回执绑定原单，手工重新打开后重放不承诺原终态', async () => {
     const judge = vi.fn<CommandJudge>(async () => 'close')
     const f = host({orderJudge: judge})
@@ -382,6 +410,51 @@ describe('接口人在当前回合关闭或完成可核实的工作区工单', (
     await expect(send(f, '不要关闭这张单', 'wrong-quote', {order_action_quote: '现在关闭这张单'})).rejects.toThrow('照录')
     expect(await send(f, '可以收单', 'done', {action: 'complete_order'})).toMatchObject({order: {id: job.id, status: 'done'}})
     expect(judge.mock.calls.map(call => call[0].text)).toEqual(['不要关闭这张单', '如何关闭这个工单？', '“关闭这张单”是一句示例', '可以收单'])
+  })
+
+  it('主人原话点明另一张工单时，省略目标参数也不能关闭提醒中的单', async () => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const fromReminder = createOrder(f, '归档季度核对资料')
+    const named = createOrder(f, '补齐夏季档案索引')
+    emitLegacy(f, fromReminder.title)
+
+    const words = '关闭补齐夏季档案索引这张单'
+    await expect(send(f, words, 'close-named-order')).rejects.toThrow('请用 order_target_quote 照录完整标题')
+    expect(f.workspaceStore.delegation(fromReminder.workspaceId, fromReminder.id).status).toBe('accepted')
+    expect(f.workspaceStore.delegation(named.workspaceId, named.id).status).toBe('accepted')
+    expect(judge).not.toHaveBeenCalled()
+
+    expect(await send(f, words, 'close-named-order', {order_target_quote: named.title})).toMatchObject({order: {id: named.id, status: 'closed'}})
+    expect(f.workspaceStore.delegation(fromReminder.workspaceId, fromReminder.id).status).toBe('accepted')
+  })
+
+  it.each([
+    ['翻译', '关闭翻译这张单'],
+    ['A', '关闭 A 这张单'],
+    ['B', '请关闭工单 B'],
+  ])('短标题「%s」出现在工单指称中时，先核实目标', async (title, words) => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const fromReminder = createOrder(f, '归档季度核对资料')
+    const named = createOrder(f, title)
+    emitLegacy(f, fromReminder.title)
+
+    await expect(send(f, words, 'short-title-without-quote')).rejects.toThrow('请让主人用引号写出完整标题')
+    expect(judge).not.toHaveBeenCalled()
+    expect(f.workspaceStore.delegation(named.workspaceId, named.id).status).toBe('accepted')
+    expect(await send(f, `关闭「${title}」这张单`, 'short-title-with-quote')).toMatchObject({order: {id: named.id, status: 'closed'}})
+    expect(f.workspaceStore.delegation(fromReminder.workspaceId, fromReminder.id).status).toBe('accepted')
+  })
+
+  it.each(['关闭这张单', '可以关闭这个工单'])('普通指代「%s」仍按唯一提醒定位', async words => {
+    const f = host({orderJudge: async () => 'close'})
+    const fromReminder = createOrder(f, '归档季度核对资料')
+    const incidental = ['关闭', '这张', '这个', '工单'].map(title => createOrder(f, title))
+    emitLegacy(f, fromReminder.title)
+
+    expect(await send(f, words, 'short-title-incidental')).toMatchObject({order: {id: fromReminder.id, status: 'closed'}})
+    for (const order of incidental) expect(f.workspaceStore.delegation(order.workspaceId, order.id).status).toBe('accepted')
   })
 
   it('两条提醒中沿用显式选中的老提醒，较新的提醒无法替代它', async () => {

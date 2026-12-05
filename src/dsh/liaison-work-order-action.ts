@@ -5,12 +5,29 @@ import type { SessionEventLike } from './ports.ts'
 import { nativeIntakeSource } from './superhub.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
 
-interface OrderRef { workspaceId: string; orderId: string; generation?: number }
+interface OrderRef { workspaceId: string; orderId: string; generation?: number; legacyNoticeAt?: number }
 interface Candidates { refs: readonly OrderRef[]; total: number; at: number }
 const toRef = (order: V2Delegation): OrderRef => ({workspaceId: order.workspaceId, orderId: order.id})
 const sameOrder = (one: OrderRef, other: OrderRef) => one.workspaceId === other.workspaceId && one.orderId === other.orderId
 const summaryHead = /^各工作区共有 (\d+) 张未关闭的工单：$/u
 const summaryEmpty = '各工作区目前没有未关闭的工单。'
+
+const shortBeforeOrder = /(?:关闭|关掉|取消|完成|收单|结单|把|将)\s*([^\p{P}\s]{1,2})\s*(?:[这那]一?[张个项](?:工)?单|工单)/gu
+const shortAfterOrder = /(?:关闭|关掉|取消|完成|收单|结单)\s*工单\s*([^\p{P}\s]{1,2})(?=\s*(?:\p{P}|$))/gu
+const genericOrderWords = new Set(['这', '这张', '这个', '这项', '这件', '那', '那张', '那个', '那项', '那件', '该', '本', '此',
+  '当前', '刚才', '上述', '一张', '一个', '一下', '了', '掉', '吧', '啊', '呀', '吗', '嘛', '呢'])
+
+/** A short title needs quotes or an ID to select it. A short word in the explicit order name's position can only
+ * prevent a fallback to a different order. This check does not read the intent of the sentence. */
+function shortOrderMentions(text: string) {
+  const mentions = new Set<string>()
+  for (const form of [shortBeforeOrder, shortAfterOrder]) {
+    for (const [, word] of text.matchAll(form)) {
+      if (word && !genericOrderWords.has(word)) mentions.add(word)
+    }
+  }
+  return mentions
+}
 
 /** Older summaries have only the server-written text. Keep completed and deleted candidates so a stale row cannot
  * become a different order. Rows after the notice and summaries without a verifiable complete header cannot bind. */
@@ -39,7 +56,7 @@ function legacySummary(notice: Notice, at: number, store: WorkspaceV2Store, orde
       && (!order.completedAt || Date.parse(order.completedAt) > at))
     // Old summaries lack workspace identity. Another workspace could have taken this name after delivery.
     if (matches.some(order => !ids.has(order.workspaceId))) continue
-    refs.push(...matches.map(toRef))
+    refs.push(...matches.map(order => ({...toRef(order), legacyNoticeAt: at})))
   }
   return {refs, total: Math.max(total, listed), at}
 }
@@ -181,12 +198,27 @@ export function liaisonOrderTarget(store: WorkspaceV2Store, input: {
       + (labels.length ? '可核对的候选：' + labels.join('、') + '。' : ''))
   }
   const ref = exact[0]!
+  if (!bound && !named.length) {
+    const shortMentions = shortOrderMentions(spoken)
+    const differentOrder = orders.find(order => {
+      if (sameOrder(ref, toRef(order))) return false
+      const title = order.title.normalize('NFC')
+      return spoken.includes(order.id) || shortMentions.has(title) || (Array.from(title).length >= 3 && spoken.includes(title))
+    })
+    if (differentOrder) {
+      if (shortMentions.has(differentOrder.title.normalize('NFC'))) {
+        throw new Error('本轮原话涉及另一张短标题工单。请让主人用引号写出完整标题，或提供工单号。')
+      }
+      throw new Error('本轮原话涉及另一张工单。请用 order_target_quote 照录完整标题，或请主人明确是哪张工单。')
+    }
+  }
   const workspace = store.workspace(ref.workspaceId)
   if (suppliedId && suppliedId !== ref.orderId || suppliedWorkspace && suppliedWorkspace !== ref.workspaceId || suppliedName && suppliedName !== workspace.name) {
     throw new Error('工具参数与主人指向的工单不同，请按实际来源核对。')
   }
   const order = store.delegation(ref.workspaceId, ref.orderId)
-  if (ref.generation !== undefined && ref.generation !== order.generation && !orderEnded(order)) {
+  if (!orderEnded(order) && ((ref.generation !== undefined && ref.generation !== order.generation)
+    || (ref.legacyNoticeAt !== undefined && store.hasOrderCompletionAtOrAfter(order, ref.legacyNoticeAt)))) {
     throw new Error('提醒发出后这张工单已变更，请打开原工单或点明工单号后再确认。')
   }
   return {workspace, order}

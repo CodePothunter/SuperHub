@@ -1039,6 +1039,19 @@ export class WorkspaceV2Store {
     return this.board.delegations.filter(order => !this.isRetiredOrder(order.id))
   }
 
+  /** Reopening clears completion fields from the live order, while the original completion remains in its receipt. */
+  hasOrderCompletionAtOrAfter(order: Pick<V2Delegation, 'workspaceId' | 'id'>, at: number) {
+    this.current()
+    const completed = (workspaceId: string, id: string, stamp: string | undefined) =>
+      workspaceId === order.workspaceId && id === order.id && stamp !== undefined && Date.parse(stamp) >= at
+    return Object.values(this.board.receipts).some(receipt => {
+      if (receipt.kind !== 'mutation' || !('delegation' in receipt.result)) return false
+      const saved = receipt.result.delegation
+      return saved.status === 'done' && completed(saved.workspaceId, saved.id, saved.completedAt)
+    }) || Object.values(this.board.commands ?? {}).some(row =>
+      row.outcome === 'completed' && completed(row.workspaceId, row.orderId, row.at))
+  }
+
   /** An already handled liaison turn stays bound even if the source summary ages out. Validate its hash before replay. */
   liaisonOrderActionRef(requestId: string) {
     this.current()
