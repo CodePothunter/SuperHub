@@ -148,6 +148,30 @@ function nativeHost(blocked = false, joining?: 'delayed' | 'broken' | 'foreign')
 }
 
 describe('workspace-bound native dialogue sources', () => {
+  it('preserves published reply provenance in a legacy coding conversation', async () => {
+    const root = temp()
+    const host = codingHost((_spec, _prompt, say) => {
+      say(codexSays('file-result','原计划使用上个月的数据。'))
+      say(codexDone)
+      return 0
+    })
+    const source = createV2DialogueSource(options(host.ctx,root))
+    await source.send(session,turn,signal())
+    const original = (await source.read(session)).messages.at(-1)!
+    const replySource = {source:{kind:'workspace' as const,id:original.id,sessionId:session.id,trace:original.traceId ?? 'initial'},
+      author:original.author,text:original.text,at:original.at}
+    expect(source.replyReadable?.(session,original,'d1')).toBe(true)
+    await source.send(session,{...turn,id:'reply-legacy',text:'这里改成本月。',replySource},signal())
+    expect(host.calls.at(-1)?.prompt).toContain('〔主人〕这里改成本月。')
+    expect(host.calls.at(-1)?.prompt).toContain(JSON.stringify({作者:'Codex',原话:original.text}))
+    source.dispose()
+    const next = createV2DialogueSource(options(host.ctx,root))
+    expect((await next.read(session)).messages).toContainEqual(expect.objectContaining({role:'user',text:'这里改成本月。',replySource}))
+    await expect(next.send(session,{...turn,id:'foreign-quote',replySource:{...replySource,source:{...replySource.source,sessionId:'other'}}},signal()))
+      .rejects.toThrow('原消息在当前会话或工单已不可查看')
+    next.dispose()
+  })
+
   it('legacy workgroup rotates the native discussion while preserving the canonical owner-message identities', async () => {
     const root = temp(), host = nativeHost()
     const group: V2Session = {...session,kind:'group',executor:'dsh'}

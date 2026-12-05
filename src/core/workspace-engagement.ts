@@ -27,6 +27,8 @@ export interface EngagementMessage {
   author: string
   text: string
   replyTo?: number
+  /** Owner-selected prior speech, placed beside the newly sent words. */
+  replyContext?: string
   workOrderId?: string
   ownerActionId?: string
   attachments?: readonly {label: string; excerpt?: string}[]

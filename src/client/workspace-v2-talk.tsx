@@ -11,6 +11,7 @@ import { ChatAvatar, chatAvatarStyle, usePortraitArrivals } from './workspace-ch
 import { SessionExecution } from './workspace-execution.tsx'
 import { GroupDeliveries, GroupRoster, GroupStatus, MemberBadges, MentionMenu, mentionDecorator, useMentionMenu } from './workspace-group.tsx'
 import { ChatComposer, MessageInputAttachments, useChatAttachments } from './chat-attachments.tsx'
+import { MessageReplyQuote, ReplyDraft, useMessageReplyDraft } from './chat-reply.tsx'
 import { OwnerActionReply, OwnerActions } from './workspace-owner-actions.tsx'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { DeleteWorkspaceTarget, MessageByline, MessageEditor } from './workspace-conversation-actions.tsx'
@@ -82,9 +83,10 @@ export const deliveryNote: Record<V2Delivery, string> = {
 }
 /** Owner words the liaison held back from the executor. */
 export const heldNote: Record<V2Held, string> = {
-  choosing: '待你选择 · 还没有发给执行者', completed: '已按这句话收单 · 没有发给执行者', kept: '没有发给执行者',
+  choosing: '待你选择 · 还没有发给执行者', completed: '已按这句话收单 · 没有发给执行者',
+  closed: '已按这句话关闭工单 · 没有发给执行者', kept: '没有发给执行者',
 }
-const doneNote = { complete: '已收单', reopen: '已撤销，工单已重新打开', forward: '已交给执行者' }
+const doneNote = { complete: '已收单', cancel: '已关闭工单', reopen: '已撤销，工单已重新打开', forward: '已交给执行者' }
 
 /**
  * The choices on a liaison message: complete the order, undo a completion, or hand held words to the executor. A taken
@@ -179,6 +181,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   // A group on the group engine: members, their status, the @ menu and mention chips.
   const group = session.engine === 'roster' ? result?.group : undefined
   const mention = useMentionMenu(group && !closed && !readOnlySource && !archived ? group.members : undefined, draft, edit)
+  const replyDestination = result && JSON.stringify([draftKey, result.traceId])
+  const reply = useMessageReplyDraft(draftKey, replyDestination, mention.field)
   const memberBySpeaker = new Map(group?.members.map(member => [member.speakerId, member]))
   const history = useRef<HTMLDivElement>(null)
   const scroller = useCallback(() => scrollParent(history.current), [])
@@ -261,14 +265,24 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     node?.scrollIntoView({ block:'center' })
   }, [anchoredId, prefix])
   // A quoted (or pending) message outside the loaded pages: load the page around it, then move to it.
-  const [quoteTarget, setQuoteTarget] = useState<string>()
-  const quoteLoaded = !!quoteTarget && byId.has(quoteTarget)
+  const [quoteTarget, setQuoteTarget] = useState<{id: string; trace?: string}>()
+  const [focusedQuote, setFocusedQuote] = useState<{id: string; trace?: string}>()
+  const [missingQuote, setMissingQuote] = useState<{id: string; trace: string}>()
+  const loadedQuote = quoteTarget && byId.get(quoteTarget.id)
   useEffect(() => {
     if (!quoteTarget || paged.jumping) return
-    if (quoteLoaded) { following.current = false; focusMessage(quoteTarget) }
+    const {id, trace: originalTrace} = quoteTarget
+    if (loadedQuote && (!originalTrace || (loadedQuote.traceId ?? result?.traceId) === originalTrace)) {
+      setFocusedQuote({id, trace:result?.traceId})
+      focusMessage(id)
+    } else if (originalTrace && (paged.missing === id || !!loadedQuote)) setMissingQuote({id, trace:originalTrace})
     setQuoteTarget(undefined)
-  }, [quoteTarget, quoteLoaded, paged.jumping])
-  const locate = (id: string) => { setQuoteTarget(id); void paged.jumpTo(id) }
+  }, [quoteTarget, loadedQuote, paged.jumping, paged.missing, result?.traceId])
+  function locate(id: string, originalTrace?: string) {
+    following.current = false
+    setQuoteTarget({id, trace:originalTrace})
+    if (!byId.has(id)) void paged.jumpTo(id)
+  }
   const authors = [...new Set(messages.map(m => m.author))]
   // Words said into a running turn use no budget, so the last turn of an order can still take them.
   const blocked = job && (job.paused || orderEnded(job) || job.remainingTurns === 0 && !result?.working)
@@ -280,18 +294,20 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     node?.focus({ preventScroll: true }); node?.scrollIntoView({ block: 'center' })
   }
   async function dispatch() {
-    if (!files.canSend(draft) || !result || closed || blocked || readOnlySource || archived || activeEdit) return
+    if (!files.canSend(draft) || !result || closed || blocked || readOnlySource || archived || activeEdit || reply.stale || reply.unresolved) return
     const sent = draft
+    const sentReply = reply.value
     following.current = true
     if (paged.hasNewer) void paged.toLatest()
     // The host answers once the words are with the executor (or queued), so the composer is free again right away.
     const receipt = await write.post<Scoped & { session: V2Session }>(path + '/messages', { text: sent, ...(job && { workOrderId:job.id }), wait: false,
-      ...(result.activeTraceId && {expectedTraceId:result.activeTraceId}),
+      ...(result.activeTraceId && {expectedTraceId:result.activeTraceId}), ...(sentReply && {replySource:sentReply.source}),
       ...(files.ready.length > 0 && {inputAttachments:files.ready.map(row => row.id)}) })
     // Keep whatever the owner typed while the words were on their way.
     if (receipt?.session.id === session.id) {
       if (sent && latestDraft.current.startsWith(sent)) edit(latestDraft.current.slice(sent.length).trimStart())
       files.sent()
+      reply.sent(sentReply)
     }
     await Promise.all([transcript.refresh(), changed()])
   }
@@ -332,12 +348,21 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
         const member = m.speakerId ? memberBySpeaker.get(m.speakerId) : undefined
         const progress = m.kind === 'progress'
         const editing = activeEdit?.message.id === m.id ? activeEdit : undefined
+        const originalTrace = m.traceId ?? result?.traceId
+        const replyText = m.text.trim() || m.inputAttachments?.map(file => file.name).join('、') || m.attachments?.map(file => file.label).join('、')
+        const replyMessage = replyText && !progress && !m.workOrderDeletedAt && (!orderId || orderId === job?.id) && originalTrace && result?.traceId &&
+          !activeEdit && !closed && !blocked && !readOnlySource && !archived ? () => reply.choose({
+            source:{kind:'workspace', id:m.id, trace:originalTrace, sessionId:session.id}, author:m.author, at:m.at,
+            text:replyText,
+          }) : undefined
         const editMessage = !activeEdit && m.role === 'user' && m.canEdit && activeTraceId && !closed && !archived && !readOnlySource
           ? () => { following.current = false; setRevision({message:m, traceId:activeTraceId}) } : undefined
-        return <li key={m.id} id={prefix + m.id} data-message-id={m.id} data-kind={m.kind} className={m.id === anchoredId ? 'v2-source-turn' : undefined} tabIndex={-1}>
+        const quoteOrigin = m.replySource?.source.kind === 'workspace' ? m.replySource.source : undefined
+        const highlighted = m.id === anchoredId || focusedQuote?.id === m.id && focusedQuote.trace === result?.traceId
+        return <li key={m.id} id={prefix + m.id} data-message-id={m.id} data-kind={m.kind} className={highlighted ? 'v2-source-turn' : undefined} tabIndex={-1}>
           {dateLine}
           <div className={'v2-turn ' + (m.role === 'user' ? 'mine' : '') + (progress ? ' progress' : '')}><ChatAvatar portrait={m.speakerId ? result?.portraits?.[m.speakerId] : undefined}/>
-            <div className="v2-message"><MessageByline edit={editMessage} disabled={write.busy}>
+            <div className="v2-message"><MessageByline edit={editMessage} reply={replyMessage} disabled={write.busy}>
               <strong>{m.author}</strong>{member && <MemberBadges member={member}/>}
               {progress && <span className="v2-progress-tag">进行中</span>}<time dateTime={m.at}>{clock}</time></MessageByline>
               {orderTag}
@@ -353,8 +378,11 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
                   }
                   void changed()
                 }}/> : <div className="v2-bubble">
-                {quoted ? <button className="v2-quote" onClick={() => focusMessage(quoted.id)}>回复{quoted.author} · {quoted.text}</button>
-                  : m.replyTo && (paged.hasOlder ? <button className="v2-quote" onClick={() => locate(m.replyTo!)}>回复更早的一条发言 · 查看</button>
+                {m.replySource && quoteOrigin ? <MessageReplyQuote reply={m.replySource}
+                    locate={() => locate(quoteOrigin.id, quoteOrigin.trace)} jumping={!!paged.jumping}
+                    unavailable={missingQuote?.id === quoteOrigin.id && missingQuote.trace === quoteOrigin.trace}/>
+                  : quoted ? <button type="button" className="v2-quote" onClick={() => focusMessage(quoted.id)}>回复{quoted.author} · {quoted.text}</button>
+                  : m.replyTo && (paged.hasOlder ? <button type="button" className="v2-quote" onClick={() => locate(m.replyTo!)}>回复更早的一条发言 · 查看</button>
                     : <small className="v2-quote">被回复的原话当前不可读</small>)}
                 {m.relayed && <small className="v2-relay-note">经接口人转交的原话</small>}
                 <Markdown text={m.text} className="v2-markdown" decorate={group ? mentionDecorator(m.mentions, group.members, result?.portraits) : undefined}/>
@@ -409,6 +437,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
       <div className="v2-mention-field">
         {mention.open && <MentionMenu id={mention.listId} options={mention.options} active={mention.active} portraits={result?.portraits} pick={mention.pick}/>}
         <ChatComposer draft={files} text={draft} sending={write.busy} disabled={!result || !!blocked || !!activeEdit}
+          submitBlocked={reply.stale || reply.unresolved} reply={<ReplyDraft reply={reply.value} stale={reply.stale} cancel={reply.cancel} sending={write.busy}/>}
           accessory={composerTarget && <MaterialPicker key={[session.id,job?.id,result?.traceId].join('/')} target={composerTarget}
             add={files.addReferences} disabled={!result || !!blocked || !!activeEdit || write.busy}/>}
           status={blocked ? job.title + ' · ' + (job.status === 'done' ? '工单已完成，重新打开后可继续' : job.status === 'closed' ? '工单已关闭' : job.paused ? '工单已暂停' : '本次额度已用完') : undefined}>
@@ -419,7 +448,10 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
             onSelect={event => mention.track(event.currentTarget)} onBlur={mention.close}
             onKeyDown={event => {
               if (mention.keyDown(event)) return
-              if (!event.nativeEvent.isComposing && event.key==='Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.key === 'Escape' && !write.busy && (reply.value || reply.stale)) {
+                event.preventDefault(); reply.cancel()
+              } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
             }}/>
         </ChatComposer>
       </div>

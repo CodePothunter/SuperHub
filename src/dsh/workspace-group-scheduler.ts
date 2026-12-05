@@ -326,12 +326,14 @@ export class GroupScheduler {
    * 主人发言解除空转暂停并放行挂起的叫人（groups.js:1355-1377, :1314-1335；openingCall :2069-2091）。
    * `steer`：该叫的人正在干活时不排队，给出 `steer` 效果，让宿主把这句话立即送进它在跑的回合（主人的话要马上到）。
    */
-  ownerSaid(input: { text: string; workOrderId?: string; attachments?: GroupLineInput['attachments']; inputAttachments?: GroupLine['inputAttachments']; requestId?: string; steer?: boolean }): { line: GroupLine; effects: GroupEffect[] } {
+  ownerSaid(input: { text: string; workOrderId?: string; attachments?: GroupLineInput['attachments']; inputAttachments?: GroupLine['inputAttachments'];
+    replySource?: GroupLine['replySource']; requestId?: string; steer?: boolean }): { line: GroupLine; effects: GroupEffect[] } {
     const line = this.recordOwner(input)
     return { line, effects: this.ownerLine(line, { ...input.steer && { steer: true } }) }
   }
 
-  recordOwner(input: {text: string; workOrderId?: string; attachments?: GroupLineInput['attachments']; inputAttachments?: GroupLineInput['inputAttachments']; requestId?: string}) {
+  recordOwner(input: {text: string; workOrderId?: string; attachments?: GroupLineInput['attachments']; inputAttachments?: GroupLineInput['inputAttachments'];
+    replySource?: GroupLine['replySource']; requestId?: string}) {
     const { ids, all } = parseMentions(input.text, this.members)
     return this.say.say({
       kind: 'message', speakerId: OWNER_ID, author: OWNER_NAME, text: input.text, mentions: ids,
@@ -339,31 +341,27 @@ export class GroupScheduler {
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId },
       ...input.attachments !== undefined && { attachments: input.attachments },
       ...input.inputAttachments?.length && { inputAttachments: input.inputAttachments },
+      ...input.replySource && {replySource: input.replySource},
       ...input.requestId !== undefined && { requestId: input.requestId },
     })
   }
 
-  /**
-   * 按主人已经在账本里的一行叫人（`ownerSaid` 的后半；也用于主人选择把接口人留下的话交出去）。
-   */
+  /** Only the owner's new words determine who receives the line. */
+  ownerRecipients(text: string): {callees: string[]; reason: GroupCallReason} {
+    const { ids, all } = parseMentions(text, this.members)
+    const admin = this.admin
+    if (all) return {callees: [...(admin ? [admin.id] : []), ...this.members.filter(member => member !== admin).map(member => member.id)], reason:'all'}
+    if (ids.length) return {callees: ids, reason:'mention'}
+    return {callees: admin ? [admin.id] : this.members.map(member => member.id), reason:'owner'}
+  }
+
+  /** 按主人已经在账本里的一行叫人。 */
   ownerLine(line: Pick<GroupLine, 'seq' | 'text' | 'workOrderId' | 'inputAttachments'>, { steer = false }: { steer?: boolean } = {}): GroupEffect[] {
     if (line.inputAttachments?.length) this.state.inputScoped = true
     const effects: GroupEffect[] = []
-    const { ids, all } = parseMentions(line.text, this.members)
+    const {callees: recipients, reason} = this.ownerRecipients(line.text)
+    let callees = recipients
     this.state.idle = { streak: 0, bodies: {} }
-    const admin = this.admin
-    let callees: string[]
-    let reason: GroupCallReason
-    if (all) {
-      callees = [...(admin ? [admin.id] : []), ...this.members.filter(member => member !== admin).map(member => member.id)]
-      reason = 'all'
-    } else if (ids.length > 0) {
-      callees = ids
-      reason = 'mention'
-    } else {
-      callees = admin ? [admin.id] : this.members.map(member => member.id)
-      reason = 'owner'
-    }
     const note = reason === 'owner' ? '主人发了新消息' : reason === 'all' ? '主人叫了所有人' : '主人 @ 了你'
     const workOrderId = line.workOrderId
     if (steer) {

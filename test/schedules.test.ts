@@ -427,7 +427,7 @@ describe('未关闭工单汇总', () => {
     const produce = scheduleProducer({ timeZone: TZ, workspaces: store })
     const run = () => produce({ id: 'x', title: 'x', when: 'daily 09:00', content: 'open-orders', enabled: true, by: 'owner', createdAt: '' }, '', new Date())
     {
-      expect(await run()).toBe('各工作区目前没有未关闭的工单。')
+      expect(await run()).toEqual({text: '各工作区目前没有未关闭的工单。', total: 0, shown: []})
       const landing = space('字节 Landing'), research = space('访谈'), old = space('旧项目')
       const titles = ['首页', '报名页', '价格页', '文案', '埋点', '部署', '复盘']
       const orders = titles.map(title => order(landing, title))
@@ -439,11 +439,15 @@ describe('未关闭工单汇总', () => {
       store.act(mutationKey(['act'], { requestId: 'close-old' }), old.id, store.view(old.id).orders[0]!.id, { action: 'cancel' })
       store.archive(mutationKey(['archive'], { requestId: 'archive' }), old.id)
       expect(orders).toHaveLength(7)
-      expect(await run()).toBe([
+      const summary = await run()
+      expect(summary).toMatchObject({total: 8, text:[
         '各工作区共有 8 张未关闭的工单：',
         '「字节 Landing」7 张', '· 首页（已接手）', '· 报名页（已接手）', '· 价格页（已接手）', '· 文案（已接手）', '· 埋点（已接手）', '· 另有 2 张',
         '「访谈」1 张', '· 整理访谈（已暂停）',
-      ].join('\n'))
+      ].join('\n'), shown: [
+        ...orders.slice(0, 5).map(order => ({orderId: order.id, workspaceId: landing.id, generation: order.generation})),
+        {orderId: paused.id, workspaceId: research.id, generation: 2},
+      ]})
     }
   })
 

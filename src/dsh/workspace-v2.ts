@@ -1,6 +1,7 @@
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import { isMessageReplySource, messageReplyContext, unavailableMessageReply, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
 import type { V2Attachment, V2DocumentReceipt } from '../core/workspace-v2.ts'
 import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
@@ -22,7 +23,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { slotKey, zonedInstant } from '../core/clock.ts'
-import { completionCandidate, judgeCommand, type CommandJudge } from './workspace-order-command.ts'
+import { closureCandidate, completionCandidate, judgeCommand, type CommandJudge } from './workspace-order-command.ts'
 import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceReviewer } from './workspace-acceptance.ts'
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
 import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
@@ -149,8 +150,8 @@ interface InFlight {
   place?: string
 }
 /** Extra input of one turn: the project directory it holds and owner words said while it waited. */
-interface TurnExtra { directory?: string; merged?: { id: string; text: string }[] }
-interface SendMode { owner?: boolean; wait?: boolean; discussion?: boolean; revision?: boolean; merged?: { id: string; text: string }[] }
+interface TurnExtra { directory?: string; merged?: V2Interjection[]; replySource?: MessageReply }
+interface SendMode { owner?: boolean; wait?: boolean; discussion?: boolean; revision?: boolean; merged?: V2Interjection[]; replySource?: MessageReply }
 
 /** The executor's answers of a turn and what its files hold, as the liaison reads them for its review. */
 export function resultSummary(evidence: SavedOrderResults, limit = RESULTS_LIMIT) {
@@ -436,11 +437,15 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     return store.messageReferences(session, lines.map(line => {
       const mentions = line.kind !== 'event' && (line.mentions.length || line.all) ? mentionSegments(line.text, members) : undefined
       const deliveries = line.speakerId === OWNER_ID || line.inputAttachments?.length ? engine.deliveryOf(line.seq) : undefined
+      const quoteLine = line.replySource && engine.replyLine(line.replySource.source)
+      const replySource = line.replySource && (quoteLine && quoteLine.seq < line.seq &&
+        !store.deletedReason(session.workspaceId,session.id,quoteLine.workOrderId) ? line.replySource : unavailableMessageReply(line.replySource))
       return {
         id: lineId(line.seq), traceId: line.traceId ?? INITIAL_WORKSPACE_TRACE, seq: line.seq, kind: line.kind, role: line.speakerId === OWNER_ID ? 'user' as const : 'agent' as const,
         author: line.speakerId === OWNER_ID ? '你' : line.author, ...line.speakerId !== HOST_ID && {speakerId: groupSpeaker(session, line.speakerId)}, at: line.at, text: line.text,
         ...deliveries?.length && {deliveries: deliveries.map(row => ({...row}))},
         ...line.workOrderId !== undefined && {workOrderId: line.workOrderId}, ...line.replyTo !== undefined && {replyTo: lineId(line.replyTo)},
+        ...replySource && {replySource},
         ...line.attachments?.length && {attachments: line.attachments.map((file, index) => {
           const id = lineId(line.seq) + '-' + index, version = versionOf(file, id)
           return {id, label: file.name, ...version && {version}}
@@ -524,14 +529,29 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (!inputAttachments) return workspaceError(503, '群聊附件服务暂不可用')
     inputAttachments.grant({sessionId: session.id, workspaceId: session.workspaceId, workOrderId}, refs)
   }
-  async function groupSay(session: V2Session, mutation: Mutation, text: unknown, workOrderId: string | undefined, refs?: ChatInputAttachment[], answerTo?: string) {
+  async function groupReplyForSend(session: V2Session, source: MessageReplySource, text: unknown, workOrderId?: string): Promise<MessageReply> {
+    const engine = await groupEngine(session)
+    store.assertActiveTrace(session,session.traceId)
+    const line = engine.replyLine(source)
+    if (!line || store.deletedReason(session.workspaceId,session.id,line.workOrderId) || line.workOrderId && line.workOrderId !== workOrderId) {
+      return workspaceError(410, '这条原消息在当前会话或工单不可查看，请改选或取消引用后再发送')
+    }
+    engine.refreshMembers()
+    if (!engine.canDeliverReply(line,typeof text === 'string' ? text : '',workOrderId,!!coordinate && !!store.ownerActions(session.id,workOrderId).length)) {
+      return workspaceError(410, '当前收件人无法查看这条原消息，请改选或取消引用后再发送')
+    }
+    return {source, author:line.author, at:line.at,
+      text:line.text || [...line.attachments?.map(file => file.name) ?? [], ...line.inputAttachments?.map(file => file.name) ?? []].join('、')}
+  }
+
+  async function groupSay(session: V2Session, mutation: Mutation, text: unknown, workOrderId: string | undefined, refs?: ChatInputAttachment[], answerTo?: string, replySource?: MessageReply) {
     if (typeof text !== 'string' || (!text.trim() && !refs?.length) || text.length > 64_000) return workspaceError(400, '请填写有效的发言或选择附件，正文最多 64000 字')
     const expected = store.assertActiveTrace(session, session.traceId)
     const engine = await groupEngine(session)
     store.assertActiveTrace(session, expected)
     const replay = !!store.receipt(mutation)
     sweepOwnerLines(session, engine.ledger.all())
-    store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId)
+    store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId, replySource)
     grantGroupFiles(session, workOrderId, refs)
     // The owner's words come first: a review in flight does not follow up, a waiting decision is answered.
     if (!replay) store.ownerSpoke(session.id, workOrderId)
@@ -540,13 +560,13 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const latest = engine.ledger.byRequest(mutation.id)
       if (latest) { registerOwnerLine(session, latest); return {session: store.session(session.workspaceId, session.id), messageId: lineId(latest.seq), deliveries: []} }
       const generation = workOrderId ? store.delegation(session.workspaceId, workOrderId).generation : undefined
-      const line = engine.note({speaker: 'owner', text, workOrderId, requestId: mutation.id, inputAttachments: refs,
+      const line = engine.note({speaker: 'owner', text, workOrderId, requestId: mutation.id, inputAttachments: refs, replySource,
         engagement: {callId: mutation.id, triggerSeq: engine.ledger.lastSeq + 1, generation, answerTo}})
       registerOwnerLine(session, line)
       learnOwnerWords(session, line)
       return {session: store.session(session.workspaceId, session.id), messageId: lineId(line.seq), deliveries: []}
     }
-    const {line, deliveries} = engine.say(text, {requestId: mutation.id, ...(workOrderId && {workOrderId}), inputAttachments: refs})
+    const {line, deliveries} = engine.say(text, {requestId: mutation.id, ...(workOrderId && {workOrderId}), inputAttachments: refs, replySource})
     registerOwnerLine(session, line)
     if (!replay) learnOwnerWords(session, line)
     const wait = new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), STEER_REPLY_WAIT_MS).unref?.())
@@ -1066,12 +1086,13 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     try {
       grantGroupFiles(session, row.orderId, row.inputAttachments)
       if (!row.ownerMessageId) {
-        const line = engine.note({speaker: 'owner', text: row.text, workOrderId: row.orderId, requestId, inputAttachments: row.inputAttachments})
+        const line = engine.note({speaker: 'owner', text: row.text, workOrderId: row.orderId, requestId, inputAttachments: row.inputAttachments,
+          ...(row.replySource && {replySource: row.replySource})})
         store.commandPosted(requestId, {ownerMessageId: lineId(line.seq)})
       }
       if (!row.noteMessageId) {
         const line = engine.note({speaker: 'liaison', ref: 'command-' + requestId, workOrderId: row.orderId,
-          text: row.outcome === 'completed' ? commandText.completed : commandText.held(row.judged, !!row.scheduled)})
+          text: commandText.message(row)})
         store.commandPosted(requestId, {noteMessageId: lineId(line.seq)})
       }
     } catch { /* posted again on the next read or start */ }
@@ -1127,8 +1148,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: file.content.slice(0, 600)})) :
       saved?.attachments.map(file => ({label: file.label})) ?? []
     const text = [line.text, line.quote && '〔主人原话〕' + line.quote.text, deliveryIssuesText(line.deliveryIssues)].filter(Boolean).join('\n')
+    const replyContext = full && messageReplyContext(line.replySource)
     return {seq: line.seq, speakerId: line.speakerId, author: line.author, text,
       replyTo: line.replyTo, workOrderId: line.workOrderId, ownerActionId: line.engagement?.answerTo,
+      ...replyContext && {replyContext},
       ...files.length && {attachments: files}}
   }
 
@@ -1152,7 +1175,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const visibleLine = history.find(row => row.seq === line.seq)
       if (ownerQuestionCheck && (!visibleLine || gaps.some(gap => gap.seq === line.seq))) { store.closeEngagement(job.id); return }
       const source = visibleLine ?? {...line, text: '（宿主说明）这条发言依据的经验已停用、已更新或无法核对，接口人不能读取原文。这不是主人能在群里授权解除的限制。',
-        attachments: undefined, inputAttachments: undefined, deliveryIssues: undefined, quote: undefined}
+        attachments: undefined, inputAttachments: undefined, deliveryIssues: undefined, quote: undefined, replySource: undefined}
       // Re-checked after the model call; the liaison's own lines carry only the versions it may use itself.
       const readableRefs = [...new Map(history.flatMap(row => row.experienceRefs ?? [])
         .map(ref=>[JSON.stringify(ref),ref] as const)).values()]
@@ -1506,6 +1529,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         const liaison = store.liaisonTurn(mutation.id)
         await source.send(structuredClone(session), { id: mutation.id, text, context: structuredClone(context), ...(liaison && {liaison}),
           ...(workOrderId ? {workOrderId} : {}), ...(extra.directory && {directory: extra.directory}), ...(extra.merged?.length && {merged: structuredClone(extra.merged)}),
+          ...extra.replySource && {replySource: extra.replySource},
           ...(acceptedStart ? {acceptedStart:true} : {}) }, signal, {dispatched, canStart})
         outcome = 'sent'
       } catch (error) {
@@ -1545,21 +1569,21 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   }
 
   /** Owner words in a busy session: steer them into the running turn, otherwise queue them as the next turn. */
-  async function interject(session: V2Session, mutation: Mutation, text: string, requested: unknown, active?: InFlight): Promise<V2Delivery> {
+  async function interject(session: V2Session, mutation: Mutation, text: string, requested: unknown, active?: InFlight, replySource?: MessageReply): Promise<V2Delivery> {
     const workOrderId = store.target(session, requested)
     const staffId = workOrderId && store.delegation(session.workspaceId, workOrderId).staffId
     const staffToken = staffId ? activeMember(session.workspaceId, staffId).token : undefined
     // A turn waiting for its directory has not started: words for the same order join its input, no budget of their own.
-    if (active?.waiting && active.workOrderId === workOrderId && store.mergeWaiting(mutation, session, workOrderId, text, active.requestId, staffToken)) {
-      try { source.markInterjection?.(structuredClone(session), {id: mutation.id, text, ...(workOrderId && {workOrderId})}, 'queued') }
+    const words: V2Interjection = {id: mutation.id, text, ...workOrderId && {workOrderId}, ...replySource && {replySource}}
+    if (active?.waiting && active.workOrderId === workOrderId && store.mergeWaiting(mutation, session, workOrderId, text, active.requestId, staffToken, replySource)) {
+      try { source.markInterjection?.(structuredClone(session), words, 'queued') }
       catch { /* The receipt and the waiting turn are the record. */ }
       return 'queued'
     }
     // Only the running turn of the same order (or the same general discussion) can take the words.
     const parent = active && !active.waiting && active.workOrderId === workOrderId ? active.requestId : undefined
-    store.interject(mutation, session, workOrderId, parent, text, staffToken)
+    store.interject(mutation, session, workOrderId, parent, text, staffToken, replySource)
     store.ownerSpoke(session.id, workOrderId)
-    const words: V2Interjection = {id: mutation.id, text, ...(workOrderId && {workOrderId})}
     let outcome: V2SteerOutcome = 'rejected'
     if (parent && source.interject) {
       try { outcome = await source.interject(structuredClone(session), parent, words) } catch { outcome = 'rejected' }
@@ -1640,9 +1664,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     if (startGeneration !== undefined && store.markWaiting(session.id, mutation.id, waitingFor)) resume = queued
     else if (mode.owner && fresh) {
-      store.queueWaiting(mutation, session, workOrderId, value, staffToken, waitingFor)
+      store.queueWaiting(mutation, session, workOrderId, value, staffToken, waitingFor, mode.replySource)
       store.ownerSpoke(session.id, workOrderId)
-      try { source.markInterjection?.(structuredClone(session), {id: mutation.id, text: value, ...(workOrderId && {workOrderId})}, 'queued') }
+      try { source.markInterjection?.(structuredClone(session), {id: mutation.id, text: value, ...workOrderId && {workOrderId},
+        ...mode.replySource && {replySource: mode.replySource}}, 'queued') }
       catch { /* The receipt and the waiting row are the record. */ }
       resume = queued
       delivery = 'queued'
@@ -1692,7 +1717,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (store.deletedReason(workspaceId, order.sessionId)) return
     if (roster(store.session(workspaceId, order.sessionId))) {
       // The group's members stop what they do for this order; its other work goes on.
-      const text = order.status === 'done' ? '这张工单已收单，为它进行的工作已叫停。' : order.paused ? '这张工单已暂停，为它进行的工作已叫停。' : '这张工单的指示变了，为它进行的工作已叫停。'
+      const text = order.status === 'done' ? '这张工单已收单，为它进行的工作已叫停。' : order.status === 'closed' ? '这张工单已关闭，为它进行的工作已叫停。'
+        : order.paused ? '这张工单已暂停，为它进行的工作已叫停。' : '这张工单的指示变了，为它进行的工作已叫停。'
       try { groups?.loaded(order.sessionId)?.stopOrder(orderId, text) } catch { /* nothing was running */ }
       return
     }
@@ -1704,12 +1730,28 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
   }
 
+  function orderAction(mutation: Mutation, workspaceId: string, orderId: string, body: Record<string, unknown>, recordEnded = false) {
+    current()
+    const order = store.delegation(workspaceId, orderId)
+    const starts = store.pendingStarts(order.sessionId).filter(row => row.delegationId === orderId)
+    const result = store.act(mutation, workspaceId, orderId, body, now?.(), recordEnded)
+    const actual = store.delegation(workspaceId, orderId)
+    if (actual.generation !== order.generation) stopOrderWork(workspaceId, orderId, starts)
+    return result
+  }
+
+  function judgeOrderAction(order: V2Delegation, text: string, signal: AbortSignal) {
+    if (!judge) return workspaceError(503, '接口人模型暂时无法核对关闭或收单指令')
+    return judgeCommand(judge, {text, title: order.title, promise: order.promise,
+      ...(store.hasSchedule(order) && {scheduled: true as const})}, AbortSignal.any([signal, reviews.signal]))
+  }
+
   /**
-   * Owner words on an order are read by the liaison first when they are short and use completion wording. A clear
-   * completion finishes the order; unclear words (or no reading) wait for the owner's choice. Neither goes to the
+   * Short owner words with completion or cancellation wording are read by the liaison first. An explicit instruction
+   * ends the order; unclear words (or no reading) wait for the owner's choice. Neither goes to the
    * executor. Undefined: the words take the usual path (other words, the session discussion, or already dispatched).
    */
-  async function ownerCommand(session: V2Session, mutation: Mutation, text: unknown, requested: unknown, refs?: ChatInputAttachment[]) {
+  async function ownerCommand(session: V2Session, mutation: Mutation, text: unknown, requested: unknown, refs?: ChatInputAttachment[], replySource?: MessageReply) {
     if (!judge || typeof text !== 'string') return
     const past = store.command(mutation)
     if (past) {
@@ -1722,27 +1764,31 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (!orderId) return
     const order = store.delegation(session.workspaceId, orderId)
     if (orderEnded(order)) return
-    let reading = judging.get(mutation.key)
+    const judgmentKey = mutation.key + '/' + mutation.hash
+    let reading = judging.get(judgmentKey)
     if (!reading) {
       let latest: string | undefined
       try { latest = store.resultNotices().filter(row => row.orderId === order.id && row.kind !== 'weekly' && memoryReadable(row.memoryRefs, liaisonReader(order.workspaceId)))
         .sort((a, b) => b.at.localeCompare(a.at))[0]?.text.trim().slice(0, 600) }
       catch { /* read without the latest results */ }
-      reading = judgeCommand(judge, {text: text.trim(), title: order.title, promise: order.promise, ...(latest && {latest})}, reviews.signal)
-        .finally(() => judging.delete(mutation.key))
-      judging.set(mutation.key, reading)
+      reading = judgeCommand(judge, {text: text.trim(), title: order.title, promise: order.promise, ...(latest && {latest}),
+        ...(store.hasSchedule(order) && {scheduled: true as const})}, reviews.signal).finally(() => judging.delete(judgmentKey))
+      judging.set(judgmentKey, reading)
     }
     const {judged, reason} = await reading
     current()
     store.assertActiveTrace(session, session.traceId)
     if (judged === 'other') return
     const starts = store.pendingStarts(session.id).filter(row => row.delegationId === orderId)
-    const saved = store.recordCommand(mutation, store.traceBinding(store.session(session.workspaceId, session.id), session.traceId), orderId, text, judged, reason, now?.(), refs)
+    const saved = store.recordCommand(mutation, store.traceBinding(store.session(session.workspaceId, session.id), session.traceId), orderId, text, {
+      judged, reason, expectedGeneration: order.generation,
+      ...((judged === 'ambiguous' || judged === 'failed') && closureCandidate(text) && {holdClose: true as const}),
+    }, now?.(), refs, replySource)
     if (!saved) return
-    if (saved.completed) stopOrderWork(session.workspaceId, orderId, starts)
+    if (saved.changed) stopOrderWork(session.workspaceId, orderId, starts)
     postCommand(saved.requestId)
     const command = saved.command
-    if (learning && saved.completed) {
+    if (learning && saved.changed && command.outcome === 'completed') {
       const evidence: ExperienceEvidence = {kind: 'owner-acceptance', id: saved.requestId, workspaceId: session.workspaceId,
         sessionId: session.id, orderId, messageId: command.ownerMessageId, quote: text.slice(0, 1000)}
       try { learning.observe({id: 'owner-acceptance:' + saved.requestId, workspaceId: session.workspaceId, sessionId: session.id,
@@ -1759,7 +1805,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     store.assertActiveTrace(target, command.traceId ?? INITIAL_WORKSPACE_TRACE)
     if (roster(target)) return forwardGroup(target, requestId, command).then(() => undefined)
     const original: Mutation = {id: requestId, key: 'req-' + requestId, hash: command.hash}
-    return send(store.traceBinding(target, command.traceId ?? INITIAL_WORKSPACE_TRACE), original, command.text, command.orderId, undefined, undefined, {owner: true, wait: false})
+    return send(store.traceBinding(target, command.traceId ?? INITIAL_WORKSPACE_TRACE), original, command.text, command.orderId, undefined, undefined,
+      {owner: true, wait: false, replySource: command.replySource})
   }
   /** The owner's held words, then the liaison's note, into the conversation once each (again after a restart). */
   function postCommand(requestId: string) {
@@ -1773,12 +1820,13 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     try {
       if (!row.ownerMessageId) {
-        const ownerMessageId = source.hold?.(session, {id: requestId, text: row.text, workOrderId: row.orderId, at: row.at})
+        const ownerMessageId = source.hold?.(session, {id: requestId, text: row.text, workOrderId: row.orderId, at: row.at,
+          ...(row.replySource && {replySource: row.replySource})})
         if (ownerMessageId) store.commandPosted(requestId, {ownerMessageId})
       }
       if (!row.noteMessageId) {
         const noteMessageId = source.note?.(session, {id: 'command-' + requestId, workOrderId: row.orderId,
-          text: row.outcome === 'completed' ? commandText.completed : commandText.held(row.judged, !!row.scheduled)})
+          text: commandText.message(row)})
         if (noteMessageId) store.commandPosted(requestId, {noteMessageId})
       }
     } catch { /* posted again on the next start */ }
@@ -1813,7 +1861,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     // The owner is never turned away by a busy conversation: the words join the running turn or wait for the next.
     if (active && session.traceId !== active.session.traceId) return workspaceError(409, '正在结束编辑前的执行，请稍后继续')
-    if (mode.owner && !saved && (active || store.pendingStarts(session.id).length)) return interject(session, mutation, value, requested, active)
+    if (mode.owner && !saved && (active || store.pendingStarts(session.id).length)) return interject(session, mutation, value, requested, active, mode.replySource)
     if (active) return workspaceError(409, '上一条发言正在处理，请稍候')
     const resumed = saved?.kind === 'turn' && saved.state === 'unsent' && requested === undefined
     const workOrderId = mode.discussion ? undefined : resumed && !saved.reserved.length ? undefined : store.target(session, resumed ? saved.reserved[0]?.id : requested)
@@ -1826,7 +1874,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       return waitForDirectory(session, mutation, value, requested, workOrderId, startGeneration, authorization, mode, spot, holder, !saved)
     }
     try {
-      store.reserve(mutation, session, workOrderId, startGeneration, authorization, !!review)
+      store.reserve(mutation, session, workOrderId, startGeneration, authorization, !!review, mode.replySource)
       if (mode.owner) store.ownerSpoke(session.id, workOrderId)
     } catch (error) {
       if (spot) locks.release(spot.key, mutation.id)
@@ -1834,7 +1882,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     const controller = new AbortController()
     const accepted = Promise.withResolvers<void>()
-    const extra: TurnExtra = {...(spot?.directory && {directory: spot.directory}), ...(mode.merged?.length && {merged: mode.merged})}
+    const extra: TurnExtra = {...spot?.directory && {directory: spot.directory}, ...mode.merged?.length && {merged: mode.merged},
+      ...mode.replySource && {replySource: mode.replySource}}
     // Register the controller before crossing the native dispatch boundary.
     const result = Promise.resolve()
       .then(() => dispatch(session, mutation, value, workOrderId, controller.signal, startGeneration !== undefined, authorization, accepted.resolve, extra))
@@ -1946,7 +1995,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const project = (transcript: V2Transcript) => ({...transcript, traceId: selected.traceId, activeTraceId,
       messages: store.messageReferences(session, transcript.messages.map(message => {
         const {canEdit, actions, held, ...row} = message
+        const reply = row.replySource
+        const target = reply && legacyReplyMessage(session,transcript.messages,selected.traceId,reply.source,messageWorkOrder(session,row))
         return {...row, traceId: message.traceId ?? selected.traceId,
+          ...reply && {replySource: target ? reply : unavailableMessageReply(reply)},
           ...!historical && {actions, held, ...canEdit && !session.closed && !archived(session.workspaceId)
             && !store.deletedReason(session.workspaceId, session.id, messageWorkOrder(session, row)) && {canEdit: true}}}
       }))})
@@ -1975,6 +2027,50 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const unknown = store.unknownTurns(session.id, selected.traceId)
     if (!unknown.length || (await Promise.all(unknown.map(id => confirmed(selected,id)))).every(Boolean)) return project(transcript)
     return project({ messages: transcript.messages, issue: [transcript.issue, UNKNOWN_TURN].filter(Boolean).map(text => text!.replace(/。+$/, '')).join('。'), complete: false })
+  }
+
+  function legacyReplyMessage(session: V2Session, messages: readonly V2Message[], trace: string | undefined, reference: MessageReplySource, orderId?: string) {
+    if (reference.kind !== 'workspace' || reference.sessionId !== session.id) return
+    const message = messages.find(row => row.id === reference.id && (row.traceId ?? trace ?? INITIAL_WORKSPACE_TRACE) === reference.trace)
+    if (!message || !message.text.trim() && !message.attachments?.length && !message.inputAttachments?.length) return
+    const order = messageWorkOrder(session,message)
+    if ((!order || order === orderId) && !store.deletedReason(session.workspaceId,session.id,order)) return message
+  }
+
+  async function legacyReplyForSend(session: V2Session, reference: MessageReplySource, orderId?: string): Promise<MessageReply> {
+    const transcript = await read(session,session.traceId)
+    store.assertActiveTrace(session,session.traceId)
+    const message = legacyReplyMessage(session,transcript.messages,transcript.traceId,reference,orderId)
+    if (!message) return workspaceError(410, '这条原消息在当前会话或工单不可查看，请改选或取消引用后再发送')
+    if (message.role === 'agent' && source.replyReadable) {
+      const staffId = orderId && store.delegation(session.workspaceId,orderId).staffId
+      const staffToken = staffId ? activeMember(session.workspaceId,staffId).token : undefined
+      if (!source.replyReadable(session,message,orderId,staffToken)) {
+        return workspaceError(410, '当前收件人无法查看这条原消息，请改选或取消引用后再发送')
+      }
+    }
+    return {source:reference, author:message.author, at:message.at,
+      text:message.text || [...message.attachments?.map(file => file.label) ?? [], ...message.inputAttachments?.map(file => file.name) ?? []].join('、')}
+  }
+
+  /** Recover an already admitted reply without dispatching anything in a superseded version. */
+  function replayQuotedMessage(session: V2Session, mutation: Mutation) {
+    const sessionView = store.session(session.workspaceId,session.id)
+    const trace = session.traceId ?? INITIAL_WORKSPACE_TRACE
+    const command = store.command(mutation)
+    if (command?.sessionId === session.id && (command.traceId ?? INITIAL_WORKSPACE_TRACE) === trace && command.replySource) {
+      return {session:sessionView,command:{outcome:command.outcome, ...command.resolved && {resolved:command.resolved.kind}}}
+    }
+    const receipt = store.receipt(mutation)
+    if (receipt?.kind === 'group-say' && receipt.sessionId === session.id && (receipt.traceId ?? INITIAL_WORKSPACE_TRACE) === trace && receipt.replySource) {
+      const existing = groups?.lines(session,trace).find(line => line.requestId === mutation.id)
+      if (existing) return {session:sessionView,messageId:lineId(existing.seq),deliveries:[]}
+    }
+    if (receipt?.kind === 'turn' && receipt.sessionId === session.id && (receipt.traceId ?? INITIAL_WORKSPACE_TRACE) === trace &&
+        receipt.state === 'sent' && receipt.replySource) return {session:sessionView}
+    if (receipt?.kind === 'interject' && receipt.sessionId === session.id && (receipt.traceId ?? INITIAL_WORKSPACE_TRACE) === trace &&
+        receipt.state === 'steered' && receipt.replySource) return {session:sessionView,delivery:'steered'}
+    return workspaceError(409, '对话版本已更新，请刷新后核对原消息')
   }
 
   const revising = new Map<string, Promise<string | undefined>>()
@@ -2473,11 +2569,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         return ok({order:shown(order), delegation:shown(order), decided:true})
       }
       if (child === 'delegations' && childId && action === 'action' && seg.length === 6) {
-        const order = store.delegation(workspaceId, childId), before = order.generation
-        const starts = store.pendingStarts(order.sessionId).filter(row => row.delegationId === childId)
-        const result = store.act(mutation, workspaceId, childId, body, now?.())
-        const current = store.delegation(workspaceId, childId)
-        if (current.generation !== before) stopOrderWork(workspaceId, childId, starts)
+        const result = orderAction(mutation, workspaceId, childId, body)
         const delegation = shown(result.delegation)
         return ok({order:delegation, ...result, delegation})
       }
@@ -2532,7 +2624,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           if (!replay && flight?.waiting) {
             flight.controller.abort()
             // Words that waited with this turn are not delivered.
-            const words = [...pendingRow?.kind === 'interject' ? [{id: pendingRow.requestId, text: pendingRow.text}] : [], ...pendingRow?.merged ?? []]
+            const words = [...pendingRow?.kind === 'interject' ? [{id: pendingRow.requestId, text: pendingRow.text, replySource: pendingRow.replySource}] : [],
+              ...pendingRow?.merged ?? []]
             for (const row of words) {
               try { source.markInterjection?.(structuredClone(session), {...row, ...(pendingRow?.delegationId && {workOrderId: pendingRow.delegationId})}, 'unsent') }
               catch { /* The stopped receipt remains the record. */ }
@@ -2542,11 +2635,17 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         }
         if (action === 'messages') {
           if (body.wait !== undefined && body.wait !== false) return workspaceError(400, '请求格式无效')
+          const reference = body.replySource
+          if (reference !== undefined && (!isMessageReplySource(reference) || reference.kind !== 'workspace')) {
+            return workspaceError(400, '请选择这场会话中的原消息')
+          }
           if (body.expectedTraceId !== undefined && typeof body.expectedTraceId !== 'string') return workspaceError(400, '请选择有效的对话版本')
-          const traceId = store.assertActiveTrace(session, body.expectedTraceId)
+          const expected = body.expectedTraceId ?? INITIAL_WORKSPACE_TRACE
+          const replayOldQuote = reference !== undefined && expected !== store.traceState(session).active
+          const traceId = replayOldQuote ? expected : store.assertActiveTrace(session, body.expectedTraceId)
           if (body.expectedTraceId === undefined && traceId !== INITIAL_WORKSPACE_TRACE) return workspaceError(409, '对话版本已更新，请刷新后继续')
           const bound = {...session, traceId}
-          if (store.traceState(session).traces.some(trace => trace.id === traceId && trace.edit && !trace.edit.admitted)) {
+          if (!replayOldQuote && store.traceState(session).traces.some(trace => trace.id === traceId && trace.edit && !trace.edit.admitted)) {
             await resumeActiveEdit(session)
             store.assertActiveTrace(session, traceId)
             if (store.traceState(session).traces.some(trace => trace.id === traceId && trace.edit && !trace.edit.admitted)) {
@@ -2554,7 +2653,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
             }
           }
           if (roster(session)) {
-            const orderId = store.target(session, body.workOrderId)
+            const orderId = replayOldQuote ? undefined : store.target(session, body.workOrderId)
             const {inputAttachments: ids, ...original} = body
             let refs: ChatInputAttachment[] = []
             if (ids !== undefined && !(Array.isArray(ids) && ids.length === 0)) {
@@ -2563,19 +2662,30 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
             }
             const text = refs.length && body.text === undefined ? '' : body.text
             const request = ids === undefined ? mutation : mutationKey(seg, {...original, ...refs.length && {text, inputAttachments: refs.map(({id, name}) => [id, name])}})
-            const command = await ownerCommand(bound, request, text, orderId, refs)
+            if (replayOldQuote) return ok(replayQuotedMessage(bound,request))
+            const prior = reference && store.command(request)
+            const accepted = reference && store.receipt(request)
+            const reply = reference && (prior?.replySource ?? (accepted?.kind === 'group-say' ? accepted.replySource : undefined) ??
+              await groupReplyForSend(bound,reference,text,orderId))
+            const command = await ownerCommand(bound, request, text, orderId, refs, reply)
             if (command) {
               grantGroupFiles(session, orderId, refs)
               return ok({session: store.session(workspaceId, childId), command})
             }
-            return ok(await groupSay(bound, request, text, orderId, refs))
+            return ok(await groupSay(bound, request, text, orderId, refs, undefined, reply))
           }
           if (body.inputAttachments !== undefined && !(Array.isArray(body.inputAttachments) && body.inputAttachments.length === 0)) return workspaceError(400, '请在工作区群聊发送附件')
+          if (replayOldQuote) return ok(replayQuotedMessage(bound,mutation))
           // The liaison reads words about the order itself first; they never also go to the executor.
-          const command = await ownerCommand(bound, mutation, body.text, body.workOrderId)
+          const prior = reference && store.command(mutation)
+          const accepted = reference && store.receipt(mutation)
+          const reply = reference && (prior?.replySource ?? (accepted?.kind === 'turn' || accepted?.kind === 'interject' ? accepted.replySource : undefined) ??
+            await legacyReplyForSend(bound,reference,store.target(bound,body.workOrderId)))
+          const command = await ownerCommand(bound, mutation, body.text, body.workOrderId, undefined, reply)
           if (command) return ok({session: store.session(workspaceId, childId), command})
           // `wait: false`: answer once the words are with the executor (or queued), not when the turn ends.
-          const delivery = await send(bound, mutation, body.text, body.workOrderId, undefined, undefined, {owner: true, wait: body.wait !== false})
+          const delivery = await send(bound, mutation, body.text, body.workOrderId, undefined, undefined,
+            {owner: true, wait: body.wait !== false, replySource: reply})
           current()
           return ok({ session: store.session(workspaceId, childId), ...(delivery && {delivery}) })
         }
@@ -2731,14 +2841,14 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     void startWork({workspaceId:job.workspace.id,sessionId:job.session.id,requestId:firstRequestId,text,staffToken:member?.token,delegationId:job.delegation.id,generation:job.delegation.generation})
     return {...job, ...redrafted}
   }
-  function startWork({workspaceId,sessionId,requestId,text,delegationId:workOrderId,generation,kind,staffToken,hash,merged}:AssignmentStart): Promise<unknown> {
+  function startWork({workspaceId,sessionId,requestId,text,delegationId:workOrderId,generation,kind,staffToken,hash,merged,replySource}:AssignmentStart): Promise<unknown> {
     if (store.deletedReason(workspaceId, sessionId, workOrderId)) return Promise.resolve()
     // Queued owner words keep their own request; liaison work uses its assignment turn.
     const turn = kind === 'interject' && hash ? {id: requestId, key: 'req-' + requestId, hash}
       : assignmentTurn(workspaceId, sessionId, requestId, text, kind === 'follow' ? workOrderId : undefined)
     // The owner can leave the chat immediately. Reservation and dispatch use the
     // same durable turn as the usual session route, including its recovery rules.
-    return send(store.session(workspaceId, sessionId), turn, text, workOrderId, generation, staffToken, {discussion: !workOrderId, ...(merged?.length && {merged})}).catch(() => {
+    return send(store.session(workspaceId, sessionId), turn, text, workOrderId, generation, staffToken, {discussion: !workOrderId, ...(merged?.length && {merged}), replySource}).catch(() => {
       // The session's issue and the delegation's stored reason are the user-facing failure record.
     })
   }
@@ -2765,7 +2875,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     return {workspace:store.workspace(workspaceId), delegation, session, state}
   }
-  return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, follow, followup, notices,
+  return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, orderAction, judgeOrderAction, follow, followup, notices,
     materialOriginal, materialSourceState, resolveLearningOriginals, verifyLearningOriginal, recover() {
     if (disposed) return
     if (learning) for (const result of store.resultNotices()) {

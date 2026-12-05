@@ -33,6 +33,18 @@ it('projects a workspace link only from a matched successful native workspace re
   }
 })
 
+it('shows the tool-confirmed end state when the liaison had already looked up the same order', () => {
+  const order = {id:randomUUID(),name:'研发',delegationId:randomUUID(),delegationTitle:'归档核对'}
+  const state = { ...order, orderStatus:'closed' }
+  const events = [event(1,'turn/start',{}),
+    event(2,'tool/call',{name:'chief_workspace',callId:'read'}),
+    event(3,'tool/result',{message:{toolCallId:'read'},meta:{'dsh-chief/workspace':order}}),
+    event(4,'tool/call',{name:'chief_workspace',callId:'close'}),
+    event(5,'tool/result',{message:{toolCallId:'close'},meta:{'dsh-chief/workspace':state}})]
+  expect(chatFromEvents(events).live?.workspaces).toEqual([state])
+  expect(chatFromEvents([...events,event(6,'turn/end',{})]).messages.at(-1)?.workspaces).toEqual([state])
+})
+
 it('keeps distinct workspace conversations and their exact message versions in native receipts', () => {
   const space = { id: randomUUID(), name: '研发' }
   const first = { ...space, sessionId: randomUUID(), sessionTitle: '选型讨论' }

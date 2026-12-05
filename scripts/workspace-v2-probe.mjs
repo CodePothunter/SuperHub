@@ -100,6 +100,10 @@ function response({ messages, sessionId, tools, system }) {
     const open = snapshot.openOrders ?? []
     return text(`${system.includes('早报') ? '早报' : '晚报'}：今天还有 ${open.length} 张未关闭的工单${open[0] ? `，先看「${open[0].title}」` : ''}。`)
   }
+  if (systemPrompt.includes('你要判断主人的这一句是不是要求处理这张工单本身')) {
+    const { 主人这句话 } = JSON.parse(said(messages[0]))
+    if (主人这句话 === '关闭这张单') return text(JSON.stringify({ intent: 'close' }))
+  }
   const done = id => messages.some(m => m.role === 'tool' && m.toolCallId === id)
   const owner = messages.findLast(m => m.role === 'user' && m.source?.kind === 'user')
   const words = owner?.content?.filter(b => b.type === 'text').map(b => b.text).join('\n').trim()
@@ -126,6 +130,17 @@ function response({ messages, sessionId, tools, system }) {
   if (sessionId?.startsWith('chief-liaison-') && words === '每周一到周五上午 9:00 检查并提醒我各工作区尚未关闭的工单') {
     if (!done('schedule-open-orders')) return call('schedule-open-orders','chief_schedule',{action:'set',title:'未关闭工单提醒',when:'weekdays 09:00',content:'open-orders'})
     return text(toolMessage('schedule-open-orders') ?? '定时安排没有建成。')
+  }
+  const archiveReminder = /^每天中午汇总未关闭工单，安排叫「(案卷提醒[甲乙])」。$/.exec(words ?? '')?.[1]
+  if (sessionId?.startsWith('chief-liaison-') && archiveReminder) {
+    const id = 'schedule-order-snapshot-' + archiveReminder.slice(-1)
+    if (!done(id)) return call(id, 'chief_schedule', { action: 'set', title: archiveReminder, when: 'daily 12:00', content: 'open-orders' })
+    return text(toolMessage(id) ?? '定时安排没有建成。')
+  }
+  if (sessionId?.startsWith('chief-liaison-') && words === '关闭这张单') {
+    const id = 'close-selected-reminder'
+    if (!done(id)) return call(id, 'chief_workspace', { action: 'close_order', order_action_quote: words })
+    return text(toolMessage(id) ?? '工单状态没有更新。')
   }
   if (sessionId?.startsWith('chief-liaison-') && words === '周岚说后天给评审意见，你到时候上午十点回头看一下。') {
     const day = new Date(Date.now() + 2 * 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })

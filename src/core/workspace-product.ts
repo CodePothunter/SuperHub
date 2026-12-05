@@ -30,6 +30,7 @@ export const WORKSPACE_TOOL = {
     '建工作区用 create，name 用原名，主人已经给了 goal 或 directory 时可一并写入。改已有工作区名称或目标用 update_workspace，只给明确要改的新名称 new_name 或 goal。清空目标填空字符串和 clear_goal_quote。改绑目录用 set_directory，directory 照录主人给的绝对路径，解除时填空字符串。查询本区幕僚用 list_staff，创建和配置专属幕僚用 chief_staff。归档工作区只读，可从实际工作区页面恢复。',
     '主人明确托付一份新成果时用 assign，title 概括主题，promise 说明交付约定。负责人按群聊分工由接口人 @，不再选择执行者，executor 不用填。主人本轮点名某位幕僚时可先 list_staff 核实，staff_name 照录称呼，交办会直接 @ 此人。只提 Codex、Claude Code 等工具名时不用填 staff_name。主人本轮原话为这一单明确写出目录时，directory 按原话设置。handoff 写你的交办说明，宿主会附上主人的原话。从已选群聊交办通常沿用该群。从「今天」交办且没有指定项目时进入「我的交办」。',
     '查看已有工单用 list_orders、read_order。补充或改要求用 follow_order，当前点开的工单可以直接继续。在本段对话最近开出的工单中，按主人所述认出是哪一张，用那次回执 order.id 续办，无需主人另报工单号。本段对话以外的工单需要选中或点明编号。已退役的原生工单（T-编号）用 assign 新开工作区工单，在 handoff 保留旧编号、已有结论和受阻原因。',
+    '明确说“关闭这张单”“可以关闭这个工单”“取消这项查询”，当轮用 close_order，写成已关闭。明确说“做完了”“可以收单”才用 complete_order，写成已完成。两个动作都带本轮 order_action_quote。只说“这张单”时可省略工单 ID，由宿主按主人回复的原消息、当前选区或实际提醒及回执定位。工单身份明确就直接办理，负责会话已关闭也可以办。若返回候选才请主人选一张。查询和否定不改变状态。以实际工具回执为准。',
     '主人要取消尚待投递的普通对话时，cancel_session_request 使用原请求及本轮 cancel_quote。主人只问用法、举例或查阅时给出只读答复。报告创建、送达、答复或实际配置时以工具返回为据。',
   ].join('\n'),
 } as const

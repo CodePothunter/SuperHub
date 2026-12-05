@@ -2,6 +2,7 @@ import type { PageInfo } from './paging.ts'
 import type { EngagementReporting } from './workspace-engagement.ts'
 import type { SpeakerPortraits } from './workspace-avatars.ts'
 import type { ChatInputAttachment } from './chat-attachments.ts'
+import type { MessageReply } from './message-reply.ts'
 import type { SavedOrderResults } from './workspace-notices.ts'
 import type { WorkspaceIcon } from './workspace-icons.ts'
 import type { WorkspaceColor } from './workspace-colors.ts'
@@ -226,6 +227,8 @@ export interface V2Message {
   /** View only: the explicitly attributed work order has been deleted. */
   workOrderDeletedAt?: string
   replyTo?: string
+  /** Owner-selected source. Independent of the scheduler's replyTo. */
+  replySource?: MessageReply
   attachments?: V2AttachmentRef[]
   /** The host could not keep an offered document complete, e.g. a local figure was missing. */
   deliveryIssues?: string[]
@@ -243,20 +246,20 @@ export interface V2Message {
   relayed?: true
   /**
    * Owner words the liaison read as being about the order itself and held back from the executor: waiting for the
-   * owner's choice (`choosing`), taken as completing the order (`completed`), or left unsent (`kept`).
+   * owner's choice (`choosing`), taking the order to `completed` or `closed`, or left unsent (`kept`).
    */
   held?: V2Held
   /** Choices on a liaison message (complete the order, reopen it, or hand held words to the executor). */
   actions?: V2MessageAction[]
 }
-export type V2Held = 'choosing' | 'completed' | 'kept'
-export const V2_HELD: readonly V2Held[] = ['choosing', 'completed', 'kept']
+export type V2Held = 'choosing' | 'completed' | 'closed' | 'kept'
+export const V2_HELD: readonly V2Held[] = ['choosing', 'completed', 'closed', 'kept']
 /**
- * One choice on a liaison message. `complete`: finish the order (`stopSchedule`: also stop its recurring schedule);
+ * One choice on a liaison message. `complete`: finish the order (`stopSchedule`: also stop its recurring schedule). `cancel`: close it.
  * `reopen`: undo a completion; `forward`: send the held owner words `messageId` to the executor. `done` once taken.
  */
 export interface V2MessageAction {
-  kind: 'complete' | 'reopen' | 'forward'
+  kind: 'complete' | 'cancel' | 'reopen' | 'forward'
   label: string
   messageId?: string
   stopSchedule?: true
@@ -396,6 +399,7 @@ export interface V2ExecutionView {
 export interface V2TurnInput {
   id: string
   text: string
+  replySource?: MessageReply
   workOrderId?: string
   /** An already entrusted original owner turn may start after its conversation is closed. */
   acceptedStart?: true
@@ -411,11 +415,11 @@ export interface V2TurnInput {
    */
   directory?: string
   /** Owner words said while this turn waited for its directory; they are part of this turn. */
-  merged?: { id: string; text: string }[]
+  merged?: V2Interjection[]
 }
 
 /** Owner words for the turn that is running in the same session. */
-export interface V2Interjection { id: string; text: string; workOrderId?: string }
+export interface V2Interjection { id: string; text: string; workOrderId?: string; replySource?: MessageReply }
 /**
  * `steered`: the running turn took the words. `pending`: the words are with the executor; whether this turn takes them is
  * known when it ends (`interjections`). `rejected`: nothing was delivered, the words can go to the next turn.
@@ -445,6 +449,8 @@ export interface V2DialogueSource {
   experienceSource?(session: V2Session, turnId: string): {refs: readonly {id: string; version: number}[]; staffId?: string} | undefined
   /** Whether an executor reply must stay with the owner when saved to the library. */
   materialOwnerOnly?(session: V2Session, messageId?: string): boolean
+  /** The bound executor can receive this published source again within the same conversation. */
+  replyReadable?(session: V2Session, message: V2Message, workOrderId?: string, staffToken?: string): boolean
   /** Opaque identity of the published file's location, when the host archived an explicit output link. */
   resultFileIdentity?(session: V2Session, fileId: string): string | undefined
   /** SuperHub's own working directory for the order (or the discussion) of a coding session; nothing is created. */

@@ -66,7 +66,7 @@ try {
     const groups = []
     for (const w of (await host.api('/v2/workspaces' + q)).workspaces.filter(w => !w.archivedAt)) {
       const open = (await host.api(`/v2/workspaces/${encodeURIComponent(w.id)}${q}`)).orders.filter(o => o.status !== 'done' && o.status !== 'closed')
-      if (open.length) groups.push({ name: w.name, open })
+      if (open.length) groups.push({ id: w.id, name: w.name, open })
     }
     const total = groups.reduce((sum, g) => sum + g.open.length, 0)
     const lines = [`各工作区共有 ${total} 张未关闭的工单：`]
@@ -75,7 +75,8 @@ try {
       for (const o of g.open.slice(0, 5)) lines.push(`· ${o.title}（${o.acceptance?.awaitingOwner ? '等你验收' : o.paused ? '已暂停' : STATE[o.status]}）`)
       if (g.open.length > 5) lines.push(`· 另有 ${g.open.length - 5} 张`)
     }
-    return { total, text: lines.join('\n') }
+    const shown = groups.flatMap(group => group.open.slice(0, 5).map(order => ({ workspaceId: group.id, orderId: order.id, generation: order.generation })))
+    return { total, shown, text: lines.join('\n') }
   }
 
   const password = randomUUID()
@@ -142,7 +143,10 @@ try {
   const footer = '\n— 来自定时安排「未关闭工单提醒」· 工作日 09:00'
   const [delivered] = await notices(created.id)
   assert.equal(delivered?.text, expected.text + footer)
-  assert.deepEqual(delivered.schedule, { id: created.id, title: '未关闭工单提醒', when: '工作日 09:00', content: 'open-orders' })
+  const { openOrders: _openOrders, ...schedule } = delivered.schedule
+  assert.deepEqual(schedule, { id: created.id, title: '未关闭工单提醒', when: '工作日 09:00', content: 'open-orders' })
+  const stored = JSON.parse(readFileSync(join(host.brain, 'ops', 'outbox.json'), 'utf8')).find(notice => notice.key === delivered.key)
+  assert.deepEqual(stored?.schedule?.openOrders, { total: expected.total, shown: expected.shown })
   assert.equal(await unread(), before + 1, '未读 +1')
   await until(() => pushes.some(text => text.includes(expected.text.split('\n')[0]) && text.includes('来自定时安排「未关闭工单提醒」')), '推送端收到同一条')
   assert.equal((await schedules()).find(r => r.id === created.id).lastRun.status, 'delivered')
@@ -298,6 +302,58 @@ try {
   assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '手机接口人不横向溢出')
   if (shots) await phone.screenshot({ path: join(shots, 'schedules-liaison-390.png') })
   console.log('PASS 手机 390')
+
+  // The older delivery identifies one order. A newer summary also contains the order created in the meantime.
+  for (const work of [landing, research]) {
+    const path = `/v2/workspaces/${work.id}`
+    for (const item of (await host.api(path + q)).orders.filter(row => row.status !== 'closed' && row.status !== 'done')) {
+      await post(`${path}/orders/${item.id}/action`, { action: 'cancel' })
+    }
+    await post(path + '/archive', {})
+  }
+  async function remindAbout(name, title, reminderTitle, count) {
+    const work = await space(name)
+    const item = await order(work, title)
+    const path = `/v2/workspaces/${work.id}`
+    await post(`${path}/orders/${item.id}/action`, { action: 'pause' })
+    await post(`${path}/sessions/${item.sessionId}/close`, {})
+    await today(desktop)
+    await say(desktop, `每天中午汇总未关闭工单，安排叫「${reminderTitle}」。`, `已建立「${reminderTitle}」`)
+    const schedule = (await schedules()).find(row => row.title === reminderTitle)
+    await tick(new Date(Date.parse(schedule.next) + count * minute))
+    const delivery = (await notices(schedule.id)).at(-1)
+    assert.ok(delivery?.text.startsWith(`各工作区共有 ${count} 张未关闭的工单：`))
+    assert.ok(delivery.text.includes(title))
+    return { item, path, delivery }
+  }
+  const older = await remindAbout('甲案卷', '核对甲案卷页码', '案卷提醒甲', 1)
+  const newer = await remindAbout('乙案卷', '复核乙案卷索引', '案卷提醒乙', 2)
+  assert.ok(Date.parse(newer.delivery.at) > Date.parse(older.delivery.at))
+  await phone.keyboard.press('Escape')
+  await phoneDialog.waitFor({ state: 'detached' })
+  const selected = await openLiaison(phone)
+  const olderTurn = selected.locator('.v2-turn').filter({ hasText: '来自定时安排「案卷提醒甲」' }).filter({ hasText: older.item.title })
+  await selected.getByText(new RegExp(`来自定时安排「案卷提醒乙」`)).waitFor()
+  await button(olderTurn, '回复').tap()
+  const quote = selected.locator('.chat-composer')
+  await quote.getByText(older.item.title, { exact: false }).waitFor()
+  await quote.getByRole('textbox', { name: '对接口人说', exact: true }).fill('关闭这张单')
+  if (shots) await phone.screenshot({ path: join(shots, 'reply-to-older-reminder-390.png') })
+  await button(quote, '发送').tap()
+  const closedReceipt = selected.getByRole('button', { name: /打开工单.*核对甲案卷页码.*已关闭/ })
+  await closedReceipt.waitFor()
+  const read = async ({ item, path }) => {
+    const board = await host.api(path + q)
+    return [board.orders.find(row => row.id === item.id).status, board.sessions.find(row => row.id === item.sessionId).closed]
+  }
+  assert.deepEqual(await read(older), ['closed', true], '较早提醒里的单已关闭，负责会话继续关闭')
+  assert.deepEqual(await read(newer), ['waiting', true], '后来的提醒仍指向一张等待中的工单')
+  assert.ok((await schedules()).find(row => row.title === '案卷提醒甲').enabled, '关闭工单不影响定时安排')
+  if (shots) {
+    await closedReceipt.scrollIntoViewIfNeeded()
+    await phone.screenshot({ path: join(shots, 'reply-close-selected-reminder-390.png') })
+  }
+  console.log('PASS 手机引用较早的提醒关闭指定工单')
   console.log('PASS schedules regression')
 } finally {
   await browser?.close()

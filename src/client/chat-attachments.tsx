@@ -163,8 +163,9 @@ function SelectedChatAttachments({ draft, sending }: { draft: AttachmentDraft; s
   </>
 }
 
-export function ChatComposer({ draft, text, disabled, sending, status, accessory, children }: {
-  draft: AttachmentDraft; text: string; disabled?: boolean; sending?: boolean; status?: string; accessory?: ReactNode; children: ReactNode
+export function ChatComposer({ draft, text, disabled, sending, status, accessory, reply, submitBlocked, children }: {
+  draft: AttachmentDraft; text: string; disabled?: boolean; sending?: boolean; status?: string; accessory?: ReactNode
+  reply?: ReactNode; submitBlocked?: boolean; children: ReactNode
 }) {
   return <div className="chat-composer" onPaste={event => {
     const {target, clipboardData} = event
@@ -175,13 +176,14 @@ export function ChatComposer({ draft, text, disabled, sending, status, accessory
     if (!clipboardData.getData('text/plain')) event.preventDefault()
     draft.add(images)
   }}>
+    {reply}
     <SelectedChatAttachments draft={draft} sending={sending}/>
     {children}
     <div className="v2-send-footer">
       {draft.enabled && <PickChatAttachments draft={draft} disabled={disabled}/>}
       {accessory}
       <span className="chat-composer-status" role="status">{sending ? '正在发送…' : status}</span>
-      <button type="submit" className="chat-composer-send" aria-label="发送" title="发送" disabled={disabled || sending || !draft.canSend(text)}>
+      <button type="submit" className="chat-composer-send" aria-label="发送" title="发送" disabled={disabled || sending || submitBlocked || !draft.canSend(text)}>
         {sending ? <span className="chat-composer-spinner" aria-hidden="true"/> : <V2Icon name="send"/>}
       </button>
     </div>

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import { messageReplyIdentity, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import type { Engine } from '../core/engine.ts'
 import { threadIdOf, type Staff } from '../core/model.ts'
 import { currentFeature, featureAnchors, selectFeature, type FeatureEvidence, type FeatureRef, type IntakeContext, type IntakeInterpretation } from '../core/superhub-intake.ts'
@@ -18,6 +19,7 @@ export interface IntakeSource {
   channel: IntakeChannel
   text: string
   inputAttachments?: ChatInputAttachment[]
+  replySource?: MessageReply
   receivedAt: string
   roomId?: string
   messageId?: string
@@ -154,6 +156,7 @@ interface SourceContext {
   sessionId?: string
   chatMode?: 'auto' | 'queue' | 'steer'
   inputAttachments?: ChatInputAttachment[]
+  reply?: { source: MessageReplySource; trace: string; resolve: () => Promise<MessageReply> }
   readOnly?: true
 }
 
@@ -610,6 +613,7 @@ export class SuperhubIntake {
       this.checkScope(input.scope)
       const request = requestKey(input.requestId)
       const attachments = origin.channel === 'chat' && origin.inputAttachments?.length ? origin.inputAttachments : undefined
+      const reply = origin.channel === 'chat' ? origin.reply : undefined
       const text = attachments && (input.text === undefined || typeof input.text === 'string' && !input.text.trim() && input.text.length <= 40_000)
         ? '' : nonempty(input.text, 40_000, '原话')
       const feature = featureRef(input.feature)
@@ -620,15 +624,17 @@ export class SuperhubIntake {
       const key = this.originKey(origin.channel, request)
       const fingerprint = hash([text, feature, context, goalIds, origin.sessionId, undefined, origin.chatMode,
         ...choices?.operation || choices?.staff ? [choices.operation ?? null, choices.staff ?? null] : [],
-        ...attachments ? [attachments.map(({ id, name }) => [id, name])] : []])
+        ...attachments ? [attachments.map(({ id, name }) => [id, name])] : [],
+        ...reply ? [['replySource', reply.trace, ...messageReplyIdentity(reply.source)]] : []])
       const previous = this.record(key, fingerprint)
       if (previous) return this.replay(previous.receipt.id)
       this.checkGoals(goalIds)
+      const replySource = await reply?.resolve()
       const at = this.iso()
       const receipt: IntakeReceipt = {
         id: randomUUID(), scope: this.scope, version: 1, updatedAt: at, history: [],
         source: { id: randomUUID(), requestId: request, channel: origin.channel, text, receivedAt: at, ...context ? { context } : {},
-          ...attachments && { inputAttachments: structuredClone(attachments) } },
+          ...attachments && { inputAttachments: structuredClone(attachments) }, ...replySource && {replySource} },
         items: [{ id: randomUUID(), title: text ? text.replace(/\s+/g, ' ').trim().slice(0, 100) : '聊天附件', text, span: { start: 0, end: text.length },
           intent: 'conversation', state: 'conversation', restrictions: [], reason: PENDING, goalIds, goalDisposition: goalIds.length ? 'associated' : 'unassigned' }],
         ...choices ? { ownerChoices: choices } : {},
@@ -674,6 +680,10 @@ export class SuperhubIntake {
     await mark(done)
   }
 
+  conversationDelivered(receiptId: string): boolean {
+    return this.entry(receiptId).receipt.items.some(item => item.reason === FORWARDED)
+  }
+
   /** 接口人登记时找回这句原话的原话回执（网页对话或 SuperHub 交办、补充原话）。 */
   private originOf(requestId: string): Entry | undefined {
     const mark = this.state.requests[this.originKey('chat', requestId)] ?? this.state.requests[this.originKey('owner', requestId)]
@@ -684,7 +694,8 @@ export class SuperhubIntake {
   ownerTurnOrigin(source: { requestId: string; text: string }) {
     const receipt = this.originOf(source.requestId)?.receipt
     if (receipt?.scope === this.options.brainScope && receipt.source.text === source.text) {
-      return { context: receipt.source.context, operation: receipt.ownerChoices?.operation, inputAttachments: receipt.source.inputAttachments }
+      return { context: receipt.source.context, operation: receipt.ownerChoices?.operation, inputAttachments: receipt.source.inputAttachments,
+        ...receipt.source.replySource && {replySource: receipt.source.replySource} }
     }
   }
 

@@ -11,6 +11,7 @@
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync, writeSync, constants } from 'node:fs'
 import { join } from 'node:path'
 import { isChatInputAttachment, type ChatInputAttachment } from '../core/chat-attachments.ts'
+import { isMessageReply, type MessageReply } from '../core/message-reply.ts'
 import type { ExperienceRef } from '../core/workspace-experience.ts'
 import type { MemoryRef } from '../core/personal-memory.ts'
 
@@ -46,6 +47,8 @@ export interface GroupLine {
   all?: true
   /** 这行回应的那一行的序号。 */
   replyTo?: number
+  /** The source selected explicitly by the owner in the composer. */
+  replySource?: MessageReply
   workOrderId?: string
   batchId?: string
   attachments?: GroupAttachment[]
@@ -120,6 +123,7 @@ function validLine(value: unknown): value is GroupLine {
     && typeof line.speakerId === 'string' && line.speakerId !== '' && typeof line.author === 'string' && typeof line.text === 'string'
     && Array.isArray(line.mentions) && line.mentions.every(id => typeof id === 'string')
     && optionalSeq(line.replyTo) && optionalString(line.workOrderId) && optionalString(line.batchId) && optionalString(line.event) && validEngagement(line.engagement)
+    && (line.replySource === undefined || line.speakerId === 'owner' && isMessageReply(line.replySource))
     && optionalString(line.traceId)
     && optionalString(line.memberCallId)
     && (line.memberCompleted === undefined || line.memberCompleted === true && line.kind === 'message' && !!line.memberCallId)
@@ -219,6 +223,7 @@ export class GroupLedger implements GroupSay {
       mentions: [...new Set(input.mentions ?? [])],
       ...input.all === true && { all: true as const },
       ...input.replyTo !== undefined && { replyTo: input.replyTo },
+      ...input.replySource && {replySource: structuredClone(input.replySource)},
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId },
       ...input.batchId !== undefined && { batchId: input.batchId },
       ...input.attachments !== undefined && input.attachments.length > 0 && { attachments: input.attachments.map(item => ({ ...item })) },

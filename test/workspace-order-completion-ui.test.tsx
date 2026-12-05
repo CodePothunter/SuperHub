@@ -77,6 +77,15 @@ describe('收单的对话与工单页', () => {
     expect(html).toContain('工单已关闭')
   })
 
+  it('shows a closed-by-words record with its own wording and no complete or reopen button', () => {
+    mockReads([{...held[0]!, text:'关闭这张单', held:'closed'},
+      {...held[1]!, text:'已按你的话关闭工单。', actions:[{kind:'cancel', label:'确认关闭工单', done:{at}}]}])
+    const html = page({...order, status:'closed', reason:'你已在对话中要求关闭这张工单'})
+    expect(html).toContain('已按这句话关闭工单 · 没有发给执行者')
+    expect(html).toMatch(/<p class="v2-choice-done" role="status">.*已关闭工单 · /)
+    expect(html).not.toMatch(/>确认收单<|>撤销<|>重新打开</)
+  })
+
   it('names the schedule when the order has one, in the order page and the overview', () => {
     mockReads([])
     const weekly: V2Delegation = {...order, nextCheckAt:'2026-11-23T01:00:00Z', hasSchedule:true}

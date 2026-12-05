@@ -1,7 +1,8 @@
 import type { ChatMessage } from '../dsh/chat.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import type { MessageReply } from '../core/message-reply.ts'
 
-export interface PendingMessage { id: number; text: string; time: number; afterSeq: number; requestId?: string; inputAttachments?: ChatInputAttachment[] }
+export interface PendingMessage { id: number; text: string; time: number; afterSeq: number; requestId?: string; inputAttachments?: ChatInputAttachment[]; replySource?: MessageReply }
 
 /** 每个新用户事件只确认一条乐观消息；同文历史、连续重复发送都不会提前消失。 */
 export function reconcilePending(pending: readonly PendingMessage[], messages: readonly ChatMessage[]): PendingMessage[] {

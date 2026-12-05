@@ -45,8 +45,12 @@ function isEditReceipt(value: Scoped): value is EditReceipt {
 /** Capture the version at the moment the editor opens. A conflict leaves the draft in the open form. */
 export interface MessageEdit { id: string; text: string; traceId: string; attachments?: readonly ChatInputAttachment[] }
 
-export function MessageByline({ children, edit, disabled }: { children: ReactNode; edit?: () => void; disabled?: boolean }) {
-  const byline = <div className="v2-byline">{children}</div>
+export function MessageByline({ children, edit, reply, disabled }: {
+  children: ReactNode; edit?: () => void; reply?: () => void; disabled?: boolean
+}) {
+  const byline = <div className="v2-byline">{children}
+    {reply && <button type="button" className="v2-reply-message" onClick={reply} disabled={disabled}>回复</button>}
+  </div>
   return edit ? <div className="v2-editable-byline">
     <button type="button" className="v2-edit-message" aria-label="编辑历史消息" title="编辑历史消息" onClick={edit} disabled={disabled}>
       <V2Icon name="pencil"/>

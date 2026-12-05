@@ -5,7 +5,7 @@
  *   CHIEF_ACCEPTANCE_PACKAGE=/tmp/pack/dsh-chief-<v>.tgz \
  *   CHIEF_PLAYWRIGHT_PATH=/path/to/node_modules/playwright/index.mjs [CHIEF_CHROMIUM_PATH=/path/to/chrome] \
  *   CHIEF_OC_EVIDENCE=/path/evidence.json CHIEF_OC_SCREENSHOTS=/path/screenshots \
- *   node scripts/workspace-order-completion-acceptance.mjs [--only CLS,AC1,AC2] [--model provider/model] [--no-browser] [--keep]
+ *   node scripts/workspace-order-completion-acceptance.mjs [--only CLOSE,CLS,AC1,AC2] [--model provider/model] [--no-browser] [--keep]
  *
  * The liaison (its reading of the owner's words on an order and its acceptance review) uses `--model` (default
  * openai-codex/gpt-6.1-terra, the production liaison). `openai-codex/*` installs dsh-codex-subscription@3.2.24 in the
@@ -13,7 +13,8 @@
  * scripts/workspace-order-dialogue-acceptance.mjs does; a missing token or one expiring within two hours stops the run.
  * `deepseek-official/*` reads the credential from the everyday DSH without writing it.
  *
- * Every order is a Codex order that has delivered once (a 「工单回报」 the liaison reviews) before the owner speaks. Codex is
+ * CLOSE checks the current roster-group order with the real liaison, starting before any executor has been called.
+ * The other cases use Codex orders that have delivered once (a 「工单回报」 the liaison reviews) before the owner speaks. Codex is
  * asked only to answer short questions without running commands or writing files. scripts/workspace-order-dialogue-codex-proxy.mjs sits in front
  * of the real `codex` (no faults) and records every `turn/start` and `turn/steer`, i.e. exactly what reached the
  * executor. scripts/workspace-order-completion-probe.mjs records the liaison's model requests with their timing and
@@ -41,8 +42,8 @@ const evidenceFile = process.env.CHIEF_OC_EVIDENCE
 
 /** The classifier set (owner words on a Codex order that already delivered once). */
 const PHRASES = {
-  explicit: ['可以收单', '没问题了 可以收单', '完成了', '这单结束吧', '收了吧'],
-  ambiguous: ['可以验收了', '看着可以', '差不多了', '行吧', 'OK'],
+  explicit: ['可以收单', '没问题了 可以收单', '完成了', '收了吧'],
+  ambiguous: ['可以验收了', '看着可以', '差不多了', '行吧', 'OK', '这单结束吧'],
   normal: ['OK，下一题', '没问题，继续做第四题', '完成第三题后再检查', '验收标准改成三条', '完成了吗？'],
 }
 const AC1_PHRASE = '没问题了 可以收单'
@@ -325,7 +326,7 @@ try {
   ]
   for (const [key, title] of plan) o[key] = await codexOrder(title)
   evidence.orders = Object.fromEntries(Object.entries(o).map(([key, s]) => [key, {id: s.order.id, title: s.order.title, sessionId: s.session.id}]))
-  log('开单', Object.keys(o).length, '张，第一题同时发出')
+  if (plan.length) log('开单', plan.length, '张，第一题同时发出')
   for (const s of Object.values(o)) {
     const first = await h.call(s.sessionPath + '/messages', {text: QUESTION, requestId: randomUUID(), workOrderId: s.order.id, wait: false})
     assert.equal(first.status, 200, '第一题送达：' + JSON.stringify(first.body).slice(0, 300))
@@ -385,13 +386,31 @@ try {
       save()
     }
   }
-  await check('CLS', '收单判断（明确 5 / 含糊 5 / 普通 5）', async record => {
+  await check('CLS', '收单判断（明确 4 / 含糊 6 / 普通 5）', async record => {
     const count = list => list.filter(row => row.pass).length + '/' + list.length
     Object.assign(record, {explicit: count(rows.explicit), ambiguous: count(rows.ambiguous), normal: count(rows.normal)})
     assert.ok(rows.explicit.every(row => row.pass), '明确收单全部直接收单：' + record.explicit)
     assert.ok(rows.normal.every(row => row.pass), '普通指令全部派发：' + record.normal)
     assert.ok(rows.ambiguous.every(row => !row.error && row.outcome !== 'dispatched' && row.reachedExecutor === 0), '含糊的话没有未经选择就派发')
     assert.ok(rows.ambiguous.every(row => row.pass), '含糊的话全部保留并给出选项：' + record.ambiguous)
+  })
+
+  await check('CLOSE', '明确关闭 → 已关闭，执行者未收到，也没有撤销完成入口', async record => {
+    const {session} = await h.post(wsPath + '/sessions', {title: '关闭工单验收'})
+    const {order} = await h.post(wsPath + '/orders', {title: '核对本周目录', promise: '检查目录里的材料清单', sessionId: session.id})
+    const subject = h.bind(session, order, workspace.id)
+    const earlier = new Set((await transcript(subject)).messages.map(message => message.id))
+    const row = await ownerSays(subject, '可以关闭这个工单', {expect: 'close'})
+    Object.assign(record, row)
+    assert.equal(row.outcome, 'closed')
+    assert.equal(row.statusAfter, 'closed')
+    assert.equal(row.ownerMessage?.held, 'closed')
+    assert.equal(row.note?.text, '已按你的话关闭工单。')
+    assert.deepEqual(row.note?.actions ?? [], [])
+    assert.equal(row.reachedExecutor, 0)
+    assert.equal(row.budgetAfter, row.budgetBefore)
+    const newMessages = (await transcript(subject)).messages.filter(message => !earlier.has(message.id) && message.kind === 'message')
+    assert.deepEqual(newMessages.map(message => message.text), ['可以关闭这个工单', '已按你的话关闭工单。'])
   })
 
   // ── AC1: explicit close, undo ──

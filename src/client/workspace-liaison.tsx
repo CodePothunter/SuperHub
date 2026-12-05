@@ -11,6 +11,7 @@ import { hasPublicReply, liaisonNotice } from '../core/liaison-unread.ts'
 import type { ChatView } from '../dsh/chat.ts'
 import { useMarkLiaisonSeen } from './workspace-liaison-unread.tsx'
 import { ChatComposer, MessageInputAttachments, useChatAttachments } from './chat-attachments.tsx'
+import { MessageReplyQuote, ReplyDraft, useMessageReplyDraft } from './chat-reply.tsx'
 import { NoticeScheduleActions, SCHEDULE_STYLE } from './workspace-schedules.tsx'
 import { NewerEdge, OlderEdge, historyEdgeStyle } from './history-edge.tsx'
 import { useEdgeSentinel, usePrependAnchor } from './scroll-anchor.ts'
@@ -19,6 +20,7 @@ import { MessageByline, MessageEditor, type MessageEdit } from './workspace-conv
 import { MaterialPicker, SaveMaterialButton } from './workspace-materials.tsx'
 import type { MaterialSource } from '../core/workspace-materials.ts'
 import { useOpenDocument, workspaceDocument } from './workspace-document.tsx'
+import { messageReplyIdentity, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 
 interface Links {
   openProfileImport: (id: string) => void
@@ -57,20 +59,22 @@ const style = `
 `
 
 const speechId = (m: Pick<ChatMessage, 'role' | 'seq' | 'firstSeq' | 'messageId'>) => m.role + '-' + speechCursor(m)
-type LiaisonSpeech = Pick<ChatMessage, 'role' | 'time' | 'text' | 'discussions' | 'workspaces' | 'profileImports' | 'inputAttachments' | 'materialTraceId'>
+type LiaisonSpeech = Pick<ChatMessage, 'role' | 'time' | 'text' | 'discussions' | 'workspaces' | 'profileImports' | 'inputAttachments' | 'materialTraceId' | 'replySource'>
 type ChatNotice = ChatView['notices'][number]
+const sourceKey = (source: MessageReplySource) => JSON.stringify(messageReplyIdentity(source))
 
 function WorkspaceReceipts({ receipts, openWorkspace, openDelegation, openSession }: Pick<Links, 'openWorkspace' | 'openDelegation' | 'openSession'> & {
   receipts: ChatMessage['workspaces']
 }) {
-  return receipts?.map(({ id, name, delegationId, delegationTitle, workOrderDeletedAt,
+  return receipts?.map(({ id, name, delegationId, delegationTitle, orderStatus, workOrderDeletedAt,
     sessionId, sessionTitle, sessionTraceId, sourceMessageId, sessionDeletedAt, sessionUnavailable }) => {
     if (delegationId && workOrderDeletedAt) {
       return <small key={id + '/' + delegationId} className="v2-notice-status">{delegationTitle && delegationTitle + ' · '}工单已删除</small>
     }
     if (delegationId && openDelegation) {
       return <button type="button" key={id + '/' + delegationId} className="v2-link" onClick={() => openDelegation(id, delegationId)}>
-        {delegationTitle ? '打开工单「' + delegationTitle + '」' : '打开工单'}</button>
+        {delegationTitle ? '打开工单「' + delegationTitle + '」' : '打开工单'}
+        {orderStatus && (orderStatus === 'closed' ? ' · 已关闭' : ' · 已完成')}</button>
     }
     if (sessionId) {
       const key = [id, sessionId, sessionTraceId, sourceMessageId].join('/')
@@ -106,17 +110,20 @@ function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Li
   </>
 }
 
-function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, editMessage, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
+function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, editMessage, replyMessage, locate, highlighted, quoteUnavailable, jumping,
+  sending, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
   id?: string; scope: string; sessionId?: string; message: LiaisonSpeech; result?: DiscussionResult; notice?: ChatNotice; editMessage?: () => void; editor?: ReactNode
-  material?: MaterialSource
+  material?: MaterialSource; replyMessage?: () => void; locate: (source: MessageReplySource) => void; highlighted?: boolean; quoteUnavailable?: boolean; jumping?: boolean; sending?: boolean
 }) {
   const mine = message.role === 'you'
+  const projectedReply = message.replySource
   const at = new Date(message.time).toISOString()
-  return <li data-message-id={id} className={'v2-turn' + (mine ? ' mine' : '') + (notice?.done ? ' settled' : '')} tabIndex={-1}>
+  return <li data-message-id={id} className={'v2-turn' + (mine ? ' mine' : '') + (notice?.done ? ' settled' : '') + (highlighted ? ' v2-source-turn' : '')} tabIndex={-1}>
     <ChatAvatar portrait={mine ? ownerPortrait : liaisonPortrait}/>
-    <div className="v2-message"><MessageByline edit={editMessage}>
+    <div className="v2-message"><MessageByline edit={editMessage} reply={replyMessage} disabled={sending}>
       <strong>{mine ? '我' : '接口人'}</strong><time dateTime={at}>{readableTime(at)}</time></MessageByline>
       {editor ?? <div className="v2-bubble">
+        {projectedReply && <MessageReplyQuote reply={projectedReply} locate={() => locate(projectedReply.source)} unavailable={quoteUnavailable} jumping={jumping}/>}
         {notice && <NoticeBody notice={notice} openRoom={openRoom} openDelegation={openDelegation} openSchedules={openSchedules}/>}
         {result && <DiscussionReply result={result} open={openRoom} className="v2-markdown"/>}
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
@@ -145,6 +152,9 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   const latestDraft = useRef(draft)
   latestDraft.current = draft
   const destination = JSON.stringify([key, sessionId, sessionTraceId, workOrderId, chat.sessionId])
+  const replyDestination = chatSessionId ? JSON.stringify([destination, chat.traceId]) : undefined
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const reply = useMessageReplyDraft(key, replyDestination, composer)
   const files = useChatAttachments(scope, chat.sessionId ? {sessionId:chat.sessionId} : undefined, destination, revoke)
   const openDestination = useRef<string | undefined>(destination)
   useLayoutEffect(() => {
@@ -155,6 +165,13 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   const [delivered, setDelivered] = useState(false)
   const active = useRef(false)
   const history = useRef<HTMLDivElement>(null)
+  const openReplyDestination = useRef(replyDestination)
+  useLayoutEffect(() => { openReplyDestination.current = replyDestination; return () => { openReplyDestination.current = undefined } }, [replyDestination])
+  const [jumping, setJumping] = useState(false)
+  const [focusedQuote, setFocusedQuote] = useState<{destination: string; id: string}>()
+  const [jumpTarget, setJumpTarget] = useState<{destination: string; original: MessageReplySource}>()
+  const [missingQuote, setMissingQuote] = useState<{destination: string; key: string}>()
+  const [jumpIssue, setJumpIssue] = useState<{destination: string; text: string}>()
   const messages = chat.messages.filter(hasPublicReply)
   const live = chat.live
   const livePublic = live && hasPublicReply(live)
@@ -165,12 +182,24 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   const results = (chat.discussionResults ?? []).filter(result => inRange(Date.parse(result.at)))
   const notices = chat.notices.filter(notice => liaisonNotice(notice) && inRange(Date.parse(notice.at)))
   const confirmed = new Set(loaded.map(speechId))
-  const feed: { id: string | undefined; message: LiaisonSpeech; editableId?: string; materialId?: string; result?: DiscussionResult; notice?: ChatNotice }[] = messages.map(message => ({
-    id: speechId(message), message, ...(message.role === 'you' && message.canEdit && {editableId:speechCursor(message)}),
-    ...(message.text.trim() && confirmed.has(speechId(message)) && {materialId:speechCursor(message)}),
-  }))
-  for (const result of results) feed.push({ id: result.id, result, message: { role: 'liaison', text: '', time: Date.parse(result.at) } })
-  for (const notice of notices) feed.push({ id: 'notice-' + notice.key, notice, message: { role: 'liaison', text: '', time: Date.parse(notice.at) } })
+  const feed: { id: string | undefined; message: LiaisonSpeech; editableId?: string; materialId?: string;
+    result?: DiscussionResult; notice?: ChatNotice; original?: MessageReply }[] = messages.map(message => {
+      const id = speechId(message), originalTrace = message.materialTraceId ?? chat.traceId
+      const published = confirmed.has(id)
+      return {id, message, ...(message.role === 'you' && message.canEdit && {editableId:speechCursor(message)}),
+        ...(message.text.trim() && published && {materialId:speechCursor(message)}),
+        ...(chatSessionId && originalTrace && published && {original: {
+          source:{kind:'liaison', id:speechCursor(message), trace:originalTrace, sessionId:chatSessionId}, author:message.role === 'you' ? '我' : '接口人',
+          text:message.text.trim() || [...message.inputAttachments?.map(file => file.name) ?? [],
+            ...message.workspaces?.map(link => link.delegationTitle ?? link.sessionTitle ?? link.name) ?? [],
+            ...message.discussions?.map(link => link.title) ?? []].join('、') || '查看原消息', at:new Date(message.time).toISOString(),
+        }}),
+      }
+    })
+  for (const result of results) feed.push({ id: result.id, result, message: { role: 'liaison', text: '', time: Date.parse(result.at) },
+    original: {source:{kind:'discussion', id:result.id}, author:'接口人', text:result.text || result.title, at:result.at} })
+  for (const notice of notices) feed.push({ id: 'notice-' + notice.key, notice, message: { role: 'liaison', text: '', time: Date.parse(notice.at) },
+    original: {source:{kind:'schedule', id:notice.key}, author:'接口人', text:notice.text, at:notice.at} })
   if (live && livePublic && !chat.hasNewer) feed.push({ id: liveId, message: { ...live, role: 'liaison', time: live.firstSpokenAt ?? live.since } })
   if (activeEdit && !feed.some(row => row.id === activeEdit.rowId)) feed.push({id:activeEdit.rowId, message:activeEdit.message})
   feed.sort((a, b) => a.message.time - b.message.time)
@@ -188,23 +217,56 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   // A page appended below while catching up is read where it is, not followed to its end.
   const appending = useRef(false)
   const loadNewer = () => void chat.loadNewer(() => { appending.current = true })
-  useEdgeSentinel(top, scroller, 'top', chat.hasOlder && !chat.loadingOlder && !chat.olderError, loadOlder, loaded.length)
-  useEdgeSentinel(bottom, scroller, 'bottom', chat.hasNewer && !chat.loadingNewer && !chat.newerError, loadNewer, loaded.length)
+  useEdgeSentinel(top, scroller, 'top', chat.hasOlder && !chat.loadingOlder && !chat.olderError && !jumping, loadOlder, loaded.length)
+  useEdgeSentinel(bottom, scroller, 'bottom', chat.hasNewer && !chat.loadingNewer && !chat.newerError && !jumping, loadNewer, loaded.length)
   useLayoutEffect(() => {
     const element = history.current
     const skip = appending.current || chat.hasNewer
     appending.current = false
-    if (element && following.current && !activeEdit && !skip) element.scrollTop = element.scrollHeight
+    if (element && following.current && !activeEdit && !skip && !jumping) element.scrollTop = element.scrollHeight
   }, [chat.traceId, messages.length, messages.at(-1)?.seq, results.length, results.at(-1)?.id, notices.length, notices.at(-1)?.key, live?.text, live?.discussions?.length, live?.workspaces?.length, live?.profileImports?.length])
   const source = savedMessage ?? sourceMessage
   const sourceRow = source && messages.find(message => speechCursor(message) === source)
   const anchored = sourceRow ? speechId(sourceRow) : undefined
-  useLayoutEffect(() => {
-    if (!anchored) return
-    const node = Array.from(history.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? []).find(el => el.dataset.messageId === anchored)
+  function focusMessage(id: string) {
+    const node = Array.from(history.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? []).find(el => el.dataset.messageId === id)
     node?.focus({preventScroll:true})
     node?.scrollIntoView({block:'center'})
-  }, [anchored])
+  }
+  useLayoutEffect(() => { if (anchored) focusMessage(anchored) }, [anchored])
+  const rowFor = (source: MessageReplySource) => {
+    const key = sourceKey(source)
+    return feed.find(row => row.original && sourceKey(row.original.source) === key)?.id
+  }
+  const arrivedQuote = jumpTarget?.destination === replyDestination && jumpTarget ? rowFor(jumpTarget.original) : undefined
+  useLayoutEffect(() => {
+    if (!replyDestination || !jumpTarget || jumpTarget.destination !== replyDestination) return
+    if (arrivedQuote) {
+      setFocusedQuote({destination:replyDestination, id:arrivedQuote})
+      focusMessage(arrivedQuote)
+    } else setMissingQuote({destination:replyDestination, key:sourceKey(jumpTarget.original)})
+    setJumpTarget(undefined)
+  }, [arrivedQuote, jumpTarget, replyDestination])
+  async function locate(original: MessageReplySource) {
+    if (!replyDestination || jumping) return
+    following.current = false
+    setJumpIssue(undefined)
+    const row = rowFor(original)
+    if (row) {
+      setFocusedQuote({destination:replyDestination, id:row})
+      focusMessage(row)
+      return
+    }
+    setJumping(true)
+    try {
+      const found = await chat.jumpTo(original)
+      if (openReplyDestination.current !== replyDestination) return
+      if (found) setJumpTarget({destination:replyDestination, original})
+      else if (found === false) setMissingQuote({destination:replyDestination, key:sourceKey(original)})
+    } catch (error) {
+      if (openReplyDestination.current === replyDestination) setJumpIssue({destination:replyDestination, text:(error as Error).message})
+    } finally { setJumping(false) }
+  }
   // What the owner sees here is read: on opening, and whenever the newest message (or a reminder) changes.
   // A reply still being written is not counted as unread, so it is marked when it lands.
   useMarkLiaisonSeen(historical || presentation === 'hidden' ? undefined : chat.observedAt,
@@ -216,7 +278,8 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
     try { if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key) } catch { /* The draft remains in this window. */ }
   }
   async function send() {
-    if (active.current || activeEdit || historical || !chatSessionId || !files.canSend(draft)) return
+    if (active.current || activeEdit || historical || !chatSessionId || !files.canSend(draft) || reply.stale || reply.unresolved) return
+    const sentReply = reply.value
     active.current = true
     setSending(true)
     setDelivered(false)
@@ -224,7 +287,8 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
     if (chat.hasNewer) void chat.toLatest()
     try {
       if (await chat.say(draft, 'auto', {surface, ...(selectedId && {selectedId}),
-        ...(surface === 'workspace' && sessionId && {sessionId, ...(sessionTraceId && {sessionTraceId}), ...(workOrderId && {workOrderId})})}, files.ready, chat.traceId)) {
+        ...(surface === 'workspace' && sessionId && {sessionId, ...(sessionTraceId && {sessionTraceId}), ...(workOrderId && {workOrderId})})}, files.ready, chat.traceId, sentReply)) {
+        reply.sent(sentReply)
         if (openDestination.current !== destination) {
           try { if (sessionStorage.getItem(key) === draft) sessionStorage.removeItem(key) } catch { /* Optional in embedded hosts. */ }
           return
@@ -249,9 +313,13 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
       }}>
         <OlderEdge edge={top} hasOlder={chat.hasOlder} loading={chat.loadingOlder} error={chat.olderError} count={loaded.length} load={loadOlder}/>
         {feed.length > 0 && <ol className="v2-turns" aria-label="接口人对话">
-          {feed.map(({ id, message, editableId, materialId, result, notice }) => {
+          {feed.map(({ id, message, editableId, materialId, result, notice, original }) => {
             const editing = activeEdit?.rowId === id ? activeEdit : undefined
             return <LiaisonTurn key={id ?? 'liaison-live'} id={id} scope={scope} sessionId={chatSessionId} message={message} result={result} notice={notice}
+              locate={source => void locate(source)} jumping={jumping} sending={sending}
+              highlighted={!!focusedQuote && focusedQuote.destination === replyDestination && focusedQuote.id === id}
+              quoteUnavailable={message.replySource && missingQuote?.destination === replyDestination && missingQuote?.key === sourceKey(message.replySource.source)}
+              replyMessage={original && chat.traceId && replyDestination && !activeEdit && !historical ? () => reply.choose(original) : undefined}
               material={chatSessionId && chat.traceId && materialId ? {kind:'liaison',sessionId:chatSessionId,traceId:message.materialTraceId ?? chat.traceId,messageId:materialId} : undefined}
               editMessage={!activeEdit && !historical && !sending && editableId && id && activeTraceId && chatSessionId ? () => {
                 following.current = false
@@ -271,14 +339,21 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
         <NewerEdge edge={bottom} hasNewer={chat.hasNewer} loading={chat.loadingNewer} error={chat.newerError} load={loadNewer}
           latest={() => { following.current = true; void chat.toLatest() }}/>
       </div>
+      <Issue text={jumpIssue?.destination === replyDestination ? jumpIssue?.text : undefined}/>
       {historical && <Issue text={chat.error} retry={chat.refresh}/>}
       {!historical && <form className="v2-compose" onSubmit={event => { event.preventDefault(); void send() }}>
         <ChatComposer draft={files} text={draft} sending={sending} disabled={!chatSessionId || !!activeEdit}
+          submitBlocked={reply.stale || reply.unresolved} reply={<ReplyDraft reply={reply.value} stale={reply.stale} cancel={reply.cancel} sending={sending}/>}
           accessory={chatSessionId && <MaterialPicker key={chatSessionId + '/' + (chat.traceId ?? '')} target={{sessionId:chatSessionId}}
             add={files.addReferences} disabled={sending || !!activeEdit}/>}
           status={chat.busy ? '正在等待接口人回复…' : delivered && !draft && !files.items.length ? '已送达接口人' : !chat.sessionId && !chat.error ? '正在连接接口人…' : ''}>
-          <textarea rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
-            onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }}/>
+          <textarea ref={composer} rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.key === 'Escape' && !sending && (reply.value || reply.stale)) {
+                event.preventDefault(); reply.cancel()
+              } else if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
+            }}/>
         </ChatComposer>
         <Issue text={chat.error} retry={chat.refresh}/>
       </form>}

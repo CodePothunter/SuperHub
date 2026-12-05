@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { messageReplyContext, type MessageReply } from '../core/message-reply.ts'
 import { LIAISON_AUTHOR, messageWorkOrder, type V2Attachment, type V2DialogueSource, type V2ExecutionView, type V2Interjection, type V2Message, type V2Session,
   type V2SteerOutcome, type V2Transcript, type V2TurnEvents, type V2TurnInput, type V2TurnProcess } from '../core/workspace-v2.ts'
 import type { GateLease, GateTurn } from './coding-gate.ts'
@@ -82,9 +83,10 @@ export const OWNER_LABEL = '〔主人〕'
 export const ORIGINAL_LABEL = '主人原话'
 const SPEAKER_GUIDE = '发言以〔接口人〕开头的是接口人的交办、补充或追问，以〔主人〕开头的是主人本人直接对你说的话；两者都要采纳，冲突时以主人的话为准。'
 const quoteBlock = (text: string) => text.split('\n').map(line => '> ' + line).join('\n')
+const ownerWords = (input: Pick<V2TurnInput,'text' | 'replySource'>) => [OWNER_LABEL + input.text, messageReplyContext(input.replySource)].filter(Boolean).join('\n\n')
 /** What the executor receives for one turn: the speaker's label, and the owner's original wording after a liaison hand-over. */
-export function turnWords(input: Pick<V2TurnInput, 'text' | 'liaison'>): string {
-  if (!input.liaison) return OWNER_LABEL + input.text
+export function turnWords(input: Pick<V2TurnInput, 'text' | 'liaison' | 'replySource'>): string {
+  if (!input.liaison) return ownerWords(input)
   if (input.liaison.handoff === undefined) return LIAISON_LABEL + input.text
   return LIAISON_LABEL + input.liaison.handoff + '\n\n' + ORIGINAL_LABEL + '：\n' + quoteBlock(input.text)
 }
@@ -297,6 +299,26 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     const journal = live ?? load(location.journal)
     if (change(journal)) save(location.journal, journal)
   }
+
+  function readableReply(journal: Journal, session: V2Session, id: string, orderId?: string, staffToken?: string): boolean {
+    const message = journal.messages.find(row => row.id === id)
+    if (!message) return false
+    const order = messageWorkOrder(session,message)
+    if (order && order !== orderId) return false
+    if (message.role === 'user') return true
+    const turn = journal.turns.find(row => row.replyIds?.includes(id))
+    if (staffToken && turn?.staffToken !== staffToken) return false
+    if (turn?.experience?.length) return false
+    return session.kind !== 'group' || !journal.groupExperience?.length && !journal.replayGroupExperience?.length
+  }
+
+  function acceptsReply(journal: Journal, session: V2Session, reply: MessageReply | undefined, orderId?: string, staffToken?: string) {
+    if (!reply) return true
+    if (reply.source.kind !== 'workspace' || reply.source.sessionId !== session.id) return false
+    const {id, trace} = reply.source
+    const source = journal.messages.find(row => row.id === id)
+    return !!source && (source.traceId ?? session.traceId ?? INITIAL_WORKSPACE_TRACE) === trace && readableReply(journal,session,id,orderId,staffToken)
+  }
   async function submit(session: V2Session, input: V2TurnInput, outer: AbortSignal, location: SessionFiles, entry: Live, events?: V2TurnEvents) {
     const stillCurrent = () => { if (events?.canStart?.() === false) throw beforeDispatch('对话版本已更新') }
     stillCurrent()
@@ -322,6 +344,9 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     let binary: string | undefined
     const job = input.context?.delegations.find(row => row.id === orderId && row.workspaceId === session.workspaceId && row.sessionId === session.id)
     const staff = job?.staffId ? prepareStaffRun(ctx,options.staff,session.workspaceId,job.staffId) : undefined
+    if ([input, ...input.merged ?? []].some(row => !acceptsReply(journal,session,row.replySource,orderId,staff?.member.token))) {
+      throw beforeDispatch('原消息在当前会话或工单已不可查看，请改选或取消引用后再发送。')
+    }
     let workDir = location.work
     let project: string | undefined
     let lease: GateLease | undefined
@@ -379,7 +404,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       ...(liaison && {liaison: liaison.handoff === undefined ? {} : {handoff: liaison.handoff}})}
     // Owner words said while the turn waited for its directory are part of this turn.
     const merged = input.merged ?? []
-    const words = [turnWords(input), ...merged.map(row => OWNER_LABEL + row.text)].join('\n\n')
+    const words = [turnWords(input), ...merged.map(ownerWords)].join('\n\n')
     const userId = ownerMessageId(lead, input.id)
     const existingReplies = new Set(journal.messages.filter(m => m.role === 'agent').map(m => m.id))
     // Words queued from a busy turn are already in the transcript; they are this turn's words, not earlier history.
@@ -394,7 +419,8 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     try {
     const opening: V2Message = liaison ? {id: userId, role: 'agent', author: LIAISON_AUTHOR, speakerId: liaisonSpeakerId(lead), text: liaison.handoff ?? input.text,
         ...(liaison.handoff !== undefined && {quote: {label: ORIGINAL_LABEL, text: input.text}}), at: new Date().toISOString()}
-      : {id: userId, role: 'user', author: '你', speakerId: 'owner', text: input.text, at: new Date().toISOString()}
+      : {id: userId, role: 'user', author: '你', speakerId: 'owner', text: input.text, at: new Date().toISOString(),
+        ...input.replySource && {replySource: input.replySource}}
     publish(journal, [{...opening, ...(orderId && {workOrderId:orderId})}], location.work, false, !!liaison)
     save(location.journal, journal)
     entry.journal = journal
@@ -404,7 +430,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       const row: Interjection = {id: words.id, text: words.text, at: new Date().toISOString(), state}
       turn.interjections = [...(turn.interjections ?? []), row]
       publish(journal, [{id: ownerMessageId(lead, words.id), role: 'user', author: '你', speakerId: 'owner', text: words.text, at: row.at,
-        ...(orderId && {workOrderId: orderId}), delivery: state}], location.work)
+        ...(orderId && {workOrderId: orderId}), ...words.replySource && {replySource: words.replySource}, delivery: state}], location.work)
       save(location.journal, journal)
       return row
     }
@@ -418,7 +444,8 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     /** Hand owner words to the executor while this turn runs; `deliver` says whether it took them. */
     const steerWith = (deliver: (words: V2Interjection) => Promise<V2SteerOutcome>) => {
       entry.steer = async words => {
-        if (signal.aborted || turn.state !== 'sent' || turn.interjections?.some(row => row.id === words.id)) return 'rejected'
+        if (signal.aborted || turn.state !== 'sent' || turn.interjections?.some(row => row.id === words.id) ||
+            !acceptsReply(journal,session,words.replySource,orderId,staff?.member.token)) return 'rejected'
         if (words.workOrderId !== undefined && words.workOrderId !== orderId) return 'rejected'
         admit(words, 'pending')
         let outcome: V2SteerOutcome
@@ -468,7 +495,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         while (!answer) {
           stillCurrent()
           const used = added.length
-          const said = [words, ...added.map(row => OWNER_LABEL + row.text)].join('\n\n')
+          const said = [words, ...added.map(ownerWords)].join('\n\n')
           const selection = select(said, staff.member.staffId, added.at(-1)?.text ?? ownerTask)
           const historical = journal.turns.filter(t => t.workOrderId === job.id && t.state === 'done' && t.staffToken === staff.member.token
             && (!selection || t.experience && !experienceRevoked(selection, t.experience)))
@@ -520,7 +547,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         steerWith(words => {
           if (!acceptsSupplement(selection,journal.groupExperience,words.text)) return Promise.resolve('rejected')
           if (orderId) orders.set(words.id, orderId)
-          return groups.steer(root, input.id, words.id, OWNER_LABEL + words.text)
+          return groups.steer(root, input.id, words.id, ownerWords(words))
         })
         try {
           stillCurrent()
@@ -567,7 +594,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
           const previous = turn.resumed ? known?.experience : undefined
           if (!acceptsSupplement(selection,previous,said.text)) return 'rejected'
           assertCurrent(selection, previous)
-          return steer ? steer(said.id, OWNER_LABEL + said.text) : 'rejected'
+          return steer ? steer(said.id, ownerWords(said)) : 'rejected'
         })
         const settle = (result: CodingTurnResult | undefined) => {
           for (const row of result?.interjections ?? []) resolve(row.id, row.delivered ? 'steered' : 'missed')
@@ -794,6 +821,9 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       return load(files(session).journal).turns.some(turn =>
         !!turn.experience?.length && (!messageId || !turn.replyIds || turn.replyIds.includes(messageId)))
     },
+    replyReadable(session, message, orderId, staffToken) {
+      return readableReply(load(files(session).journal),session,message.id,orderId,staffToken)
+    },
     resultFileIdentity(session, fileId) {
       return load(files(session).journal).attachments.find(file => file.id === fileId)?.locationId
     },
@@ -938,7 +968,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         }
         // Words queued without reaching a running turn appear where they were said.
         journal.messages.push({id, role: 'user', author: '你', speakerId: 'owner', text: words.text, at: new Date().toISOString(),
-          ...(words.workOrderId && {workOrderId: words.workOrderId}), delivery: state})
+          ...(words.workOrderId && {workOrderId: words.workOrderId}), ...words.replySource && {replySource: words.replySource}, delivery: state})
         journal.messages.sort((a, b) => a.at.localeCompare(b.at))
         return true
       })
@@ -975,7 +1005,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       amend(location, journal => {
         if (journal.messages.some(item => item.id === id)) return false
         journal.messages.push({id, role: 'user', author: '你', speakerId: 'owner', text: words.text, at: words.at ?? new Date().toISOString(),
-          ...(words.workOrderId && {workOrderId: words.workOrderId})})
+          ...(words.workOrderId && {workOrderId: words.workOrderId}), ...words.replySource && {replySource: words.replySource}})
         journal.messages.sort((a, b) => a.at.localeCompare(b.at))
         return true
       })

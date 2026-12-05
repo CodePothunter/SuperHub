@@ -17,6 +17,7 @@ import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import { messageReplyContext, unavailableMessageReply, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import type { ExperienceRef, ExperienceSelection } from '../core/workspace-experience.ts'
 import { groupLineArtifact, groupSourceId, memoryDerivedNote, memoryRedraftText, mergeMemoryRefs, type MemoryReader, type MemoryRef, type PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
@@ -219,7 +220,8 @@ export function lineText(line: GroupLine): string {
   const files = line.attachments?.length ? `（附件：${line.attachments.map(file => file.name).join('、')}）` : ''
   const quote = line.quote ? `\n${line.quote.label}：\n${cut(line.quote.text).split('\n').map(row => '> ' + row).join('\n')}` : ''
   const issues = line.deliveryIssues?.length ? '\n交付文件待补齐：' + line.deliveryIssues.join('；') : ''
-  return `#${line.seq} ${line.author}${line.kind === 'progress' ? '（进行中）' : ''}：${cut(line.text)}${files}${quote}${issues}`
+  const reply = messageReplyContext(line.replySource)
+  return `#${line.seq} ${line.author}${line.kind === 'progress' ? '（进行中）' : ''}：${cut(line.text)}${files}${quote}${issues}${reply ? '\n' + reply : ''}`
 }
 
 /** 送进成员在跑的回合的话：它没读过的新行（含主人这句），主人的话优先。 */
@@ -491,7 +493,7 @@ export class GroupEngine {
   }
 
   /** 主人在群里说话：立即入账本，按「谁来回答」叫人。 */
-  ownerSay(text: string, options: { workOrderId?: string; attachments?: GroupAttachment[]; inputAttachments?: ChatInputAttachment[]; requestId?: string } = {}): GroupLine {
+  ownerSay(text: string, options: { workOrderId?: string; attachments?: GroupAttachment[]; inputAttachments?: ChatInputAttachment[]; replySource?: MessageReply; requestId?: string } = {}): GroupLine {
     return this.say(text, options).line
   }
 
@@ -500,7 +502,7 @@ export class GroupEngine {
    * 在跑的回合，并记下它已读到这一行，不再另开一次；送不进时才排队（主人的叫人排在最前）。同一请求号只说一次。
    * `deliveries` 是每位该叫的人的去向（送进在跑回合的，送进去或改为排队后兑现）；重试的请求号没有新的去向。
    */
-  say(text: string, options: { workOrderId?: string; attachments?: GroupAttachment[]; inputAttachments?: ChatInputAttachment[]; requestId?: string } = {}): { line: GroupLine; deliveries: PendingDelivery[] } {
+  say(text: string, options: { workOrderId?: string; attachments?: GroupAttachment[]; inputAttachments?: ChatInputAttachment[]; replySource?: MessageReply; requestId?: string } = {}): { line: GroupLine; deliveries: PendingDelivery[] } {
     const past = options.requestId ? this.ledger.byRequest(options.requestId) : undefined
     if (past) return { line: past, deliveries: [] }
     let line: GroupLine | undefined
@@ -508,6 +510,7 @@ export class GroupEngine {
     this.handle(s => {
       const said = s.ownerSaid({ text, steer: true, ...options.workOrderId !== undefined && { workOrderId: options.workOrderId },
         ...options.attachments && { attachments: options.attachments }, ...options.inputAttachments?.length && { inputAttachments: options.inputAttachments },
+        ...options.replySource && {replySource: options.replySource},
         ...options.requestId !== undefined && { requestId: options.requestId } })
       line = said.line
       effects = said.effects
@@ -647,7 +650,7 @@ export class GroupEngine {
    */
   note(input: { speaker: 'owner' | 'liaison'; text: string; workOrderId?: string; inputAttachments?: ChatInputAttachment[]; ref?: string; requestId?: string;
     quote?: GroupLine['quote']; engagement?: GroupLine['engagement']; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number
-    memoryRefs?: readonly MemoryRef[]; host?: true }): GroupLine {
+    replySource?: MessageReply; memoryRefs?: readonly MemoryRef[]; host?: true }): GroupLine {
     const past = (input.ref ? this.ledger.byRef(input.ref) : undefined) ?? (input.requestId ? this.ledger.byRequest(input.requestId) : undefined)
     if (past) return past
     if (this.viewOnly) throw new Error(WORKSPACE_ARCHIVED)
@@ -656,6 +659,7 @@ export class GroupEngine {
     const line = this.ledger.say({ kind: 'message', ...speaker, text: input.text, mentions: [],
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId }, ...input.ref !== undefined && { ref: input.ref },
       ...input.replyTo !== undefined && { replyTo: input.replyTo },
+      ...input.speaker === 'owner' && input.replySource && {replySource: input.replySource},
       ...input.requestId !== undefined && { requestId: input.requestId }, ...input.quote && { quote: input.quote }, inputAttachments: input.inputAttachments,
       engagement: input.engagement, experienceRefs: input.experienceRefs, ...input.memoryRefs?.length && {memoryRefs: mergeMemoryRefs(input.memoryRefs)} })
     try { this.options.onChange?.() } catch (error) { this.options.logger?.warn('群聊变动的后续处理出错：%s', String(error)) }
@@ -919,7 +923,7 @@ export class GroupEngine {
       experience: this.options.experience, canStart: this.options.canStart }
   }
 
-  private selectExperience(member: GroupRosterMember, triggerSeq: number, workOrderId?: string) {
+  private selectExperience(member: GroupRosterMember, triggerSeq: number, workOrderId?: string, newOwnerText?: string) {
     const access = this.options.experience
     if (!access) return
     const trigger = this.ledger.get(triggerSeq)
@@ -929,8 +933,8 @@ export class GroupEngine {
     const owningSource = source?.speakerId === OWNER_ID ? source.text : source?.quote?.text
     const browserAssignment = this.ledger.all().some(line => line.seq <= triggerSeq && line.workOrderId === workOrderId &&
       line.speakerId === LIAISON_MEMBER_ID && line.ref?.startsWith('staff-'))
-    const purposeTask = owningSource ?? order?.original ?? (browserAssignment ? order?.task : '') ?? ''
-    const task = [order?.task, purposeTask, trigger?.speakerId === OWNER_ID ? trigger.text : undefined].filter(Boolean).join('\n')
+    const purposeTask = newOwnerText ?? owningSource ?? order?.original ?? (browserAssignment ? order?.task : '') ?? ''
+    const task = [order?.task, purposeTask, newOwnerText ?? (trigger?.speakerId === OWNER_ID ? trigger.text : undefined)].filter(Boolean).join('\n')
     return access.selectExperience({ workspaceId: this.options.workspaceId,
       staffId: member.id === LIAISON_MEMBER_ID ? undefined : member.id, task, purposeTask,
       ...member.kind !== 'dsh' && {domains: ['软件工程']} })
@@ -970,12 +974,12 @@ export class GroupEngine {
   }
 
   /** 没有经验存储时 `undefined`（都可读）；群里没有接口人时两份都为空。 */
-  private liaisonScope(triggerSeq: number, workOrderId?: string): LiaisonScope | undefined {
+  private liaisonScope(triggerSeq: number, workOrderId?: string, newOwnerText?: string): LiaisonScope | undefined {
     const access = this.options.experience
     if (!access) return
     const liaison = this.roster.find(member => member.id === LIAISON_MEMBER_ID)
     if (!liaison) return {own: [], members: new Map(), stamp: []}
-    const selection = this.selectExperience(liaison,triggerSeq,workOrderId)
+    const selection = this.selectExperience(liaison,triggerSeq,workOrderId,newOwnerText)
     const own = selection?.authorized ?? [], stamp = selection?.entries ?? []
     return {own, stamp, members: new Map(this.roster.filter(member => member.id !== LIAISON_MEMBER_ID)
       .map(member => [member.id, access.staffOwnExperience?.(this.options.workspaceId, member.id) ?? []]))}
@@ -990,6 +994,39 @@ export class GroupEngine {
     }
     if (line.speakerId === HOST_ID || line.quote && line.ref) return true
     return this.untrackedReplayAllowed(line, omitUntracked)
+  }
+
+  replyLine(source: MessageReplySource): GroupLine | undefined {
+    if (source.kind !== 'workspace' || source.sessionId !== this.options.groupId || !/^g-[1-9]\d*$/.test(source.id)) return
+    const line = this.ledger.get(Number(source.id.slice(2)))
+    if (line?.kind === 'message' && (line.traceId ?? INITIAL_WORKSPACE_TRACE) === source.trace &&
+        (line.text.trim() || line.attachments?.length || line.inputAttachments?.length)) return line
+  }
+
+  /** Check the same readers and authorization that will apply when this line starts or steers a call. */
+  canDeliverReply(line: GroupLine, text: string, workOrderId?: string, coordinating = false): boolean {
+    const {callees} = this.schedule.ownerRecipients(text)
+    const recipients = coordinating ? [...new Set([...callees, LIAISON_MEMBER_ID])] : callees
+    const seq = this.ledger.lastSeq + 1
+    return recipients.every(id => {
+      const member = this.roster.find(row => row.id === id)
+      return !!member && this.memoryVisible(line, member, workOrderId) && (id === LIAISON_MEMBER_ID
+        ? this.liaisonReadable(line, this.liaisonScope(seq, workOrderId, text))
+        : this.replayAllowed(line, this.selectExperience(member,seq,workOrderId,text)))
+    })
+  }
+
+  /** Recheck the selected line at delivery. Quote-specific refs also mark anything derived from it. */
+  private projectReply(line: GroupLine, member: Pick<GroupRosterMember,'id' | 'kind'>, workOrderId: string | undefined,
+    readable: (source: GroupLine) => boolean): GroupLine {
+    if (!line.replySource) return line
+    const target = this.replyLine(line.replySource.source)
+    if (!target || target.seq >= line.seq || target.workOrderId && target.workOrderId !== workOrderId ||
+        this.options.recoveryRefusal?.(target.workOrderId) ||
+        !this.memoryVisible(target,member,workOrderId) || !readable(target)) return {...line, replySource: unavailableMessageReply(line.replySource)}
+    const memoryRefs = mergeMemoryRefs(line.memoryRefs,target.memoryRefs)
+    const experienceRefs = [...line.experienceRefs ?? [], ...target.experienceRefs ?? []]
+    return {...line, ...memoryRefs.length && {memoryRefs}, ...experienceRefs.length && {experienceRefs}}
   }
 
   /** 读不到的成员成果为什么读不到：该成员自己有资格用、但不是本人专属的，是他区共享或转交；否则已停用或已更新。 */
@@ -1036,7 +1073,10 @@ export class GroupEngine {
     if (!liaison) return {lines: this.projectLiaisonHistory(lines,triggerSeq,workOrderId), gaps: []}
     const scope = this.liaisonScope(triggerSeq,workOrderId)
     const gaps: LiaisonGap[] = []
-    return {lines: lines.flatMap(line => this.liaisonLine(line,scope,triggerSeq,workOrderId,gaps) ?? []), gaps}
+    return {lines: lines.flatMap(line => {
+      const visible = this.liaisonLine(line,scope,triggerSeq,workOrderId,gaps)
+      return visible ? this.projectReply(visible, liaison, workOrderId, target => this.liaisonReadable(target,scope)) : []
+    }), gaps}
   }
 
   /** 接口人读这些标记所依据的版本是否都还有效（自己的范围或发言成员本人的专属）。 */
@@ -1280,6 +1320,7 @@ export class GroupEngine {
     let lines = this.ledger.unseen(effect.memberId).filter(line => line.seq <= effect.seq && (!line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
       && this.memoryVisible(line, receiver, effect.workOrderId))
     const experience = this.callExperience.get(effect.callId)
+    let steeringExperience = experience
     if (experience && participant) {
       let current: ExperienceSelection | undefined, liaisonScope: LiaisonScope | undefined
       try {
@@ -1288,6 +1329,7 @@ export class GroupEngine {
       }
       catch { this.steering.set(key, Promise.resolve(fallback())); return }
       const entries = experience.entries.filter(entry => current?.authorized.some(ref => ref.id === entry.id && ref.version === entry.version))
+      steeringExperience = {...experience, entries}
       const exposed = this.sessions.native(effect.memberId,effect.workOrderId)?.experience ?? []
       if (experience.entries.some(entry => entry.purpose && !entries.includes(entry))
         || exposed.some(ref => !current?.authorized.some(entry => ref.id === entry.id && ref.version === entry.version))) {
@@ -1302,6 +1344,9 @@ export class GroupEngine {
       if (own && !this.memoryVisible(own, receiver, effect.workOrderId)) { this.steering.set(key, Promise.resolve(fallback())); return }
       if (own) lines.push(own)
     }
+    const quoteScope = effect.memberId === LIAISON_MEMBER_ID ? this.liaisonScope(effect.seq,effect.workOrderId) : undefined
+    lines = lines.map(line => this.projectReply(line,receiver,effect.workOrderId,target => effect.memberId === LIAISON_MEMBER_ID
+      ? this.liaisonReadable(target,quoteScope) : this.replayAllowed(target,steeringExperience)))
     let sent: Promise<MemberSteer>
     const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, lines)
     const steerRefs = mergeMemoryRefs(refs.memoryRefs, ...lines.map(line => line.memoryRefs))
@@ -1412,9 +1457,14 @@ export class GroupEngine {
         ...called.ref !== undefined && {ref: called.ref}, ...called.traceId !== undefined && {traceId: called.traceId}}
     }
     const promptFor = (asFresh: boolean, authorizedOnly = false) => {
-      const visible = (line: GroupLine) => redrafted && line.seq === redrafted.seq ? redrafted : !this.memoryVisible(line, member, effect.workOrderId) ? undefined : liaisonScope
-        ? this.liaisonLine(line, liaisonScope, effect.triggerSeq, effect.workOrderId, undefined, authorizedOnly)
-        : this.replayAllowed(line,experience,authorizedOnly) ? line : undefined
+      const visible = (line: GroupLine) => {
+        if (redrafted && line.seq === redrafted.seq) return redrafted
+        if (!this.memoryVisible(line,member,effect.workOrderId)) return
+        const allowed = liaisonScope ? this.liaisonLine(line,liaisonScope,effect.triggerSeq,effect.workOrderId,undefined,authorizedOnly)
+          : this.replayAllowed(line,experience,authorizedOnly) ? line : undefined
+        return allowed && this.projectReply(allowed,member,effect.workOrderId,target => liaisonScope
+          ? this.liaisonReadable(target,liaisonScope,authorizedOnly) : this.replayAllowed(target,experience,authorizedOnly))
+      }
       const lines = (asFresh ? this.ledger.all() : this.ledger.unseen(member.id)).flatMap(line =>
         (!line.workOrderId || scheduler.sameOrder(line.workOrderId, effect.workOrderId)) && visible(line) || [])
       if (asFresh && !this.options.trace?.prefix.length && lines.length > LEDGER_FIRST_LOOK) lines.splice(0, lines.length - LEDGER_FIRST_LOOK)

@@ -35,6 +35,21 @@ afterEach(() => vi.restoreAllMocks())
 beforeEach(() => pagedReadsFromV2Read())
 
 describe('接口人在工单对话中发言', () => {
+  it('lets a work-order reply retain the published message identity and rejects an invalid quote projection', () => {
+    const first = {...messages[1]!, traceId:'initial'}
+    const reply = {...messages[0]!, text:'请展开这句', replySource:{source:{kind:'workspace' as const, id:first.id, trace:'initial', sessionId:session.id}, author:first.author, text:first.text}}
+    const progress = {...messages[2]!, kind:'progress'}
+    const empty = {...messages[2]!, id:'empty', text:'  '}
+    const transcript = {scope:'brain', session, messages:[first, reply, progress, empty], traceId:'initial', activeTraceId:'initial'}
+    mockReads({[sessionPath]: transcript})
+    const html = page(order)
+    expect(html.match(/class="v2-reply-message"/g)).toHaveLength(2)
+    expect(html).toMatch(/aria-label="定位原消息"[^>]*data-reply-to="l1"[^>]*data-reply-kind="workspace"/)
+    expect(html).toContain('回复 接口人')
+    expect(isSessionView({...transcript, messages:[{...reply, replySource:{...reply.replySource, source:{kind:'workspace', id:first.id}}}]} as never, sessionPath)).toBe(false)
+    expect(isSessionView({...transcript, messages:[{...reply, replySource:{...reply.replySource, source:{...reply.replySource.source, sessionId:'another-session'}}}]} as never, sessionPath)).toBe(false)
+  })
+
   it('shows the liaison\'s hand-over with its portrait and the owner\'s original folded, and labels older relayed words', () => {
     const transcript = {scope:'brain', session, messages, portraits:{[liaisonId]:{shape:'sprout', color:'mint'}, owner:{shape:'plane', color:'blue'}}}
     expect(isSessionView(transcript as never, sessionPath)).toBe(true)

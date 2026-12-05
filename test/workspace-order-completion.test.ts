@@ -95,6 +95,42 @@ function fixture({judge = vi.fn<CommandJudge>(async () => 'complete'), review, t
 const liaison = (messages: V2Message[]) => messages.filter(row => row.author === '接口人')
 
 describe('owner words about the order itself', () => {
+  it('closes on the reported wording, keeps the owner words and stops execution without marking it complete', async () => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = fixture({judge})
+    const job = await f.order()
+    const block = f.block()
+    const running = f.say(job, 'execution-before-close', '开始做第一题')
+    await vi.waitFor(() => expect(f.sent).toHaveLength(1))
+    const words = '可以关闭这个工单'
+    const reply = await f.say(job, 'closed-by-words', words)
+    expect(reply).toMatchObject({status: 200, data: {command: {outcome: 'closed'}}})
+    expect(f.signals[0]?.aborted).toBe(true)
+    expect(f.current(job)).toMatchObject({status: 'closed', generation: 2, reason: '你已在对话中要求关闭这张工单'})
+    expect(f.current(job)).not.toHaveProperty('completedAt')
+    block.resolve()
+    await running
+    f.restart()
+    expect(await f.say(job, 'closed-by-words', words)).toMatchObject({status: 200, data: {command: {outcome: 'closed'}}})
+    const messages = await f.transcript(job)
+    expect(messages.filter(row => row.text === words)).toMatchObject([{role: 'user', held: 'closed'}])
+    expect(liaison(messages)).toMatchObject([{text: commandText.closed}])
+    expect(liaison(messages)[0]).not.toHaveProperty('actions')
+    expect(judge.mock.calls).toHaveLength(1)
+  })
+
+  it('keeps cancellation words when the judge is unavailable and offers only the matching closing choice', async () => {
+    const f = fixture({judge: async () => {throw new Error('模型离线')}})
+    const job = await f.order()
+    expect(await f.say(job, 'pending-close', '关闭这张单')).toMatchObject({status: 200, data: {command: {outcome: 'held'}}})
+    const [note] = liaison(await f.transcript(job))
+    expect(note?.actions).toMatchObject([{kind: 'cancel', label: '确认关闭工单'}, {kind: 'forward'}])
+    expect((await f.act(job, 'incorrect-completion', {action: 'complete', from: note!.id})).status).toBe(409)
+    expect((await f.act(job, 'confirmed-close', {action: 'cancel', from: note!.id})).data.order).toMatchObject({status: 'closed'})
+    expect(liaison(await f.transcript(job))[0]?.actions).toMatchObject([{kind: 'cancel', done: {at: expect.any(String)}}])
+    expect(f.sent).toEqual([])
+  })
+
   it('completes the order on clear words without telling the executor or using budget, and the owner can undo it', async () => {
     const f = fixture()
     const job = await f.order()

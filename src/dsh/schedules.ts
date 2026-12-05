@@ -16,7 +16,7 @@ import {
 } from '../core/schedules.ts'
 import { orderEnded, workspaceArchived, type V2Delegation } from '../core/workspace-v2.ts'
 import type { CalendarWeek } from '../core/workspace-calendar.ts'
-import type { Notice, Outbox } from './outbox.ts'
+import type { Notice, OpenOrdersNotice, Outbox } from './outbox.ts'
 import type { Llm, ModelSelection } from './ports.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError } from './superhub-goals.ts'
@@ -254,7 +254,7 @@ export interface ScheduleRunnerOptions {
   timeZone: string
   now?: () => Date
   /** 生成到点要说的话；返回 undefined 表示本时段没有要说的（例如经验整理已做过）。抛错即执行失败。 */
-  produce: (schedule: Schedule, slot: string, now: Date) => Promise<string | undefined>
+  produce: (schedule: Schedule, slot: string, now: Date) => Promise<ScheduleOutput | undefined>
   /**
    * 静默安排（每周经验整理）：成功不发提醒；失败照常记录并按时重试，重试用尽也只写宿主诊断，不在接口人对话里说。
    * 其他安排的执行、失败说明与投递不受影响。
@@ -309,7 +309,7 @@ export class ScheduleRunner {
 
   private async run(s: Schedule, due: { slot: Date; key: string }, key: string, started: Date, injected: Date | undefined, attempt: number): Promise<void> {
     const { store } = this.options
-    let body: string | undefined, failure: string | undefined
+    let body: ScheduleOutput | undefined, failure: string | undefined
     try { body = await this.options.produce(s, due.key, started) } catch (error) {
       failure = clip(String((error as Error)?.message ?? error).replace(/\s+/g, ' ').trim() || '未知原因', 200)
     }
@@ -340,12 +340,19 @@ export class ScheduleRunner {
     this.options.store.recordRun(s.id, { slot, at: at.toISOString(), status: 'failed', detail, attempts })
   }
 
-  private deliver(s: Schedule, key: string, body: string, at: Date): void {
+  private deliver(s: Schedule, key: string, body: ScheduleOutput, at: Date): void {
     let when = ''
     try { when = describeWhen(s) } catch { when = s.when ?? s.at ?? '' }
     const footer = `\n— 来自定时安排「${s.title}」· ${when}`
-    this.options.outbox.enqueue(key, clip(body.trim(), NOTICE_LIMIT - footer.length) + footer, at, undefined,
-      { schedule: { id: s.id, title: s.title, when, content: s.content }, maxLength: NOTICE_LIMIT })
+    const limit = NOTICE_LIMIT - footer.length
+    const text = clip((typeof body === 'string' ? body : body.text).trim(), limit)
+    const openOrders: OpenOrdersNotice | undefined = typeof body === 'string' ? undefined : {
+      total: body.total,
+      shown: body.shown.filter(row => row.end <= (body.text.length > limit ? limit - 1 : limit))
+        .map(({end: _lineEnd, ...reference}) => reference),
+    }
+    this.options.outbox.enqueue(key, text + footer, at, undefined,
+      { schedule: { id: s.id, title: s.title, when, content: s.content, ...(openOrders && {openOrders}) }, maxLength: NOTICE_LIMIT })
   }
 }
 
@@ -355,6 +362,12 @@ const STATUS_LABEL: Record<V2Delegation['status'], string> = { accepted: '已接
 const orderState = (order: V2Delegation) => order.acceptance?.awaitingOwner ? '等你验收' : order.paused ? '已暂停' : STATUS_LABEL[order.status]
 
 export interface OpenOrderGroup { workspace: string; orders: V2Delegation[] }
+
+interface OpenOrderSummary extends Omit<OpenOrdersNotice, 'shown'> {
+  text: string
+  shown: (OpenOrdersNotice['shown'][number] & {end: number})[]
+}
+type ScheduleOutput = string | OpenOrderSummary
 
 /** 各未归档工作区里未关闭的工单（不含已完成、已取消）。 */
 export function openOrders(workspaces: Pick<WorkspaceV2Store, 'list' | 'view'>): OpenOrderGroup[] {
@@ -366,17 +379,25 @@ export function openOrders(workspaces: Pick<WorkspaceV2Store, 'list' | 'view'>):
 
 /** 未关闭工单汇总：直接由数据生成，不经模型。 */
 export function openOrdersText(groups: readonly OpenOrderGroup[]): string {
+  return openOrderSummary(groups).text
+}
+
+function openOrderSummary(groups: readonly OpenOrderGroup[]): OpenOrderSummary {
   const total = groups.reduce((sum, group) => sum + group.orders.length, 0)
-  if (!total) return '各工作区目前没有未关闭的工单。'
-  const lines = [`各工作区共有 ${total} 张未关闭的工单：`]
+  const shown: OpenOrderSummary['shown'] = []
+  if (!total) return {text: '各工作区目前没有未关闭的工单。', total, shown}
+  let text = `各工作区共有 ${total} 张未关闭的工单：`
   for (const { workspace, orders } of groups) {
-    lines.push(`「${workspace}」${orders.length} 张`)
-    for (const order of orders.slice(0, 5)) lines.push(`· ${order.title}（${orderState(order)}）`)
-    if (orders.length > 5) lines.push(`· 另有 ${orders.length - 5} 张`)
+    text += `\n「${workspace}」${orders.length} 张`
+    for (const order of orders.slice(0, 5)) {
+      text += `\n· ${order.title}（${orderState(order)}）`
+      shown.push({workspaceId: order.workspaceId, orderId: order.id, generation: order.generation, end: text.length})
+    }
+    if (orders.length > 5) text += `\n· 另有 ${orders.length - 5} 张`
   }
   const waiting = groups.flatMap(group => group.orders.filter(order => order.acceptance?.awaitingOwner).map(order => `「${order.title}」等你验收`))
-  if (waiting.length) lines.push(`需要你处理：${waiting.join('、')}。`)
-  return lines.join('\n')
+  if (waiting.length) text += `\n需要你处理：${waiting.join('、')}。`
+  return {text, total, shown}
 }
 
 const BRIEF_PROMPT = `你是主人的接口人，正在写今天的早报，会直接出现在主人和你的对话里。
@@ -434,7 +455,7 @@ export function scheduleProducer(deps: ScheduleContentDeps): ScheduleRunnerOptio
   }
   return async (s, slot, now) => {
     switch (s.content) {
-      case 'open-orders': return openOrdersText(openOrders(deps.workspaces))
+      case 'open-orders': return openOrderSummary(openOrders(deps.workspaces))
       case 'reminder': return `${s.by === 'liaison' ? '接口人跟进' : '提醒'}：${s.text ?? s.title}`
       case 'brief': case 'review': {
         const data = await snapshot(now)

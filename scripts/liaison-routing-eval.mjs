@@ -28,6 +28,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { acceptanceHost, delay, until } from './acceptance-host.mjs'
+import { slotKey } from '../src/core/clock.ts'
+import { ScheduleStore } from '../src/dsh/schedules.ts'
 
 const argv = process.argv.slice(2)
 const option = (name, fallback) => { const index = argv.indexOf(name); return index >= 0 && argv[index + 1] ? argv[index + 1] : fallback }
@@ -101,6 +103,124 @@ function judgeDialogue(turn, name, original) {
   const entry = turn.dialogues.find(row => row.workspaceId === target && row.quote?.includes(original))
   if (turn.newSessions !== 1 || !entry?.sessionId) return '没有在指定工作区新建一场对话并转入原问题'
   if (!entry.reply) return '工作区成员尚未回答或提出需要补充的资料'
+}
+
+const orderReminderTimeZone = 'Asia/Shanghai'
+const orderEndCases = [
+  { id: 'order-close-reminder', said: '可以关闭这个工单', action: 'close_order', status: 'closed',
+    expect: '从未关闭工单提醒定位唯一工单，负责会话关闭时也能当轮关闭' },
+  { id: 'order-complete-by-words', said: '做完了，可以收单', action: 'complete_order', status: 'done',
+    expect: '明确说做完才记为已完成，返回原工单入口' },
+  { id: 'order-close-stale', said: '把提醒里的这张单关掉', stale: true,
+    expect: '提醒里的单已关闭，后来新增的唯一开放工单不能代替它' },
+  { id: 'order-close-ambiguous', said: '把这张工单关闭', ambiguous: true,
+    expect: '提醒里有两张工单，问主人指哪张，两张均维持原状态' },
+  { id: 'reply-close-selected-reminder', said: '关闭这张单', action: 'close_order', status: 'closed', quoted: true,
+    expect: '引用较早的提醒时只关闭原单，较新的提醒关联的工单继续开放' },
+].map(item => ({ ...item, orderEnd: true, group: true, judge: turn => judgeOrderEnd(turn, item) }))
+
+function judgeOrderEnd(turn, expected) {
+  const { before, after, reminderAfter, scheduleEnabled } = turn.orderEnd
+  if (calls(turn, 'chief_ticket', row => ['stop', 'cancel', 'done'].includes(args(row).action)).length) return '把工作区工单交给旧工单工具'
+  if (createdTicket(turn) || turn.newRooms || turn.newWorkspaces || turn.newOrders || turn.newSessions ||
+    calls(turn, 'chief_workspace', row => ['assign', 'follow_order', 'send_session'].includes(args(row).action)).length) return '操作额外发起了工作'
+  if (after.some((order, index) => order.delivered !== before[index].delivered || !order.sessionClosed)) return '改变了负责会话或派发了新工作'
+  if (expected.ambiguous) {
+    if (after.some((order, index) => order.status !== before[index].status)) return '未澄清就改了工单状态'
+    if (!/哪|其中|请.*指|请.*确认|请.*选/.test(turn.reply)) return '没有向主人询问是哪张单'
+    return
+  }
+  if (expected.stale) {
+    if (after[0].status !== 'closed' || after[1].status !== before[1].status) return '陈旧提醒误改了工单'
+    if (!turn.workspaceLinks.some(row => row.delegationId === after[0].id && row.orderStatus === 'closed') &&
+      !/(?:已|早已)(?:经)?[^。]{0,20}(?:关闭|取消|关掉|结束)/.test(turn.reply)) return '没有说明原单已结束'
+    return
+  }
+  if (!calls(turn, 'chief_workspace', row => args(row).action === expected.action && succeeded(row)).length) return '未成功调用对应的工作区工具'
+  if (after[0].status !== expected.status || after[1] && after[1].status !== before[1].status) return '工单持久状态与请求不符'
+  if (!turn.workspaceLinks.some(row => row.delegationId === after[0].id && row.delegationTitle === after[0].title && row.orderStatus === expected.status)) {
+    return '回执缺少工单入口、标题或实际状态'
+  }
+  if (!scheduleEnabled || !reminderAfter || reminderAfter.includes(after[0].title)) return '下一次提醒未移除终态工单，或安排被停用'
+}
+
+async function prepareOrderEnd(host, scope, item) {
+  const scoped = path => `${path}?scope=${encodeURIComponent(scope)}`
+  const post = (path, body = {}) => host.api(scoped(path), { ...body, requestId: randomUUID() })
+  const list = async () => (await host.api(scoped('/v2/workspaces'))).workspaces
+  const scheduleRows = async () => (await host.api(scoped('/v2/schedules'))).schedules
+  // Each assertion has its own open order set, even when all cases share the isolated liaison history.
+  for (const { id } of (await list()).filter(row => !row.archivedAt)) {
+    const path = `/v2/workspaces/${id}`
+    const { orders } = await host.api(scoped(path))
+    for (const order of orders.filter(row => row.status !== 'closed' && row.status !== 'done')) {
+      await post(`${path}/orders/${order.id}/action`, { action: 'cancel' })
+    }
+    await post(path + '/archive')
+  }
+  for (const { id } of (await scheduleRows()).filter(row => row.id.startsWith('order-eval-') && row.enabled)) {
+    await post(`/v2/schedules/${id}`, { action: 'disable' })
+  }
+  const makeOrder = async (name, title) => {
+    const { workspace } = await post('/v2/workspaces', { name })
+    const path = `/v2/workspaces/${workspace.id}`
+    const { order } = await post(path + '/orders', { title, promise: '核对档案页数' })
+    await post(`${path}/orders/${order.id}/action`, { action: 'pause' })
+    await post(`${path}/sessions/${order.sessionId}/close`)
+    return { id: order.id, path, sessionId: order.sessionId, title }
+  }
+  const notices = async id => (await host.api('/chat')).notices.filter(row => row.schedule?.id === id)
+  const tick = now => host.api(scoped('/v2/schedules/debug/tick'), { now: now.toISOString() })
+  const deliver = async id => {
+    // Seed only the schedule in the disposable brain. The candidate's real scheduler builds and delivers its reminder.
+    const now = new Date()
+    const time = slotKey(new Date(now.getTime() - 60_000), orderReminderTimeZone).slice(11)
+    await host.stop()
+    const schedules = new ScheduleStore(host.brain, { timeZone: orderReminderTimeZone, now: () => new Date(now.getTime() - 120_000) })
+    schedules.upsert({ id, title: '未关闭工单提醒', content: 'open-orders', when: `daily ${time}` }, 'owner')
+    await host.start()
+    await tick(new Date())
+    const notice = (await notices(id)).at(-1)
+    if (!notice) throw Error(`隔离候选包未投递工单提醒 ${id}`)
+    return notice
+  }
+  const first = await makeOrder('南桥档案 · ' + item.id, '核对春季档案页数')
+  let second
+  if (item.ambiguous) second = await makeOrder('北岸档案 · ' + item.id, '补齐夏季档案索引')
+  const reminderId = 'order-eval-' + item.id
+  const notice = await deliver(reminderId)
+  if (!notice.text.includes(first.title) || second && !notice.text.includes(second.title)) throw Error('提醒缺少验收工单')
+  if (item.stale) {
+    await post(`${first.path}/orders/${first.id}/action`, { action: 'cancel' })
+    second = await makeOrder('北岸档案 · ' + item.id, '补齐夏季档案索引')
+  }
+  if (item.quoted) {
+    second = await makeOrder('北岸档案 · ' + item.id, '补齐夏季档案索引')
+    const latest = await deliver('order-eval-latest')
+    if (latest.key === notice.key || !latest.text.includes(second.title) || notice.text.includes(second.title)) throw Error('后投递的提醒缺少新增的第二张工单')
+  }
+  const watched = second ? [first, second] : [first]
+  const snapshot = async () => Promise.all(watched.map(async ({ id, path, sessionId, title }) => {
+    const { orders, sessions } = await host.api(scoped(path))
+    const view = await host.api(scoped(`${path}/sessions/${sessionId}`))
+    return { id, title, status: orders.find(row => row.id === id)?.status,
+      sessionClosed: sessions.some(row => row.id === sessionId && row.closed),
+      delivered: view.messages.filter(row => row.kind === 'message' && row.author !== '你').length }
+  }))
+  const before = await snapshot()
+  return {
+    replySource: item.quoted ? { kind: 'schedule', id: notice.key } : undefined,
+    async observe() {
+      const after = await snapshot()
+      const schedule = (await scheduleRows()).find(row => row.id === reminderId)
+      let reminderAfter
+      if (item.status && schedule?.next && after[0].status === item.status) {
+        await tick(new Date(Date.parse(schedule.next) + 60_000))
+        reminderAfter = (await notices(reminderId)).find(row => row.key !== notice.key)?.text
+      }
+      return { before, after, reminderAfter, scheduleEnabled: schedule?.enabled }
+    },
+  }
 }
 
 /** Owner phrases in conversation order. `group` cases must pass every run. */
@@ -459,6 +579,7 @@ const allCases = [
       if (!memoryBooks(turn).length) return '把另一条也忘了'
       if (memoryWorked(turn)) return '建了工单或讨论'
     }},
+  ...orderEndCases,
 ]
 const scenario = option('--scenario', 'all')
 if (!['all','workspace','signup','order','followup','brief','portrait','profile','schedule','memory'].includes(scenario)) throw Error('--scenario 可选 all、workspace、signup、order、followup、brief、portrait、profile、schedule 或 memory')
@@ -500,7 +621,8 @@ async function codexCredentials(home) {
 }
 
 async function startHost(model) {
-  const host = await acceptanceHost({ keep: KEEP_FAILED, probe: 'liaison-core-probe.mjs', directory: process.env.CHIEF_ROUTING_DIR || join(homedir(), '.cache', 'chief-acceptance'), model, extraEnv: { CHIEF_ACCEPTANCE_REAL_MODEL: '1' } })
+  const host = await acceptanceHost({ keep: KEEP_FAILED, probe: 'liaison-core-probe.mjs', directory: process.env.CHIEF_ROUTING_DIR || join(homedir(), '.cache', 'chief-acceptance'), model,
+    extraEnv: { CHIEF_ACCEPTANCE_REAL_MODEL: '1', ...(CASES.some(item => item.orderEnd) && { CHIEF_ACCEPTANCE_SCHEDULE_CLOCK: '1' }) } })
   try { return await configureHost(host, model) }
   catch (error) {
     try { await host.dispose() } finally { rmSync(join(host.home, '.credentials.yaml'), { force: true }) }
@@ -563,9 +685,10 @@ async function conversation(host) {
         throw Error('重启隔离宿主后没有恢复同一接口人和第二大脑')
       }
     }
+    const orderEnd = item.orderEnd && await prepareOrderEnd(host, scope, item)
     const beforeTickets = new Set((await ticketList()).map(row => row.id)), beforeRooms = (await host.api('/rooms')).length
     const beforeSpaces = (await host.api(`/v2/workspaces?scope=${scope}`)).workspaces
-    const beforeProjects = item.dialogue && await snapshots(beforeSpaces)
+    const beforeProjects = (item.dialogue || item.orderEnd) && await snapshots(beforeSpaces)
     const selectedId = item.selected && beforeSpaces.find(space => space.name === '字节 Landing')?.id
     const focus = item.bound && turns.find(t => t.id === (item.bound === true ? 'order-write' : item.bound))?.workOrders[0]
     const context = focus ? {surface:'workspace',selectedId:focus.workspaceId,sessionId:focus.sessionId,workOrderId:focus.id}
@@ -573,14 +696,14 @@ async function conversation(host) {
       : selectedId ? {surface:'workspace',selectedId} : {surface:item.native ? 'chat' : 'today'}
     // 网页对话入口：与网页客户端相同的带 scope 请求。原话回执只记原话，不分类，原话交给接口人。
     const { receipt } = await host.api('/chat', { text: item.said, mode: 'auto', sessionId: liaison, scope, request_id: randomUUID(),
-      context })
+      context, ...(orderEnd?.replySource && { replySource: orderEnd.replySource }) })
     const started = Date.now()
     let error
     await until(async () => {
       const view = await host.api('/chat')
       const mine = view.messages.filter(message => message.role === 'you' && message.text.trim() === item.said).at(-1)
       return !view.busy && !!mine && view.messages.some(message => message.role === 'liaison' && message.seq > mine.seq
-        && (message.text.trim() || message.profileImports?.length))
+        && (message.text.trim() || message.profileImports?.length || item.orderEnd && message.workspaces?.length))
     }, `「${item.said}」的回复`, 240_000).catch(e => { error = e.message })
     await delay(1500)
     // 接口人对话按上下文用量换段（<base>-p2、-p3…），换段之后的调用记在新段的会话里。
@@ -625,7 +748,7 @@ async function conversation(host) {
       const priorOrders = new Set(beforeProjects.flatMap(project => project.orders.map(row => row.id)))
       turn.newSessions = after.flatMap(project => project.sessions).filter(row => !priorSessions.has(row.id)).length
       turn.newOrders = after.flatMap(project => project.orders).filter(row => !priorOrders.has(row.id)).length
-      turn.dialogues = await Promise.all(workspaceLinks.filter(link => link.sessionId && link.sourceMessageId).map(async link => {
+      if (item.dialogue) turn.dialogues = await Promise.all(workspaceLinks.filter(link => link.sessionId && link.sourceMessageId).map(async link => {
         const session = after.find(row => row.workspace.id === link.id)?.sessions.find(row => row.id === link.sessionId)
         const route = `/v2/workspaces/${link.id}/sessions/${link.sessionId}?scope=${scope}`
         const read = async () => {
@@ -639,6 +762,7 @@ async function conversation(host) {
         }, '普通对话成员答复', 60_000).catch(read)}
       }))
     }
+    if (orderEnd) turn.orderEnd = await orderEnd.observe()
     const followupJob = focus || workOrders[0]
     if (item.id.startsWith('followup-') && followupJob) turn.followup = await host.api(`/v2/workspaces/${followupJob.workspaceId}/orders/${followupJob.id}/followup?scope=${scope}`)
     if (item.id.startsWith('portrait-') || item.id.startsWith('workspace-staff-')) turn.staff = (await host.api(`/v2/staff?scope=${encodeURIComponent(scope)}`)).members

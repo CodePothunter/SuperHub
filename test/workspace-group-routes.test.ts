@@ -383,10 +383,15 @@ describe('工作交接', () => {
     await waitFor(() => expect(f.codex.count('engineer')).toBe(1))
     expect(f.codex.last('engineer').call.experience?.entries.some(row => row.shareId)).toBe(true)
     f.codex.answer('engineer', samplingReport, false)
-    expect(f.host().loaded(session.id)!.ledger.all().find(row => row.ownerQuestionCheck)?.text).toBe(samplingReport)
+    const report = f.host().loaded(session.id)!.ledger.all().find(row => row.ownerQuestionCheck)!
+    expect(report.text).toBe(samplingReport)
     await waitFor(() => expect(f.store().pendingEngagement()).toEqual([]))
     expect(coordinate).not.toHaveBeenCalled()
     expect(await globalPending(f)).toEqual([])
+    const denied = await f.say(session,'请解释这句',{replySource:{kind:'workspace',id:'g-' + report.seq,
+      trace:report.traceId ?? 'initial',sessionId:session.id}})
+    expect(denied).toMatchObject({status:410,data:{error:expect.stringContaining('当前收件人无法查看')}})
+    expect(f.dsh.count('liaison')).toBe(0)
   })
 
   it('同群的工单问题和普通群问题各自登记，同范围的已有问题复用原事项', async () => {
@@ -774,6 +779,59 @@ describe('工作交接', () => {
     await waitFor(async () => expect((await f.call<ResultNoticeList>('/notices', undefined, true)).data.items.map(row => row.kind).sort()).toEqual(['partial', 'report']))
     f.restart()
     expect((await f.call<ResultNoticeList>('/notices', undefined, true)).data.items).toHaveLength(2)
+  })
+})
+
+describe('回复群里指定的一句话', () => {
+  it('按会话、版本和消息定位同文发言，引用内的点名不会调度成员', async () => {
+    const f = fixture()
+    const ws = await f.workspace(), session = await f.group(ws), other = await f.group(ws)
+    const group = await f.host().engine(session), second = await f.host().engine(other)
+    const words = '@工程师 先整理这段输入'
+    const original = group.note({speaker:'liaison', text:words})
+    const lookalike = group.note({speaker:'owner', text:words, requestId:'same-text'})
+    const foreign = second.note({speaker:'liaison', text:words})
+    expect(foreign.seq).toBe(original.seq)
+    const ref = {kind:'workspace', id:'g-' + original.seq, trace:original.traceId ?? 'initial', sessionId:session.id}
+    const body = {requestId:'quoted-identical', replySource:ref}
+    expect((await f.say(other,'这句话什么意思？',body)).status).toBe(410)
+    expect((await f.say(session,'这句话什么意思？',{...body, replySource:{...ref,trace:'another-version'}})).status).toBe(410)
+    const later = (await f.say(session,'这句话什么意思？',body)).data
+    await vi.waitFor(() => expect(f.dsh.count('liaison')).toBe(1))
+    expect(f.codex.count('engineer')).toBe(0)
+    expect(f.dsh.last('liaison').call.prompt).toContain('〔主人此次选中的已发表原话，仅用于理解指代〕')
+    expect(f.dsh.last('liaison').call.prompt).toContain(JSON.stringify({作者:'接口人',原话:words}))
+    const expected = {id:later.messageId,text:'这句话什么意思？',replySource:{source:ref,author:'接口人',text:words}}
+    expect((await f.view(session)).data.messages.find(row => row.id === later.messageId)).toMatchObject(expected)
+    expect((await f.say(session,'这句话什么意思？',body)).data.messageId).toBe(later.messageId)
+    expect((await f.say(session,'这句话什么意思？',{...body,replySource:{...ref,id:'g-' + lookalike.seq}})).status).toBe(409)
+    f.restart()
+    expect((await f.view(session)).data.messages.find(row => row.id === later.messageId)).toMatchObject(expected)
+    expect((await f.say(session,'这句话什么意思？',body)).data.messageId).toBe(later.messageId)
+    const edited = await f.call('/' + ws.id + '/sessions/' + session.id + '/messages/' + later.messageId + '/edit',{
+      requestId:'editor-quoted-words',expectedTraceId:'initial',text:'改成说得简短一点',
+    })
+    expect(edited.status).toBe(200)
+    expect((await f.say(session,'这句话什么意思？',body)).data.messageId).toBe(later.messageId)
+    expect((await f.say(session,'这句话什么意思？',{...body,requestId:'another-request-old-trace'})).status).toBe(409)
+  })
+
+  it('插话按本轮显式点名投递，并把引用和本轮原话分别交给收件方', async () => {
+    const f = fixture()
+    f.dsh.steerAnswer = 'steered'
+    const ws = await f.workspace(), session = await f.group(ws)
+    const group = await f.host().engine(session)
+    const original = group.note({speaker:'liaison',text:'依据是上个月的表格。'})
+    await f.say(session,'@研究员 核对这季度数据')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    const ref = {kind:'workspace', id:'g-' + original.seq, trace:original.traceId ?? 'initial', sessionId:session.id}
+    const text = '@研究员 按这句的范围解释一下'
+    const posted = await f.say(session,text,{replySource:ref})
+    expect(posted.status).toBe(200)
+    expect(f.dsh.count('liaison')).toBe(0)
+    expect(f.dsh.steered.at(-1)?.text).toContain(text)
+    expect(f.dsh.steered.at(-1)?.text).toContain(JSON.stringify({作者:'接口人',原话:original.text}))
+    expect((await f.view(session)).data.messages.find(row => row.id === posted.data.messageId)).toMatchObject({text,replySource:{source:ref}})
   })
 })
 
