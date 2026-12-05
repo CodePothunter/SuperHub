@@ -49,6 +49,9 @@ import { followupParameters, liaisonOrderFollowup, type OrderFollowupAccess } fr
 import { hasWorkspaceTarget, workspaceListRow, workspaceMatches, workspaceOwnerEvidence, workspaceQuoted, workspaceRequestSource,
   workspaceSessionTarget, workspaceSourceMeta, workspaceTarget, WorkspaceTargetChoices, workspaceTargetHistory, workspaceTargetProperties } from './liaison-workspace-target.ts'
 import { BRIEF_GUIDE } from './workspace-order-brief.ts'
+import { liaisonOrderTarget } from './liaison-work-order-action.ts'
+import type { Notice, Outbox } from './outbox.ts'
+import type { MessageReplySource } from '../core/message-reply.ts'
 import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
@@ -60,7 +63,7 @@ import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import type { workspaceV2Routes } from './workspace-v2.ts'
 import { effectiveModel, type ModelDefaults } from './staff-models.ts'
 import { ownerGaveDirectory } from './project-directory.ts'
-import { DIRECTORY_SOURCE_LABEL, workspaceArchived } from '../core/workspace-v2.ts'
+import { DIRECTORY_SOURCE_LABEL, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import type { ProfileImportReceipt } from '../core/profile-import.ts'
@@ -101,10 +104,11 @@ export function isStaffDescendant(execution: ToolExecution & { agent?: { id: str
 const textOut = (value: unknown) => [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value) }]
 const OBJECT = { type: 'object', additionalProperties: true }
 
-const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknown) => textOut(value), presentationMeta: (_args: unknown, value: unknown) => {
-  const { workspace, delegation, session, traceId, sourceMessageId, documents } = value as {
+const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknown) => textOut(value), presentationMeta: (args: unknown, value: unknown) => {
+  const { workspace, delegation, session, traceId, sourceMessageId, documents, order } = value as {
     workspace?: Pick<V2Workspace, 'id'|'name'>
     delegation?: {id: string; title: string}
+    order?: {status?: string}
     session?: {id: string; title: string}
     traceId?: string
     sourceMessageId?: string
@@ -112,9 +116,12 @@ const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknow
   }
   const evidence = workspaceSourceMeta(value)
   if (!workspace) return evidence
+  const action = (args as {action?: string} | undefined)?.action
+  const orderStatus = action === 'close_order' || action === 'complete_order' ? order?.status : undefined
   return { ...evidence, 'dsh-chief/workspace': {
     id: workspace.id, name: workspace.name,
-    ...(delegation && {delegationId: delegation.id, delegationTitle: delegation.title}),
+    ...(delegation && {delegationId: delegation.id, delegationTitle: delegation.title,
+      ...(orderStatus === 'closed' || orderStatus === 'done' ? {orderStatus} : {})}),
     ...(documents?.length && {documents}),
     ...(session && !delegation && {sessionId: session.id, sessionTitle: session.title, ...(traceId && {sessionTraceId: traceId}), ...(sourceMessageId && {sourceMessageId})}),
   } }
@@ -193,6 +200,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   memoryInOrders?: () => boolean; groupMemoryUsed?: (agentId: string, refs: readonly MemoryRef[]) => void; memoryOwnerChanged?: (agentId: string, refs: readonly MemoryRef[]) => void; memory?: MemoryControlPort; memoryDirectory?: MemoryDirectory; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
   activeLiaison?: (id: string) => boolean; workspaceDialogue?: LiaisonDialogue; workspaceDialogueStatus?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueStatus'];
   liaisonOrderDocuments?: ReturnType<typeof workspaceV2Routes>['liaisonOrderDocuments'];
+  orderAction?: ReturnType<typeof workspaceV2Routes>['orderAction']; judgeOrderAction?: ReturnType<typeof workspaceV2Routes>['judgeOrderAction'];
+  orderNotices?: Pick<Outbox, 'recent' | 'get'>;
+  replyOrderReferences?: (source: MessageReplySource) => Promise<{workspaceId: string; orderId: string}[]>;
   workspaceHistory?: (id: string) => readonly SessionEventLike[];
   workspaceDialogueCancel?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueCancel'];
   liaisonSource?: NonNullable<Parameters<typeof liaisonOrderFollowup>[5]> }): (() => void)[] {
@@ -556,7 +566,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     register({
       ...WORKSPACE_TOOL,
       parameters: { type: 'object', required: ['action'], properties: {
-        action: { type: 'string', enum: ['list', 'list_sessions', 'session_status', 'start_session', 'send_session', 'cancel_session_request', 'create', 'update_workspace', 'set_directory', 'assign', 'list_staff', 'remember_staff', 'remember_experience', 'list_orders', 'read_order', 'follow_order'] },
+        action: { type: 'string', enum: ['list', 'list_sessions', 'session_status', 'start_session', 'send_session', 'cancel_session_request', 'create', 'update_workspace', 'set_directory', 'assign', 'list_staff', 'remember_staff', 'remember_experience', 'list_orders', 'read_order', 'follow_order', 'close_order', 'complete_order'] },
         ...workspaceTargetProperties,
         name: { type: 'string', description: '主人点名的工作区全名。create 用它命名。其他操作用它定位已有区。改名时新名称另用 new_name。' },
         query: { type: 'string', maxLength: 240, description: 'list 可用名称、目标或负责人的一段文字缩小范围。省略读取工作区清单。' },
@@ -584,7 +594,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         global_scope_quote:{type:'string',description:'只有主人明确要求所有工作区使用同一做法时，才用连续原话注明全局范围。'},
         staff_name:{type:'string',description:'assign、start_session 或 send_session 可用。照录主人点名的本区幕僚；list_staff 可核实。主人只提 Codex、Claude Code 等工具名时不填。'},
         session_title:{type:'string',maxLength:48,description:'可选的新会话短名。沿用现有会话时保留已有名称。'},
-        work_order_id: { type: 'string', description: 'read_order 与 follow_order 使用的实际工单标识，由接单回执或 list_orders 提供；本段对话最近 assign 的工单（不必是最后一张）直接用那次回执里的 order.id。' },
+        work_order_id: { type: 'string', description: '已有工作区工单的实际 ID。close_order 或 complete_order 只对主人明确指向的单使用，指代选区、提醒或回执时可省略，由宿主核对。read_order 与 follow_order 可用接单回执或 list_orders 得到的 ID。' },
+        order_action_quote: { type: 'string', maxLength: 500, description: 'close_order 与 complete_order 必填。逐字摘录主人本轮明确要求现在关闭或标为完成的话，包含其限制条件。' },
+        order_target_quote: { type: 'string', maxLength: 500, description: '关闭或完成时，主人在本轮明确点名工单的，逐字摘录其完整工单标题或编号。只说这张单时省略，沿用已选消息、当前工单或近处可信提醒。' },
         offset: { type: 'integer', minimum:0, description:'list_orders 或 list_sessions 继续读取时使用上一次返回的 nextOffset。' },
         executor: { type: 'string', enum: ['dsh', 'codex', 'claude-code'], description: '已废弃，不用填：工单在工作区群聊里办，由接口人在群里按分工 @ 幕僚，填了也会被忽略。' },
         handoff: { type: 'string', maxLength: HANDOFF_LIMIT, description: '可选的接口人转交说明，用自己的话讲清工作、问题或注意事项。不要照抄主人原话，宿主会自动附上可核对的引用。' },
@@ -737,6 +749,57 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             ...(offset+40 < orders.length ? {nextOffset:offset+40} : {}), message:`当前范围共有 ${orders.length} 张工单。` }
         }
         if (origin?.operation === 'read') throw new Error('主人在本次交办中指定了只读，请按只读方式回答。')
+        if (args.action === 'close_order' || args.action === 'complete_order') {
+          if (!deps.orderAction || !deps.judgeOrderAction) throw new Error('当前宿主无法办理工作区工单的关闭与完成。')
+          const action = args.action === 'close_order' ? 'cancel' : 'complete'
+          const quote = str(args.order_action_quote)
+          if (!quote || !workspaceQuoted(source, quote)) throw new Error('请照录主人本轮明确要求关闭或收单的原话。')
+          const requestId = 'order-action-' + createHash('sha256').update(source.requestId).digest('hex')
+          const bound = store.liaisonOrderActionRef(requestId)
+          const reply = origin?.replySource
+          const quoted: {notice?: Notice; refs?: {workspaceId: string; orderId: string}[]} | undefined = reply && !bound
+            ? reply.unavailable ? {} : reply.source.kind === 'schedule' ? {notice: deps.orderNotices?.get(reply.source.id)}
+              : {refs: await deps.replyOrderReferences?.(reply.source)} : undefined
+          assertCurrentOwner()
+          const currentInput = events.findLastIndex(event => nativeIntakeSource([event])?.requestId === source.requestId)
+          const {workspace, order} = liaisonOrderTarget(store, {source, context: origin?.context, suppliedId: str(args.work_order_id),
+            suppliedWorkspace: str(args.workspace_id), suppliedName: str(args.name), suppliedQuote: str(args.order_target_quote), quoted, bound,
+            recentNotices: deps.orderNotices?.recent(30) ?? [],
+            earlierEvents: [...deps.workspaceHistory?.(conversationId) ?? [], ...(currentInput < 0 ? [] : events.slice(0, currentInput))],
+          })
+          refuseArchived(workspace)
+          const mutation = mutationKey(['liaison', 'order-action', workspace.id, order.id], {requestId, action, text: source.text,
+            ...(reply && {replySource: reply.source})})
+          const past = store.receipt(mutation)
+          const desired = action === 'cancel' ? 'closed' : 'done'
+          let alreadyEnded = orderEnded(order)
+          if (!past) {
+            const signal = execution.signal ?? new AbortController().signal
+            // An ended order can be reported straight from the board. Only an open order needs a decision about a new write.
+            const reading = alreadyEnded ? undefined : await deps.judgeOrderAction(order, source.text, signal)
+            assertCurrentOwner()
+            const currentOrder = store.delegation(workspace.id, order.id)
+            alreadyEnded = orderEnded(currentOrder)
+            const {judged, reason} = reading ?? {}
+            const stopSchedule = judged === 'complete-and-stop-schedule'
+            const permitted = action === 'cancel' ? judged === 'close' : judged === 'complete' || stopSchedule
+            if (!alreadyEnded && !permitted) throw new Error(judged === 'failed'
+              ? '未办理。接口人未能确认主人这句话的意思：' + (reason ?? '判断未完成') + '。可重试或打开工单直接操作。'
+              : '本轮原话没有明确授权这项操作。关闭会记为已关闭，明确收单才会记为已完成。')
+            if (action === 'complete' && !alreadyEnded && store.hasSchedule(currentOrder) && !stopSchedule) {
+              return {workspace: {id: workspace.id, name: workspace.name}, delegation: {id: order.id, title: order.title},
+                order: {id: order.id, title: order.title, status: currentOrder.status}, confirmation: 'complete-and-stop-schedule',
+                message: `「${order.title}」有启用中的单项周期安排，工单尚未收单。若两项都确认，请回复「收单并停止这张工单的周期安排」。`}
+            }
+            deps.orderAction(mutation, workspace.id, order.id, {action, expectedGeneration: alreadyEnded ? currentOrder.generation : order.generation,
+              ...(action === 'cancel' && {reason: '你已请接口人关闭这张工单'}), ...(stopSchedule && {stopSchedule: true})}, true)
+          }
+          const actual = store.delegation(workspace.id, order.id)
+          const label = {closed: '已关闭', done: '已完成', waiting: '等待中', active: '执行中', accepted: '已接手'}[actual.status]
+          return {workspace: {id: workspace.id, name: workspace.name}, delegation: {id: actual.id, title: actual.title},
+            order: {id: actual.id, title: actual.title, status: actual.status, generation: actual.generation},
+            message: `「${workspace.name}」的「${actual.title}」${actual.status === desired && !alreadyEnded ? '已办理，状态为' : '当前状态为'}${label}。可打开原工单查看。`}
+        }
         const carriedRequest = args.request_source !== undefined && args.request_source !== 'current'
         const reliesOnPage = args.target_source === 'page' || !hasWorkspaceTarget(args) && !carriedRequest
           || args.workspace_id === origin?.context?.selectedId && args.workspace_id !== undefined && !args.name && !args.target_quote
@@ -1205,6 +1268,10 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       execute: async (args, execution) => {
         const id = String(args.id)
         const action = String(args.action)
+        if (!/^T-\d+$/u.test(id) && deps.isLiaison((execution as ToolExecution & {agent?: Agent}).agent?.id ?? '')
+          && deps.workspaceStore.orderReferences().some(order => order.id === id)) {
+          throw new Error('这是工作区工单。请用 chief_workspace 的 read_order 查阅；明确关闭时用 close_order，明确收单时用 complete_order。')
+        }
         if (action !== 'view') {
           guard(execution)
           // SuperHub contract tickets only accept owner-confirmed writes from their own page, which retired native

@@ -5,10 +5,12 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
+import { messageReplyContext } from '../src/core/message-reply.ts'
 import { Engine, type Brain } from '../src/core/engine.ts'
 import { threadIdOf, type Staff } from '../src/core/model.ts'
 import { FileStore } from '../src/core/store.ts'
-import { LiaisonChat } from '../src/dsh/chat.ts'
+import { LiaisonChat, type LiaisonEditing } from '../src/dsh/chat.ts'
+import { INITIAL_LIAISON_TRACE, LiaisonTraces } from '../src/dsh/liaison-traces.ts'
 import { Discussions } from '../src/dsh/discussions.ts'
 import { runtimeRoutes, serveApi, type Route } from '../src/dsh/http.ts'
 import { cleanupLegacyOrders } from '../src/dsh/legacy-order-cleanup.ts'
@@ -487,6 +489,71 @@ describe('SuperHub structured intake', () => {
     expect(await request(route, 'POST', '/chat', { ...body, inputAttachments: [file.id, image.id] })).toMatchObject({ code: 409 })
     const restarted = build(fixture(f.directory).intake)
     expect(await request(restarted, 'POST', '/chat', { ...body, text: '' })).toMatchObject({ code: 200 })
+    expect(prompt).toHaveBeenCalledTimes(2)
+  })
+
+  it('binds an older private reminder to the exact durable owner turn and replays after it leaves the feed', async () => {
+    const f = fixture()
+    const start = Date.parse('2026-12-04T09:00:00+08:00')
+    const lines = Array.from({length: 12}, (_, index) => ({...userEvent('同文消息', 'earlier-' + index), seq: index + 1, time:start + index * 1000}))
+    const reminders = [{key:'schedule:source-a', at:new Date(start + 1300).toISOString(), text:'记得查 A'},
+      {key:'schedule:source-b', at:new Date(start + 9700).toISOString(), text:'记得查 B'},
+      {key:'not-shown', at:new Date(start + 9800).toISOString(), text:'旧工单提醒',ticketId:'T-0001'}]
+    let retained: (typeof reminders)[number] | undefined = reminders[0]
+    const prompt = vi.fn(async (next: {requestId: string; content: {type: string;text: string}[]}) => {
+      lines.push({...userEvent(next.content[0]!.text,next.requestId), seq:lines.length + 1, time:start + 15_000})
+      return {accepted: true}
+    })
+    const build = (intake: SuperhubIntake) => {
+      const editing = { traces:new LiaisonTraces(join(f.root,'liaison-traces-test.json'),'hq'), assertCurrent:() => {},
+        origin: (source: {requestId:string;text:string}) => intake.ownerTurnOrigin(source) } as LiaisonEditing
+      const chat = new LiaisonChat({prompt} as never, 'hq', async () => ({id:'hq',status:'idle',session:{snapshotEvents:() => lines}}),
+        () => reminders,undefined,undefined,undefined,undefined,undefined,undefined,editing,undefined,key => key === retained?.key ? retained : undefined)
+      return runtimeRoutes({engine:f.engine,chat,superhub:intake} as never)
+    }
+    const route = build(f.intake)
+    const source = {kind:'schedule',id:reminders[0]!.key}
+    const body = {scope,sessionId:'hq',expectedTraceId:INITIAL_LIAISON_TRACE,requestId:'quoted-reminder',text:'这是指哪一件？',replySource:source}
+    const position = await request(route,'GET','/chat?scope=' + scope + '&limit=4&aroundNotice=' + encodeURIComponent(source.id))
+    expect(position).toMatchObject({code:200,result:{messages:expect.arrayContaining([expect.objectContaining({requestId:'earlier-1'})]),page:{newer:true}}})
+    expect((await request(route,'POST','/chat',{...body,replySource:{kind:'schedule',id:'not-shown'}})).code).toBe(410)
+    expect((await request(route,'POST','/chat',{...body,replySource:{kind:'liaison',id:'2',trace:INITIAL_LIAISON_TRACE,sessionId:'other'}})).code).toBe(410)
+    const posted = await request(route,'POST','/chat',body)
+    const projected = {source,author:'接口人',text:'记得查 A',at:reminders[0]!.at}
+    expect(posted).toMatchObject({code:200,result:{receipt:{source:{text:body.text,replySource:projected}}}})
+    expect(prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({content:[{type:'text',text:body.text}],requestId:body.requestId}),expect.anything())
+    const origin = f.intake.ownerTurnOrigin({requestId:body.requestId,text:body.text})
+    expect(messageReplyContext(origin?.replySource)).toContain('记得查 A')
+    expect(f.intake.ownerTurnOrigin({requestId:body.requestId,text:'记得查 A'})).toBeUndefined()
+    expect((await request(route,'GET','/chat')).result).toMatchObject({messages:expect.arrayContaining([
+      expect.objectContaining({text:body.text,replySource:projected}),
+    ])})
+    expect((await request(route,'POST','/chat',{...body,replySource:{kind:'schedule',id:reminders[1]!.key}})).code).toBe(409)
+    reminders.shift()
+    const restarted = build(fixture(f.directory).intake)
+    expect(await request(restarted,'GET','/chat?scope=' + scope + '&aroundNotice=' + encodeURIComponent(source.id)))
+      .toMatchObject({code:200,result:{notices:expect.arrayContaining([expect.objectContaining({key:source.id})])}})
+    retained = undefined
+    expect(await request(restarted,'POST','/chat',body)).toMatchObject({code:200,result:{receipt:{source:{replySource:projected}}}})
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect((await request(restarted,'GET','/chat')).result).toMatchObject({messages:expect.arrayContaining([
+      expect.objectContaining({text:body.text,replySource:expect.objectContaining({source,unavailable:true,text:''})}),
+    ])})
+    expect((await request(restarted,'GET','/chat?scope=' + scope + '&aroundNotice=' + encodeURIComponent(source.id))).code).toBe(410)
+    const native = {kind:'liaison',id:'2',trace:INITIAL_LIAISON_TRACE,sessionId:'hq'}
+    const sameWords = {...body,requestId:'quoted-native',replySource:native}
+    expect(await request(restarted,'POST','/chat',sameWords)).toMatchObject({code:200,result:{receipt:{source:{
+      replySource:{source:native,author:'主人',text:'同文消息'},
+    }}}})
+    expect((await request(restarted,'POST','/chat',{...sameWords,replySource:{...native,id:'3'}})).code).toBe(409)
+    const versionFile = new LiaisonTraces(join(f.root,'liaison-traces-test.json'),'hq')
+    const segments = [{id:'hq',offset:0}]
+    versionFile.publish({request:{sessionId:'hq',requestId:'edit-new-version',expectedTraceId:INITIAL_LIAISON_TRACE,text:'改后正文'},
+      originalMessageId:'1',traceId:'next',messageId:'edited-one',phase:'ready',at:start,attachments:[]},
+      {segments,archived:[]},{segments,messages:[],observedAt:start})
+    const superseded = build(fixture(f.directory).intake)
+    expect(await request(superseded,'POST','/chat',sameWords)).toMatchObject({code:200,result:{receipt:{source:{replySource:{source:native}}}}})
+    expect((await request(superseded,'POST','/chat',{...sameWords,requestId:'new-on-superseded'})).code).toBe(409)
     expect(prompt).toHaveBeenCalledTimes(2)
   })
 

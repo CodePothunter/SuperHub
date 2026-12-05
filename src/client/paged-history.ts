@@ -263,6 +263,7 @@ export function usePagedHistory<V extends PagedView<T>, T>(options: Options<V, T
     error: own ? snapshot.error : undefined,
     /** 正在读取深链接处的一页。 */
     jumping: own ? snapshot.jumping : undefined,
+    missing: own ? snapshot.missing : undefined,
     refresh, loadOlder, loadNewer, toLatest, jumpTo,
   }
 }

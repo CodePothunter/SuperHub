@@ -37,7 +37,9 @@ import { workspaceV2Routes } from '../src/dsh/workspace-v2.ts'
 import { WorkspaceGroupHost } from '../src/dsh/workspace-group-host.ts'
 import { groupRoster } from '../src/dsh/workspace-group-members.ts'
 import { workspaceArchived, type V2Message, type V2Workspace } from '../src/core/workspace-v2.ts'
-import { ScheduleStore } from '../src/dsh/schedules.ts'
+import { ScheduleRunner, ScheduleStore, scheduleProducer } from '../src/dsh/schedules.ts'
+import { Outbox } from '../src/dsh/outbox.ts'
+import type { CommandJudge } from '../src/dsh/workspace-order-command.ts'
 import { liaisonSurfaceContext } from '../src/core/workspace-product.ts'
 import { briefText } from '../src/dsh/view.ts'
 import { chatFromEvents, LIAISON_PROMPT } from '../src/dsh/chat.ts'
@@ -57,7 +59,7 @@ const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
 function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
   memoryRefsOf?: (id: string) => MemoryRef[] | undefined; memoryUsed?: (id: string) => boolean; memoryInOrders?: () => boolean
-  memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void } = {}) {
+  memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void; orderJudge?: CommandJudge } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -131,13 +133,14 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
   const quiet = { run: async (call: { member: { id: string } }) => { memberCalls.push(call.member.id) }, continue: async () => {}, cancel: () => {}, reattach: async () => false, dispose: () => {} }
   const groups = options.groups ? new WorkspaceGroupHost({ root: realpathSync(root), scope, store: workspaceStore, runners: { dsh: quiet as never, codex: quiet as never },
     roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: staff, defaults }) }) : undefined
-  const workspaceRoutes = workspaceV2Routes({store:workspaceStore, staff:staffStore, ...(groups && {groups}), source:{
+  const workspaceRoutes = workspaceV2Routes({store:workspaceStore, staff:staffStore, ...(groups && {groups}), judge: options.orderJudge, source:{
     read:async session => ({messages:messages.get(session.id) ?? []}),
     send:async () => {}, attachment:async () => undefined,
   }, ...options.memoryInOrders && {memoryInOrders: options.memoryInOrders,
     memory: {recordOwnerSource() {}, retractSession() {}, supersedeOwnerSource() {}, usable: () => false, refWorkspaces: () => []}}})
   cleanup.push(() => { workspaceRoutes.dispose(); groups?.dispose() })
   const outbox = { enqueue: vi.fn() }
+  const orderNotices = new Outbox(join(root, 'ops', 'outbox.json'))
   const schedules = new ScheduleStore(root, { timeZone: 'Asia/Shanghai', now: () => SCHEDULE_NOW })
   const requestRoomExecution = roomExecution({ rooms, superhub, engine, ticket: id => store.ticket(id), outbox: outbox as never, available: () => true })
   vi.spyOn(engine, 'delegate').mockResolvedValue('T-0099')
@@ -162,6 +165,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
+    orderAction: workspaceRoutes.orderAction, judgeOrderAction: workspaceRoutes.judgeOrderAction, orderNotices,
     activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched, memoryOwnerChanged: options.memoryOwnerChanged,
     memoryRefsOf: options.memoryRefsOf, memoryUsed: options.memoryUsed, memoryInOrders: options.memoryInOrders,
     ...options.memory && { memory: options.memory, memoryDirectory: options.memoryDirectory },
@@ -188,13 +192,213 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     const agent = agents.get(session)!
     agent.events.push({ type: 'user/message', seq: agent.events.length + 1, time: Date.now(), data: { id: `a-${agent.events.length + 1}`, source: { kind: 'agent-message', senderSessionId: 'member' }, content: [{ type: 'text', text }] } })
   }
-  return { groupTurns, schedules, memberCalls, groups, root, brain, store, workspaceStore, staffStore, workspaceRoutes, messages, history, engine, intake: superhub, rooms, registered, admissions, call, liaison, ownerTurn, leadOf, ownerSays, endTurn, memberSays, requestRoomExecution, outbox, teammates, submitImport }
+  return { groupTurns, schedules, memberCalls, groups, root, brain, store, workspaceStore, staffStore, workspaceRoutes, messages, history, engine, intake: superhub, rooms, registered, admissions, call, liaison, ownerTurn, leadOf, ownerSays, endTurn, memberSays, requestRoomExecution, outbox, orderNotices, teammates, submitImport }
 }
 
 const plain = (value: unknown) => {
   expect(losslessViolations(value)).toEqual([])
   return value as Record<string, unknown>
 }
+
+describe('接口人在当前回合关闭或完成可核实的工作区工单', () => {
+  const sampleWorkspace = '南桥档案'
+  function createOrder(f: ReturnType<typeof host>, title: string, spaceName = sampleWorkspace) {
+    const workspace = f.workspaceStore.list().find(row => row.name === spaceName) ?? (() => {
+      const body = {requestId: 'opening-area-' + f.workspaceStore.list().length, name: spaceName}
+      return f.workspaceStore.createWorkspace(mutationKey(['v2', 'workspaces'], body), body).workspace
+    })()
+    const body = {requestId: 'seed-order-' + f.workspaceStore.orderReferences().length, title}
+    return f.workspaceStore.createDelegation(mutationKey(['v2', 'workspaces', workspace.id, 'orders'], body), workspace, body).delegation
+  }
+  const at = new Date('2030-12-04T01:00:00Z')
+  const text = '可以关闭这个工单'
+  const schedule = {id: 'orders', title: '未关闭工单提醒', when: '工作日 09:00'}
+  const key = 'schedule:orders:2030-12-04T09:00'
+  function send(f: ReturnType<typeof host>, words: string, rpc: string, args: Record<string, unknown> = {}, time = Number(at) + 30_000) {
+    const execution = f.liaison(f.ownerTurn(words, rpc).map(event => ({...event, time: time + event.seq})))
+    return f.call('chief_workspace', {action: 'close_order', order_action_quote: words, ...args}, execution)
+  }
+  function emitLegacy(f: ReturnType<typeof host>, title: string, time = at) {
+    f.orderNotices.enqueue(key, `各工作区共有 1 张未关闭的工单：\n「${sampleWorkspace}」1 张\n· ${title}（等待）\n— 来自定时安排「未关闭工单提醒」· 工作日 09:00`, time, undefined, {schedule})
+  }
+
+  it('办理事故原话、负责会话已关闭，并给出同一张单的可打开回执', async () => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const job = createOrder(f, '核对交接材料与页码')
+    f.workspaceStore.setSessionClosed(mutationKey(['session'], {requestId: 'session-ended'}), job.workspaceId, job.sessionId, true)
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'seed-waiting'}), job.workspaceId, job.id, {action: 'pause'})
+    const reminder = f.schedules.upsert({title: '未关闭工单提醒', when: 'weekdays 09:00', content: 'open-orders'}, 'owner').schedule
+    const runner = new ScheduleRunner({store: f.schedules, outbox: f.orderNotices, timeZone: 'Asia/Shanghai',
+      produce: scheduleProducer({timeZone: 'Asia/Shanghai', workspaces: f.workspaceStore})})
+    await runner.tick(at)
+    expect(f.orderNotices.recent(1)[0]?.schedule?.openOrders).toEqual({total: 1, shown: [{workspaceId: job.workspaceId, orderId: job.id, generation: 2}]})
+    await expect(f.call('chief_ticket', {id: job.id, action: 'stop'}, f.liaison(f.ownerTurn(text, 'old-tool')))).rejects.toThrow('chief_workspace')
+    const response = plain(await send(f, text, 'close-from-today'))
+    expect(response).toMatchObject({order: {id: job.id, status: 'closed', generation: 3}, message: expect.stringContaining('已关闭')})
+    expect(f.workspaceStore.session(job.workspaceId, job.sessionId).closed).toBe(true)
+    expect(f.workspaceStore.pendingStarts(job.sessionId)).toEqual([])
+    expect(f.registered.get('chief_workspace')!.output.presentationMeta!({action: 'close_order'}, response))
+      .toMatchObject({'dsh-chief/workspace': {delegationId: job.id, orderStatus: 'closed'}})
+    expect(await send(f, text, 'close-from-today')).toMatchObject({order: {id: job.id, status: 'closed', generation: 3}})
+    await expect(send(f, text, 'close-from-today', {action: 'complete_order'})).rejects.toMatchObject({status: 409})
+    expect(judge.mock.calls).toHaveLength(1)
+    await runner.tick(new Date(Number(at) + 86_400_000))
+    expect(f.orderNotices.recent(1)[0]?.schedule?.openOrders).toEqual({total: 0, shown: []})
+    expect(f.schedules.get(reminder.id)?.enabled).toBe(true)
+  })
+
+  it('旧提醒准确回读已经结束的原单，今天剩余的另一张单不会代替它', async () => {
+    const judge = vi.fn<CommandJudge>(async () => { throw new Error('判断服务不可用') })
+    const f = host({orderJudge: judge})
+    const first = createOrder(f, '核对交接材料与页码')
+    const notified = new Date(Number(at) - 86_400_000)
+    emitLegacy(f, first.title, notified)
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'close-old'}), first.workspaceId, first.id, {action: 'cancel'})
+    const other = createOrder(f, '关闭')
+    const result = await send(f, text, 'stale')
+    expect(result).toMatchObject({order: {id: first.id, status: 'closed'}, message: expect.stringContaining('当前状态为已关闭')})
+    expect(f.workspaceStore.delegation(other.workspaceId, other.id).status).toBe('accepted')
+    expect(judge).not.toHaveBeenCalled()
+  })
+
+  it('已完成工单的只读回执绑定原单，手工重新打开后重放不承诺原终态', async () => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const job = createOrder(f, '复查完成回执')
+    f.orderNotices.enqueue(key, '工单汇总', at, undefined, {schedule: {...schedule, content: 'open-orders', openOrders: {
+      total: 1, shown: [{workspaceId: job.workspaceId, orderId: job.id, generation: job.generation}],
+    }}})
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'finish-before-reading'}), job.workspaceId, job.id, {action: 'complete'})
+    const metadata = f.registered.get('chief_workspace')!.output.presentationMeta!
+    const first = await send(f, text, 'readback-done')
+    expect(metadata({action: 'close_order'}, first)).toHaveProperty(['dsh-chief/workspace', 'orderStatus'], 'done')
+
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'reopen-after-reading'}), job.workspaceId, job.id, {action: 'reopen'})
+    const replay = await send(f, text, 'readback-done')
+    expect(replay).toMatchObject({order: {id: job.id, status: 'waiting'}, message: expect.stringContaining('当前状态为等待中')})
+    expect(metadata({action: 'close_order'}, replay)).not.toHaveProperty(['dsh-chief/workspace', 'orderStatus'])
+    expect(judge).not.toHaveBeenCalled()
+  })
+
+  it('旧提醒发出以后才出现的同名工单不能代替原单', async () => {
+    vi.useFakeTimers({toFake: ['Date']})
+    try {
+      vi.setSystemTime(new Date(Number(at) - 1_000))
+      const f = host({orderJudge: async () => 'close'})
+      const first = createOrder(f, '发布说明核对')
+      emitLegacy(f, first.title)
+      vi.setSystemTime(new Date(Number(at) + 5_000))
+      f.workspaceStore.act(mutationKey(['action'], {requestId: 'close-old'}), first.workspaceId, first.id, {action: 'cancel'})
+      const second = createOrder(f, first.title)
+      expect(await send(f, text, 'old-same-title')).toMatchObject({order: {id: first.id, status: 'closed'}})
+      expect(f.workspaceStore.delegation(second.workspaceId, second.id).status).toBe('accepted')
+    } finally { vi.useRealTimers() }
+  })
+
+  it('点名的标题无法核对时，不会关闭最近提醒里另一张唯一的单', async () => {
+    const judge = vi.fn<CommandJudge>(async () => 'close')
+    const f = host({orderJudge: judge})
+    const recent = createOrder(f, '待归档的报告')
+    const short = createOrder(f, '甲单')
+    emitLegacy(f, recent.title)
+    await expect(send(f, '关闭已经改名的档案核对单', 'missing-title', {order_target_quote: '档案核对单'})).rejects.toThrow('无法核对主人点名的工单')
+    await expect(send(f, '关闭甲单', 'short-unquoted', {order_target_quote: short.title})).rejects.toThrow('无法核对主人点名的工单')
+    expect(f.workspaceStore.delegation(recent.workspaceId, recent.id).status).toBe('accepted')
+    expect(judge).not.toHaveBeenCalled()
+    expect(await send(f, '关闭「甲单」', 'short-quoted', {order_target_quote: short.title})).toMatchObject({order: {id: short.id, status: 'closed'}})
+  })
+
+  it('旧提醒无法区分改名之前的同名工单，不会绑定到借用旧工作区名称的另一张单', async () => {
+    vi.useFakeTimers({toFake: ['Date']})
+    try {
+      vi.setSystemTime(new Date(Number(at) - 1_000))
+      const f = host({orderJudge: async () => 'close'})
+      const first = createOrder(f, '发布说明核对')
+      const second = createOrder(f, first.title, '项目二')
+      emitLegacy(f, first.title)
+      vi.setSystemTime(new Date(Number(at) + 5_000))
+      for (const [order, name] of [[first, '南桥档案的新名称'], [second, sampleWorkspace]] as const) {
+        const body = {requestId: 'rename-' + order.id, name}
+        f.workspaceStore.updateWorkspace(mutationKey(['workspace', order.workspaceId, 'name'], body), order.workspaceId, body)
+      }
+      await expect(send(f, text, 'ambiguous-legacy-names')).rejects.toThrow('无法从这段来源确认原工单')
+      expect(f.workspaceStore.delegation(first.workspaceId, first.id).status).toBe('accepted')
+      expect(f.workspaceStore.delegation(second.workspaceId, second.id).status).toBe('accepted')
+    } finally { vi.useRealTimers() }
+  })
+
+  it('多张工单的提醒需要点明目标，并阻止用已变更代次的提醒关闭工单', async () => {
+    const f = host({orderJudge: async () => 'close'})
+    const first = createOrder(f, '发布说明核对'), second = createOrder(f, '访谈清单整理')
+    f.orderNotices.enqueue(key, '工单汇总', at, undefined, {schedule: {...schedule, content: 'open-orders', openOrders: {
+      total: 2, shown: [first, second].map(order => ({workspaceId: order.workspaceId, orderId: order.id, generation: order.generation})),
+    }}})
+    await expect(send(f, text, 'ambiguous-reply', {work_order_id: first.id})).rejects.toThrow('多张工单')
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'change-second'}), second.workspaceId, second.id, {action: 'pause'})
+    const original = {kind: 'schedule', id: key} as const
+    const words = '关闭「访谈清单整理」'
+    await f.intake.submit({scope, requestId: 'old-generation', text: words, replySource: original}, {channel: 'chat', sessionId: 'hq',
+      reply: {source: original, trace: 'initial', resolve: async () => ({source: original, author: '接口人', text: '工单汇总', at: at.toISOString()})}})
+    await expect(send(f, words, 'old-generation')).rejects.toThrow('提醒发出后这张工单已变更')
+    expect(f.workspaceStore.delegation(second.workspaceId, second.id)).toMatchObject({status: 'waiting', paused: true})
+    expect(await send(f, '关闭发布说明核对这张单', 'different-explicit', {order_target_quote: first.title})).toMatchObject({order: {id: first.id, status: 'closed'}})
+  })
+
+  it('判断期间工单变更时要求重新确认，连同周期安排一起关闭须得到明确授权', async () => {
+    const firstRead = Promise.withResolvers<'close'>()
+    const judge = vi.fn<CommandJudge>(async ({text: words}) => words === text ? firstRead.promise
+      : words.includes('停止') ? 'complete-and-stop-schedule' : 'complete')
+    const f = host({orderJudge: judge})
+    const job = createOrder(f, '按周整理供应商数据')
+    emitLegacy(f, job.title)
+    const pending = send(f, text, 'while-changing')
+    await vi.waitFor(() => expect(judge.mock.calls).toHaveLength(1))
+    f.workspaceStore.act(mutationKey(['action'], {requestId: 'pause-concurrently'}), job.workspaceId, job.id, {action: 'pause'})
+    firstRead.resolve('close')
+    await expect(pending).rejects.toThrow('工单已变更')
+    const generation = f.workspaceStore.delegation(job.workspaceId, job.id).generation
+    f.workspaceStore.saveFollowup(job.workspaceId, job.id, generation, mutationKey(['schedule'], {requestId: 'weekly-cycle'}), state => {
+      state.schedule = {enabled: true, weekday: 1, time: '09:00', enabledAt: at.toISOString(), revision: 'revision-1'}
+      return undefined
+    })
+    expect(await send(f, '可以收单', 'needs-cycle-confirmation', {action: 'complete_order'})).toMatchObject({
+      confirmation: 'complete-and-stop-schedule', order: {id: job.id, status: 'waiting'},
+    })
+    expect(f.workspaceStore.hasSchedule(job)).toBe(true)
+    expect(await send(f, '可以收单并停止这张工单的周期安排', 'yes-cycle-confirmation', {action: 'complete_order'})).toMatchObject({order: {id: job.id, status: 'done'}})
+    expect(f.workspaceStore.hasSchedule(job)).toBe(false)
+  })
+
+  it('拒绝借当前列表中的任意 ID 选定工单，并以主人的整句话核对关闭或完成意图', async () => {
+    const judge = vi.fn<CommandJudge>(async ({text: words}) => words === '可以收单' ? 'complete' : 'other')
+    const f = host({orderJudge: judge})
+    const job = createOrder(f, '报告归档')
+    await expect(send(f, text, 'unbound', {work_order_id: job.id})).rejects.toThrow('没有指向可核对的工单')
+    emitLegacy(f, job.title)
+    for (const words of ['不要关闭这张单', '如何关闭这个工单？', '“关闭这张单”是一句示例']) {
+      await expect(send(f, words, 'no-' + words.length)).rejects.toThrow('没有明确授权')
+    }
+    await expect(send(f, '不要关闭这张单', 'wrong-quote', {order_action_quote: '现在关闭这张单'})).rejects.toThrow('照录')
+    expect(await send(f, '可以收单', 'done', {action: 'complete_order'})).toMatchObject({order: {id: job.id, status: 'done'}})
+    expect(judge.mock.calls.map(call => call[0].text)).toEqual(['不要关闭这张单', '如何关闭这个工单？', '“关闭这张单”是一句示例', '可以收单'])
+  })
+
+  it('两条提醒中沿用显式选中的老提醒，较新的提醒无法替代它', async () => {
+    const f = host({orderJudge: async () => 'close'})
+    const first = createOrder(f, '较早的测试提醒'), later = createOrder(f, '较新的测试提醒')
+    emitLegacy(f, first.title)
+    const nextKey = 'schedule:orders:2030-12-04T09:01'
+    f.orderNotices.enqueue(nextKey, '新的工单提醒', new Date(Number(at) + 10_000), undefined, {schedule: {...schedule, content: 'open-orders',
+      openOrders: {total: 1, shown: [{workspaceId: later.workspaceId, orderId: later.id, generation: later.generation}]}}})
+    const source = {kind: 'schedule', id: key} as const
+    await f.intake.submit({scope, requestId: 'selected-origin', text, replySource: source}, {channel: 'chat', sessionId: 'hq',
+      reply: {source, trace: 'initial', resolve: async () => ({source, author: '接口人', text: f.orderNotices.get(key)!.text, at: at.toISOString()})}})
+    await expect(send(f, text, 'selected-origin', {work_order_id: later.id})).rejects.toThrow('与主人指向的工单不同')
+    expect(await send(f, text, 'selected-origin')).toMatchObject({order: {id: first.id, status: 'closed'}})
+    expect(f.workspaceStore.delegation(later.workspaceId, later.id).status).toBe('accepted')
+  })
+})
 
 describe('从接口人查找工作区并执行日常操作', () => {
   const exactQuestion = '问一下三家供应商的报价怎么比。含税价、质保和到货周期都核对一下。'

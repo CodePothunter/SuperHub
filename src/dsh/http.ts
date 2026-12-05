@@ -16,8 +16,10 @@ import { join, relative, sep } from 'node:path'
 import type { OwnerTarget } from '../core/engine.ts'
 import type { Worklines } from './worklines.ts'
 import type { LiaisonChat } from './chat.ts'
+import { INITIAL_LIAISON_TRACE } from './liaison-traces.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import { isMessageReplySource, type MessageReplySource } from '../core/message-reply.ts'
 import type { LiaisonSeen } from './liaison-seen.ts'
 import { deliveryDocument, discussionView, documentView, type Discussions } from './discussions.ts'
 import type { CustomStore } from './custom-store.ts'
@@ -275,11 +277,17 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       if (path === '/chat') {
         const trace = url.searchParams.get('trace')
         const page = pageQuery(url.searchParams)
-        if (trace !== null) {
-          deps.superhub?.checkScope(url.searchParams.get('scope'))
-          if (!trace || trace.length > 120) return json(res, 400, { error: '对话版本标识不合法' }), true
+        const notice = url.searchParams.get('aroundNotice'), discussion = url.searchParams.get('aroundDiscussion')
+        const aroundSource = notice !== null ? {kind:'schedule',id:notice} : discussion !== null ? {kind:'discussion',id:discussion} : undefined
+        if (aroundSource && (!isMessageReplySource(aroundSource) || notice !== null && discussion !== null || page?.before || page?.after || page?.around)) {
+          return json(res, 400, { error: '请选择一条有效的消息定位' }), true
         }
-        const view = trace === null ? await deps.chat.view(page) : await deps.chat.view(page, trace)
+        if (trace !== null || aroundSource) {
+          deps.superhub?.checkScope(url.searchParams.get('scope'))
+          if (trace !== null && (!trace || trace.length > 120)) return json(res, 400, { error: '对话版本标识不合法' }), true
+        }
+        const view = aroundSource ? await deps.chat.view(page, trace ?? undefined, aroundSource as MessageReplySource)
+          : trace === null ? await deps.chat.view(page) : await deps.chat.view(page, trace)
         return json(res, 200, { ...view, ...deps.superhub && { scope: deps.superhub.scope } }), true
       }
       if (path === '/chat/source' && deps.superhub) {
@@ -382,8 +390,17 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       const mode = body.mode === 'queue' || body.mode === 'steer' ? body.mode : 'auto'
       const sessionId = text(body.sessionId, 100) || undefined
       if (body.expectedTraceId !== undefined && typeof body.expectedTraceId !== 'string') return done(400, { error: '对话版本标识不合法' })
-      deps.chat.assertTrace(opt(body.expectedTraceId))
-      const trace = deps.chat.activeTrace()
+      const replySource = body.replySource
+      const expectedTrace = opt(body.expectedTraceId)
+      if (replySource === undefined) deps.chat.assertTrace(expectedTrace)
+      const trace = replySource === undefined ? deps.chat.activeTrace() : expectedTrace ?? INITIAL_LIAISON_TRACE
+      if (replySource !== undefined) {
+        if (!owner) return done(403, {error: '需要主人身份才能引用接口人对话'})
+        if (!deps.superhub) return done(503, {error: '当前宿主无法发送引用回复'})
+        if (!isMessageReplySource(replySource) || replySource.kind === 'workspace') return done(400, {error: '请选择接口人对话中的原消息'})
+        deps.superhub.checkScope(body.scope)
+        if (!sessionId || sessionId !== body.sessionId) return done(409, {error: '请刷新接口人对话后重新发送引用'})
+      }
       let inputAttachments: ChatInputAttachment[] | undefined
       if (body.inputAttachments !== undefined) {
         if (!owner) return done(403, { error: '需要主人身份才能发送聊天附件' })
@@ -398,8 +415,10 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
         deps.chat.assertSession(sessionId)
         const requestId = body.request_id ?? body.requestId
         // 每一句原话都交给接口人理解，系统不预先分类；原话回执记下原话，接口人登记的工作随后挂在它下面。
-        const receipt = await deps.superhub.submit({ ...body, requestId }, { channel: 'chat', sessionId, chatMode: mode, inputAttachments })
+        const receipt = await deps.superhub.submit({ ...body, requestId }, { channel: 'chat', sessionId, chatMode: mode, inputAttachments,
+          ...replySource && {reply: {source: replySource, trace, resolve: () => deps.chat.replyForSend(sessionId!, trace, replySource)}} })
         if (receipt.items.every(item => item.state === 'conversation')) {
+          if (replySource && !deps.superhub.conversationDelivered(receipt.id)) deps.chat.assertTrace(trace)
           await deps.superhub.deliver(receipt.id, receipt.items[0]!.id, receipt.source.text, receipt.source.requestId,
             (said, id, refs) => deps.chat.say(said, mode, sessionId, id, refs, trace))
         }

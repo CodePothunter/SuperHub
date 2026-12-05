@@ -29,12 +29,18 @@ export interface Notice {
 }
 
 export interface NoticeOrder { workspaceId: string; orderId: string; orderDeletedAt?: string }
+export interface OpenOrdersNotice {
+  total: number
+  shown: (NoticeOrder & { generation: number })[]
+}
 export interface NoticeSchedule {
   id: string
   title: string
   when: string
   /** 产出时安排的内容类别。旧记录没有这一项。 */
   content?: ScheduleContent
+  /** Exactly the complete order rows printed in an open-orders summary. */
+  openOrders?: OpenOrdersNotice
 }
 
 const KEEP = 400
@@ -54,6 +60,8 @@ export class Outbox {
   }
 
   has(key: string): boolean { return this.notices.some(n => n.key === key) }
+
+  get(key: string): Notice | undefined { return this.notices.find(n => n.key === key) }
 
   /** 放进发件箱；同一个 key 说过就不再说。正文默认最长 600 字，定时安排的汇总可放宽（maxLength）。 */
   enqueue(key: string, text: string, now: Date, ticketId?: string,

@@ -5,13 +5,14 @@ import { COMMAND_MAX_CHARS, completionCandidate, judgeCommand, llmCommandJudge, 
 describe('which owner words the liaison reads first', () => {
   it.each([
     '可以收单', '没问题了 可以收单', '完成了', '这单结束', '收了吧', 'OK 收单', '没问题了收了吧', 'ok', '可以了，收工', '搞定了',
+    '关闭这张单', '可以关闭这个工单', '这项查询不用做了，取消工单', '不要关闭这张单', '如何关闭这个工单？',
     // Possibly accepting the delivery: read too, so the liaison can ask.
     '可以验收了', '看着可以', '没问题', '差不多了', '行吧', '行吧，就这样',
   ])('reads %j', text => expect(completionCandidate(text)).toBe(true))
 
   it.each([
     '把第三题改成表格', '完成第三题后再检查', '做完第二题之后再交给我', '结束前再跑一遍测试吧', '', '   ',
-    '请继续写第三章', 'look at the book', 'token 数量统计', '跑一下测试，运行吧', '那就执行吧', '差不多',
+    '请继续写第三章', 'look at the book', 'token 数量统计', '跑一下测试，运行吧', '那就执行吧', '差不多', '关闭弹窗', '完成后再关闭窗口',
     // Long words are instructions, even with completion wording.
     '第三题的表格还要再改一下，改完以后把结论写在最后一节，然后可以收单' + '。'.repeat(10),
   ])('sends %j straight to the executor', text => expect(completionCandidate(text)).toBe(false))
@@ -26,6 +27,8 @@ describe('which owner words the liaison reads first', () => {
 describe('the liaison\'s reading', () => {
   it('accepts only a JSON object with a known intent', () => {
     expect(parseCommandIntent('{"intent":"complete"}')).toBe('complete')
+    expect(parseCommandIntent('{"intent":"close"}')).toBe('close')
+    expect(parseCommandIntent('{"intent":"complete-and-stop-schedule"}')).toBe('complete-and-stop-schedule')
     expect(parseCommandIntent('判断：{"intent": "ambiguous"} 完')).toBe('ambiguous')
     expect(parseCommandIntent('{"intent":"other"}')).toBe('other')
     for (const text of ['complete', '{"intent":"done"}', '{intent:complete}', '{"verdict":"complete"}', '']) expect(parseCommandIntent(text)).toBeUndefined()
@@ -99,6 +102,7 @@ describe('the liaison\'s reading', () => {
     expect(calls[0]).toMatchObject({model: 'liaison-model', tools: []})
     expect(calls[0]!.system).toContain('"intent"')
     expect(calls[0]!.system).toContain('完成第三题后再检查')
+    expect(calls[0]!.system).toContain('单说“结束”选 ambiguous')
     const prompt = JSON.parse((calls[0]!.messages[0] as {content: {text: string}[]}).content[0]!.text)
     expect(prompt).toEqual({工单: '方舟八题', 结果约定: '八题全部答完', 最近交付: '八题已全部作答', 主人这句话: '没问题了 可以收单'})
     answer = '我觉得可以'

@@ -2,9 +2,10 @@ import { isEngagementReporting, type EngagementDecision, type EngagementReportin
 import { mergeMemoryRefs, type MemoryRef } from '../core/personal-memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import type { MessageReply } from '../core/message-reply.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
+import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
 import { CODING_PERMISSIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
 import { isWorkspaceColor, WORKSPACE_COLORS, type WorkspaceColor } from '../core/workspace-colors.ts'
@@ -31,6 +32,7 @@ interface Turn {
   hash: string
   sessionId: string
   traceId?: string
+  replySource?: MessageReply
   state: 'pending' | 'sent' | 'unknown' | 'unsent'
   reserved: { id: string; generation: number }[]
   at: string
@@ -48,13 +50,15 @@ interface QueuedFollow { kind: 'follow'; hash: string; state: 'queued' | 'stoppe
  */
 interface Interjected {
   kind: 'interject'; hash: string; sessionId: string; parent?: string; workOrderId: string | null; generation?: number; text: string
+  traceId?: string
+  replySource?: MessageReply
   staffToken?: string; at: string; state: 'steering' | 'steered' | 'queued' | 'unsent' | 'stopped' | 'unknown'; reason?: string
   /** Said while the turn `mergedInto` waited for its project directory: part of that turn's input, no budget of its own. */
   mergedInto?: string
 }
 interface FollowupReceipt { kind: 'followup'; hash: string; reportId?: string }
 /** Owner words said in a roster group (one ledger line, found again by its request id), or held words handed to it. */
-interface GroupSaid { kind: 'group-say'; hash: string; sessionId: string; at: string; traceId?: string }
+interface GroupSaid { kind: 'group-say'; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
 type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupReceipt | GroupSaid | {kind: 'notice-read'; hash: string}
   | {kind: 'trace-edit'; hash: string; traceId: string; sessionId: string}
 /**
@@ -136,11 +140,12 @@ const dialogueRef = (requestId: string) => 'liaison-question-' + workspaceFinger
  */
 export interface AssignmentStart {
   staffToken?:string; kind?: 'follow' | 'interject'; workspaceId: string; sessionId: string; delegationId?: string; generation: number; requestId: string; text: string; hash?: string
+  replySource?: MessageReply
   /** The turn waits for another turn using the same project directory; `waitingSince` keeps the queue order across restarts. */
   waitingFor?: V2DirectoryWait
   waitingSince?: string
   /** Owner words said while this turn waited; they go with it. */
-  merged?: { id: string; text: string }[]
+  merged?: V2Interjection[]
 }
 export type InterjectionState = Interjected['state']
 /** The liaison's hand-over for a turn it speaks (`handoff` absent: the turn text is the liaison's own words). */
@@ -165,33 +170,42 @@ export interface AcceptanceRecord {
   group?: { batchId: string; done: string[]; results: number[] }
 }
 /**
- * Owner words on an order the liaison read as being about the order itself (completing it), keyed by their request id.
- * They are never dispatched on their own: `completed` finished the order at once; `held` waits for the owner's choice
- * (`resolved`: `complete` or `forward`, the only way the words reach the executor, with their own request id). A
+ * Owner words about completing or closing the order itself, keyed by their request id.
+ * They are never dispatched on their own: `completed` or `closed` ends the order at once; `held` waits for a choice
+ * (`resolved`: `complete`, `cancel`, or `forward`, the only way the words reach the executor). A
  * completion by words can be undone once from its message (`resolved: reopen`). The owner's words and the liaison's
  * note are posted after the decision is saved (`ownerMessageId`, `noteMessageId` once they are in the conversation).
  */
 export interface OwnerCommand {
   inputAttachments?: ChatInputAttachment[]
+  replySource?: MessageReply
   traceId?: string
   workspaceId: string; sessionId: string; orderId: string; generation: number; text: string; hash: string; at: string
   /** The liaison's reading (`failed`: no reading, treated as ambiguous; `reason` says why). */
-  judged: 'complete' | 'ambiguous' | 'failed'
+  judged: 'complete' | 'close' | 'ambiguous' | 'failed'
   reason?: string
+  /** For unresolved cancellation language, offer the cancellation action instead of completion. */
+  closeChoice?: true
   /** The order had an enabled recurring schedule when the words were read. */
   scheduled?: true
-  outcome: 'completed' | 'held'
-  resolved?: { kind: 'complete' | 'forward' | 'reopen'; at: string }
+  outcome: 'completed' | 'closed' | 'held'
+  resolved?: { kind: 'complete' | 'cancel' | 'forward' | 'reopen'; at: string }
   ownerMessageId?: string
   noteMessageId?: string
 }
 /** Liaison wording when it acts on (or asks about) the owner's words about the order itself. */
 export const commandText = {
   completed: '已按你的话收单。',
+  closed: '已按你的话关闭工单。',
   held: (judged: OwnerCommand['judged'], scheduled: boolean) => (scheduled
     ? '这张工单有启用中的周期安排，我没有直接收单。'
     : judged === 'failed' ? '我没能确认这句话是不是要收单。' : '这句话像是在确认收单，但不够明确。')
     + '这句话还没有发给执行者，请选择' + (scheduled ? '收单并停止周期安排' : '确认收单') + '，或继续交给执行者。',
+  message(row: OwnerCommand) {
+    if (row.outcome !== 'held') return commandText[row.outcome]
+    if (row.closeChoice) return '我没能确认这句话是不是要关闭工单。这句话还没有发给执行者，请选择确认关闭工单，或继续交给执行者。'
+    return commandText.held(row.judged, !!row.scheduled)
+  },
 }
 export type AcceptanceOutcome = {kind: 'failed' | 'skipped'; reason: string} | {kind: 'verdict'; verdict: 'pass' | 'gap'; message: string; gaps: string[]}
 /** The longest hand-over the liaison writes in its own words. */
@@ -242,7 +256,7 @@ function dropStart(board: Board, start: AssignmentStart) {
   }
 }
 /** Owner words for a busy session, checked like a turn of the order (`parent`: the turn they were said into). */
-function recordInterjection(board: Board, mutation: Mutation, session: V2Session, workOrderId: string | undefined, parent: string | undefined, text: string, staffToken?: string) {
+function recordInterjection(board: Board, mutation: Mutation, session: V2Session, workOrderId: string | undefined, parent: string | undefined, text: string, staffToken?: string, replySource?: MessageReply) {
   if (board.receipts[mutation.key]) return workspaceError(409, '这条请求已用于另一项操作，请重新确认')
   writable(board, session.workspaceId)
   if (findSession(board, session.workspaceId, session.id).closed) return workspaceError(409, '这场会话已关闭，重新打开原会话即可继续补充')
@@ -254,7 +268,7 @@ function recordInterjection(board: Board, mutation: Mutation, session: V2Session
     generation = d.generation
   }
   const receipt: Interjected = {kind: 'interject', hash: mutation.hash, sessionId: session.id, ...(parent && {parent}), workOrderId: workOrderId ?? null,
-    ...(generation !== undefined && {generation}), text, ...(staffToken && {staffToken}), at: now(), state: 'steering'}
+    ...(generation !== undefined && {generation}), text, ...(staffToken && {staffToken}), ...replySource && {replySource,traceId:session.traceId}, at: now(), state: 'steering'}
   board.receipts[mutation.key] = receipt
   return receipt
 }
@@ -278,7 +292,8 @@ function queueRow(board: Board, id: string): {state: 'queued'} | {state: 'unsent
     }
   }
   starts.push({kind: 'interject', ...(receipt.staffToken && {staffToken: receipt.staffToken}), workspaceId: session.workspaceId, sessionId: session.id,
-    ...(order && {delegationId: order.id}), generation: order?.generation ?? 0, requestId: id, text: receipt.text, hash: receipt.hash})
+    ...(order && {delegationId: order.id}), generation: order?.generation ?? 0, requestId: id, text: receipt.text, hash: receipt.hash,
+    ...receipt.replySource && {replySource: receipt.replySource}})
   receipt.state = 'queued'
   // The words run next: a review of the turn they missed must not send its own follow-up ahead of or after them.
   ownerFirst(board, session.id, order?.id, true)
@@ -302,6 +317,18 @@ function finishOrder(board: Board, order: V2Delegation, at: Date, by: 'owner' | 
   order.reason = by === 'owner-words' ? '你已在对话中说明可以收单' : '你已确认收单'
   ownerFirst(board, order.sessionId, order.id, true)
 }
+function closeOrder(board: Board, order: V2Delegation, reason: string) {
+  order.status = 'closed'
+  order.reason = reason
+  delete order.paused
+  ownerFirst(board, order.sessionId, order.id, true)
+}
+function stopOrderSchedule(board: Board, orderId: string) {
+  const schedule = board.followups?.[orderId]?.schedule
+  if (!schedule?.enabled) return
+  schedule.enabled = false
+  schedule.revision = randomUUID()
+}
 /** A new generation of the order's instructions: work accepted for the old one stops. */
 function advance(board: Board, order: V2Delegation) {
   order.generation++
@@ -322,7 +349,13 @@ function messageOrigin(board: Board, order: V2Delegation, from: unknown, action:
   if (command) {
     const [requestId, row] = command
     if (choiceTaken(board, requestId, row)) return stale()
-    if (action === 'complete' && row.outcome === 'held' && order.status !== 'done') return {kind: 'command' as const, requestId, row}
+    if (row.outcome === 'held' && !orderEnded(order)) {
+      if (!row.closeChoice && action === 'complete') return {kind: 'command' as const, requestId, row}
+      if (row.closeChoice && action === 'cancel' && order.generation === row.generation
+        && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (board.dialogueTraces?.[row.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE)) {
+        return {kind: 'command' as const, requestId, row}
+      }
+    }
     if (action === 'reopen' && row.outcome === 'completed' && order.status === 'done' && order.completedFrom === requestId) return {kind: 'command' as const, requestId, row}
     return stale()
   }
@@ -334,7 +367,7 @@ function messageOrigin(board: Board, order: V2Delegation, from: unknown, action:
   return workspaceError(404, '这张工单的对话里没有这条消息')
 }
 /** The choices of the liaison messages of a session with their current state. */
-const ACTION_LABEL = {complete: '确认收单', completeSchedule: '收单并停止周期安排', reopen: '撤销', forward: '继续交给执行者'}
+const ACTION_LABEL = {complete: '确认收单', completeSchedule: '收单并停止周期安排', cancel: '确认关闭工单', reopen: '撤销', forward: '继续交给执行者'}
 /** Why a finished, cancelled or paused order takes no more turns. */
 export const stoppedReason = (order: V2Delegation) => order.status === 'done' ? '这张工单已完成，重新打开后才能继续' : '关联工单已取消或暂停，请先查看工单'
 /** Request ids of the liaison's automatic follow-ups after its acceptance review. */
@@ -1000,6 +1033,21 @@ export class WorkspaceV2Store {
     return this.reference(workspaceId, 'order', orderId)?.title
   }
 
+  /** Match a historical order reference without replacing it with a similarly named live order. */
+  orderReferences() {
+    this.current()
+    return this.board.delegations.filter(order => !this.isRetiredOrder(order.id))
+  }
+
+  /** An already handled liaison turn stays bound even if the source summary ages out. Validate its hash before replay. */
+  liaisonOrderActionRef(requestId: string) {
+    this.current()
+    const receipt = this.board.receipts['req-' + requestId]
+    if (receipt?.kind === 'mutation' && 'delegation' in receipt.result) {
+      return {workspaceId: receipt.result.delegation.workspaceId, orderId: receipt.result.delegation.id}
+    }
+  }
+
   /** Old liaison assignments can be identified by their joint workspace/order/session receipt and unchanged auto-generated labels. */
   restoreAssignmentBriefs(ownerSources:() => {requestId:string;text:string}[], evidence?:V2DialogueSource['briefEvidence']) {
     type Assignment = {workspace:V2Workspace;delegation:V2Delegation;session:V2Session}
@@ -1531,28 +1579,37 @@ export class WorkspaceV2Store {
    * an enabled recurring schedule); anything else holds the words for the owner's choice. Undefined when the words are
    * already on their way to the executor or the order cannot take them any more (the usual path then answers).
    */
-  recordCommand(mutation: Mutation, session: V2Session, orderId: string, text: string, judged: OwnerCommand['judged'], reason?: string, at = new Date(), inputAttachments?: ChatInputAttachment[]):
-    {command: OwnerCommand; requestId: string; completed: boolean} | undefined {
+  recordCommand(mutation: Mutation, session: V2Session, orderId: string, text: string, reading: {
+    judged: OwnerCommand['judged'] | 'complete-and-stop-schedule'; reason?: string; holdClose?: true; expectedGeneration: number
+  }, at = new Date(), inputAttachments?: ChatInputAttachment[], replySource?: MessageReply):
+    {command: OwnerCommand; requestId: string; changed: boolean} | undefined {
     const past = this.command(mutation)
-    if (past) return {command: past, requestId: mutation.id, completed: false}
+    if (past) return {command: past, requestId: mutation.id, changed: false}
     if (this.board.receipts[mutation.key]) return
     writable(this.board, session.workspaceId)
     const order = this.delegation(session.workspaceId, orderId)
+    if (order.generation !== reading.expectedGeneration) return workspaceError(409, '工单已变更，请刷新后确认')
     if (order.sessionId !== session.id || orderEnded(order) || findSession(this.board, session.workspaceId, session.id).closed) return
     return this.commit(board => {
       const job = findDelegation(board, session.workspaceId, orderId)
       const scheduled = !!board.followups?.[job.id]?.schedule?.enabled
-      const complete = judged === 'complete' && !scheduled
+      const meaning = reading.judged
+      const stopSchedule = meaning === 'complete-and-stop-schedule'
+      const judged = stopSchedule ? 'complete' : meaning
+      const outcome = judged === 'close' ? 'closed' : judged === 'complete' && (!scheduled || stopSchedule) ? 'completed' : 'held'
       const command: OwnerCommand = {workspaceId: session.workspaceId, sessionId: session.id, orderId, generation: job.generation, text, hash: mutation.hash,
         ...session.traceId && {traceId: session.traceId},
-        at: at.toISOString(), judged, ...(reason && {reason}), ...(scheduled && {scheduled: true as const}), outcome: complete ? 'completed' : 'held',
-        ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)}}
+        at: at.toISOString(), judged, ...(reading.reason && {reason: reading.reason}), ...(scheduled && {scheduled: true as const}), outcome,
+        ...(reading.holdClose && outcome === 'held' && {closeChoice: true as const}),
+        ...(inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)}), ...(replySource && {replySource: structuredClone(replySource)})}
       ;(board.commands ??= {})[mutation.id] = command
-      if (complete) {
+      if (outcome === 'completed') {
         finishOrder(board, job, at, 'owner-words', mutation.id)
-        advance(board, job)
+        if (stopSchedule) stopOrderSchedule(board, job.id)
       }
-      return {command: structuredClone(command), requestId: mutation.id, completed: complete}
+      if (outcome === 'closed') closeOrder(board, job, '你已在对话中要求关闭这张工单')
+      if (outcome !== 'held') advance(board, job)
+      return {command: structuredClone(command), requestId: mutation.id, changed: outcome !== 'held'}
     })
   }
 
@@ -1678,16 +1735,20 @@ export class WorkspaceV2Store {
       const resolved = choiceTaken(this.board, requestId, row) ? row.resolved : undefined
       const done = resolved && {done: {at: resolved.at}}
       if (row.ownerMessageId && resolved?.kind !== 'forward') {
-        held[row.ownerMessageId] = row.outcome === 'completed' || resolved?.kind === 'complete' ? 'completed' : order.deletedAt || orderEnded(order) ? 'kept' : 'choosing'
+        held[row.ownerMessageId] = row.outcome === 'closed' || resolved?.kind === 'cancel' ? 'closed'
+          : row.outcome === 'completed' || resolved?.kind === 'complete' ? 'completed' : order.deletedAt || orderEnded(order) ? 'kept' : 'choosing'
       }
       if (!row.noteMessageId) continue
       if (order.deletedAt && !done) continue
+      if (row.outcome === 'closed') continue
       if (row.outcome === 'completed') {
         // Undo stays offered while this completion stands; reopened (or completed again) elsewhere, the note has no button.
         if (resolved || order.status === 'done' && order.completedFrom === requestId) actions[row.noteMessageId] = [{kind: 'reopen', label: ACTION_LABEL.reopen, ...done}]
       } else if (resolved?.kind === 'complete') actions[row.noteMessageId] = [{...completeAction(order), ...done}]
+      else if (resolved?.kind === 'cancel') actions[row.noteMessageId] = [{kind: 'cancel', label: ACTION_LABEL.cancel, ...done}]
       else if (resolved?.kind === 'forward') actions[row.noteMessageId] = [{kind: 'forward', label: ACTION_LABEL.forward, messageId: row.ownerMessageId ?? requestId, ...done}]
-      else actions[row.noteMessageId] = [completeAction(order), {kind: 'forward', label: ACTION_LABEL.forward, messageId: row.ownerMessageId ?? requestId}]
+      else actions[row.noteMessageId] = [row.closeChoice ? {kind: 'cancel', label: ACTION_LABEL.cancel} : completeAction(order),
+        {kind: 'forward', label: ACTION_LABEL.forward, messageId: row.ownerMessageId ?? requestId}]
     }
     for (const row of Object.values(this.board.acceptances ?? {})) {
       const order = orderOf(row)
@@ -2288,7 +2349,7 @@ export class WorkspaceV2Store {
    * Owner words in a roster group (`mutation` is the owner's request): recorded before the line is written, so a retry
    * finds the same line instead of saying it twice. Checked like a turn: the session is open, the order can take words.
    */
-  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string) {
+  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply) {
     const traceId = this.assertActiveTrace(session, session.traceId)
     if (workOrderId) this.delegation(session.workspaceId, workOrderId)
     const saved = this.receipt(mutation)
@@ -2305,7 +2366,7 @@ export class WorkspaceV2Store {
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
       }
-      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId}
+      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, ...replySource && {replySource}}
     })
   }
 
@@ -2389,7 +2450,7 @@ export class WorkspaceV2Store {
     })
   }
 
-  act(mutation: Mutation, workspaceId: string, id: string, body: Body, at = new Date()) {
+  act(mutation: Mutation, workspaceId: string, id: string, body: Body, at = new Date(), recordEnded = false) {
     const current = this.delegation(workspaceId, id)
     if (body.action !== 'complete' && body.action !== 'cancel' || body.from !== undefined) this.session(workspaceId, current.sessionId)
     return this.write(mutation, board => {
@@ -2399,6 +2460,7 @@ export class WorkspaceV2Store {
         return workspaceError(409, '工单已变更，请重新打开后确认')
       }
       const action = body.action
+      if (recordEnded && orderEnded(delegation)) return {delegation}
       if (delegation.status === 'closed') {
         if (action === 'cancel') return { delegation }
         return workspaceError(409, '这张工单已经关闭')
@@ -2432,17 +2494,12 @@ export class WorkspaceV2Store {
           delete delegation.reason
           break
         case 'cancel':
-          delegation.status = 'closed'
-          delegation.reason = field(body.reason, '取消理由', 2000, '你已取消这张工单')
-          delete delegation.paused
+          closeOrder(board, delegation, field(body.reason, '取消理由', 2000, '你已取消这张工单'))
+          if (origin?.kind === 'command') origin.row.resolved = {kind: 'cancel', at: at.toISOString()}
           break
         case 'complete': {
           finishOrder(board, delegation, at, 'owner', origin?.kind === 'command' ? origin.requestId : undefined)
-          const schedule = board.followups?.[id]?.schedule
-          if (body.stopSchedule === true && schedule?.enabled) {
-            schedule.enabled = false
-            schedule.revision = randomUUID()
-          }
+          if (body.stopSchedule === true) stopOrderSchedule(board, id)
           if (origin?.kind === 'command') origin.row.resolved = {kind: 'complete', at: at.toISOString()}
           if (origin?.kind === 'acceptance') origin.row.completedAt = at.toISOString()
           break
@@ -2600,15 +2657,15 @@ export class WorkspaceV2Store {
    * Record owner words for the running turn `parent` (absent: no turn can take them, they go to the next one). Checked
    * like a turn of the order, but no budget is used unless they are queued.
    */
-  interject(mutation: Mutation, session: V2Session, workOrderId: string | undefined, parent: string | undefined, text: string, staffToken?: string) {
-    this.commit(board => { recordInterjection(board, mutation, session, workOrderId, parent, text, staffToken) })
+  interject(mutation: Mutation, session: V2Session, workOrderId: string | undefined, parent: string | undefined, text: string, staffToken?: string, replySource?: MessageReply) {
+    this.commit(board => { recordInterjection(board, mutation, session, workOrderId, parent, text, staffToken, replySource) })
   }
 
   /** Words still waiting for the outcome of the turn they were sent into. */
   steering(sessionId: string, parent: string) {
     this.current()
     return Object.entries(this.board.receipts).flatMap(([key, r]) => r.kind === 'interject' && r.sessionId === sessionId && r.parent === parent && r.state === 'steering'
-      ? [{id: key.slice('req-'.length), text: r.text, workOrderId: r.workOrderId ?? undefined}] : [])
+      ? [{id: key.slice('req-'.length), text: r.text, workOrderId: r.workOrderId ?? undefined, ...r.replySource && {replySource: r.replySource}}] : [])
   }
 
   interjection(id: string): Interjected | undefined {
@@ -2637,9 +2694,9 @@ export class WorkspaceV2Store {
    * Owner words for an idle session whose project directory another turn uses: they become the next turn of the order
    * (a start row, no budget until it is reserved) and wait for the directory. Nothing is saved when they cannot queue.
    */
-  queueWaiting(mutation: Mutation, session: V2Session, workOrderId: string | undefined, text: string, staffToken: string | undefined, waitingFor: V2DirectoryWait) {
+  queueWaiting(mutation: Mutation, session: V2Session, workOrderId: string | undefined, text: string, staffToken: string | undefined, waitingFor: V2DirectoryWait, replySource?: MessageReply) {
     this.commit(board => {
-      recordInterjection(board, mutation, session, workOrderId, undefined, text, staffToken)
+      recordInterjection(board, mutation, session, workOrderId, undefined, text, staffToken, replySource)
       const queued = queueRow(board, mutation.id)
       if (queued.state !== 'queued') return workspaceError(409, queued.reason)
       const start = board.starts!.find(row => row.sessionId === session.id && row.requestId === mutation.id)!
@@ -2666,16 +2723,16 @@ export class WorkspaceV2Store {
    * Owner words for the same order (or discussion) as the turn `into` that waits for its directory: they join that turn's
    * input instead of becoming a turn of their own. False when that turn is not a queued start row of the same target.
    */
-  mergeWaiting(mutation: Mutation, session: V2Session, workOrderId: string | undefined, text: string, into: string, staffToken?: string): boolean {
+  mergeWaiting(mutation: Mutation, session: V2Session, workOrderId: string | undefined, text: string, into: string, staffToken?: string, replySource?: MessageReply): boolean {
     this.current()
     const start = this.board.starts?.find(row => row.sessionId === session.id && row.requestId === into)
     if (!start || start.delegationId !== workOrderId) return false
     this.commit(board => {
-      const receipt = recordInterjection(board, mutation, session, workOrderId, into, text, staffToken)
+      const receipt = recordInterjection(board, mutation, session, workOrderId, into, text, staffToken, replySource)
       receipt.state = 'queued'
       receipt.mergedInto = into
       const row = board.starts!.find(item => item.sessionId === session.id && item.requestId === into)!
-      row.merged = [...row.merged ?? [], {id: mutation.id, text}]
+      row.merged = [...row.merged ?? [], {id: mutation.id, text, ...replySource && {replySource}}]
       ownerFirst(board, session.id, workOrderId, true)
     })
     return true
@@ -2699,7 +2756,7 @@ export class WorkspaceV2Store {
     })
   }
 
-  reserve(mutation: Mutation, session: V2Session, workOrderId?: string, startGeneration?: number, staffToken?:string, review = false) {
+  reserve(mutation: Mutation, session: V2Session, workOrderId?: string, startGeneration?: number, staffToken?:string, review = false, replySource?: MessageReply) {
     this.assertActiveTrace(session, session.traceId)
     this.commit(board => {
       writable(board, session.workspaceId)
@@ -2734,6 +2791,7 @@ export class WorkspaceV2Store {
       }
       board.receipts[mutation.key] = { kind: 'turn', state: 'pending', hash: mutation.hash, sessionId: session.id, reserved, at: now(), ...(staffToken && {staffToken}),
         ...session.traceId && {traceId: session.traceId},
+        ...replySource && {replySource},
         ...(review && reserved.length === 1 && {review: true as const}) }
       if (start) board.starts = board.starts!.filter(row => row !== start)
     })

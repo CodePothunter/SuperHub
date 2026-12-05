@@ -5,6 +5,7 @@ import type { LiaisonToolStatus } from '../dsh/liaison.ts'
 import type { Custom } from '../core/custom.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import { isChatInputAttachment, type ChatInputAttachment } from '../core/chat-attachments.ts'
+import { isMessageReply, messageReplyIdentity, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import { reconcilePending, type PendingMessage } from './chat-state.ts'
 import type { WarroomState } from '../dsh/view.ts'
 import type { IntakeReceipt } from '../dsh/superhub.ts'
@@ -146,6 +147,7 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
   const sequence = useRef(-1)
   const localId = useRef(0)
   const pollId = useRef(0)
+  const jumpRequest = useRef<number>(undefined)
   const loaded = useRef(false)
   const session = useRef<string | undefined>(undefined)
   const trace = useRef<string | undefined>(undefined)
@@ -158,11 +160,12 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
   knownScope.current = scope
   const updatePending = (next: PendingMessage[]) => { pendingRef.current = next; setPending(next) }
   const requestedTrace = source?.trace, anchor = source?.message, requestedSession = source?.sessionId
-  const read = useCallback(async (cursor?: PageCursor, atTrace?: string) => {
+  const read = useCallback(async (cursor?: PageCursor, atTrace?: string, external?: {kind: 'schedule' | 'discussion'; id: string}) => {
     const params = new URLSearchParams(pageParams(cursor))
     const target = requestedTrace ?? sourceTrace.current ?? atTrace
     if (scope) params.set('scope', scope)
     if (target) params.set('trace', target)
+    if (external) params.set(external.kind === 'schedule' ? 'aroundNotice' : 'aroundDiscussion', external.id)
     const next = await api<ChatView>('/chat?' + params)
     if (scope && next?.scope !== undefined && next.scope !== scope) throw new ApiError('接口人会话归属已改变，请重新连接。', 409)
     if (requestedSession && next?.sessionId !== requestedSession) throw new ApiError('原话所属的接口人会话当前不可读。', 410)
@@ -170,13 +173,15 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
       || (target && next.traceId !== target) || (next.traceId !== undefined && typeof next.traceId !== 'string')
       || (next.activeTraceId !== undefined && typeof next.activeTraceId !== 'string')
       || next.messages.some(row => !row || (row.canEdit !== undefined && typeof row.canEdit !== 'boolean')
+        || (row.replySource !== undefined && (!isMessageReply(row.replySource) || row.replySource.source.kind === 'workspace'
+          || ('sessionId' in row.replySource.source && row.replySource.source.sessionId !== next.sessionId)))
         || row.inputAttachments !== undefined && !(Array.isArray(row.inputAttachments) && row.inputAttachments.every(isChatInputAttachment)))) {
       throw new Error('主机未返回完整的接口人会话，请重新读取。')
     }
     return next
   }, [scope, requestedTrace, requestedSession])
   const poll = useCallback(async () => {
-    if (!mounted.current || scope !== knownScope.current) return
+    if (!mounted.current || scope !== knownScope.current || jumpRequest.current !== undefined) return
     clearTimeout(timer.current)
     const request = ++pollId.current
     let busy = wasBusy.current
@@ -230,7 +235,7 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
   const edge = useCallback(async (side: 'older' | 'newer', beforeApply?: () => void) => {
     const state = pagedRef.current
     const item = side === 'older' ? state.items[0] : state.items.at(-1)
-    if (!item || edgeBusy.current[side] || !mounted.current || (side === 'older' ? !state.hasOlder : !state.hasNewer)) return
+    if (!item || edgeBusy.current[side] || jumpRequest.current !== undefined || !mounted.current || (side === 'older' ? !state.hasOlder : !state.hasNewer)) return
     const round = epoch.current, owner = session.current, version = trace.current
     edgeBusy.current[side] = true
     setEdges(previous => ({ ...previous, [side]: 'loading', [side + 'Error']: undefined }))
@@ -263,8 +268,43 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
   }, [read, poll, onDenied])
   const loadOlder = useCallback((beforeApply?: () => void) => edge('older', beforeApply), [edge])
   const loadNewer = useCallback((beforeApply?: () => void) => edge('newer', beforeApply), [edge])
+  /** Ship only the identity. The host verifies the source and anchors its actual page. */
+  const jumpTo = useCallback(async (original: MessageReplySource): Promise<boolean | undefined> => {
+    const owner = session.current, version = trace.current
+    if (!mounted.current || scope !== knownScope.current || !owner || original.kind === 'workspace') return
+    if ('sessionId' in original && original.sessionId !== owner) return false
+    const request = ++pollId.current, round = ++epoch.current
+    jumpRequest.current = request
+    replaceNext.current = false
+    setEdges({older:'idle', newer:'idle'})
+    const current = () => mounted.current && request === pollId.current && round === epoch.current && scope === knownScope.current
+    try {
+      const next = 'trace' in original ? await read({around:original.id}, version) : await read(undefined, version, original)
+      if (!current() || next.sessionId !== owner || next.traceId !== version) return
+      const found = 'trace' in original ? next.messages.some(row => speechCursor(row) === original.id && (row.materialTraceId ?? next.traceId) === original.trace)
+        : original.kind === 'schedule' ? next.notices.some(row => row.key === original.id && !row.ticketId)
+        : next.discussionResults?.some(row => row.id === original.id)
+      if (!found || !next.page) return false
+      const window = anchoredPage(next.messages, next.page)
+      updatePaged(window)
+      updatePending(reconcilePending(pendingRef.current, window.items))
+      setView(next)
+      return true
+    } catch (error) {
+      if (!current()) return
+      if (error instanceof ApiError && [404, 410].includes(error.status)) return false
+      if (onDenied && error instanceof ApiError && [401, 403].includes(error.status)) { onDenied(error.message); return }
+      throw error
+    } finally {
+      if (jumpRequest.current === request) {
+        jumpRequest.current = undefined
+        void poll()
+      }
+    }
+  }, [read, scope, poll, onDenied])
   /** 回到最新一页。 */
   const toLatest = useCallback(async () => {
+    jumpRequest.current = undefined
     epoch.current++
     replaceNext.current = true
     await poll()
@@ -275,9 +315,9 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
     void poll()
     const onVisible = () => { if (document.visibilityState === 'visible') void poll() }
     document.addEventListener('visibilitychange', onVisible)
-    return () => { mounted.current = false; ++pollId.current; clearTimeout(timer.current); document.removeEventListener('visibilitychange', onVisible) }
+    return () => { mounted.current = false; ++pollId.current; jumpRequest.current = undefined; clearTimeout(timer.current); document.removeEventListener('visibilitychange', onVisible) }
   }, [poll])
-  const say = useCallback(async (text: string, mode: ChatMode = 'auto', context?: IntakeContext, inputAttachments: ChatInputAttachment[] = [], expectedTraceId = trace.current) => {
+  const say = useCallback(async (text: string, mode: ChatMode = 'auto', context?: IntakeContext, inputAttachments: ChatInputAttachment[] = [], expectedTraceId = trace.current, reply?: MessageReply) => {
     // 第一次发言前先知道历史的序号和目标会话，旧的同文消息不能确认本次发送。
     if (!loaded.current) { await poll(); if (!loaded.current) return false }
     if (!mounted.current || scope !== knownScope.current || (scope && !session.current)
@@ -285,9 +325,11 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
     if (inputAttachments.length && !text.trim()) text = ''
     const payload = { text, mode, sessionId: session.current, ...context ? { context } : {},
       ...(expectedTraceId && {expectedTraceId}),
+      ...(reply && {replySource:reply.source}),
       ...(inputAttachments.length && {inputAttachments:inputAttachments.map(row => row.id)}) }
     const intent = scope ? pendingIntent(scope, '/chat', payload, sendIds.current) : undefined
     const message: PendingMessage = { id: ++localId.current, text, time: Date.now(), afterSeq: sequence.current, requestId: intent?.id,
+      ...(reply && {replySource:reply}),
       ...(inputAttachments.length && {inputAttachments}) }
     updatePending([...pendingRef.current, message])
     wasBusy.current = true
@@ -297,8 +339,12 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
       // 原话回执只记下原话；接口人理解后登记的工作在 SuperHub 的交办回执里，回复照常出现在对话中。
       const receipt = response?.receipt
       const received = receipt?.source?.inputAttachments ?? []
+      const receivedReply = receipt?.source?.replySource
+      const matchingReply = reply ? isMessageReply(receivedReply)
+        && JSON.stringify(messageReplyIdentity(receivedReply.source)) === JSON.stringify(messageReplyIdentity(reply.source))
+        : receivedReply === undefined
       if (scope && (receipt?.scope !== scope || receipt.source?.requestId !== intent?.id || receipt.source.text !== text
-        || !Array.isArray(received) || received.length !== inputAttachments.length
+        || !matchingReply || !Array.isArray(received) || received.length !== inputAttachments.length
         || !received.every((row, index) => isChatInputAttachment(row) && row.id === inputAttachments[index]?.id))) {
         throw new Error('接口人回执与这次发言不一致，请重试以核对结果。')
       }
@@ -307,7 +353,7 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
       setError(undefined)
     }
     catch (e) {
-      if (e instanceof ApiError && [400, 401, 403, 404, 413].includes(e.status)) intent?.settle()
+      if (e instanceof ApiError && [400, 401, 403, 404, 410, 413].includes(e.status)) intent?.settle()
       if (!mounted.current || scope !== knownScope.current) return false
       if (onDenied && e instanceof ApiError && [401, 403].includes(e.status)) { onDenied(e.message); return false }
       sendError.current = (e as Error).message; setError(sendError.current)
@@ -318,11 +364,12 @@ export function useChat(onSettled: () => void, scope?: string, onDenied?: (messa
   const visiblePending = pending.length ? reconcilePending(pending, paged.items) : pending
   // 往上翻阅（没接到最新）时，还没确认的发言等回到最新时再显示在末尾。
   const messages: ChatMessage[] = [...paged.items, ...paged.hasNewer ? [] : visiblePending.map(p => ({ seq: Number.MAX_SAFE_INTEGER - p.id, role: 'you' as const, text: p.text, time: p.time,
+    ...(p.replySource && {replySource:p.replySource}),
     ...(p.inputAttachments && {inputAttachments:p.inputAttachments}) }))]
   return { sessionId: view.sessionId, ...(view.traceId && {traceId:view.traceId}), ...(view.activeTraceId && {activeTraceId:view.activeTraceId}),
     messages, confirmedMessages: paged.items, observedAt: view.observedAt, notices: view.notices,
     workReplies: view.workReplies, ...(view.discussionResults && { discussionResults: view.discussionResults }),
     live: view.live, busy: view.busy || pending.length > 0, error, say, refresh: poll, tick,
-    hasOlder: paged.hasOlder, hasNewer: paged.hasNewer, loadOlder, loadNewer, toLatest,
+    hasOlder: paged.hasOlder, hasNewer: paged.hasNewer, loadOlder, loadNewer, toLatest, jumpTo,
     loadingOlder: edges.older === 'loading', olderError: edges.olderError, loadingNewer: edges.newer === 'loading', newerError: edges.newerError }
 }

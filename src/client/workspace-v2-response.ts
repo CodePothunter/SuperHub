@@ -1,6 +1,7 @@
 import type { V2Acceptance, V2Attachment, V2AttachmentRef, V2CommandRecord, V2Decision, V2Delegation, V2ExecutionView, V2Message, V2PendingApproval, V2PermissionChange, V2RunRecord, V2Session, V2SessionView, V2Workspace, V2WorkspaceView, WorkOrderOutput, WorkspaceOutput } from '../core/workspace-v2.ts'
 import type { MentionSegment } from '../core/mentions.ts'
 import { isChatInputAttachment } from '../core/chat-attachments.ts'
+import { isMessageReply } from '../core/message-reply.ts'
 import type { GroupDeliveryState, GroupMemberState, GroupMessage, GroupPauseState } from '../dsh/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
 import type { ScheduleRow } from '../dsh/schedules.ts'
@@ -84,12 +85,14 @@ function groupLine(value: Row) {
     && (value.deliveries === undefined || (value.role === 'user' || Array.isArray(value.inputAttachments) && value.inputAttachments.length > 0)
       && Array.isArray(value.deliveries) && value.deliveries.every(groupDelivery))
 }
-function message(value: unknown): value is V2Message {
+function message(value: unknown, sessionId: string): value is V2Message {
   return record(value) && strings(value, 'id', 'author', 'at', 'text') && (value.role === 'user' || value.role === 'agent')
     // SuperHub's own lines in a roster group (its faint events) have no speaker at all.
     && optionalText(value.replyTo) && optionalText(value.workOrderId) && (value.speakerId === undefined || isSpeakerId(value.speakerId))
     && optionalText(value.workOrderDeletedAt) && optionalText(value.traceId) && (value.canEdit === undefined || typeof value.canEdit === 'boolean')
     && groupLine(value)
+    && (value.replySource === undefined || isMessageReply(value.replySource) && value.replySource.source.kind === 'workspace'
+      && value.replySource.source.sessionId === sessionId)
     && (value.inputAttachments === undefined || Array.isArray(value.inputAttachments) && value.inputAttachments.every(isChatInputAttachment))
     && (value.attachments === undefined || Array.isArray(value.attachments) && value.attachments.every(fileRef))
     && (value.deliveryIssues === undefined || Array.isArray(value.deliveryIssues) && value.deliveryIssues.every(issue => typeof issue === 'string'))
@@ -99,7 +102,7 @@ function message(value: unknown): value is V2Message {
     && (value.actions === undefined || Array.isArray(value.actions) && value.actions.every(messageAction))
 }
 function messageAction(value: unknown): value is V2MessageAction {
-  return record(value) && ['complete', 'reopen', 'forward'].includes(String(value.kind)) && typeof value.label === 'string'
+  return record(value) && ['complete', 'cancel', 'reopen', 'forward'].includes(String(value.kind)) && typeof value.label === 'string'
     && optionalText(value.messageId) && (value.stopSchedule === undefined || value.stopSchedule === true)
     && (value.done === undefined || record(value.done) && typeof value.done.at === 'string')
 }
@@ -138,17 +141,19 @@ function groupState(value: unknown, workspace: string, sessionId: string): value
 export function isSessionView(value: Scoped, resource: string): value is SessionView {
   const [path, query] = resource.split('?')
   const trace = new URLSearchParams(query).get('trace')
-  return record(value) && session(value.session)
-    && (value.group === undefined || groupState(value.group, value.session.workspaceId, value.session.id))
-    && !!path?.endsWith('/' + encodeURIComponent(value.session.workspaceId) + '/sessions/' + encodeURIComponent(value.session.id))
+  if (!record(value) || !session(value.session)) return false
+  const {id, workspaceId} = value.session
+  const belongs = (row: unknown) => message(row, id)
+  return (value.group === undefined || groupState(value.group, workspaceId, id))
+    && !!path?.endsWith('/' + encodeURIComponent(workspaceId) + '/sessions/' + encodeURIComponent(id))
     && (trace === null || value.traceId === trace) && optionalText(value.traceId) && optionalText(value.activeTraceId)
-    && Array.isArray(value.messages) && value.messages.every(message) && optionalText(value.issue)
+    && Array.isArray(value.messages) && value.messages.every(belongs) && optionalText(value.issue)
     && (value.observedAt === undefined || Number.isSafeInteger(value.observedAt))
     && (value.portraits === undefined || isSpeakerPortraits(value.portraits))
     && (value.working === undefined || typeof value.working === 'boolean')
     && (value.waiting === undefined || record(value.waiting) && strings(value.waiting, 'sessionId', 'title') && optionalText(value.waiting.workOrderId))
     && (value.page === undefined || record(value.page) && typeof value.page.older === 'boolean' && typeof value.page.newer === 'boolean')
-    && (value.pinned === undefined || Array.isArray(value.pinned) && value.pinned.every(message))
+    && (value.pinned === undefined || Array.isArray(value.pinned) && value.pinned.every(belongs))
 }
 export function isAttachmentView(value: Scoped, resource: string): value is FileView {
   if (!record(value) || !record(value.attachment) || !fileRef(value.attachment)) return false

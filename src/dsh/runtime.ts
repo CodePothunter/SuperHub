@@ -12,6 +12,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { slotKey } from '../core/clock.ts'
 import type { Custom } from '../core/custom.ts'
+import { messageReplyContext } from '../core/message-reply.ts'
 import { buildExport, confirmedWorkBehavior, type ExportTarget } from '../core/export.ts'
 import type { ExperienceEvidence, WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import { IMPORT_PROMPT } from '../core/onboarding.ts'
@@ -49,6 +50,7 @@ import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
 import { llmEngagementCoordinator } from './workspace-engagement.ts'
 import { llmCommandJudge } from './workspace-order-command.ts'
+import { liaisonOrderContext } from './liaison-work-order-action.ts'
 import { liaisonSurfaceContext } from '../core/workspace-product.ts'
 import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
@@ -525,7 +527,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
                 executorId: 'liaison', orderId: focus?.order?.id}, agent.session?.snapshotEvents()) : ''
             // 只在主人这句话自己的回合里注入为它准备的记忆（排队中的下一句不会提前混进别的回合）。
             const memory = ownerTurn ? nativeMemory.prompt(agent.id, liaisonSourceId(ownerTurn.requestId)) : ''
-            return [surface, inherited, memory].filter(Boolean).join('\n\n')
+            const nativeEvents = agent.session?.snapshotEvents() ?? []
+            const boundary = ownerTurn ? nativeEvents.findLastIndex(event => nativeIntakeSource([event])?.requestId === ownerTurn.requestId) : -1
+            const orderContext = ownerTurn && !origin?.replySource ? liaisonOrderContext(workspaceStore, ownerTurn, outbox.recent(30),
+              [...workspaceHistory(agent.id), ...boundary < 0 ? [] : nativeEvents.slice(0, boundary)]) : ''
+            const reply = origin?.replySource && chat.replyInTurn(origin.replySource,agent.session?.snapshotEvents() ?? [])
+            return [surface, inherited, memory, messageReplyContext(reply), orderContext].filter(Boolean).join('\n\n')
           }
           const dynamic = system?.context?.({name:'dsh-chief-liaison-turn',order:130,required:true,interpolate:false,text:currentContext})
           if (dynamic) releases.push(dynamic)
@@ -615,7 +622,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
             throw liaisonEditError(409, '第二大脑已切换，请刷新接口人对话')
           }
         },
-      }, (workspaceId, sessionId) => workspaceStore.reference(workspaceId, 'session', sessionId))
+      }, (workspaceId, sessionId) => workspaceStore.reference(workspaceId, 'session', sessionId), key => {
+        const notice = outbox.get(key)
+        return notice && projectNotice(notice)
+      })
 
     /**
      * 换段：一轮结束、接口人闲着、上下文超过线时，开一段新会话。
@@ -1274,6 +1284,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       workspaceHistory,
       workspaceDialogue: v2Routes.liaisonDialogue, workspaceDialogueStatus: v2Routes.liaisonDialogueStatus, workspaceDialogueCancel: v2Routes.liaisonDialogueCancel,
       liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
+      orderAction: v2Routes.orderAction, judgeOrderAction: v2Routes.judgeOrderAction, orderNotices: outbox,
+      replyOrderReferences: chat.replyOrderReferences.bind(chat),
       liaisonSource: chat.source.bind(chat),
       memoryTouched: agentId => liaisonMemoryTouched(agentId) || dshMembers.memoryTouched(agentId),
       memoryRefsOf: liaisonMemoryRefs,

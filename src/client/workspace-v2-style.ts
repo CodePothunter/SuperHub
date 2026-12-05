@@ -361,6 +361,9 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-edit-message { display:inline-grid; place-items:center; align-self:center; flex:none; width:28px; height:28px;
   margin-block:-4px; border-radius:7px; color:var(--v-muted); }
 .wv2 .v2-edit-message:hover:enabled { color:var(--v-ink); background:var(--v-tint); }
+.wv2 .v2-reply-message { flex:none; align-self:center; min-height:30px; padding:0 7px; margin-block:-4px; border-radius:7px;
+  color:var(--v-muted); font-size:12px; white-space:nowrap; }
+.wv2 .v2-reply-message:hover:enabled { color:var(--v-ink); background:var(--v-tint); }
 @media (hover:hover) and (pointer:fine) {
   .wv2 .v2-turn:not(:hover):not(:focus-within) .v2-edit-message { opacity:0; }
 }
@@ -410,6 +413,19 @@ ${chatMarkdown} .md-table[data-comparison] table { inline-size:100%; min-inline-
 ${chatMarkdown} .md-table[data-comparison] th:first-child { inline-size:calc(7ic + 24px); }
 
 .wv2 .v2-quote { display:block; max-width:100%; margin-bottom:7px; padding:5px 8px; border-inline-start:2px solid var(--v-green); color:var(--v-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; text-align:left; }
+.wv2 .v2-reply-caption { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-width:0; color:var(--v-muted); font-size:12px; text-align:start; }
+.wv2 .v2-reply-caption > :is(strong,span) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wv2 .v2-reply-caption strong { color:var(--v-ink); font-weight:650; }
+.wv2 button.v2-reply-caption:not(:disabled):hover { color:var(--v-ink); background:var(--v-soft); }
+.wv2 .v2-reply-draft { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0; margin:1px 2px;
+  padding:2px 2px 2px 8px; border-inline-start:2px solid var(--v-green); border-radius:6px; background:var(--v-tint); }
+.wv2 .v2-reply-caption > .v2-reply-draft-issue { color:var(--v-amber); white-space:normal; overflow-wrap:anywhere; }
+.wv2 .v2-reply-cancel { display:grid; place-items:center; flex:none; min-width:34px; min-height:34px; padding:0; border-radius:7px; }
+.wv2 .v2-reply-cancel:not(:disabled):hover { background:var(--v-soft); }
+.wv2 .v2-reply-cancel .v2-icon { width:16px; height:16px; }
+@media(max-width:700px), (pointer:coarse) {
+  .wv2 :is(.v2-reply-message,.v2-reply-cancel,button.v2-reply-caption) { min-width:44px; min-height:44px; }
+}
 .wv2 .v2-attachment { display:flex; margin-top:5px; overflow-wrap:anywhere; }
 .wv2 .v2-compose { margin:5px 20px 14px; }
 .wv2 .v2-owner-action-reply textarea { min-height:66px; }

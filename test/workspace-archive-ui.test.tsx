@@ -64,19 +64,19 @@ describe('已归档工作区页', () => {
 
   it('keeps the order page readable with no order actions, tier change, composer, close or new order', () => {
     const render = (archived: boolean) => {
-      mockReads({[sessionPath]: {scope:'brain', session, messages:[{id:'m', role:'agent', author:'Codex', at, text:'首页已改好'}]}})
+      mockReads({[sessionPath]: {scope:'brain', session, traceId:'initial', activeTraceId:'initial', messages:[{id:'m', role:'agent', author:'Codex', at, text:'首页已改好'}]}})
       return inside(archived, <WorkOrderPage job={order} view={view(archived ? shelved : space)} base="/v2/workspaces/w" back={vi.fn()} open={vi.fn()}
         openOrder={vi.fn()} target={vi.fn()} newOrder={vi.fn()} popup={vi.fn()} changed={async () => {}} initialWide/>)
     }
     const live = render(false)
-    for (const label of ['标为完成', '暂停工单', '收窄范围', '取消工单', '关闭会话', '新建工单']) expect(buttons(live)).toContain(label)
+    for (const label of ['标为完成', '暂停工单', '收窄范围', '取消工单', '关闭会话', '新建工单', '回复']) expect(buttons(live)).toContain(label)
     const send = /<button\b[^>]*aria-label="发送"/
     expect(live).toMatch(send)
     expect(live).toContain('<textarea')
     const html = render(true)
     expect(html).toContain('首页已改好')
     expect(html).toContain(ARCHIVED_NOTE)
-    for (const label of ['标为完成', '暂停工单', '恢复工单', '收窄范围', '取消工单', '重新打开', '绑定项目目录', '关闭会话', '恢复会话', '新建工单'])
+    for (const label of ['标为完成', '暂停工单', '恢复工单', '收窄范围', '取消工单', '重新打开', '绑定项目目录', '关闭会话', '恢复会话', '新建工单', '回复'])
       expect(buttons(html)).not.toContain(label)
     expect(html).not.toMatch(send)
     expect(html).not.toContain('<textarea')

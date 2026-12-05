@@ -89,6 +89,7 @@ export function llmEngagementCoordinator(llm: () => Llm | undefined, model: () =
       source: {...input.source, text: promptText(input.source.text, 24_000)},
       messages: input.messages.map((row, index, rows) => ({
         ...row, text: promptText(row.text, index >= rows.length - RECENT_FULL_MESSAGES ? 5000 : 1200),
+        ...row.replyContext && {replyContext: promptText(row.replyContext, 1200)},
       })),
     })
     let text = ''

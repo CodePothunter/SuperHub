@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
+import { unavailableMessageReply, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import type { Disposition } from '../core/model.ts'
 import type { Store } from '../core/store.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
@@ -14,12 +15,12 @@ import { mergeHistory } from './liaison.ts'
 import type { TicketReplyReceipt } from './room-work.ts'
 import type { NoticeDelivery } from './result-notices.ts'
 import type { NoticeOrder, NoticeSchedule } from './outbox.ts'
-import { liaisonUnread } from '../core/liaison-unread.ts'
+import { hasPublicReply, liaisonNotice, liaisonUnread } from '../core/liaison-unread.ts'
 import { chatAttachmentError, type ChatAttachments } from './chat-attachments.ts'
 import type { Agent, NativePromptPart, SessionController, SessionEventLike } from './ports.ts'
 import { liaisonRoomRequest, type DiscussionReceipt, type DiscussionResult } from './room-results.ts'
 import { profileImportId } from '../core/profile-import.ts'
-import { pageWindow, speechCursor, type PageInfo, type PageQuery } from '../core/paging.ts'
+import { PAGE_DEFAULT, pageWindow, speechCursor, type PageInfo, type PageQuery } from '../core/paging.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import type { V2DocumentReceipt } from '../core/workspace-v2.ts'
 import { DOCUMENT_ASSET_ID } from '../core/workspace-document-media.ts'
@@ -50,6 +51,7 @@ export interface ChatMessage {
   text: string
   requestId?: string
   inputAttachments?: ChatInputAttachment[]
+  replySource?: MessageReply
   time: number
   /** 一条合并的接口人回复最后一次更新的时间（晚于 time 时才有），未读按它判断。 */
   lastTime?: number
@@ -69,6 +71,8 @@ export interface ChatWorkspaceReceipt {
   name: string
   delegationId?: string
   delegationTitle?: string
+  /** Terminal status confirmed by the host when the owner asked to finish this order. */
+  orderStatus?: 'closed' | 'done'
   workOrderDeletedAt?: string
   sessionId?: string
   sessionTitle?: string
@@ -163,7 +167,8 @@ export function describeTool(name: string, rawArgs: string): { label: string; de
       const labels: Record<string, string> = {
         create: '办理工作区', update_workspace: '更新工作区', set_directory: '调整项目目录',
         list_sessions: '查看工作区对话', start_session: '新建工作区对话', send_session: '续接工作区对话',
-        assign: '交办工作区工单', follow_order: '补充工作区工单',
+        assign: '交办工作区工单', follow_order: '补充工作区工单', read_order: '查看工作区工单',
+        close_order: '关闭工作区工单', complete_order: '完成工作区工单',
       }
       return { label: labels[String(a.action)] ?? '查看工作区', detail: clip(a.name, 40) }
     }
@@ -237,11 +242,12 @@ function nativeDocumentReceipts(value: unknown): V2DocumentReceipt[] {
 function nativeWorkspaceReceipt(meta: unknown): ChatWorkspaceReceipt | undefined {
   const value = (meta as Record<string, unknown> | undefined)?.['dsh-chief/workspace']
   if (!value || typeof value !== 'object' || Array.isArray(value)) return
-  const { id, name, delegationId, delegationTitle, sessionId, sessionTitle, sessionTraceId, sourceMessageId, documents: saved } = value as Record<string, unknown>
+  const { id, name, delegationId, delegationTitle, orderStatus, sessionId, sessionTitle, sessionTraceId, sourceMessageId, documents: saved } = value as Record<string, unknown>
   if (typeof id !== 'string' || !eventIdPattern.test(id) || typeof name !== 'string' || name.length > 160 || !name.trim()) return
   if (typeof delegationId === 'string' && eventIdPattern.test(delegationId) && typeof delegationTitle === 'string') {
     const documents = nativeDocumentReceipts(saved)
-    return { id, name, delegationId, delegationTitle: delegationTitle.slice(0, 500), ...documents.length && {documents} }
+    return { id, name, delegationId, delegationTitle: delegationTitle.slice(0, 500),
+      ...(orderStatus === 'closed' || orderStatus === 'done' ? {orderStatus} : {}), ...documents.length && {documents} }
   }
   if (sessionId === undefined && sessionTitle === undefined) return { id, name }
   if (typeof sessionId !== 'string' || !eventIdPattern.test(sessionId) || typeof sessionTitle !== 'string' ||
@@ -257,10 +263,15 @@ function addWorkspaceReceipt(receipts: ChatWorkspaceReceipt[], receipt: ChatWork
   if (!receipt.sourceMessageId) {
     const prior = receipts.findIndex(sameTarget)
     if (prior === -1) receipts.push(receipt)
-    else if (receipt.documents?.length) {
-      const documents = new Map([...receipt.documents, ...receipts[prior]!.documents ?? []]
-        .map(doc => [[doc.sessionId, doc.traceId, doc.messageId, doc.attachment.id, doc.attachment.version].join('/'), doc] as const))
-      receipts[prior] = {...receipts[prior]!, documents: [...documents.values()].slice(0, 12)}
+    else if (receipt.documents?.length || receipt.orderStatus) {
+      const saved = {...receipts[prior]!}
+      if (receipt.orderStatus) saved.orderStatus = receipt.orderStatus
+      if (receipt.documents?.length) {
+        const documents = new Map([...receipt.documents, ...saved.documents ?? []]
+          .map(doc => [[doc.sessionId, doc.traceId, doc.messageId, doc.attachment.id, doc.attachment.version].join('/'), doc] as const))
+        saved.documents = [...documents.values()].slice(0, 12)
+      }
+      receipts[prior] = saved
     }
     return
   }
@@ -271,9 +282,10 @@ function addWorkspaceReceipt(receipts: ChatWorkspaceReceipt[], receipt: ChatWork
   else receipts[previous] = receipt
 }
 
+type OwnerInputLookup = (source: { requestId: string; text: string }) => {inputAttachments?: ChatInputAttachment[]; replySource?: MessageReply} | undefined
 type AttachmentLookup = (source: { requestId: string; text: string }) => ChatInputAttachment[] | undefined
 
-export function chatFromEvents(events: readonly SessionEventLike[], limit = 80, attachmentsForRequest?: AttachmentLookup): { messages: ChatMessage[]; live?: LiveTurn } {
+export function chatFromEvents(events: readonly SessionEventLike[], limit = 80, attachmentsForRequest?: AttachmentLookup, ownerInput?: OwnerInputLookup): { messages: ChatMessage[]; live?: LiveTurn } {
   const out: ChatMessage[] = []
   let tools: string[] = [], steps: ChatStep[] = [], byCall = new Map<string, { name: string; step: ChatStep }>()
   let open = false, since = 0, reply: ChatMessage | undefined
@@ -297,13 +309,15 @@ export function chatFromEvents(events: readonly SessionEventLike[], limit = 80, 
       if (d?.source?.kind !== 'user') continue // 系统通知、子代理回报等不算主人的话
       const text = textBlocks(d.content).join('\n\n')
       const requestId = d.source.rpcId
+      const source = requestId && {requestId, text: textBlocks(d.content).join('\n')}
+      const origin = source ? ownerInput?.(source) : undefined
       const inputAttachments = requestId && blocks(d.content).some(b => b.type === 'file' || b.type === 'image')
-        ? attachmentsForRequest?.({ requestId, text: textBlocks(d.content).join('\n') }) : undefined
+        ? origin?.inputAttachments ?? attachmentsForRequest?.({ requestId, text: textBlocks(d.content).join('\n') }) : undefined
       if ((text.trim() || inputAttachments?.length) && !text.trimStart().startsWith(KICKOFF_MARK)) {
         // 插话前已经说出的回复留在它原来的位置，避免前后两件事的回复合并到同一条历史里。
         close()
         out.push({ seq: event.seq, role: 'you', text, time: event.time,
-          ...(requestId && {requestId}), ...(inputAttachments?.length && {inputAttachments}) })
+          ...(requestId && {requestId}), ...(inputAttachments?.length && {inputAttachments}), ...origin?.replySource && {replySource: origin.replySource} })
       }
       continue
     }
@@ -415,7 +429,7 @@ export interface LiaisonEditing {
   binding(): LiaisonTraceBinding
   waitRotation(): Promise<void>
   events(sessionId: string): Promise<readonly SessionEventLike[]>
-  origin(source: { requestId: string; text: string }): { context?: IntakeContext; operation?: 'read' | 'write' } | undefined
+  origin(source: { requestId: string; text: string }): ({ context?: IntakeContext; operation?: 'read' | 'write' } & NonNullable<ReturnType<OwnerInputLookup>>) | undefined
   checkPrefix(events: readonly SessionEventLike[], context: IntakeContext | undefined, text: string): void
   create(sessionId: string): Promise<void>
   prepare(sessionId: string, sourceId: string): Promise<Agent>
@@ -440,7 +454,8 @@ export class LiaisonChat {
     /** 送达前的检查；可返回一个“确认被接口人接收后”再执行的回调（个人记忆据此登记原话来源）。 */
     private readonly beforeDelivery?: (requestId: string, text: string) => Promise<void | (() => void)>,
     private readonly editing?: LiaisonEditing,
-    private readonly sessionLabel?: (workspaceId: string, sessionId: string) => { title: string; deletedAt?: string } | undefined) {
+    private readonly sessionLabel?: (workspaceId: string, sessionId: string) => { title: string; deletedAt?: string } | undefined,
+    private readonly retainedNotice?: (key: string) => ChatView['notices'][number] | undefined) {
     this.parts = typeof session === 'string' ? fixedParts(session) : session
   }
 
@@ -448,7 +463,7 @@ export class LiaisonChat {
   editingHistory(): boolean { return this.editRunning }
 
   project(events: readonly SessionEventLike[]) {
-    const result = chatFromEvents(events, LIAISON_HISTORY_MAX, this.input?.forRequest)
+    const result = chatFromEvents(events, LIAISON_HISTORY_MAX, this.input?.forRequest, this.editing?.origin)
     const traces = this.editing?.traces
     if (traces) for (const message of result.messages) {
       const id = message.requestId && traces.revision(message.requestId)
@@ -462,8 +477,73 @@ export class LiaisonChat {
   private materialTrace(message: ChatMessage, traceId: string) {
     const messageId = chatCursor(message)
     const origin = this.editing?.traces.snapshots().find(([, snapshot]) => snapshot.messages.some(row =>
-      chatCursor(row) === messageId && row.seq === message.seq && row.time === message.time && row.text === message.text && row.role === message.role))
+      chatCursor(row) === messageId && row.seq === message.seq && row.time === message.time && row.text === message.text && row.role === message.role
+      && row.requestId === message.requestId))
     return origin?.[0] ?? traceId
+  }
+
+  private replyNotice(id: string, notices: ChatView['notices']) {
+    const notice = notices.find(row => row.key === id) ?? this.retainedNotice?.(id)
+    return notice && liaisonNotice(notice) ? notice : undefined
+  }
+
+  private replyMessage(source: MessageReplySource, history: readonly ChatMessage[], traceId: string) {
+    if (source.kind !== 'liaison' || source.sessionId !== this.parts.base()) return
+    const message = history.find(row => chatCursor(row) === source.id && hasPublicReply(row))
+    if (message && source.trace === this.materialTrace(message, traceId)) return message
+  }
+
+  private resolveReply(source: MessageReplySource, history: readonly ChatMessage[], traceId: string,
+    notices: ChatView['notices'] | undefined, results: readonly DiscussionResult[]): MessageReply | undefined {
+    if (source.kind === 'schedule') {
+      const notice = notices && this.replyNotice(source.id,notices)
+      if (notice) return {source, author: '接口人', text: notice.text, at: notice.at}
+    }
+    if (source.kind === 'discussion') {
+      const result = results.find(row => row.id === source.id)
+      if (result) return {source, author: result.title, text: result.text, at: result.at}
+    }
+    const row = this.replyMessage(source, history, traceId)
+    if (row) return {source, author: row.role === 'you' ? '主人' : '接口人', at: new Date(row.time).toISOString(),
+      text: row.text || [...row.inputAttachments?.map(ref => ref.name) ?? [], ...row.workspaces?.map(ref => ref.delegationTitle ?? ref.sessionTitle ?? ref.name) ?? [],
+        ...row.discussions?.map(ref => ref.title) ?? []].join('、') || '查看原消息'}
+  }
+
+  async replyForSend(sessionId: string, trace: string, source: MessageReplySource): Promise<MessageReply> {
+    this.assertSession(sessionId)
+    this.assertTrace(trace)
+    this.editing?.assertCurrent()
+    const {history, receipts, pendingId, traceId} = await this.history()
+    const results = source.kind === 'discussion' ? await this.discussionResults?.(receipts) ?? [] : []
+    this.editing?.assertCurrent()
+    this.assertTrace(trace)
+    const reply = this.resolveReply(source, pendingId ? history.filter(row => chatCursor(row) !== pendingId) : history,
+      traceId, source.kind === 'schedule' ? this.notices() : [], results)
+    if (!reply || traceId !== trace) throw liaisonEditError(410, '原消息已不可查看，请改选或取消引用后再发送')
+    return reply
+  }
+
+  async replyOrderReferences(source: MessageReplySource): Promise<{workspaceId: string; orderId: string}[]> {
+    if (source.kind === 'schedule') {
+      const order = this.replyNotice(source.id,this.notices())?.order
+      return order ? [{workspaceId: order.workspaceId, orderId: order.orderId}] : []
+    }
+    if (source.kind !== 'liaison') return []
+    const {history, traceId} = await this.history()
+    this.editing?.assertCurrent()
+    if (traceId !== this.activeTrace()) return []
+    return this.replyMessage(source, history, traceId)?.workspaces?.flatMap(link =>
+      link.delegationId ? [{workspaceId: link.id, orderId: link.delegationId}] : []) ?? []
+  }
+
+  replyInTurn(reply: MessageReply | undefined, events: readonly SessionEventLike[]): MessageReply | undefined {
+    if (!reply) return
+    if (reply.source.kind === 'schedule') return this.replyNotice(reply.source.id,this.notices()) ? reply : unavailableMessageReply(reply)
+    if (reply.source.kind !== 'liaison') return reply
+    const offset = this.parts.offset()
+    const active = this.project(events).messages.map(message => offset ? offsetSpeech(message,offset) : message)
+    const history = [...this.parts.archived(), ...active]
+    return this.replyMessage(reply.source,history,this.activeTrace()) ? reply : unavailableMessageReply(reply)
   }
 
   /** Stable owner-facing identifiers, resolved from published history without accepting supplied text. */
@@ -532,24 +612,39 @@ export class LiaisonChat {
     // 完整的合并历史（不截断）：分页在它上面取窗口，旧客户端与未读仍按最近 80 条。
     const history = archived.length ? mergeHistory(archived, active, Infinity) : active
     const pending = this.editing?.traces.activeEdit()
+    let pendingId: string | undefined
     if (pending?.nativeId === agent.id && pending.phase !== 'preparing' && !active.some(m => m.messageId === pending.messageId)
       && (pending.phase !== 'accepted' || [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []].some(m => m.source?.rpcId === pending.messageId))) {
+      pendingId = pending.messageId
       history.push({ seq: (active.at(-1)?.seq ?? offset) + 1, messageId: pending.messageId, time: pending.at,
         role: 'you', text: pending.request.text, ...pending.attachments.length && { inputAttachments: pending.attachments } })
     }
     const receipts = history.flatMap(message => message.discussions ?? []).concat(live?.discussions ?? [])
-    return { agent, observedAt, offset, history, live, receipts, traceId }
+    return { agent, observedAt, offset, history, live, receipts, traceId, pendingId }
   }
 
   /** 不带 `page` 时返回最近 80 条（旧客户端）；带 `page` 时返回那一页并附 `page`。仅解析返回的消息中的派工状态和工作区回执。 */
-  async view(page?: PageQuery, trace?: string): Promise<ChatView> {
+  async view(page?: PageQuery, trace?: string, aroundSource?: MessageReplySource): Promise<ChatView> {
     const frozen = trace && trace !== this.activeTrace() ? this.editing?.traces.snapshot(trace) : undefined
     if (trace && trace !== this.activeTrace() && !frozen) throw liaisonEditError(404, '没有这版接口人对话')
     const { agent, observedAt, offset, history: all, live, receipts, traceId } = frozen
       ? { agent: undefined, observedAt: frozen.observedAt, offset: 0, history: frozen.messages, live: undefined,
         receipts: frozen.messages.flatMap(m => m.discussions ?? []), traceId: trace }
       : await this.history()
-    if (trace && trace !== traceId) return this.view(page, trace)
+    if (trace && trace !== traceId) return this.view(page, trace, aroundSource)
+    let notices = frozen ? undefined : this.notices()
+    const discussionResults = await this.discussionResults?.(receipts)
+    if (aroundSource) {
+      if (aroundSource.kind === 'schedule' && notices && !notices.some(row => row.key === aroundSource.id)) {
+        const earlier = this.replyNotice(aroundSource.id,notices)
+        if (earlier) notices = [earlier,...notices]
+      }
+      const target = this.resolveReply(aroundSource, all, traceId ?? INITIAL_LIAISON_TRACE, notices, discussionResults ?? [])
+      if (!target?.at) throw liaisonEditError(410, '原消息已不可查看')
+      const time = Date.parse(target.at)
+      const near = all.find(row => row.time >= time) ?? all.at(-1)
+      page = {limit: page?.limit ?? PAGE_DEFAULT, ...near && {around: chatCursor(near)}}
+    }
     const window = page ? pageWindow(all, chatCursor, page) : undefined
     const history = window ? window.items : all.slice(-LEGACY_CHAT_LIMIT)
     const resolve = (sources: ChatDispatch[] | undefined) => (Array.isArray(sources) ? sources : []).flatMap(source => {
@@ -582,19 +677,20 @@ export class LiaisonChat {
     })
     const resolved = ({ canEdit: _canEdit, ...message }: ChatMessage): ChatMessage => {
       const shownTrace = traceId ?? INITIAL_LIAISON_TRACE
-      const materialTraceId = message.text.trim() ? this.materialTrace(message,shownTrace) : shownTrace
+      const materialTraceId = hasPublicReply(message) ? this.materialTrace(message,shownTrace) : shownTrace
+      const reply = message.replySource
       return {...message, ...(message.dispatches && {dispatches:resolve(message.dispatches)}),
         ...materialTraceId !== shownTrace && {materialTraceId},
+        ...reply && {replySource: this.resolveReply(reply.source, all, shownTrace, notices, discussionResults ?? []) ?? unavailableMessageReply(reply)},
         ...(message.workspaces && {workspaces:labels(message.workspaces)}),
         ...!frozen && this.editing && this.controller.fork && message.role === 'you' && message.requestId && {canEdit:true}}
     }
-    const discussionResults = await this.discussionResults?.(receipts)
     return {
       sessionId: this.parts.base(), observedAt, traceId, activeTraceId: this.activeTrace(),
       messages: history.map(resolved),
       busy: agent?.status === 'running' || live !== undefined, ...live ? { live: { ...live,
         ...(live.firstSeq !== undefined && {firstSeq: live.firstSeq + offset}), ...(live.dispatches && {dispatches:resolve(live.dispatches)}),
-        ...(live.workspaces && {workspaces:labels(live.workspaces)}) } } : {}, notices: frozen ? [] : this.notices(),
+        ...(live.workspaces && {workspaces:labels(live.workspaces)}) } } : {}, notices: notices ?? [],
       ...!frozen && this.workReplies ? { workReplies: this.workReplies() } : {},
       ...(discussionResults?.length && { discussionResults }),
       ...(window && { page: window.page }),
@@ -865,6 +961,7 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 ## 交给谁、用哪个工具（由你理解主人的意思来选）
 - 问配置事实（「你和所有幕僚用的是什么模型」「现在的设置是什么」）：先用 chief_staff list（每位幕僚的执行器、生效模型和来源）和 chief_settings show 直接回答，不建单、不开讨论。读不到的（远程、Codex 自己的配置）如实说读不到。
 - 从 SuperHub 2.0 明确交办一份成果，用 chief_workspace assign 接单，回执进入该单的负责会话。从「今天」可直接交给工作区团队，无需先找已有工作区或查询幕僚。只有在已选项目里明确点名幕僚时，才用 list_staff 核实后填写 staff_name。原生幕僚流程的一位执行者由 chief_inbox 接手。
+- 在「今天」或接口人私聊里，主人说“可以关闭这个工单”“关闭这张单”，调用 chief_workspace close_order；明确说“做完了”“可以收单”才调用 complete_order。带主人本轮明确指令的逐字 order_action_quote。主人选中回复的提醒优先，普通指代由工具按选区和最近真实的提醒或回执核对。指代唯一就办，负责会话已关闭也能办。要不要写工单状态由主人本轮的新话决定。应以实际工具回执作答，chief_ticket stop 只服务旧版 T-编号工单。
 - ${LIAISON_DOCUMENT_GUIDE}
 - 要多位或每一位幕僚各自回答、各自汇报，或要大家一起讨论（「让每个人汇报一下…」「你让他们自述一下」「问问大家怎么看」）：chief_room discuss，在 text 里写清要哪些幕僚（幕僚 id）各自回答什么。不要为此建单交给某一位幕僚代答。讨论里每位 DSH 幕僚由按其幕僚卡模型运行的成员回答；Codex、远程幕僚只能经工单运行，讨论里会如实说明。
 - 普通备忘（例如周五找张三对一下安排）用 chief_record 或 chief_inbox 的 intent=memo，避免派工。主人明确交给你跟进具体约定或定期交周报时，按工单办理；明确说先别做时保留为备忘。询问如何记录、如何写周报或要求只解释时直接回答。

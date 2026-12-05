@@ -10,7 +10,7 @@ import { reconcilePending } from '../src/client/chat-state.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
-const noPaging = { hasOlder: false, hasNewer: false, loadOlder: vi.fn(), loadNewer: vi.fn(), toLatest: vi.fn(), loadingOlder: false, olderError: undefined as string | undefined, loadingNewer: false, newerError: undefined as string | undefined }
+const noPaging = { hasOlder: false, hasNewer: false, loadOlder: vi.fn(), loadNewer: vi.fn(), toLatest: vi.fn(), jumpTo: vi.fn(), loadingOlder: false, olderError: undefined as string | undefined, loadingNewer: false, newerError: undefined as string | undefined }
 
 describe('一句话交办', () => {
   it('opens attachment-only history in the private conversation even when the dialog is opened from an order', () => {
@@ -36,6 +36,48 @@ describe('一句话交办', () => {
     const old = {...pending, requestId:undefined, text:'同一原话'}
     expect(reconcilePending([old], [{...owner, text:old.text, inputAttachments:[{...file, id:'B'}]}])).toMatchObject([{id:1}])
     expect(reconcilePending([old], [{...owner, text:old.text}])).toEqual([])
+  })
+
+  it('lets the owner reply to confirmed speech, reminders and discussion results, and locates quotes by source ID', () => {
+    const notices = [
+      {key:'reminder-A', at:new Date(2).toISOString(), text:'查订单提醒'},
+      {key:'reminder-B', at:new Date(3).toISOString(), text:'查订单提醒'},
+    ]
+    const confirmed: api.ChatMessage[] = [
+      {seq:1, time:1, role:'liaison', text:'已经记录。'},
+      {seq:4, time:4, role:'you', text:'处理前面那条', replySource:{source:{kind:'schedule', id:'reminder-A'}, author:'接口人', text:'<提醒> 查订单提醒'}},
+      {seq:5, time:5, role:'you', text:'明白', replySource:{source:{kind:'liaison', id:'0', trace:'initial', sessionId:'hq'}, author:'', text:'', unavailable:true}},
+    ]
+    vi.spyOn(api, 'useChat').mockReturnValue({sessionId:'hq', traceId:'initial', activeTraceId:'initial', confirmedMessages:confirmed, observedAt:10,
+      messages:[...confirmed, {seq:6, time:6, role:'you', text:'仍在发送'}], discussionResults:[
+        {id:'result-1', roomId:'room', title:'评审', at:new Date(7).toISOString(), status:'ready', text:'确认一项'},
+      ], live:{firstSeq:8, since:8, text:'仍在写入', steps:[]}, notices, workReplies:[], busy:true, error:undefined,
+      say:vi.fn(), refresh:vi.fn(), tick:0, ...noPaging})
+    const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
+    const line = (id: string) => html.match(new RegExp('data-message-id="' + id + '"[^]*?</li>'))?.[0]
+    for (const id of ['liaison-1', 'you-4', 'notice-reminder-A', 'notice-reminder-B', 'result-1']) expect(line(id)).toContain('>回复</button>')
+    for (const id of ['you-6', 'liaison-8']) expect(line(id)).not.toContain('>回复</button>')
+    expect(line('you-4')).toMatch(/aria-label="定位原消息"[^>]*data-reply-to="reminder-A"[^>]*data-reply-kind="schedule"/)
+    expect(line('you-4')).toContain('&lt;提醒&gt; 查订单提醒')
+    expect(line('you-5')).toContain('原消息已不可查看')
+    expect(line('you-5')).not.toContain('定位原消息')
+  })
+
+  it('preserves the body and asks the owner to remove or replace a draft quote from a different version', () => {
+    const draftKey = 'superhub-v2:draft:brain:liaison:'
+    const quoteKey = draftKey + ':reply-source'
+    const priorDestination = JSON.stringify([JSON.stringify([draftKey, undefined, undefined, undefined, 'hq']), 'initial'])
+    const stored = new Map([[draftKey, '关闭这张单'], [quoteKey, JSON.stringify({key:quoteKey, destination:priorDestination,
+      reply:{source:{kind:'schedule', id:'old-reminder'}, author:'接口人', text:'不得串入新版本里的旧提醒'}})]])
+    vi.stubGlobal('sessionStorage', {getItem:(key: string) => stored.get(key) ?? null})
+    vi.spyOn(api, 'useChat').mockReturnValue({sessionId:'hq', traceId:'new-trace', activeTraceId:'new-trace', confirmedMessages:[], observedAt:10,
+      messages:[], live:undefined, notices:[], workReplies:[], busy:false, error:undefined, say:vi.fn(), refresh:vi.fn(), tick:0, ...noPaging})
+    const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
+    expect(html).toContain('会话或版本已切换。请重新选择原消息，或取消引用。')
+    expect(html).toContain('aria-label="取消引用"')
+    expect(html).toMatch(/aria-label="发送"[^>]*disabled=""/)
+    expect(html).toMatch(/<textarea[^>]*>关闭这张单<\/textarea>/)
+    expect(html).not.toContain('不得串入新版本里的旧提醒')
   })
   it('原对话按时间直接显示讨论回报正文，查看过程是可选入口', () => {
     vi.spyOn(api, 'useChat').mockReturnValue({
@@ -73,16 +115,18 @@ describe('一句话交办', () => {
   })
 
   it('opens real work orders from both saved and live replies for different kinds of outcomes', () => {
-    const receipt = {id:'personal',name:'我的工作区',delegationId:'review',delegationTitle:'本周简报'}
+    const receipt = {id:'personal',name:'我的工作区',delegationId:'review',delegationTitle:'本周简报',orderStatus:'done' as const}
     vi.spyOn(api, 'useChat').mockReturnValue({
       sessionId:'hq', confirmedMessages:[], observedAt:0, messages:[{seq:1,time:1,role:'liaison',text:'已接手',workspaces:[receipt]}],
-      live:{since:2,steps:[],text:'',workspaces:[{...receipt,delegationId:'next',delegationTitle:'下期报名'}]},
+      live:{since:2,steps:[],text:'',workspaces:[{...receipt,delegationId:'next',delegationTitle:'下期报名',orderStatus:'closed'}]},
       notices:[], workReplies:[], busy:true, error:undefined, say:vi.fn(), refresh:vi.fn(), tick:0,  ...noPaging,
     })
     const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()}
       openProfileImport={vi.fn()} openWorkspace={vi.fn()} openDelegation={vi.fn()}/>)
     expect(html).toContain('打开工单「本周简报」')
     expect(html).toContain('打开工单「下期报名」')
+    expect(html).toContain(' · 已完成')
+    expect(html).toContain(' · 已关闭')
     expect(html).not.toContain('打开工作区')
   })
 
