@@ -433,6 +433,10 @@ describe('接口人在当前回合关闭或完成可核实的工作区工单', (
     ['翻译', '关闭翻译这张单'],
     ['A', '关闭 A 这张单'],
     ['B', '请关闭工单 B'],
+    ['翻译', '关闭翻译'],
+    ['A', '关闭 A 吧'],
+    ['甲单', '关闭甲单'],
+    ['翻译', '把翻译关掉'],
   ])('短标题「%s」出现在工单指称中时，先核实目标', async (title, words) => {
     const judge = vi.fn<CommandJudge>(async () => 'close')
     const f = host({orderJudge: judge})
@@ -447,10 +451,10 @@ describe('接口人在当前回合关闭或完成可核实的工作区工单', (
     expect(f.workspaceStore.delegation(fromReminder.workspaceId, fromReminder.id).status).toBe('accepted')
   })
 
-  it.each(['关闭这张单', '可以关闭这个工单'])('普通指代「%s」仍按唯一提醒定位', async words => {
+  it.each(['关闭这张单', '可以关闭这个工单', '关闭这单', '关闭工单'])('普通指代「%s」仍按唯一提醒定位', async words => {
     const f = host({orderJudge: async () => 'close'})
     const fromReminder = createOrder(f, '归档季度核对资料')
-    const incidental = ['关闭', '这张', '这个', '工单'].map(title => createOrder(f, title))
+    const incidental = ['关闭', '这张', '这个', '这单', '工单'].map(title => createOrder(f, title))
     emitLegacy(f, fromReminder.title)
 
     expect(await send(f, words, 'short-title-incidental')).toMatchObject({order: {id: fromReminder.id, status: 'closed'}})

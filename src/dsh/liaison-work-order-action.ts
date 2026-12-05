@@ -12,16 +12,18 @@ const sameOrder = (one: OrderRef, other: OrderRef) => one.workspaceId === other.
 const summaryHead = /^各工作区共有 (\d+) 张未关闭的工单：$/u
 const summaryEmpty = '各工作区目前没有未关闭的工单。'
 
-const shortBeforeOrder = /(?:关闭|关掉|取消|完成|收单|结单|把|将)\s*([^\p{P}\s]{1,2})\s*(?:[这那]一?[张个项](?:工)?单|工单)/gu
-const shortAfterOrder = /(?:关闭|关掉|取消|完成|收单|结单)\s*工单\s*([^\p{P}\s]{1,2})(?=\s*(?:\p{P}|$))/gu
+const orderActionWords = '(?:关闭|关掉|取消|撤销|完成|收单|结单)'
+const shortBeforeOrder = new RegExp(`(?:${orderActionWords}|把|将)\\s*([^\\p{P}\\s]{1,2})\\s*(?:[这那](?:一?[张个项])?(?:工)?单|工单)`, 'gu')
+const shortAfterAction = new RegExp(`${orderActionWords}\\s*(?:工单\\s*)?([^\\p{P}\\s]{1,2}?)(?=\\s*(?:[吧了啊呀吗嘛呢]\\s*)?(?:\\p{P}|$))`, 'gu')
+const shortBeforeAction = new RegExp(`(?:把|将)\\s*(?:工单\\s*)?([^\\p{P}\\s]{1,2})\\s*(?=${orderActionWords})`, 'gu')
 const genericOrderWords = new Set(['这', '这张', '这个', '这项', '这件', '那', '那张', '那个', '那项', '那件', '该', '本', '此',
-  '当前', '刚才', '上述', '一张', '一个', '一下', '了', '掉', '吧', '啊', '呀', '吗', '嘛', '呢'])
+  '单', '这单', '那单', '该单', '本单', '此单', '工单', '单子', '当前', '刚才', '上述', '一张', '一个', '一下', '了', '掉', '吧', '啊', '呀', '吗', '嘛', '呢'])
 
 /** A short title needs quotes or an ID to select it. A short word in the explicit order name's position can only
  * prevent a fallback to a different order. This check does not read the intent of the sentence. */
 function shortOrderMentions(text: string) {
   const mentions = new Set<string>()
-  for (const form of [shortBeforeOrder, shortAfterOrder]) {
+  for (const form of [shortBeforeOrder, shortAfterAction, shortBeforeAction]) {
     for (const [, word] of text.matchAll(form)) {
       if (word && !genericOrderWords.has(word)) mentions.add(word)
     }
