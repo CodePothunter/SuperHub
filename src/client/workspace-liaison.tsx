@@ -348,7 +348,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
           accessory={chatSessionId && <MaterialPicker key={chatSessionId + '/' + (chat.traceId ?? '')} target={{sessionId:chatSessionId}}
             add={files.addReferences} disabled={sending || !!activeEdit}/>}
           status={chat.busy ? '正在等待接口人回复…' : delivered && !draft && !files.items.length ? '已送达接口人' : !chat.sessionId && !chat.error ? '正在连接接口人…' : ''}>
-          <textarea ref={composer} rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
+          <textarea ref={composer} rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!chatSessionId || !!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
             onKeyDown={event => {
               if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
               if (event.key === 'Escape' && !sending && (reply.value || reply.stale)) {

@@ -13,6 +13,17 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 const noPaging = { hasOlder: false, hasNewer: false, loadOlder: vi.fn(), loadNewer: vi.fn(), toLatest: vi.fn(), jumpTo: vi.fn(), loadingOlder: false, olderError: undefined as string | undefined, loadingNewer: false, newerError: undefined as string | undefined }
 
 describe('一句话交办', () => {
+  it('waits for the conversation identity before enabling typing and Enter', () => {
+    const view = {sessionId:undefined, confirmedMessages:[], observedAt:0, messages:[], live:undefined, notices:[], workReplies:[],
+      busy:false, error:undefined, say:vi.fn(), refresh:vi.fn(), tick:0, ...noPaging}
+    const chat = vi.spyOn(api, 'useChat').mockReturnValue(view)
+    const page = () => renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()}
+      openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
+    expect(page()).toMatch(/<textarea[^>]*disabled/)
+    expect(page()).toContain('正在连接接口人')
+    chat.mockReturnValue({...view,sessionId:'ready'})
+    expect(page()).not.toMatch(/<textarea[^>]*disabled/)
+  })
   it('opens attachment-only history in the private conversation even when the dialog is opened from an order', () => {
     const file: ChatInputAttachment = {id:'one', name:'report.html', kind:'file', bytes:1024}
     const image: ChatInputAttachment = {id:'two', name:'图.png', kind:'image', bytes:42}
