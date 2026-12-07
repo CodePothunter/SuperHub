@@ -470,7 +470,7 @@ export function memoryRecordWrite(tool: string, args: Record<string, unknown> | 
   })
   if (tool === 'chief_record') {
     if (args?.kind === 'commitment_close') return []
-    return text('text', 'stance', 'role', 'team', 'organization', 'reports_to', 'title', 'line', 'blocker', 'groups', 'add_groups', 'with', 'new_name')
+    return text('text', 'stance', 'role', 'team', 'organization', 'reports_to', 'title', 'line', 'blocker', 'groups', 'add_groups', 'remove_groups', 'aliases', 'with', 'new_name')
   }
   // chief_workspace 的 remember_staff / remember_experience 本来就只收主人本轮原话的连续摘录（quote），不在这里另查。
   if (tool === 'chief_staff' && (args?.action === 'create' || args?.action === 'update')) return text('brief')

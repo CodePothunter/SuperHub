@@ -5,6 +5,7 @@ import { isMessageReply } from '../core/message-reply.ts'
 import type { GroupDeliveryState, GroupMemberState, GroupMessage, GroupPauseState } from '../dsh/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
 import type { ScheduleRow } from '../dsh/schedules.ts'
+import { CONNECTOR_OUTPUTS, SCHEDULE_CONTENTS, type ScheduleContent } from '../core/schedules.ts'
 import type { FollowupView } from '../core/workspace-followup.ts'
 import type { V2OrderOriginal } from '../core/workspace-v2.ts'
 import { isSpeakerId, isSpeakerPortraits } from '../core/workspace-avatars.ts'
@@ -308,7 +309,8 @@ export function hasMutationObject(value: Scoped, resource: string) {
 
 /** `GET /v2/schedules`：「设置 → 定时安排」与「经验」里的每周整理说明共用。 */
 export type ScheduleListView = Scoped & { timeZone: string; push: boolean; schedules: ScheduleRow[] }
-const SCHEDULE_CONTENT = ['open-orders', 'reminder', 'brief', 'review', 'dream']
+const scheduleTask = (v: unknown) => record(v) && typeof v.instruction === 'string' && Array.isArray(v.outputs)
+  && v.outputs.every(output => CONNECTOR_OUTPUTS.includes(output))
 function scheduleRun(value: unknown) {
   return value === undefined || record(value) && strings(value, 'slot', 'at') && ['delivered', 'failed', 'missed'].includes(String(value.status)) && optionalText(value.detail)
     && (value.attempts === undefined || Number.isInteger(value.attempts)) && optionalText(value.retryAt)
@@ -316,7 +318,8 @@ function scheduleRun(value: unknown) {
 export function isScheduleList(value: unknown): value is ScheduleListView {
   return record(value) && typeof value.scope === 'string' && typeof value.timeZone === 'string' && typeof value.push === 'boolean'
     && Array.isArray(value.schedules) && value.schedules.every(row => record(row) && strings(row, 'id', 'title', 'whenLabel', 'createdAt')
-      && SCHEDULE_CONTENT.includes(String(row.content)) && typeof row.enabled === 'boolean' && typeof row.removable === 'boolean'
+      && SCHEDULE_CONTENTS.includes(row.content as ScheduleContent) && typeof row.enabled === 'boolean' && typeof row.removable === 'boolean'
+      && (row.connectorTask === undefined || scheduleTask(row.connectorTask))
       && ['owner', 'liaison', 'system'].includes(String(row.by)) && optionalText(row.next) && optionalText(row.nextLabel) && optionalText(row.retryLabel)
       && optionalText(row.text) && scheduleRun(row.lastRun))
 }

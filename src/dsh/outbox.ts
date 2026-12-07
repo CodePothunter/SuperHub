@@ -9,7 +9,8 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { ScheduleContent } from '../core/schedules.ts'
+import type { ConnectorScheduleResult, ScheduleContent } from '../core/schedules.ts'
+import { SchedulePrivateFiles } from './schedule-private.ts'
 
 export interface Notice {
   key: string
@@ -23,6 +24,8 @@ export interface Notice {
   order?: NoticeOrder
   /** 定时安排到点的提醒：来自哪条安排（「停用」「在设置中查看」按它操作）。 */
   schedule?: NoticeSchedule
+  /** Private connector result. Generic notice consumers and push only see the public status. */
+  connectorRef?: string
   /** 推送状态：pending 等待推送；pushed 已推；local 没有配置推送，只在作战台显示；failed 多次推送失败。 */
   push: 'pending' | 'pushed' | 'local' | 'failed'
   attempts: number
@@ -41,6 +44,9 @@ export interface NoticeSchedule {
   content?: ScheduleContent
   /** Exactly the complete order rows printed in an open-orders summary. */
   openOrders?: OpenOrdersNotice
+  summary?: string
+  profileImports?: ConnectorScheduleResult['profileImports']
+  workspaces?: ConnectorScheduleResult['workspaces']
 }
 
 const KEEP = 400
@@ -48,15 +54,41 @@ const MAX_ATTEMPTS = 5
 
 export class Outbox {
   private notices: Notice[] = []
+  private readonly privateFiles: SchedulePrivateFiles
   constructor(private readonly file: string) {
     mkdirSync(dirname(file), { recursive: true })
+    this.privateFiles = new SchedulePrivateFiles(dirname(file), 'schedule-notices')
     if (existsSync(file)) try { const v = JSON.parse(readFileSync(file, 'utf8')) as unknown; if (Array.isArray(v)) this.notices = v as Notice[] } catch { /* 损坏时从空开始 */ }
+    this.privateFiles.retain(this.notices.map(row => row.connectorRef))
+    if (this.notices.some(row => row.schedule?.content === 'connector' && !row.connectorRef)) {
+      this.save(this.notices.map(row => this.publicNotice(row)))
+    }
   }
 
-  private save(): void {
-    this.notices = this.notices.slice(-KEEP)
-    writeFileSync(`${this.file}.tmp`, `${JSON.stringify(this.notices, null, 1)}\n`)
+  private save(rows = this.notices): void {
+    const retained = rows.slice(-KEEP)
+    writeFileSync(`${this.file}.tmp`, `${JSON.stringify(retained, null, 1)}\n`)
     renameSync(`${this.file}.tmp`, this.file)
+    this.notices = retained
+    this.privateFiles.retain(retained.map(row => row.connectorRef))
+  }
+
+  private publicNotice(row: Notice): Notice {
+    const s = row.schedule
+    if (s?.content !== 'connector' || row.connectorRef) return row
+    const connectorRef = this.privateFiles.put(row.key, {text:row.text,schedule:s})
+    const orders = s.workspaces?.filter(ref => ref.delegationId).length ?? 0
+    const text = s.profileImports && s.workspaces
+      ? `定时链接器执行完成，核对资料 ${s.profileImports.length} 份，工单 ${orders} 张，会话 ${s.workspaces.length - orders} 场。`
+      : '定时链接器有新的执行回执，请到接口人对话查看。'
+    return {...row,text,connectorRef,schedule:{id:s.id,title:'定时链接器',when:s.when,content:s.content}}
+  }
+
+  /** Only called when projecting notifications to the owner. A missing private record leaves its public status intact. */
+  forOwner(notice: Notice): Notice {
+    if (!notice.connectorRef || notice.schedule?.content !== 'connector') return notice
+    const details = this.privateFiles.get<Pick<Notice,'text'|'schedule'>>(notice.key,notice.connectorRef)
+    return details ? {...notice,...details} : notice
   }
 
   has(key: string): boolean { return this.notices.some(n => n.key === key) }
@@ -68,8 +100,8 @@ export class Outbox {
     options: Pick<Notice, 'kind' | 'assignmentId' | 'delivery' | 'order' | 'schedule'> & { localOnly?: boolean; maxLength?: number } = {}): boolean {
     if (this.has(key)) return false
     const { localOnly, maxLength = 600, ...details } = options
-    this.notices.push({ key, at: now.toISOString(), text: text.trim().slice(0, maxLength), push: localOnly ? 'local' : 'pending', attempts: 0, ...ticketId ? { ticketId } : {}, ...details })
-    this.save()
+    this.save([...this.notices,this.publicNotice({ key, at: now.toISOString(), text: text.trim().slice(0, maxLength),
+      push: localOnly ? 'local' : 'pending', attempts: 0, ...ticketId ? { ticketId } : {}, ...details })])
     return true
   }
 
@@ -79,7 +111,7 @@ export class Outbox {
   retire(predicate: (notice: Notice) => boolean): number {
     const kept = this.notices.filter(notice => !predicate(notice))
     const removed = this.notices.length - kept.length
-    if (removed) { this.notices = kept; this.save() }
+    if (removed) this.save(kept)
     return removed
   }
 

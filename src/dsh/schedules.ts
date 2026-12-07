@@ -6,13 +6,13 @@
  * 投递：到点在发件箱登记一条带 `schedule` 的接口人提醒（键 `schedule:<id>:<时段>`），未读徽标与推送沿用发件箱规则；
  * 同一时段只投一次，重启后靠发件箱的键与 `lastRun` 不重复；错过超出宽限的记为“已错过”。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { slotKey } from '../core/clock.ts'
 import {
-  describeWhen, dueSlot, formatLocal, MAX_ATTEMPTS, nextRun, RETRY_WAIT, scheduleGrace, scheduleId, validateSchedule,
-  type Schedule, type ScheduleBy, type ScheduleInput, type ScheduleRun,
+  describeWhen, dueSlot, formatLocal, MAX_ATTEMPTS, nextRun, RETRY_WAIT, scheduleGrace, scheduleId, validateSchedule, validConnectorGrant,
+  type ConnectorScheduleGrant, type ConnectorScheduleResult, type Schedule, type ScheduleBy, type ScheduleInput, type ScheduleRun,
 } from '../core/schedules.ts'
 import { orderEnded, workspaceArchived, type V2Delegation } from '../core/workspace-v2.ts'
 import type { CalendarWeek } from '../core/workspace-calendar.ts'
@@ -21,6 +21,7 @@ import type { Llm, ModelSelection } from './ports.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError } from './superhub-goals.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
+import { SchedulePrivateFiles } from './schedule-private.ts'
 
 export const SCHEDULES_FILE = 'superhub-schedules.json'
 const MAX_SCHEDULES = 100
@@ -54,10 +55,13 @@ export class ScheduleStore {
   /** 本次启动是否做了初始化（迁移旧规则与跟进、补默认项）。 */
   readonly migrated: boolean
   private schedules: Schedule[] = []
+  private readonly changes = new Set<(id: string) => void>()
+  private readonly privateFiles: SchedulePrivateFiles
   private readonly now: () => Date
 
   constructor(root: string, private readonly options: ScheduleStoreOptions) {
     this.file = join(root, 'ops', SCHEDULES_FILE)
+    this.privateFiles = new SchedulePrivateFiles(dirname(this.file), 'schedule-grants')
     this.now = options.now ?? (() => new Date())
     mkdirSync(dirname(this.file), { recursive: true })
     if (existsSync(this.file)) {
@@ -85,19 +89,41 @@ export class ScheduleStore {
   }
 
   private read(): Schedule[] {
+    let rows: Schedule[]
     try {
       const value = JSON.parse(readFileSync(this.file, 'utf8')) as { schedules?: unknown }
-      return Array.isArray(value.schedules) ? (value.schedules as Schedule[]).filter(row => row && typeof row.id === 'string' && typeof row.title === 'string') : []
+      if (!Array.isArray(value.schedules)) return []
+      rows = (value.schedules as Schedule[]).filter(row => row && typeof row.id === 'string' && typeof row.title === 'string')
     } catch (error) {
       this.options.warn?.(`定时安排文件无法读取，已按空清单处理：${(error as Error).message}`)
       return []
     }
+    this.privateFiles.retain(rows.map(row => row.connectorRef))
+    const loaded = rows.map(row => {
+      if (row.content !== 'connector' || !row.connectorRef) return row
+      const privateRow = this.privateFiles.get<{title:string; connector:ConnectorScheduleGrant; detail?:string}>(row.id,row.connectorRef)
+      if (!privateRow || !validConnectorGrant(privateRow.connector)) return row
+      const {connectorRef: _ref,...saved} = row
+      return {...saved,title:privateRow.title,connector:privateRow.connector,
+        ...row.lastRun && privateRow.detail && {lastRun:{...row.lastRun,detail:privateRow.detail}}}
+    })
+    // Initial candidate builds persisted the whole connector grant in the scheduling index.
+    if (rows.some(row => row.content === 'connector' && row.connector)) this.save(loaded)
+    return loaded
   }
 
-  private save(): void {
+  private save(rows = this.schedules): void {
+    const publicRows = rows.map(row => {
+      if (row.content !== 'connector' || !row.connector) return row
+      const { title, connector, text: _text, lastRun, ...publicRow } = row
+      const connectorRef = this.privateFiles.put(row.id, {title,connector,...lastRun?.detail && {detail:lastRun.detail}})
+      return { ...publicRow, title:'定时链接器', connectorRef, ...lastRun && {lastRun:{...lastRun,detail:undefined}} }
+    })
     const temp = `${this.file}.${randomUUID()}.tmp`
-    writeFileSync(temp, `${JSON.stringify({ version: 1, schedules: this.schedules }, null, 1)}\n`)
+    writeFileSync(temp, `${JSON.stringify({ version: 1, schedules: publicRows }, null, 1)}\n`, { mode: 0o600 })
     renameSync(temp, this.file)
+    this.schedules = rows
+    this.privateFiles.retain(publicRows.map(row => row.connectorRef))
   }
 
   /** rules.yaml 的规则：weekly-dream → 经验整理，早报 / 晚报 → 迁移后默认关闭，其他 → 停用的提醒。 */
@@ -140,70 +166,80 @@ export class ScheduleStore {
     return out
   }
 
-  list(): Schedule[] { return this.schedules.map(row => ({ ...row })) }
-  get(id: string): Schedule | undefined { const row = this.schedules.find(s => s.id === id); return row && { ...row } }
+  list(): Schedule[] { return structuredClone(this.schedules) }
+  get(id: string): Schedule | undefined { return structuredClone(this.schedules.find(s => s.id === id)) }
   private find(id: string): Schedule { return this.schedules.find(s => s.id === id) ?? workspaceError(404, `没有这条定时安排：${id}`) }
+  onChange(listener: (id: string) => void) { this.changes.add(listener); return () => this.changes.delete(listener) }
+  private changed(id: string) { for (const listener of this.changes) listener(id) }
 
   /** 新建（没有这个 id）或修改（只改给出的字段）。改了时间的从现在起重新计时段。 */
   upsert(input: ScheduleInput, by: ScheduleBy): { schedule: Schedule; created: boolean } {
     const now = this.now(), stamp = now.toISOString(), timeZone = this.options.timeZone
-    const existing = input.id ? this.schedules.find(s => s.id === input.id) : undefined
+    const grant = input.connector
+    // The owner may ask for two routines at different times. A retried creation for the same instruction and slot reuses its actual row.
+    const creationId = !input.id && input.content === 'connector' && validConnectorGrant(grant)
+      ? 'connector-' + createHash('sha256').update(JSON.stringify([grant.scope, grant.ownerRequestId, grant.connectorId, grant.tool,
+        input.when?.trim().toLowerCase(), input.at?.trim()])).digest('hex').slice(0, 24) : undefined
+    const existing = this.schedules.find(s => s.id === (input.id ?? creationId))
+    if ((input.content === 'connector' || existing?.content === 'connector') && by !== 'owner') conflict('定时链接器需要主人的明确委托。')
+    if (creationId && existing) {
+      if (JSON.stringify(existing.connector) !== JSON.stringify(grant)) conflict(`这份定时委托已保存。需要更换范围时，请用安排编号 ${existing.id} 修改。`)
+      return { schedule: structuredClone(existing), created: false }
+    }
     if (existing) {
       if (existing.by === 'system' && input.content && input.content !== existing.content) conflict(`「${existing.title}」是系统内置的安排，不能改内容类别，只能改时间或补充要求。`)
       const timed = !!(input.when || input.at)
       const merged = validateSchedule({ id: existing.id, title: input.title ?? existing.title, content: input.content ?? existing.content,
-        ...timed ? { when: input.when, at: input.at } : { when: existing.when, at: existing.at }, text: input.text ?? existing.text },
+        ...timed ? { when: input.when, at: input.at } : { when: existing.when, at: existing.at }, text: input.text ?? existing.text, connector: grant ?? existing.connector },
       timed ? { now, timeZone } : { timeZone })
-      const { when: _w, at: _a, text: _t, ...rest } = existing
-      const next: Schedule = { ...rest, title: merged.title, content: merged.content, ...merged.when && { when: merged.when }, ...merged.at && { at: merged.at },
-        ...merged.text && { text: merged.text }, ...timed && { since: stamp } }
-      this.schedules = this.schedules.map(s => s.id === existing.id ? next : s)
-      this.save()
-      return { schedule: { ...next }, created: false }
+      const { when: _w, at: _a, text: _t, connector: _g, ...rest } = existing
+      const next: Schedule = { ...rest, ...merged.connector && { by: 'owner' }, title: merged.title, content: merged.content, ...merged.when && { when: merged.when }, ...merged.at && { at: merged.at },
+        ...merged.text && { text: merged.text }, ...merged.connector && { connector: merged.connector }, ...(timed || grant) && { since: stamp } }
+      this.save(this.schedules.map(s => s.id === existing.id ? next : s))
+      this.changed(next.id)
+      return { schedule: structuredClone(next), created: false }
     }
     const valid = validateSchedule(input, { now, timeZone })
     if (this.schedules.length >= MAX_SCHEDULES) conflict(`定时安排已有 ${MAX_SCHEDULES} 条，请先删掉不用的。`)
-    let id = valid.id
+    let id = valid.id ?? creationId
     while (!id || this.schedules.some(s => s.id === id)) id = scheduleId(valid.title, valid.content, randomUUID().slice(0, 4))
     const schedule: Schedule = { id, title: valid.title, ...valid.when && { when: valid.when }, ...valid.at && { at: valid.at }, content: valid.content,
-      ...valid.text && { text: valid.text }, enabled: true, by, createdAt: stamp, since: stamp }
-    this.schedules.push(schedule)
-    this.save()
-    return { schedule: { ...schedule }, created: true }
+      ...valid.text && { text: valid.text }, ...valid.connector && { connector: valid.connector }, enabled: true, by, createdAt: stamp, since: stamp }
+    this.save([...this.schedules, schedule])
+    return { schedule: structuredClone(schedule), created: true }
   }
 
   /** 开或关。重新打开的从现在起计时段：停用期间的时段既不补投也不记错过。 */
   setEnabled(id: string, enabled: boolean): Schedule {
     const row = this.find(id)
     if (row.enabled !== enabled) {
-      row.enabled = enabled
-      if (enabled) row.since = this.now().toISOString()
-      this.save()
+      const next = { ...row, enabled, ...enabled && { since: this.now().toISOString() } }
+      this.save(this.schedules.map(s => s.id === id ? next : s))
+      this.changed(id)
+      return structuredClone(next)
     }
-    return { ...row }
+    return structuredClone(row)
   }
 
   remove(id: string): Schedule {
     const row = this.find(id)
     if (row.by === 'system') conflict(`「${row.title}」是系统内置的安排，不能删除，可以停用。`)
-    this.schedules = this.schedules.filter(s => s.id !== id)
-    this.save()
+    this.save(this.schedules.filter(s => s.id !== id))
+    this.changed(id)
     return row
   }
 
   recordRun(id: string, run: ScheduleRun): void {
     const row = this.schedules.find(s => s.id === id)
     if (!row) return
-    row.lastRun = run
-    this.save()
+    this.save(this.schedules.map(s => s.id === id ? { ...s, lastRun: run } : s))
   }
 
   /** 已执行（或已错过）满 7 天的一次性安排从清单里移除。 */
   prune(now: Date): void {
     const rest = this.schedules.filter(s => !(s.at && s.lastRun?.slot === s.at && Date.parse(s.lastRun.at) < now.getTime() - KEEP_FINISHED))
     if (rest.length === this.schedules.length) return
-    this.schedules = rest
-    this.save()
+    this.save(rest)
   }
 }
 
@@ -214,7 +250,9 @@ export function scheduleRow(s: Schedule, now: Date, timeZone: string) {
   let whenLabel = s.when ?? s.at ?? ''
   try { whenLabel = describeWhen(s) } catch { /* 损坏的旧数据原样显示 */ }
   const retry = s.lastRun?.status === 'failed' && s.lastRun.retryAt ? new Date(s.lastRun.retryAt) : undefined
-  return { ...s, whenLabel, ...next && { next: next.toISOString(), nextLabel: formatLocal(next, timeZone) },
+  const { connector, connectorRef: _ref, ...row } = s
+  return { ...row, ...validConnectorGrant(connector) && { connectorTask: { instruction: connector.instruction, outputs: connector.outputs } },
+    whenLabel, ...next && { next: next.toISOString(), nextLabel: formatLocal(next, timeZone) },
     ...retry && !Number.isNaN(retry.getTime()) && { retryLabel: slotKey(retry, timeZone).slice(11) }, removable: s.by !== 'system' }
 }
 export type ScheduleRow = ReturnType<typeof scheduleRow>
@@ -225,6 +263,10 @@ export type ScheduleRow = ReturnType<typeof scheduleRow>
  */
 export function scheduleReceipt(row: ScheduleRow, created: boolean, push: boolean, timeZone: string, self = false): string {
   const head = self ? `已给自己定好跟进「${row.title}」` : `已${created ? '建立' : '修改'}「${row.title}」`
+  if (row.content === 'connector') {
+    const next = !row.enabled ? '当前已停用。' : row.nextLabel ? `下一次 ${row.nextLabel}（${timeZone}）。` : '近期没有要触发的时间。'
+    return `${head}，${row.whenLabel}。${next}到点后按你的要求读取链接器，处理结果会出现在接口人对话中。可在「设置 → 定时安排」查看或停用。`
+  }
   const where = '到点会在接口人对话里提醒你' + (push ? '，同时推送到手机' : '；还没配置推送地址，所以不会推送到手机') + '。'
   if (!row.enabled) return `${head}：${row.whenLabel}。这条安排目前已停用，在「设置 → 定时安排」打开后才会提醒；${where}`
   const next = row.nextLabel ? `下一次 ${row.nextLabel}（${timeZone}）。` : '近期没有要触发的时间。'
@@ -254,7 +296,7 @@ export interface ScheduleRunnerOptions {
   timeZone: string
   now?: () => Date
   /** 生成到点要说的话；返回 undefined 表示本时段没有要说的（例如经验整理已做过）。抛错即执行失败。 */
-  produce: (schedule: Schedule, slot: string, now: Date) => Promise<ScheduleOutput | undefined>
+  produce: (schedule: Schedule, slot: string, now: Date, signal?: AbortSignal) => Promise<ScheduleOutput | undefined>
   /**
    * 静默安排（每周经验整理）：成功不发提醒；失败照常记录并按时重试，重试用尽也只写宿主诊断，不在接口人对话里说。
    * 其他安排的执行、失败说明与投递不受影响。
@@ -264,12 +306,24 @@ export interface ScheduleRunnerOptions {
 }
 
 export class ScheduleRunner {
-  private readonly inflight = new Set<string>()
+  private readonly inflight = new Map<string, AbortController>()
   private readonly now: () => Date
-  constructor(private readonly options: ScheduleRunnerOptions) { this.now = options.now ?? (() => new Date()) }
+  private readonly unwatch: () => void
+  private stopped = false
+  constructor(private readonly options: ScheduleRunnerOptions) {
+    this.now = options.now ?? (() => new Date())
+    this.unwatch = options.store.onChange(id => this.inflight.get(id)?.abort())
+  }
+
+  dispose() {
+    this.stopped = true
+    this.unwatch()
+    for (const controller of this.inflight.values()) controller.abort()
+  }
 
   /** 检查一遍全部安排。`at` 只给测试用（拨时钟）；平时用当前时间。返回时本次启动的执行都已结束。 */
   async tick(at?: Date): Promise<void> {
+    if (this.stopped) return
     const { store, outbox, timeZone } = this.options
     const now = at ?? this.now()
     store.prune(now)
@@ -300,22 +354,23 @@ export class ScheduleRunner {
         continue
       }
       if (retrying && now.getTime() < Date.parse(last.retryAt!)) continue
-      if (this.inflight.has(key)) continue
-      this.inflight.add(key)
-      jobs.push(this.run(s, due, key, now, at, retrying ? (last.attempts ?? 1) + 1 : 1).finally(() => this.inflight.delete(key)))
+      if (this.inflight.has(s.id)) continue
+      const controller = new AbortController()
+      this.inflight.set(s.id, controller)
+      jobs.push(this.run(s, due, key, now, at, retrying ? (last.attempts ?? 1) + 1 : 1, controller.signal).finally(() => this.inflight.delete(s.id)))
     }
     await Promise.all(jobs)
   }
 
-  private async run(s: Schedule, due: { slot: Date; key: string }, key: string, started: Date, injected: Date | undefined, attempt: number): Promise<void> {
+  private async run(s: Schedule, due: { slot: Date; key: string }, key: string, started: Date, injected: Date | undefined, attempt: number, signal: AbortSignal): Promise<void> {
     const { store } = this.options
     let body: ScheduleOutput | undefined, failure: string | undefined
-    try { body = await this.options.produce(s, due.key, started) } catch (error) {
+    try { body = await this.options.produce(s, due.key, started, signal) } catch (error) {
       failure = clip(String((error as Error)?.message ?? error).replace(/\s+/g, ' ').trim() || '未知原因', 200)
     }
     const current = store.get(s.id)
     // 执行期间被停用或删掉：不再投递，也不写回。
-    if (!current?.enabled) return
+    if (signal.aborted || !current?.enabled) return
     const at = injected ?? this.now()
     if (failure !== undefined) {
       const retryAt = at.getTime() + RETRY_WAIT
@@ -346,13 +401,15 @@ export class ScheduleRunner {
     const footer = `\n— 来自定时安排「${s.title}」· ${when}`
     const limit = NOTICE_LIMIT - footer.length
     const text = clip((typeof body === 'string' ? body : body.text).trim(), limit)
-    const openOrders: OpenOrdersNotice | undefined = typeof body === 'string' ? undefined : {
+    const openOrders: OpenOrdersNotice | undefined = typeof body === 'string' || !('shown' in body) ? undefined : {
       total: body.total,
       shown: body.shown.filter(row => row.end <= (body.text.length > limit ? limit - 1 : limit))
         .map(({end: _lineEnd, ...reference}) => reference),
     }
+    const refs = typeof body !== 'string' && 'profileImports' in body
+      ? { ...(body.summary && {summary: clip(body.summary, 8000)}), profileImports: body.profileImports, workspaces: body.workspaces } : undefined
     this.options.outbox.enqueue(key, text + footer, at, undefined,
-      { schedule: { id: s.id, title: s.title, when, content: s.content, ...(openOrders && {openOrders}) }, maxLength: NOTICE_LIMIT })
+      { schedule: { id: s.id, title: s.title, when, content: s.content, ...(openOrders && {openOrders}), ...refs }, maxLength: NOTICE_LIMIT })
   }
 }
 
@@ -367,7 +424,7 @@ interface OpenOrderSummary extends Omit<OpenOrdersNotice, 'shown'> {
   text: string
   shown: (OpenOrdersNotice['shown'][number] & {end: number})[]
 }
-type ScheduleOutput = string | OpenOrderSummary
+type ScheduleOutput = string | OpenOrderSummary | ConnectorScheduleResult
 
 /** 各未归档工作区里未关闭的工单（不含已完成、已取消）。 */
 export function openOrders(workspaces: Pick<WorkspaceV2Store, 'list' | 'view'>): OpenOrderGroup[] {
@@ -414,6 +471,7 @@ export interface ScheduleContentDeps {
   llm?: () => Llm | undefined
   model?: () => ModelSelection | undefined
   calendarWeek?: (day?: string) => Promise<CalendarWeek>
+  runConnector?: (schedule: Schedule, slot: string, signal: AbortSignal) => Promise<ConnectorScheduleResult>
 }
 
 /** 到点要说的话：未关闭工单汇总和提醒是确定的文字；早报、晚报由接口人的模型依据快照撰写；经验整理调用每周整理。 */
@@ -453,10 +511,15 @@ export function scheduleProducer(deps: ScheduleContentDeps): ScheduleRunnerOptio
     if (!text.trim()) throw new Error('模型没有给出内容')
     return text.trim()
   }
-  return async (s, slot, now) => {
+  return async (s, slot, now, signal) => {
     switch (s.content) {
       case 'open-orders': return openOrderSummary(openOrders(deps.workspaces))
       case 'reminder': return `${s.by === 'liaison' ? '接口人跟进' : '提醒'}：${s.text ?? s.title}`
+      case 'connector': {
+        if (s.by !== 'owner' || !validConnectorGrant(s.connector)) throw new Error('定时链接器缺少主人的有效委托，请重新设定。')
+        if (!deps.runConnector) throw new Error('当前宿主无法执行链接器。')
+        return deps.runConnector(s, slot, signal ?? new AbortController().signal)
+      }
       case 'brief': case 'review': {
         const data = await snapshot(now)
         return await write(s.content === 'brief' ? BRIEF_PROMPT : REVIEW_PROMPT, { ...data, ...s.text && { ownerRequest: s.text } })

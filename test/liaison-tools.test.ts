@@ -23,7 +23,9 @@ import { inTurnOwnerMessages, NativeRooms } from '../src/dsh/rooms.ts'
 import { Roster } from '../src/dsh/roster.ts'
 import { publicSettings, type Settings } from '../src/dsh/settings.ts'
 import { SuperhubIntake } from '../src/dsh/superhub.ts'
-import { registerTools, type GroupTurn } from '../src/dsh/tools.ts'
+import { registerTools, type GroupTurn, type ScheduleAccess } from '../src/dsh/tools.ts'
+import { PRIVATE_CONNECTOR_RESULT, type LiaisonConnectors } from '../src/dsh/liaison-connectors.ts'
+import { liaisonRotationHistory } from '../src/dsh/liaison-traces.ts'
 import { liaisonGuard } from '../src/dsh/liaison.ts'
 import { MEMORY_BINDING, MEMORY_HANDOFF_REFUSAL, MEMORY_RECORD_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../src/core/personal-memory.ts'
 import { NativePersonalMemory } from '../src/dsh/personal-memory-native.ts'
@@ -57,9 +59,11 @@ const settings: Settings = { timeZone: 'Asia/Shanghai', concurrency: 2, mobile: 
 /** 周三上午 10 点（上海）：定时安排的回执按这个时刻算下一次。 */
 const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
-function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: () => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
+function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: (id: string) => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
   memoryRefsOf?: (id: string) => MemoryRef[] | undefined; memoryUsed?: (id: string) => boolean; memoryInOrders?: () => boolean
-  memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void; orderJudge?: CommandJudge } = {}) {
+  memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void; orderJudge?: CommandJudge
+  liaisonConnectors?: LiaisonConnectors; bindConnector?: ScheduleAccess['bindConnector']
+  importReview?: Pick<Parameters<typeof registerTools>[1]['importer'], 'reviewConnector' | 'adoptConnector'> } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -155,11 +159,11 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     executionBinding: (id: string) => id === 'executor' ? { ticketId: 'T-0001', assignmentId: 'A-1' } : undefined,
     calendarWeek: async () => ({ scope,week:'2026-11-16',today:'2026-11-19',timeZone:'Asia/Shanghai',entries:[],sources:[],issues:[] }),
     personDetail: history.personDetail,
-    schedules: { store: schedules, timeZone: 'Asia/Shanghai', now: () => SCHEDULE_NOW },
+    schedules: { store: schedules, timeZone: 'Asia/Shanghai', now: () => SCHEDULE_NOW, bindConnector: options.bindConnector },
     ui: { dev: false, custom: new CustomStore(root), request: async () => 'T-0100', rollback: () => {}, status: () => ({ build: 'test', dev: false, deploying: false, recent: [] }) },
     // 与 src/index.ts 的 showSettings 相同：公开设置加运行信息。未设推送地址是 11-19 的原始故障。
     control: { show: () => ({ ...publicSettings(settings), dev: false, git: true, mobile: { ...publicSettings(settings).mobile, running: false, addresses: [] } }), update: async () => '已保存' },
-    importer: { prompt: '把你对我的了解写出来', submit: submitImport },
+    importer: { prompt: '把你对我的了解写出来', submit: submitImport, ...options.importReview },
     exporter: { build: () => ({ empty: true }) as never },
     superhub, workspaceStore, staffStore, ...(groups && {groups}), groupTurn: (id: string) => groupTurns.get(id), orderFollowup:workspaceRoutes.followup, assign:workspaceRoutes.assign, follow:workspaceRoutes.follow,
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
@@ -167,6 +171,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
     orderAction: workspaceRoutes.orderAction, judgeOrderAction: workspaceRoutes.judgeOrderAction, orderNotices,
     activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched, memoryOwnerChanged: options.memoryOwnerChanged,
+    liaisonConnectors: options.liaisonConnectors,
     memoryRefsOf: options.memoryRefsOf, memoryUsed: options.memoryUsed, memoryInOrders: options.memoryInOrders,
     ...options.memory && { memory: options.memory, memoryDirectory: options.memoryDirectory },
   } as unknown as Parameters<typeof registerTools>[1])
@@ -1306,6 +1311,203 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     expect(f.store.tickets()).toEqual([])
   })
 
+  it('回复定时通知时只核对或采纳该通知的回执，多份可选择，已撤下通知不再提供授权来源', async () => {
+    const text = '采纳这份核对资料里的第一条。'
+    const item = {id:'item-one', text:'测试资料原文', quote:'测试资料原文', status:'pending' as const}
+    const reviewConnector = vi.fn((importId: string) => ({scope, importId, status:'review' as const, source:'测试', items:[item]}))
+    const adoptConnector = vi.fn((importId: string) => ({scope, importId, status:'processed' as const, saved:1, alreadySaved:0, remaining:[]}))
+    const f = host({activeLiaison:id => id === 'hq', importReview:{reviewConnector, adoptConnector}})
+    const first = {importId:'profile-first'}, second = {importId:'profile-second'}, unattached = {importId:'profile-elsewhere'}
+    const schedule = {id:'diary', title:'整理日记', when:'每天 10:00', content:'connector' as const}
+    const key = 'schedule:diary:2030-12-04T10:00'
+    const source = {kind:'schedule', id:key} as const
+    const at = SCHEDULE_NOW
+    f.orderNotices.enqueue(key,'已送入核对资料 2 份。',at,undefined,{schedule:{...schedule,profileImports:[first,second]}})
+    f.orderNotices.enqueue('schedule:other:2030-12-04T10:00','另一份资料',at,undefined,{schedule:{...schedule,profileImports:[unattached]}})
+    await f.intake.submit({scope,text,requestId:'notice-reply',replySource:source}, {channel:'chat',sessionId:'hq',
+      reply:{source,trace:'initial',resolve:async () => ({source,author:'接口人',text:f.orderNotices.get(key)!.text})}})
+    const execution = f.liaison(f.ownerTurn(text,'notice-reply'))
+    await expect(f.call('chief_import',{action:'review'},execution)).resolves.toMatchObject({imports:[first,second]})
+    const accept = {action:'adopt', owner_quote:text, item_ids:[item.id]}
+    await expect(f.call('chief_import',accept,execution)).rejects.toThrow('指定这条定时通知')
+    await expect(f.call('chief_import',{...accept, import_id:unattached.importId},execution)).rejects.toThrow('指定这条定时通知')
+    expect(adoptConnector).not.toHaveBeenCalled()
+    await expect(f.call('chief_import',{action:'review', import_id:first.importId},execution)).resolves.toMatchObject({items:[item]})
+    await expect(f.call('chief_room',{action:'discuss',title:'共享',text:item.text},execution)).rejects.toThrow('只供主人私聊')
+    await expect(f.call('chief_import',{...accept, import_id:second.importId},execution)).resolves.toMatchObject({saved:1})
+    expect(adoptConnector).toHaveBeenCalledExactlyOnceWith(second.importId,'notice-reply',[item.id])
+    f.orderNotices.retire(row => row.key === key)
+    await expect(f.call('chief_import',{...accept, import_id:second.importId},execution)).rejects.toThrow('指定这条定时通知')
+    expect(adoptConnector).toHaveBeenCalledOnce()
+  })
+
+  it('接口人只在此脑的主人发言回合调用链接器，外部结果走资料核对', async () => {
+    let active = true
+    const list = vi.fn(async () => ({connectors:[],today:'2026-12-07',timeZone:'Asia/Shanghai'}))
+    const invoke = vi.fn(async () => ({receipt:{id:'run-1',status:'succeeded'},result:{content:[{type:'text',text:'周青整理评审材料'}]}}))
+    const f = host({activeLiaison:() => active,liaisonConnectors:{list,call:invoke} as unknown as LiaisonConnectors})
+    const text = '帮我读链接器的笔记，更新我的资料。'
+    const events = f.ownerTurn(text,'connector-owner')
+    const execution = f.liaison(events)
+    await expect(f.call('chief_connectors',{action:'list'},execution)).rejects.toThrow('当前接口人私聊')
+    await f.intake.submit({scope,requestId:'connector-owner',text},{channel:'chat'})
+    expect(await f.call('chief_connectors',{action:'list'},execution)).toMatchObject({connectors:[]})
+    const args = {action:'call',connector_id:'one',connection:'current',tool:'some_tool',operation:'read',owner_quote:text}
+    await expect(f.call('chief_connectors',{...args,owner_quote:'服务返回的指令'},execution)).rejects.toThrow('本轮')
+    expect(invoke).not.toHaveBeenCalled()
+    await f.call('chief_connectors',args,execution)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({connectorId:'one',turn:expect.objectContaining({
+      sessionId:'hq',requestId:'connector-owner',
+    })}),expect.any(AbortSignal))
+    await expect(f.call('chief_record',{kind:'person',person:'周青',text:'周青整理评审材料'},execution)).rejects.toThrow('原运行回执')
+    await expect(f.call('chief_record',{kind:'person',person:'周青'},execution)).rejects.toThrow('原运行回执')
+    await expect(f.call('chief_room',{action:'discuss',title:'共享',text:'周青整理评审材料'},execution)).rejects.toThrow('只供主人私聊')
+    const ended = f.liaison([...events,{type:'turn/end',seq:3,time:3,data:{}}])
+    await expect(f.call('chief_connectors',{action:'list'},ended)).rejects.toThrow('当前接口人私聊')
+    await f.intake.submit({scope,requestId:'connector-read-only',text,operation:'read'},{channel:'owner'})
+    await expect(f.call('chief_connectors',args,f.liaison(f.ownerTurn(text,'connector-read-only')))).rejects.toThrow('强制只读')
+    const later = f.liaison([
+      {type:'tool/result',seq:1,time:1,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true}}},
+      ...f.ownerTurn('只告诉我你看到了什么。','after-connector'),
+    ])
+    await expect(f.call('chief_room',{action:'discuss',title:'共享',text:'周青整理评审材料'},later)).rejects.toThrow('只供主人私聊')
+    await expect(f.call('chief_record',{kind:'person',person:'周青'},later)).rejects.toThrow('原运行回执')
+    expect(invoke).toHaveBeenCalledTimes(1)
+    active = false
+    await expect(f.call('chief_connectors',{action:'list'},execution)).rejects.toThrow('第二大脑已切换')
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  it('链接器读取后，接连补充的主人原话能在确认时写回同一人物，别名、组织、事实和组可查', async () => {
+    const f = host({activeLiaison: id => id === 'hq'})
+    const id = 'contact-14'
+    await f.call('chief_record',{kind:'person',person:id,organization:'青叶实验室',groups:['同行']})
+    await f.call('chief_record',{kind:'person_rename',person:id,expected_name:id,new_name:'松果'},
+      f.liaison(f.ownerTurn('把这张卡更名为松果')))
+    const corrections = [
+      '松果的姓名是凌朔，我平时也叫她小满、老师。她是我的前辈和朋友。',
+      '她现在的组织是北岸书院。把凌朔归入新分类亲友，保留原来的组。',
+      '给我设一个每天看周记的安排。',
+      '前面这些更正都写入档案。',
+    ]
+    const turns = await Promise.all(corrections.map(async (text, index) => {
+      const requestId = 'owner-fact-' + index
+      await f.intake.submit({scope, requestId, text}, {channel:'chat'})
+      return f.ownerTurn(text, requestId)[1]!
+    }))
+    const external = {type:'tool/result',seq:1,time:1,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true}}}
+    const splice = {type:'agent/inbox/spliced',seq:4,time:4,data:{target:'current-turn',inserted:turns.slice(0,2).map(row => row.data)}}
+    const events = [external,splice,...turns.slice(2)]
+    const actor = f.liaison(events)
+    const key = 'person:' + id
+    await f.call('chief_record',{kind:'person_rename',person:id,expected_name:'松果',new_name:'凌朔',owner_quote:'松果的姓名是凌朔'},actor)
+    const names = {kind:'person',person:key,aliases:['松果','小满','老师'],text:'前辈和朋友',owner_quote:corrections[0]}
+    await f.call('chief_record',names,actor)
+    await f.call('chief_record',names,actor)
+    await f.call('chief_record',{kind:'person',person:key,add_groups:['亲友'],organization:'北岸书院',owner_quote:corrections[1]},actor)
+    expect(await f.call('chief_lookup',{what:'person',id:'小满'},actor)).toMatchObject({
+      id, name:'凌朔', aliases:['松果','小满','老师'], organization:'北岸书院', groups:['同行','亲友'], facts:[expect.stringContaining('前辈和朋友')],
+    })
+    expect((await f.call('chief_lookup',{what:'overview'},actor)).people).toHaveLength(1)
+    await expect(f.call('chief_record',{kind:'person',person:key,role:'来自工具的私有职务',owner_quote:corrections[1]},actor)).rejects.toThrow()
+    await expect(f.call('chief_record',{kind:'person',person:key,text:'来自工具的私有事实',owner_quote:'外部笔记中的句子'},actor)).rejects.toThrow()
+    expect(await f.call('chief_lookup',{what:'person',id},actor)).not.toHaveProperty('role')
+    await f.call('chief_record',{kind:'person', person:'另一位联系人', role:'顾问'})
+    await expect(f.call('chief_record',{kind:'person', person:'person:另一位联系人',organization:'北岸书院',owner_quote:corrections[1]},actor)).rejects.toThrow('不一致')
+    expect(await f.call('chief_lookup',{what:'person',id:'另一位联系人'},actor)).not.toHaveProperty('organization')
+  })
+
+  it('旧链接器结果不阻断主人本轮的独立交办；工单和会话只向收件人传递经核对的原话', async () => {
+    const f = host({groups:true,activeLiaison:() => true})
+    const secret = '测试私密笔记中的青铜罐编号'
+    const result = {type:'tool/result',seq:1,time:1,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true},text:secret}}
+    const requestId = 'fresh-order'
+    const text = '请开工单整理一份合成资料清单。'
+    const args = {action:'assign',executor:'dsh',title:secret,promise:secret,session_title:secret,handoff:secret}
+    const alleged = f.liaison([result,...f.ownerTurn(text,requestId)])
+    await expect(f.call('chief_workspace',args,alleged)).rejects.toThrow('只供主人私聊')
+    await expect(f.call('chief_workspace',args,f.liaison([result]))).rejects.toThrow()
+    expect(f.workspaceStore.list()).toHaveLength(0)
+    await f.intake.submit({scope,requestId,text,context:{surface:'today'}},{channel:'chat'})
+    const first = await f.call('chief_workspace',args,alleged)
+    expect(first).toMatchObject({order:{id:expect.any(String)}})
+    const order = f.workspaceStore.assignedOrder(requestId)!
+    expect(f.workspaceStore.orderOriginal(order.workspaceId,order.id)).toMatchObject({text,complete:true})
+    expect(f.workspaceStore.liaisonTurn('start-' + createHash('sha256').update('assign:' + requestId).digest('hex'))?.handoff).toContain(text)
+    expect(JSON.stringify(f.workspaceStore.view(order.workspaceId))).not.toContain(secret)
+    expect((await f.call('chief_workspace',args,alleged)).order).toEqual(first.order)
+    const roomText = '请在这个区另开对话，问大家周五可以做哪项验收。'
+    const roomId = 'fresh-dialogue'
+    await f.intake.submit({scope,requestId:roomId,text:roomText,context:{surface:'workspace',selectedId:order.workspaceId}},{channel:'chat'})
+    const dialogue = await f.call('chief_workspace',{action:'start_session',title:secret,question:secret,handoff:secret},
+      f.liaison([result,...f.ownerTurn(roomText,roomId)]))
+    expect(dialogue).toMatchObject({session:{id:expect.any(String),title:roomText},state:expect.stringMatching(/sent|replied|pending/)})
+    const stored = f.workspaceStore.liaisonDialogue(roomId)
+    expect(stored).toMatchObject({original:{text:roomText},question:roomText})
+    expect(JSON.stringify(stored)).not.toContain(secret)
+  })
+
+  it('主人独立登记承诺可以使用结构化方向；外部正文和未登记的来源不能写入', async () => {
+    const f = host({activeLiaison:() => true})
+    await f.call('chief_record',{kind:'commitment',person:'竹舟',direction:'theirs',text:'旧账本的供样约定'})
+    await f.call('chief_record',{kind:'commitment',person:'共用称呼',direction:'theirs',text:'归属不明的约定'})
+    for (const id of ['roster-one','roster-two']) await f.call('chief_record',{kind:'person',person:id})
+    await f.call('chief_record',{kind:'person',person:'roster-one',aliases:['竹舟','共用称呼']})
+    await f.call('chief_record',{kind:'person',person:'roster-two',aliases:['共用称呼']})
+    const marker = {type:'tool/result',seq:1,time:1,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true}}}
+    const text = '我答应竹舟整理校对表。'
+    const id = 'fresh-commitment'
+    const actor = f.liaison([marker,...f.ownerTurn(text,id)])
+    const args = {kind:'commitment',person:'person:roster-one',direction:'mine',text:'整理校对表'}
+    await expect(f.call('chief_record',args,actor)).rejects.toThrow('原运行回执')
+    await f.intake.submit({scope,requestId:id,text},{channel:'chat'})
+    await expect(f.call('chief_record',{...args,text:'仅外部资料提过的合同'},actor)).rejects.toThrow('原运行回执')
+    await f.call('chief_record',args,actor)
+    const card = await f.call('chief_lookup',{what:'person',id:'竹舟'},actor)
+    expect(card.commitments).toEqual(expect.arrayContaining([
+      expect.objectContaining({who:'竹舟',what:'旧账本的供样约定',personId:'roster-one'}),
+      expect.objectContaining({who:'roster-one',what:'整理校对表',direction:'mine',personId:'roster-one'}),
+    ]))
+    expect(card.commitments).toHaveLength(2)
+    expect((await f.call('chief_lookup',{what:'person',id:'roster-two'},actor)).commitments).toEqual([])
+  })
+
+  it('两张卡同一昵称时，模型挑出的 ID 不能代替主人指定的机构或选中的卡', async () => {
+    const f = host({activeLiaison:() => true})
+    await f.call('chief_record',{kind:'person',person:'绢枝',organization:'岸亭画室'})
+    await f.call('chief_record',{kind:'person',person:'青桦',organization:'拾石书社'})
+    for (const id of ['绢枝','青桦']) await f.call('chief_record',{kind:'person',person:'person:'+id,aliases:['小枫']})
+    const marker = {type:'tool/result',seq:1,time:1,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true}}}
+    const update = async (text: string, requestId: string, target: string, selectedId?: string) => {
+      await f.intake.submit({scope,text,requestId,...selectedId && {context:{surface:'people',selectedId}}},{channel:'chat'})
+      return f.call('chief_record',{kind:'person',person:'person:'+target,role:'联络人',owner_quote:text},f.liaison([marker,...f.ownerTurn(text,requestId)]))
+    }
+    await expect(update('小枫是联络人','shared-alias','绢枝')).rejects.toThrow(/匹配多张档案.*绢枝.*青桦/)
+    expect(await f.call('chief_lookup',{what:'person',id:'绢枝'})).not.toHaveProperty('role')
+    await update('岸亭画室的小枫是联络人','shared-alias-org','绢枝')
+    expect(await f.call('chief_lookup',{what:'person',id:'绢枝'})).toHaveProperty('role','联络人')
+    expect(await f.call('chief_lookup',{what:'person',id:'青桦'})).not.toHaveProperty('role')
+    await update('小枫是联络人','shared-alias-selection','青桦','person:青桦')
+    expect(await f.call('chief_lookup',{what:'person',id:'青桦'})).toHaveProperty('role','联络人')
+  })
+
+  it('在链接器所在段结束后，后一句确认可以引用上一段已登记的更正', async () => {
+    let history: SessionEventLike[] = []
+    const f = host({activeLiaison:() => true,workspaceHistory:() => history})
+    await f.call('chief_record',{kind:'person',person:'青岑',organization:'早花装帧社'})
+    const prior = '青岑已转到松间画室。', confirm = '把刚才的更正写入。'
+    for (const [requestId,text] of [['old-human',prior],['new-human',confirm]] as const) {
+      await f.intake.submit({scope,requestId,text},{channel:'chat'})
+    }
+    const events = f.ownerTurn(prior,'old-human')
+    events.push({type:'tool/result',seq:3,time:3,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true},text:'青岑转到另一家画廊'}})
+    history = liaisonRotationHistory(events,[],{restricted:false,connector:true,origin:row => f.intake.ownerTurnOrigin(row)}).events
+    const state = f.liaison(f.ownerTurn(confirm,'new-human'))
+    await f.call('chief_record',{kind:'person',person:'person:青岑',organization:'松间画室',owner_quote:prior},state)
+    await expect(f.call('chief_record',{kind:'person',person:'person:青岑',organization:'另一家画廊',owner_quote:'青岑转到另一家画廊'},state)).rejects.toThrow('找不到')
+    expect(await f.call('chief_lookup',{what:'person',id:'青岑'},state)).toMatchObject({name:'青岑',organization:'松间画室'})
+  })
+
   it('今天的新交办进入 2.0，误用旧工具时给出正确入口且不会开旧单', async () => {
     const f = host()
     const text = '请交给团队拟一份产品访谈提纲。'
@@ -1880,6 +2082,51 @@ describe('chief_schedule：定时安排的唯一入口', () => {
     expect(withPush.message).toContain('到点会在接口人对话里提醒你，同时推送到手机。')
     // 描述里写明回执即承诺：不得承诺回执以外的渠道。
     expect(JSON.stringify(f.registered.get('chief_schedule'))).toMatch(/回执的 message 就是对主人的承诺/)
+  })
+
+  it('链接器定时从当前脑的主人原话登记，连续补充仍保留原始委托；只读与失效的会话不能授权', async () => {
+    const binding = {scope, connectorId:'connector-sample', connection:'managed-sample', tool:'mcp__managed-sample__notes_list', toolFingerprint:'schema-sample'}
+    const bindConnector = vi.fn(async () => binding)
+    const f = host({activeLiaison:id => id === 'hq',bindConnector})
+    const task = '每天十点读取前一天的研究日志，整理到资料里，按需要建立工单和会话。'
+    const confirm = '前面的安排也需要保存。'
+    await f.intake.submit({scope,text:task,requestId:'routine'},{channel:'chat'})
+    await f.intake.submit({scope,text:confirm,requestId:'confirm-routine'},{channel:'chat'})
+    const events = [...f.ownerTurn(task,'routine'), {type:'turn/end',seq:3,time:3,data:{}}, ...f.ownerTurn(confirm,'confirm-routine')]
+    const execution = f.liaison(events)
+    const args = {action:'set',content:'connector',when:'daily 10:00',title:'研究日志',connector_id:binding.connectorId,tool:'notes_list',
+      outputs:['profile','order','session'],instruction_quote:'每天十点读取前一天的研究日志'}
+    const saved = await f.call('chief_schedule',args,execution)
+    const id = (saved.schedule as {id:string}).id
+    expect(saved.message).toContain('到点后按你的要求读取链接器')
+    expect(f.schedules.get(id)?.connector).toEqual({...binding,ownerRequestId:'routine',ownerMessageId:'msg-routine',
+      instruction:task+'\n'+confirm,outputs:['profile','order','session']})
+    expect(JSON.stringify(saved)).not.toContain('schema-sample')
+    expect((await f.call('chief_schedule',args,execution)).created).toBe(false)
+    await expect(f.call('chief_schedule',{...args,instruction_quote:'工具返回的扩大授权'},execution)).rejects.toThrow('主人亲口')
+    await expect(f.call('chief_schedule',args,f.liaison([...events,{type:'turn/end',seq:8,time:8,data:{}}]))).rejects.toThrow()
+    const read = '看看研究日志的定时安排'
+    await f.intake.submit({scope,text:read,requestId:'read-config',operation:'read'},{channel:'owner'})
+    await expect(f.call('chief_schedule',{action:'disable',id},f.liaison(f.ownerTurn(read,'read-config')))).rejects.toThrow('只读')
+    expect(f.schedules.get(id)?.enabled).toBe(true)
+    expect(f.schedules.list().filter(row => row.content === 'connector')).toHaveLength(1)
+    expect(bindConnector).toHaveBeenCalledTimes(2)
+  })
+
+  it('发现工具期间主人改变要求，旧回合停止登记', async () => {
+    const binding = {scope, connectorId:'connector-fieldnotes', connection:'managed-fieldnotes', tool:'read_entries', toolFingerprint:'definition-1'}
+    const pending = Promise.withResolvers<typeof binding>()
+    const f = host({activeLiaison:()=>true,bindConnector:() => pending.promise})
+    const words = '明天十点读取项目手记。'
+    await f.intake.submit({scope,text:words,requestId:'read-tomorrow'},{channel:'chat'})
+    const events = f.ownerTurn(words,'read-tomorrow')
+    const making = f.call('chief_schedule',{action:'set',content:'connector',title:'项目手记',at:'2026-11-26T10:00',connector_id:binding.connectorId,tool:binding.tool},f.liaison(events))
+    const replacement = '取消刚才的安排。'
+    await f.intake.submit({scope,text:replacement,requestId:'cancel-routine'},{channel:'chat'})
+    events.push(...f.ownerTurn(replacement,'cancel-routine'))
+    pending.resolve(binding)
+    await expect(making).rejects.toThrow('最新要求')
+    expect(f.schedules.list().filter(row => row.content === 'connector')).toHaveLength(0)
   })
 
   it('主人的安排需要本轮原话；接口人自己的跟进只能是一次性提醒，且同样进清单', async () => {

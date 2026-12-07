@@ -149,6 +149,26 @@ describe('花名册', () => {
     expect(() => roster.renamePerson('历史资料', '林澄', '历史资料')).toThrow(/没有这个人物档案/)
   })
 
+  it('正式姓名和已登记称呼定位原卡，两个现有人物可同称但仍须选卡', () => {
+    const {roster, root} = setup()
+    const id = roster.recordPersonFacts('card-a', {role:'组员',aliases:['Cloud, Jr.', '竹青']})
+    roster.renamePerson('person:' + id, '覃疏', id)
+    expect(roster.recordPersonFacts('cloud, jr.', {aliases:['竹青', '小竹'],addGroups:['学友']})).toBe(id)
+    expect(roster.findPerson('小竹')).toMatchObject({id, name:'覃疏', aliases:['Cloud, Jr.', '竹青', '小竹'], groups:['学友']})
+    expect(() => roster.recordPersonFacts('完全不同的名字', {aliases:['竹青']})).toThrow(/沿用原档案/)
+    expect(existsSync(join(root, 'people', '完全不同的名字.md'))).toBe(false)
+    roster.recordPersonFacts('card-b', {organization:'海棠研究社'})
+    roster.recordPersonFacts('person:card-b', {aliases:['小竹']})
+    expect(() => roster.findPerson('小竹')).toThrow(/person:card-a.*person:card-b/)
+    expect(roster.findPerson('person:card-b')).toMatchObject({id:'card-b',organization:'海棠研究社'})
+    const student = roster.recordPersonFacts('实习成员', {reportsTo:'竹青'})
+    expect(roster.person(student)?.reportsTo).toBe(id)
+    expect(roster.addCommitment({direction:'theirs',who:'竹青',what:'提供纸样'}).who).toBe(id)
+    expect(roster.addMeeting({at:'2026-12-11T10:00',title:'纸样研讨',with:['person:'+id,'竹青']}).with).toEqual([id])
+    expect(roster.line(roster.upsertLine('样品整理',{partners:['竹青']}))?.partners).toEqual([id])
+    expect(() => roster.addCommitment({direction:'mine',who:'小竹',what:'审核纸样'})).toThrow(/多张档案/)
+  })
+
   it('显示名与另一档案的文件 ID 冲突时要求明确选择', () => {
     const { roster } = setup()
     roster.recordPersonFacts('林澄', {team:'甲公司'})

@@ -966,6 +966,27 @@ describe('接口人从私聊发起工作区普通对话', () => {
       question:'归档报告需要补哪项资料？'}
   }
 
+  it('定时委托复用一条真实群消息，原请求身份保留，后台投递不会成为新的主人发言', async () => {
+    const f = fixture()
+    const ws = await f.workspace()
+    const timer = {id:'scheduled-excerpts',slot:'2027-01-01T10:00'}
+    const owner = turn('standing-request','每天从工作记录里整理需要讨论的题目。')
+    const verify = vi.fn()
+    const send = () => f.route().scheduledDialogue(timer,'scheduled-call',ws.id,'整理图样','商量图样收集顺序。',owner,verify)
+    const first = await send()
+    expect(first.state).toBe('sent')
+    expect(f.host().ownerTurn(first.session.id,f.dsh.last('liaison').call.callId)).toBeUndefined()
+    expect(f.store().liaisonDialogue('scheduled-call')).toMatchObject({scheduled:timer,source:owner})
+    expect(f.store().view(ws.id).orders).toEqual([])
+    f.dsh.answer('liaison','依照图样入库顺序收集。',false)
+    f.restart()
+    expect((await send()).session.id).toBe(first.session.id)
+    expect(f.store().view(ws.id).sessions).toHaveLength(1)
+    expect((await f.view(first.session)).data.messages.filter(row => row.quote?.text === owner.text)).toHaveLength(1)
+    verify.mockImplementation(() => {throw Error('安排已撤销')})
+    await expect(send()).rejects.toThrow('安排已撤销')
+  })
+
   it('在目标区建零单群，将原问题以接口人转交入账并且只叫一次，读回实际回复', async () => {
     const f = fixture()
     const ws = await f.workspace()

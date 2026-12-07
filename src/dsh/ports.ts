@@ -220,6 +220,23 @@ export interface StudioMcpManager {
   readonly config?: {servers: {get(): Readonly<Record<string,{transport:string; url?:string; headers?:Record<string,string>}>>}}
 }
 
+/** Structural subset of the DSH rc.5 Skill registry. */
+export interface StudioSkillSummary {
+  readonly name: string
+  readonly description: string
+  readonly provider: string
+  readonly source: string
+  readonly path?: string
+  readonly resourceBase?: {kind: 'directory'; path: string} | {kind: 'url'; url: string} | {kind: 'opaque'; description: string}
+  readonly invocation: {readonly modelInvocable: boolean; readonly userInvocable: boolean}
+}
+
+interface StudioSkillLookup { readonly cwd: string; readonly signal: AbortSignal }
+export interface StudioSkillRegistry {
+  snapshot(options: StudioSkillLookup): Promise<{readonly complete: boolean; readonly skills: readonly StudioSkillSummary[]}>
+  get(name: string, options: StudioSkillLookup): Promise<(StudioSkillSummary & {readonly content: string}) | undefined>
+}
+
 /** dsh-agent 的 Agent 注册表：查会话的父会话（工具调用方的祖先链），以及建工单桌（只读工单执行者的父会话）。 */
 export interface Agents {
   list?(): Agent[]
@@ -258,6 +275,7 @@ export interface HostContext {
   get(name: 'credentials'): import('./connector-studio-store.ts').ConnectorCredentials | undefined
   get(name: 'userQuestions'): StudioUserQuestions | undefined
   get(name: 'mcpManager'): StudioMcpManager | undefined
+  get(name: 'skills'): StudioSkillRegistry | undefined
   get(name: 'sessionQuery'): { observeSession(id: string, options?: { signal?: AbortSignal; projectionMode?: 'none' }): Promise<{
     events: readonly SessionEventLike[]
     header?: { readonly id: string; readonly origin?: 'subagent' }

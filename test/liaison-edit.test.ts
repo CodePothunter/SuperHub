@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { chatCursor, LiaisonChat, type LiaisonEditing } from '../src/dsh/chat.ts'
-import { LiaisonTraces, liaisonForkPrefix, workspaceCarryEvents } from '../src/dsh/liaison-traces.ts'
+import { LiaisonTraces, liaisonForkPrefix, liaisonRotationHistory, workspaceCarryEvents } from '../src/dsh/liaison-traces.ts'
+import { handoffText } from '../src/dsh/liaison.ts'
+import { nativeIntakeSource } from '../src/dsh/superhub.ts'
 import type { Agent, PendingInput, SessionController, SessionEventLike } from '../src/dsh/ports.ts'
 
 const owner = (id: string, text: string) => ({ id: 'native-' + id, source: { kind: 'user', rpcId: id }, content: [{ type: 'text', text }] })
@@ -36,6 +38,32 @@ it('normal segment carry keeps only owner inputs and scoped workspace receipt fi
   expect(retained.slice(-3).map(row => row.data)).toEqual([question,
     {callId:'directory',name:'chief_workspace'},{message:{toolCallId:'directory'},meta:{'dsh-chief/workspace':{id:'workspace-a',name:'研发组'}}}])
   expect(JSON.stringify(retained)).not.toMatch(/payload|private connector metadata|unadmitted|old-1/)
+})
+
+it('链接器换段后的私聊原话和宿主依据都保留已登记的发言；撤回个人记忆或经验时清空两者', () => {
+  const rows: SessionEventLike[] = []
+  const first = '松塔是我的同事。', second = '她的正式姓名是夏晴。'
+  const origins = new Map([['first',first],['second',second]])
+  const origin = (row: {requestId:string;text:string}) => origins.get(row.requestId) === row.text
+    ? {context:undefined,operation:undefined,inputAttachments:undefined} : undefined
+  turn(rows,'first',first)
+  event(rows,'agent/inbox/spliced',{target:'next-step',inserted:[{
+    ...owner('second',second),content:[{type:'text',text:second},{type:'file',name:'private-attachment'}],
+  }]})
+  event(rows,'tool/call',{callId:'space',name:'chief_workspace'})
+  event(rows,'tool/result',{message:{toolCallId:'space',content:[{type:'text',text:'private-tool-text'}]},meta:{'dsh-chief/workspace':{id:'private-id'}}})
+  event(rows,'user/message',{...owner('second','private-agent'),source:{kind:'agent-message',senderSessionId:'crew'}})
+  event(rows,'agent/inbox/spliced',{target:'next-turn',inserted:[owner('second','private-queued')]})
+  for (let index = 0; index < 10; index++) event(rows,'user/message',owner('second','private-altered-' + index))
+  const projected = [{role:'liaison' as const,seq:33,time:34,text:'private-assistant-text'}]
+  const rotated = liaisonRotationHistory(rows,projected,{restricted:false,connector:true,origin})
+  expect(rotated.events.map(event => nativeIntakeSource([event])?.text)).toEqual([first,second])
+  expect(rotated.messages.map(row => row.text)).toEqual([first,second])
+  expect(handoffText('old',rotated.messages,'2026-12-07')).toContain(second)
+  expect(JSON.stringify(rotated)).not.toMatch(/private|attachment|tool\/|agent-message/)
+  for (const connector of [false,true]) {
+    expect(liaisonRotationHistory(rows,projected,{restricted:true,connector,origin})).toEqual({events:[],messages:[]})
+  }
 })
 
 function fixture() {
@@ -82,14 +110,15 @@ function fixture() {
     const traces = new LiaisonTraces(file, 'hq')
     const binding = () => traces.binding ?? { segments: [{ id:'hq', offset:0 }], archived: [] }
     const current = () => binding().segments.at(-1)!.id
+    const prepare = vi.fn<LiaisonEditing['prepare']>(async id => resolve(id))
     const editing: LiaisonEditing = { traces, binding, waitRotation: async () => {}, events: async id => native.get(id)!,
       origin: () => undefined, checkPrefix: () => {}, create: async id => { native.set(id, []) },
-      prepare: async id => resolve(id), deliver: async (_edit, send) => send(), assertCurrent: () => {} }
+      prepare, deliver: async (_edit, send) => send(), assertCurrent: () => {} }
     const parts = { base: () => traces.sessionId, current, offset: () => binding().segments.at(-1)!.offset,
       archived: () => binding().archived, ready: async () => {} }
     const chat = new LiaisonChat(controller, parts, async () => resolve(current()),
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, editing)
-    return { chat, traces }
+    return { chat, traces, prepare }
   }
   return { ...reopen(), reopen, original, file, native, fork, prompt, resolve }
 }
@@ -144,6 +173,7 @@ describe('接口人编辑历史消息', () => {
     expect((await f.chat.view()).messages.find(message => message.requestId === 'after-rotation')?.seq).toBe(1_000_000_004)
     const revised = await f.chat.edit(anchor, edit)
     expect(revised.sessionId).toBe('hq')
+    expect(f.prepare).toHaveBeenCalledExactlyOnceWith('child-1','hq',revised.traceId)
     expect(f.fork).toHaveBeenCalledExactlyOnceWith({sessionId:'hq',atSeq:7})
     expect(await words(f.chat, 'initial')).toEqual(['保留我','重复原话','重复原话','换段以后的话'])
     expect(await words(f.chat)).toEqual(['保留我','修订后'])

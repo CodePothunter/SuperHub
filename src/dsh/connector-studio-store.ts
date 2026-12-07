@@ -1,12 +1,14 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { CONNECTOR_KEY_LABEL_MAX, CONNECTOR_SECRET_MAX, CONNECTOR_TEXT_MAX, connectorMayWrite, findConnectorSecrets, parseConnectorSpec } from '../core/connector-studio.ts'
-import type { ConnectorCalendar, ConnectorContext, ConnectorKey, ConnectorReceipt, ConnectorRow, ConnectorSpec, ConnectorVersion, ConnectorView } from '../core/connector-studio.ts'
+import { CONNECTOR_KEY_LABEL_MAX, CONNECTOR_SECRET_MAX, CONNECTOR_TEXT_MAX, connectorHttpsUrl, connectorMayWrite, connectorMcpArguments, findConnectorSecrets, parseConnectorSpec } from '../core/connector-studio.ts'
+import type { ConnectorCalendar, ConnectorContext, ConnectorKey, ConnectorMcpProposal, ConnectorMcpSetup, ConnectorReceipt, ConnectorRow, ConnectorSpec, ConnectorVersion, ConnectorView } from '../core/connector-studio.ts'
 import { ownerText } from '../core/superhub-contract.ts'
 import { CONNECTOR_STUDIO_FOLDER } from './brain-private.ts'
-import { assertConnectorPublicHost, CONNECTOR_DOC_MAX_CHARS, CONNECTOR_TIMEOUT_MS, ConnectorExecutionError, ConnectorPublicHttpError, connectorAbortable, connectorMask, executeConnector, readConnectorDocumentation } from './connector-studio-execution.ts'
+import { assertConnectorPublicHost, CONNECTOR_DOC_MAX_CHARS, CONNECTOR_TIMEOUT_MS, ConnectorExecutionError, ConnectorPublicHttpError, connectorAbortable, connectorMask, executeConnector, readConnectorDocumentation, readConnectorMcpContent } from './connector-studio-execution.ts'
 import type { ConnectorMask, ConnectorStudioTransport } from './connector-studio-execution.ts'
+import type { ManagedConnectorMcp } from './connector-studio-managed-mcp.ts'
+import type { ConnectorSkillChoice, ConnectorSkillPin } from './connector-studio-skill.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { workspaceScope } from './workspace-v2-store.ts'
 
@@ -25,14 +27,30 @@ export interface ConnectorCredentials {
 export interface ConnectorStudioOptions {
   credentials?: ConnectorCredentials
   transport?: ConnectorStudioTransport
+  managedMcp?: ManagedConnectorMcp
   now?: () => Date
   onChange?: () => void
 }
 
-export interface ConnectorOwnerPrompt { requestId: string; text: string; delivered: boolean; questionCallId?: string }
-interface Grant { id: string; keyId?: string; keyGeneration?: number; mcpIdentity?: string }
+interface RequestedMcpCall { connection: string; tool: string; arguments: ReturnType<typeof connectorMcpArguments> }
+export interface ConnectorOwnerPrompt { requestId: string; text: string; delivered: boolean; questionCallId?: string; mcpCall?: RequestedMcpCall }
+interface Grant {
+  id: string
+  keyId?: string
+  keyGeneration?: number
+  mcpIdentity?: string
+  managedMcp?: string
+  mcpUpstreamFingerprint?: string
+}
 interface Slot { version: string; grant?: Grant }
 interface Version { id: string; spec: ConnectorSpec }
+interface StoredMcpConnection extends Omit<ConnectorMcpProposal, 'credentialLabel'> {
+  connection: string
+  enabled: boolean
+  direct?: boolean
+  keyId?: string
+  keyGeneration?: number
+}
 interface ConnectorRecord {
   id: string
   title: string
@@ -41,6 +59,9 @@ interface ConnectorRecord {
   candidate?: Slot
   active?: Slot
   nativeSessionId?: string
+  mcpProposal?: ConnectorMcpProposal
+  mcpConnection?: StoredMcpConnection
+  skill?: ConnectorSkillPin
   prompts: ConnectorOwnerPrompt[]
   revision: number
   disabled: boolean
@@ -53,7 +74,7 @@ interface StoredKey {
   state: 'creating' | 'ready' | 'replacing' | 'deleting' | 'deleted'
   generation: number
 }
-interface Permit { connectorId: string; role: 'candidate' | 'active'; version: string; grant: Grant }
+interface Permit { connectorId: string; role: 'candidate' | 'active' | 'connection'; version: string; grant: Grant }
 interface StoredRun {
   permit: Permit
   phase: 'prepared' | 'dispatched' | 'finished'
@@ -85,6 +106,12 @@ const permissionChanged = '本次授权已撤销或版本已变更。'
 const pendingWrite = '请在服务端核对上一次操作是否已生效。'
 const credentialUnavailable = '链接器密钥服务暂不可用。'
 const authRequired = '请先确认本版本的服务、资源及操作权限。'
+const mcpUnsupported = '当前 DSH 未启用远程 MCP。请检查 DSH 0.2.2-rc.5 网页宿主。'
+const mcpUnavailable = '该工具在当前对话的 MCP 连接中不可用。请核对连接及已发现的工具。'
+const mcpMountProblem = '无法启动 DSH MCP 连接。请检查宿主后重新确认服务。'
+const mcpMetadataUnavailable = '密钥核验暂不可用，请稍后重新读取工具。'
+const mcpPrefix = 'chiefstudio_'
+const managedMcpName = (connection: string) => /^chiefstudio_[a-f0-9]{20}$/.test(connection)
 const storedRef = (key: StoredKey) => `dsh-chief/k-${key.nonce}`
 const grantGeneration = (grant: Grant) => workspaceFingerprint([grant.id, grant.keyGeneration])
 
@@ -123,6 +150,20 @@ function verifyPlaintext(value: unknown, mask: ConnectorMask) {
   if (mask.known(text) || findConnectorSecrets(text).length) return workspaceError(400, '发现可能包含凭据的内容，请先移到密钥区。')
 }
 
+function mcpLabel(value: unknown, field: string) {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value) || !value.isWellFormed()) return workspaceError(400, `请填写有效的${field}。`)
+  return ownerText(value, field, CONNECTOR_KEY_LABEL_MAX)
+}
+
+function mcpTarget(input: Record<string, unknown>): ConnectorMcpProposal {
+  const name = mcpLabel(input.name, 'MCP 服务名')
+  const url = connectorHttpsUrl(input.url)
+  assertConnectorPublicHost(url)
+  const { authentication } = input
+  if (authentication !== 'none' && authentication !== 'bearer') return workspaceError(400, '请选择 MCP 的认证方式。')
+  return { name, url: url.href, authentication }
+}
+
 function chooseConnector(state: StudioState, id: string): ConnectorRecord {
   return state.connectors.find(item => item.id === id) ?? workspaceError(404, '找不到该链接器。')
 }
@@ -139,8 +180,38 @@ function chooseRun(state: StudioState, id: string): StoredRun {
   return state.runs.find(item => item.receipt.id === id) ?? workspaceError(404, '找不到该运行回执。')
 }
 
+function enabledMcp(state: StudioState, connector: ConnectorRecord): StoredMcpConnection | undefined {
+  const mcp = connector.mcpConnection
+  if (!mcp?.enabled || connector.disabled || !managedMcpName(mcp.connection)) return
+  if (mcp.authentication === 'bearer') {
+    const key = state.keys.find(item => item.id === mcp.keyId)
+    if (key?.state !== 'ready' || key.generation !== mcp.keyGeneration) return
+  }
+  return mcp
+}
+
+function dropManagedGrants(connector: ConnectorRecord, connection: string) {
+  let changed = false
+  for (const slot of [connector.candidate, connector.active]) {
+    if (slot?.grant?.managedMcp === connection) {
+      delete slot.grant
+      changed = true
+    }
+  }
+  return changed
+}
+
+function revokeMcp(connector: ConnectorRecord): boolean {
+  const mcp = connector.mcpConnection
+  if (!mcp?.enabled) return false
+  connector.mcpConnection = { connection: mcp.connection, name: mcp.name, url: mcp.url, authentication: mcp.authentication, enabled: false }
+  dropManagedGrants(connector, mcp.connection)
+  return true
+}
+
 function applicableGrant(state: StudioState, connector: ConnectorRecord, slot: Slot | undefined): Grant | undefined {
   if (!slot?.grant || connector.disabled) return undefined
+  if (slot.grant.managedMcp && (!slot.grant.mcpUpstreamFingerprint || enabledMcp(state, connector)?.connection !== slot.grant.managedMcp)) return undefined
   if (slot.grant.keyId) {
     const key = state.keys.find(item => item.id === slot.grant?.keyId)
     if (key?.state !== 'ready' || key.generation !== slot.grant.keyGeneration) return undefined
@@ -150,6 +221,11 @@ function applicableGrant(state: StudioState, connector: ConnectorRecord, slot: S
 
 function stillGranted(state: StudioState, permit: Permit): boolean {
   const connector = state.connectors.find(row => row.id === permit.connectorId)
+  if (permit.role === 'connection') {
+    const mcp = connector && enabledMcp(state, connector)
+    return mcp?.direct === true && mcp.connection === permit.grant.managedMcp
+      && mcp.keyId === permit.grant.keyId && mcp.keyGeneration === permit.grant.keyGeneration
+  }
   const slot = connector?.[permit.role]
   if (!connector || slot?.version !== permit.version) return false
   const grant = applicableGrant(state, connector, slot)
@@ -159,16 +235,19 @@ function stillGranted(state: StudioState, permit: Permit): boolean {
 function versionView(state: StudioState, record: ConnectorRecord, slot: Slot | undefined): ConnectorVersion | undefined {
   if (!slot) return undefined
   const { spec } = chooseVersion(record, slot.version)
-  const { title, operation, service, resource, effect, transport } = spec
-  const key = slot.grant?.keyId ? state.keys.find(item => item.id === slot.grant?.keyId) : undefined
+  const { title, operation, service, resource, effect, transport, output } = spec
+  const managed = transport.type === 'mcp' && record.mcpConnection?.connection === transport.connection ? record.mcpConnection : undefined
+  const keyId = slot.grant?.keyId ?? managed?.keyId
+  const key = keyId ? state.keys.find(item => item.id === keyId) : undefined
   return {
     id: slot.version, title, operation, service, resource, effect,
+    ...(output.mode === 'content' ? { outputMode: output.mode } : {}),
     ...(transport.type === 'http' ? {
       target: transport.url, method: transport.method, needsKey: !!transport.credential,
       ...(transport.credential ? { credentialHeader: transport.credential.type === 'bearer' ? 'Authorization (Bearer)' : transport.credential.name } : {}),
       ...(transport.body === undefined ? {} : { inputs: structuredClone(transport.body) }),
     } : {
-      target: `${transport.connection}/${transport.tool}`, method: 'MCP', needsKey: false,
+      target: managed ? `${managed.url} · ${transport.tool}` : `${transport.connection}/${transport.tool}`, method: 'MCP', needsKey: false,
       ...(transport.args === undefined ? {} : { inputs: structuredClone(transport.args) }),
     }),
     ...(key ? { keyId: key.id, credentialLabel: key.label } : {}),
@@ -178,11 +257,13 @@ function versionView(state: StudioState, record: ConnectorRecord, slot: Slot | u
 
 function finish(run: StoredRun, status: ConnectorReceipt['status'], at: string, message?: string, rows?: ConnectorRow[]) {
   run.phase = 'finished'
-  const { id, version, operation, service, resource, credentialLabel } = run.receipt
+  const { id, version, operation, service, resource, credentialLabel, outputMode } = run.receipt
   run.receipt = {
     id, version, operation, status, at,
     ...(service ? { service } : {}), ...(resource ? { resource } : {}), ...(credentialLabel ? { credentialLabel } : {}),
-    ...(message ? { message } : {}), ...(rows ? { count: rows.length, sample: rows.slice(0, 5) } : {}),
+    ...(outputMode ? { outputMode } : {}),
+    ...(message ? { message } : {}),
+    ...(rows ? { sample: rows.slice(0, 5), ...(outputMode ? {} : { count: rows.length }) } : {}),
   }
 }
 
@@ -191,10 +272,15 @@ function invalidate(run: StoredRun, at: string, reason: string) {
   else finish(run, 'cancelled', at, reason)
 }
 
-function writeAddress(spec: ConnectorSpec) {
+function writeAddress(spec: ConnectorSpec, grant: Grant, managed?: StoredMcpConnection) {
   const { transport, effect } = spec
   if (!connectorMayWrite(transport.type === 'mcp' ? 'MCP' : transport.method, effect)) return undefined
-  if (transport.type === 'mcp') return workspaceFingerprint([transport.type, transport.connection, transport.tool, transport.args ?? {}])
+  if (transport.type === 'mcp') {
+    if (managed?.connection === transport.connection && grant.mcpUpstreamFingerprint) {
+      return workspaceFingerprint([transport.type, managed.url, grant.mcpUpstreamFingerprint, transport.args ?? {}])
+    }
+    return workspaceFingerprint([transport.type, transport.connection, transport.tool, transport.args ?? {}])
+  }
   const url = new URL(transport.url)
   url.hostname = url.hostname.replace(/\.$/, '')
   url.searchParams.sort()
@@ -216,15 +302,21 @@ export class ConnectorStudioStore {
   private readonly credentialWork = new Map<string, Promise<unknown>>()
   private readonly inFlightSecrets = new Map<string, number>()
   private readonly replacedSecrets = new Map<string, NodeJS.Timeout>()
+  private readonly mountedMcp = new Map<string, Promise<boolean>>()
 
   constructor(brainDir: string, private readonly options: ConnectorStudioOptions = {}) {
     this.file = join(brainDir, 'ops', CONNECTOR_STUDIO_FOLDER, `${workspaceScope(brainDir)}.json`)
     this.state = existsSync(this.file) ? this.load() : { schema: 1, connectors: [], keys: [], requests: {}, runs: [] }
     const recovered = this.state.runs.filter(run => run.phase !== 'finished')
-    if (recovered.length) {
-      for (const run of recovered) invalidate(run, this.time(), '运行在宿主重启前中断。')
-      persist(this.file, this.state)
+    for (const run of recovered) invalidate(run, this.time(), '运行在宿主重启前中断。')
+    let reauthorization = false
+    for (const connector of this.state.connectors) {
+      if (connector.mcpConnection && dropManagedGrants(connector, connector.mcpConnection.connection)) {
+        connector.revision++
+        reauthorization = true
+      }
     }
+    if (recovered.length || reauthorization) persist(this.file, this.state)
   }
 
   private load(): StudioState {
@@ -254,6 +346,10 @@ export class ConnectorStudioStore {
     for (const [controller, permit] of this.current) {
       if (this.closed || !stillGranted(next, permit)) controller.abort(new ConnectorExecutionError(permissionChanged))
     }
+    if (this.mountedMcp.size) {
+      const retained = new Set(next.connectors.map(connector => enabledMcp(next, connector)?.connection))
+      for (const connection of this.mountedMcp.keys()) if (!retained.has(connection)) this.unmountMcp(connection)
+    }
     try { this.options.onChange?.() } catch { /* The saved change is still committed. */ }
   }
 
@@ -265,7 +361,11 @@ export class ConnectorStudioStore {
 
   list(): ConnectorView[] {
     this.open()
-    return [...this.state.connectors].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(connector => this.view(connector.id))
+    return [...this.state.connectors].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(connector => {
+      const view = this.view(connector.id)
+      if (view.lastRun?.outputMode === 'content') delete view.lastRun.sample
+      return view
+    })
   }
 
   view(id: string): ConnectorView {
@@ -276,12 +376,47 @@ export class ConnectorStudioStore {
     const runs = this.state.runs.filter(run => run.permit.connectorId === id)
     const lastRun = runs.at(-1)?.receipt
     const pendingWrites = runs.filter(run => run.receipt.status === 'uncertain' && !run.resolution).map(run => run.receipt)
+    const mcp = connector.mcpConnection
+    const current = enabledMcp(this.state, connector)
+    const mcpStatus = current ? this.mcpAvailability(current) : mcp ? 'disconnected' : connector.mcpProposal ? 'proposed' : undefined
+    const mcpName = mcp?.name ?? connector.mcpProposal?.name
     return {
       id, title: active?.title ?? candidate?.title ?? connector.title, authorizationRevision: connector.revision,
       ...(connector.context ? { context: connector.context } : {}), ...(candidate ? { candidate } : {}), ...(active ? { active } : {}),
       ...(lastRun ? { lastRun: structuredClone(lastRun) } : {}), ...(pendingWrites.length ? { pendingWrites: structuredClone(pendingWrites) } : {}),
+      ...(mcpStatus && mcpName ? { mcpStatus, mcpName } : {}), ...(connector.skill ? { skillName: connector.skill.name } : {}),
       disabled: connector.disabled, updatedAt: connector.updatedAt,
     }
+  }
+
+  private mcpAvailability(mcp: StoredMcpConnection) {
+    const managed = this.options.managedMcp
+    if (!managed) return 'failed'
+    return this.mountedMcp.has(mcp.connection) ? managed.status(mcp.connection).status : 'connecting'
+  }
+
+  private approvedCapability(connector: ConnectorRecord) {
+    if (connector.disabled) return
+    const linked = enabledMcp(this.state, connector)
+    const mcp = linked?.direct
+      ? { connection: linked.connection, status: this.mcpAvailability(linked) }
+      : undefined
+    const skill = connector.skill && { name: connector.skill.name, source: connector.skill.source }
+    const name = (mcp && linked?.name) ?? skill?.name
+    if (name) return { id: connector.id, name, ...(mcp && { mcp }), ...(skill && { skill }) }
+  }
+
+  approvedConnectors() {
+    this.open()
+    return this.state.connectors.flatMap(connector => {
+      const approved = this.approvedCapability(connector)
+      return approved ? [approved] : []
+    })
+  }
+
+  approvedConnector(id: string) {
+    this.open()
+    return this.approvedCapability(chooseConnector(this.state, id))
   }
 
   async create(requestId: string, input: string, context?: ConnectorContext): Promise<ConnectorView> {
@@ -305,18 +440,32 @@ export class ConnectorStudioStore {
     return this.view(id)
   }
 
-  async appendOwnerMessage(id: string, requestId: string, input: string): Promise<ConnectorView> {
+  async appendOwnerMessage(id: string, requestId: string, input: string, fixedCall?: {tool:string;arguments:unknown}): Promise<ConnectorView> {
     this.open()
     const key = requestKey(requestId)
     const text = ownerText(input, '对话内容', CONNECTOR_TEXT_MAX)
-    const fingerprint = workspaceFingerprint(['message', id, text])
+    let constrained: Omit<RequestedMcpCall, 'connection'> | undefined
+    if (fixedCall) {
+      if (!/^[a-z0-9_-]{1,64}$/i.test(fixedCall.tool)) return workspaceError(400, '请选择这个链接器已发现的工具。')
+      try { constrained = { tool: fixedCall.tool, arguments: connectorMcpArguments(fixedCall.arguments) } }
+      catch { return workspaceError(400, '工具参数超出支持的 JSON 格式或大小。') }
+    }
+    const fingerprint = workspaceFingerprint(['message', id, text, ...(constrained ? [constrained] : [])])
     if (this.replay(key, fingerprint)) return this.view(id)
     const mask = await this.knownMask()
     const next = this.snapshot()
     const connector = chooseConnector(next, id)
     if (this.replay(key, fingerprint)) return this.view(id)
     this.verifyOrdinaryInput(text, mask)
-    connector.prompts.push({ requestId: key, text, delivered: false })
+    const mcp = constrained && enabledMcp(next, connector)
+    if (constrained && (!mcp?.direct || !this.options.managedMcp?.identifyUpstreamTool(mcp.connection, constrained.tool))) {
+      return workspaceError(409, '此对话的指定 MCP 工具当前不可用。')
+    }
+    if (constrained && this.containsKnownCredential(JSON.stringify(constrained), mask)) {
+      return workspaceError(400, '请使用宿主密钥别名。')
+    }
+    const mcpCall = constrained && mcp ? { ...constrained, connection: mcp.connection } : undefined
+    connector.prompts.push({ requestId: key, text, delivered: false, ...(mcpCall ? { mcpCall } : {}) })
     connector.updatedAt = this.time()
     next.requests[key] = { fingerprint, id }
     this.commit(next)
@@ -371,11 +520,254 @@ export class ConnectorStudioStore {
     this.commit(next)
   }
 
+  async proposeMcp(id: string, input: Record<string, unknown>): Promise<ConnectorMcpProposal> {
+    this.open()
+    if (!this.options.managedMcp) return workspaceError(503, mcpUnsupported)
+    const revision = chooseConnector(this.state, id).revision
+    const proposal = mcpTarget(input)
+    if (proposal.authentication === 'bearer' && input.credentialLabel !== undefined) {
+      proposal.credentialLabel = mcpLabel(input.credentialLabel, '密钥别名')
+    }
+    this.verifyMcpTarget(input.url, proposal, await this.knownMask())
+    const next = this.snapshot()
+    const connector = chooseConnector(next, id)
+    if (connector.revision !== revision || connector.disabled) return workspaceError(409, permissionChanged)
+    if (connector.mcpProposal && workspaceFingerprint(connector.mcpProposal) === workspaceFingerprint(proposal)) return proposal
+    connector.mcpProposal = proposal
+    connector.revision++
+    connector.updatedAt = this.time()
+    this.commit(next)
+    return proposal
+  }
+
+  async registerMcp(id: string, requestId: string, revision: number, input: Record<string, unknown>): Promise<void> {
+    this.open()
+    const request = requestKey(requestId)
+    const target = mcpTarget(input)
+    const keyId = input.keyId
+    if (target.authentication === 'bearer' ? typeof keyId !== 'string' || !keyId : keyId !== undefined) {
+      return workspaceError(400, '请按认证方式选择已有密钥别名。')
+    }
+    const fingerprint = workspaceFingerprint(['register-mcp', id, revision, target, keyId])
+    if (this.replay(request, fingerprint)) return
+    if (!this.options.managedMcp) return workspaceError(503, mcpUnsupported)
+    if (chooseConnector(this.state, id).revision !== revision) return workspaceError(409, permissionChanged)
+    const key = typeof keyId === 'string' ? chooseKey(this.state, keyId) : undefined
+    if (key && (key.state !== 'ready' || !await this.describeKey(key))) {
+      return workspaceError(409, '此密钥当前不可用，请前往密钥区检查。')
+    }
+    this.verifyMcpTarget(input.url, target, await this.knownMask())
+    const next = this.snapshot()
+    const connector = chooseConnector(next, id)
+    if (this.replay(request, fingerprint)) return
+    if (connector.revision !== revision) return workspaceError(409, permissionChanged)
+    if (key) {
+      const current = chooseKey(next, key.id)
+      if (current.state !== 'ready' || current.generation !== key.generation) return workspaceError(409, '密钥已变更，请重新核对此连接。')
+    }
+    revokeMcp(connector)
+    const connection = mcpPrefix + randomUUID().replaceAll('-', '').slice(0, 20)
+    const mcp = { ...target, connection, enabled: true, direct: true, ...(key ? { keyId: key.id, keyGeneration: key.generation } : {}) }
+    connector.mcpConnection = mcp
+    connector.disabled = false
+    delete connector.mcpProposal
+    connector.revision++
+    connector.updatedAt = this.time()
+    next.requests[request] = { fingerprint, id }
+    this.commit(next)
+    await this.mountMcp(id, mcp)
+  }
+
+  disconnectMcp(id: string, requestId: string, revision: number): void {
+    const request = requestKey(requestId)
+    const fingerprint = workspaceFingerprint(['disconnect-mcp', id, revision])
+    const next = this.snapshot()
+    if (this.replay(request, fingerprint)) return
+    const connector = chooseConnector(next, id)
+    if (connector.revision !== revision) return workspaceError(409, permissionChanged)
+    if (!revokeMcp(connector)) return workspaceError(409, '此对话的 MCP 连接已断开。')
+    connector.revision++
+    connector.updatedAt = this.time()
+    next.requests[request] = { fingerprint, id }
+    this.commit(next)
+  }
+
+  async mcpSetup(id: string): Promise<ConnectorMcpSetup> {
+    this.open()
+    const managed = this.options.managedMcp
+    const initial = this.currentMcp(id)
+    const mounted = initial ? await this.mountMcp(id, initial) : false
+    const observed = managed && initial && mounted ? await this.mcpStatus(managed, initial.connection) : undefined
+    this.open()
+    const connector = chooseConnector(this.state, id)
+    const setup: ConnectorMcpSetup = { available: !!managed }
+    if (connector.mcpProposal) setup.proposal = { ...connector.mcpProposal }
+    const mcp = connector.mcpConnection
+    if (!mcp) return setup
+    const { name, url, authentication, connection, keyId } = mcp
+    const label = keyId ? chooseKey(this.state, keyId).label : undefined
+    const active = enabledMcp(this.state, connector)
+    let details: ReturnType<ManagedConnectorMcp['status']> = { status: 'disconnected', tools: [] }
+    if (active) {
+      if (!managed) details = { status: 'failed', tools: [], problem: mcpUnsupported }
+      else if (initial?.connection !== connection) details = { status: 'connecting', tools: [] }
+      else details = observed ?? { status: 'failed', tools: [], problem: mcpMountProblem }
+    }
+    setup.connection = {
+      name, url, authentication, connection, ...(keyId ? { keyId } : {}), ...(label ? { credentialLabel: label } : {}),
+      ...(active?.direct ? { direct: true } : {}),
+      ...details,
+    }
+    return setup
+  }
+
+  private async mcpStatus(managed: ManagedConnectorMcp, connection: string): Promise<ReturnType<ManagedConnectorMcp['status']>> {
+    try {
+      const mask = await this.knownMask()
+      const { status, tools, problem } = managed.status(connection)
+      return { status, tools: tools.filter(tool => !mask.known(tool) && !findConnectorSecrets(tool).length),
+        ...(problem ? { problem: mask.text(problem) } : {}) }
+    } catch (error) {
+      if (!(error instanceof ConnectorExecutionError)) throw error
+      return { status: managed.status(connection).status, tools: [], problem: mcpMetadataUnavailable }
+    }
+  }
+
+  async mcpCatalog(id: string, query?: string) {
+    const mcp = this.currentMcp(id)
+    if (!mcp || !await this.mountMcp(id, mcp) || !this.currentMcp(id, mcp.connection)) return
+    const tools = this.options.managedMcp?.catalog(mcp.connection, query)
+    if (tools) return { ...tools, name: mcp.name, ...(mcp.direct ? { direct: true } : {}) }
+  }
+
+  async awaitMcpReady(id: string, connection: string, signal: AbortSignal) {
+    const mcp = this.currentMcp(id, connection)
+    const managed = this.options.managedMcp
+    if (!mcp?.direct || !managed || !await connectorAbortable(this.mountMcp(id, mcp), signal)) {
+      return workspaceError(409, '定时读取工具的连接已停用或尚未就绪，请核对链接器。')
+    }
+    await managed.awaitConnected?.(connection, signal)
+    signal.throwIfAborted()
+    if (!this.currentMcp(id, connection)?.direct) return workspaceError(409, mcpUnavailable)
+  }
+
+  scheduledTool(id: string, tool: string) {
+    this.open()
+    const connector = chooseConnector(this.state, id)
+    const mcp = enabledMcp(this.state, connector)
+    const definition = mcp?.direct && this.options.managedMcp?.scheduledDefinition?.(mcp.connection, tool)
+    if (!mcp || !definition || definition.readOnly === false) {
+      return workspaceError(409, '定时读取需要当前已连接服务的读取工具。请核对服务、工具及使用范围。')
+    }
+    const toolFingerprint = workspaceFingerprint([mcp.connection, mcp.keyGeneration, definition.signature, connector.skill?.revision])
+    return {connection:mcp.connection, toolFingerprint, declaredReadOnly:definition.readOnly === true, service:mcp.name, inputSchema:definition.inputSchema,
+      ...(definition.description && {description:definition.description}), ...(connector.skill && {hasSkill:true})}
+  }
+
+  restoreMcp(): void {
+    for (const connector of this.state.connectors) {
+      const mcp = enabledMcp(this.state, connector)
+      if (mcp) void this.mountMcp(connector.id, mcp)
+    }
+  }
+
+  skill(id: string): ConnectorSkillPin | undefined {
+    this.open()
+    const connector = chooseConnector(this.state, id)
+    if (!connector.disabled && connector.skill) return { ...connector.skill }
+  }
+
+  skillRequest(id: string, requestId: string, revision: number, choice?: ConnectorSkillChoice) {
+    this.open()
+    const fingerprint = workspaceFingerprint(['connector-skill', id, revision, choice])
+    return this.replay(requestKey(requestId), fingerprint)
+  }
+
+  setSkill(id: string, requestId: string, revision: number, choice?: ConnectorSkillChoice, skill?: ConnectorSkillPin): void {
+    const key = requestKey(requestId)
+    const fingerprint = workspaceFingerprint(['connector-skill', id, revision, choice])
+    const next = this.snapshot()
+    if (this.replay(key, fingerprint)) return
+    const connector = chooseConnector(next, id)
+    if (connector.revision !== revision) return workspaceError(409, permissionChanged)
+    if (skill) {
+      connector.skill = { ...skill }
+      connector.disabled = false
+    } else delete connector.skill
+    connector.revision++
+    connector.updatedAt = this.time()
+    next.requests[key] = { fingerprint, id }
+    this.commit(next)
+  }
+
+  isMcpAddress(id: string, url: string): boolean {
+    this.open()
+    const connector = chooseConnector(this.state, id)
+    return connector.mcpProposal?.url === url || connector.mcpConnection?.url === url
+  }
+
+  private verifyMcpTarget(rawUrl: unknown, target: ConnectorMcpProposal, mask: ConnectorMask) {
+    const url = new URL(target.url)
+    this.verifyOrdinaryInput([rawUrl, target, decodeURIComponent(url.pathname), [...url.searchParams]], mask)
+  }
+
+  private currentMcp(id: string, connection?: string): StoredMcpConnection | undefined {
+    if (this.closed) return
+    const connector = this.state.connectors.find(record => record.id === id)
+    const active = connector && enabledMcp(this.state, connector)
+    if (active && (connection === undefined || active.connection === connection)) return active
+  }
+
+  private mountMcp(id: string, mcp: StoredMcpConnection): Promise<boolean> {
+    const managed = this.options.managedMcp
+    const existing = this.mountedMcp.get(mcp.connection)
+    if (existing) return existing
+    if (!managed) return Promise.resolve(false)
+    const { connection, url } = mcp
+    const mounted = Promise.resolve().then(async () => {
+      if (!this.currentMcp(id, connection)) return false
+      const credential = mcp.authentication === 'bearer' ? async () => {
+        const active = this.currentMcp(id, connection)
+        const key = active && this.state.keys.find(item => item.id === active.keyId)
+        if (!key) return
+        const stored = await this.readKeyRecord(key)
+        if (this.currentMcp(id, connection)) return keyValue(key, stored)
+      } : undefined
+      await managed.ensure({ connection, url, ...(credential ? { credential } : {}) })
+      return !!this.currentMcp(id, connection)
+    }).catch(() => false)
+    this.mountedMcp.set(connection, mounted)
+    return mounted
+  }
+
+  private unmountMcp(connection: string): void {
+    this.mountedMcp.delete(connection)
+    try {
+      void Promise.resolve(this.options.managedMcp?.disconnect(connection)).catch(() => undefined)
+    } catch { /* Registration permissions have already been revoked. */ }
+  }
+
+  private bridge(id: string, connection: string) {
+    if (!managedMcpName(connection)) return this.options.transport?.mcp
+    if (this.currentMcp(id, connection)) return this.options.managedMcp
+  }
+
   async stage(id: string, input: unknown): Promise<ConnectorView> {
     this.open()
     const revision = chooseConnector(this.state, id).revision
     const spec = parseConnectorSpec(input)
     if (spec.transport.type === 'http') assertConnectorPublicHost(new URL(spec.transport.url))
+    if (spec.transport.type === 'mcp') {
+      const { connection, tool } = spec.transport
+      if (managedMcpName(connection)) {
+      const catalog = await this.mcpCatalog(id, tool.toLowerCase())
+        const selected = catalog?.connection === connection && catalog.tools.find(entry => entry.name === tool)
+        if (!selected) return workspaceError(409, mcpUnavailable)
+        if (spec.output.mode !== 'status' && (spec.output.mode !== 'content' || selected.results !== 'content')) {
+          return workspaceError(400, '请为此 MCP 连接选择状态回执，或为支持正文的读取工具选择结果正文。')
+        }
+      } else if (spec.output.mode === 'content') return workspaceError(400, '结果正文需要在本对话中确认的远程 MCP 连接。')
+    }
     const mask = await this.knownMask()
     this.verifyOrdinaryInput(spec, mask)
     const next = this.snapshot()
@@ -413,11 +805,24 @@ export class ConnectorStudioStore {
       grant.keyGeneration = key.generation
     } else if (keyId !== undefined) return workspaceError(400, '当前版本无需绑定命名密钥。')
     if (spec.transport.type === 'mcp') {
-      let identity: string | undefined
-      try { identity = await this.options.transport?.mcp?.identify(spec.transport.connection, spec.transport.tool) }
-      catch { /* The underlying connection diagnostics can contain credentials. */ }
-      if (!identity) return workspaceError(409, '该 MCP 工具当前不可用，请先核对已有连接及上游授权。')
-      grant.mcpIdentity = identity
+      const { connection, tool } = spec.transport
+      if (managedMcpName(connection)) {
+        const mcp = this.currentMcp(id, connection)
+        if (!mcp || !await this.mountMcp(id, mcp)) return workspaceError(409, mcpUnavailable)
+        const bound = this.options.managedMcp?.identifyUpstreamTool(connection, tool)
+        if (!bound) return workspaceError(409, mcpUnavailable)
+        grant.managedMcp = connection
+        grant.mcpIdentity = bound.identity
+        grant.mcpUpstreamFingerprint = bound.upstreamFingerprint
+        if (mcp.keyId) {
+          grant.keyId = mcp.keyId
+          grant.keyGeneration = mcp.keyGeneration
+        }
+      } else {
+        try { grant.mcpIdentity = await this.options.transport?.mcp?.identify(connection, tool) }
+        catch { /* The underlying connection diagnostics can contain credentials. */ }
+        if (!grant.mcpIdentity) return workspaceError(409, '该 MCP 工具当前不可用，请先核对已有连接及上游授权。')
+      }
     }
     const next = this.snapshot()
     if (this.replay(req, fingerprint)) return this.view(id)
@@ -446,7 +851,8 @@ export class ConnectorStudioStore {
     if (this.replay(req, fingerprint)) return this.view(id)
     const connector = chooseConnector(next, id)
     const slots = [connector.active, connector.candidate].filter(slot => slot?.grant && (keyId === undefined || slot.grant.keyId === keyId))
-    if (keyId !== undefined && !slots.length) return workspaceError(409, '该密钥已不再绑定此链接器。')
+    const revokedMcp = (keyId === undefined || connector.mcpConnection?.keyId === keyId) && revokeMcp(connector)
+    if (keyId !== undefined && !slots.length && !revokedMcp) return workspaceError(409, '该密钥已不再绑定此链接器。')
     for (const slot of slots) delete slot?.grant
     connector.disabled ||= disable
     connector.revision++
@@ -456,7 +862,7 @@ export class ConnectorStudioStore {
     return this.view(id)
   }
 
-  private permit(id: string, version: string, role: Permit['role']): { permit: Permit; spec: ConnectorSpec } {
+  private permit(id: string, version: string, role: 'candidate' | 'active'): { permit: Permit; spec: ConnectorSpec } {
     this.open()
     const connector = chooseConnector(this.state, id)
     const slot = connector[role]
@@ -482,7 +888,81 @@ export class ConnectorStudioStore {
     if (existing) return structuredClone(chooseRun(this.state, existing.id).receipt)
     if (expectedRevision !== undefined && chooseConnector(this.state, id).revision !== expectedRevision) return workspaceError(409, permissionChanged)
     const { permit, spec } = this.permit(id, version, trial ? 'candidate' : 'active')
-    const writeFingerprint = writeAddress(spec)
+    const { receipt } = await this.runOperation(req, fingerprint, permit, spec,
+      (runId, dispatch) => this.runOnPermit(spec, permit, runId, dispatch),
+      {trial, sample: spec.output.mode === 'status' ? undefined : rows => rows})
+    return receipt
+  }
+
+  async callMcp(id: string, requestId: string, tool: string, input: unknown, caller: AbortSignal, exact?: RequestedMcpCall, scheduledFingerprint?: string) {
+    this.open()
+    const mcp = this.currentMcp(id)
+    const bridge = this.options.managedMcp
+    if (!mcp?.direct || !bridge) return workspaceError(409, '请先在对话中确认此 MCP 服务的使用范围。')
+    if (!/^[a-z0-9_-]{1,64}$/i.test(tool)) return workspaceError(400, '请选择这个链接器已发现的工具。')
+    let args: ReturnType<typeof connectorMcpArguments>
+    try { args = connectorMcpArguments(input) }
+    catch { return workspaceError(400, '工具参数超出支持的 JSON 格式或大小。') }
+    if (exact && (exact.connection !== mcp.connection || exact.tool !== tool
+      || workspaceFingerprint(exact.arguments) !== workspaceFingerprint(args))) {
+      return workspaceError(403, '这个请求只允许指定的 MCP 工具和参数。')
+    }
+    const checkScheduled = () => {
+      if (scheduledFingerprint === undefined) return
+      const selected = this.scheduledTool(id, tool)
+      if (selected.toolFingerprint !== scheduledFingerprint) {
+        workspaceError(409, '定时安排绑定的工具定义或授权已变更，请重新设置。')
+      }
+      return selected
+    }
+    const scheduled = checkScheduled()
+    const req = requestKey(requestId)
+    const fingerprint = workspaceFingerprint(['connected-mcp', id, mcp.connection, tool, args])
+    const existing = this.replay(req, fingerprint)
+    if (existing) return { receipt: structuredClone(chooseRun(this.state, existing.id).receipt) }
+    caller.throwIfAborted()
+    if (!await connectorAbortable(this.mountMcp(id, mcp), caller)) return workspaceError(409, mcpUnavailable)
+    const bound = bridge.identifyUpstreamTool(mcp.connection, tool)
+    if (!bound || !bridge.canReturnContent?.(mcp.connection, tool)) return workspaceError(409, mcpUnavailable)
+    const mask = await connectorAbortable(this.knownMask(), caller)
+    const inputText = JSON.stringify([tool, args])
+    if (this.containsKnownCredential(inputText, mask)) return workspaceError(400, '请通过链接器的密钥别名使用宿主凭据。')
+    const spec: ConnectorSpec = {
+      title: mcp.name, operation: tool, service: mcp.name, resource: '已授权链接器', effect: scheduledFingerprint === undefined ? 'write' : 'read',
+      transport: { type: 'mcp', connection: mcp.connection, tool, args }, output: { mode: 'status' },
+    }
+    const permit: Permit = {
+      connectorId: id, role: 'connection', version: mcp.connection,
+      grant: { id: mcp.connection, managedMcp: mcp.connection, mcpIdentity: bound.identity, mcpUpstreamFingerprint: bound.upstreamFingerprint,
+        ...(mcp.keyId ? { keyId: mcp.keyId, keyGeneration: mcp.keyGeneration } : {}) },
+    }
+    caller.throwIfAborted()
+    const repeated = this.replay(req, fingerprint)
+    if (repeated) return { receipt: structuredClone(chooseRun(this.state, repeated.id).receipt) }
+    this.checkPermit(permit)
+    return this.runOperation(req, fingerprint, permit, spec, (_runId, dispatch) => this.withPermit(permit, caller, async signal => {
+      const reply = await connectorAbortable(bridge.invoke({ connection: mcp.connection, tool, args, identity: bound.identity, includeContent: true, signal,
+        beforeDispatch: () => {
+          this.checkPermit(permit)
+          checkScheduled()
+          signal.throwIfAborted()
+          if (this.containsKnownCredential(inputText, mask)) throw new ConnectorExecutionError('请通过链接器的密钥别名使用宿主凭据。')
+          dispatch()
+        },
+      }), signal)
+      if (reply.sensitive === undefined || await bridge.identify(mcp.connection, tool) !== bound.identity) {
+        throw new ConnectorExecutionError('MCP 连接在执行时已变化。')
+      }
+      checkScheduled()
+      return readConnectorMcpContent(reply.data, await this.knownMask(reply.sensitive))
+    }), {declaredReadOnly: scheduled?.declaredReadOnly})
+  }
+
+  private async runOperation<T>(req: string, fingerprint: string, permit: Permit, spec: ConnectorSpec,
+    execute: (runId: string, dispatch: () => void) => Promise<T>,
+    {trial = false, sample, declaredReadOnly = false}: {trial?: boolean; sample?: (value: T) => ConnectorRow[]; declaredReadOnly?: boolean} = {}) {
+    const { connectorId: id, version } = permit
+    const writeFingerprint = declaredReadOnly ? undefined : writeAddress(spec, permit.grant, this.currentMcp(id))
     if (writeFingerprint && this.state.runs.some(run => run.writeFingerprint
       && (run.permit.connectorId === id || run.writeFingerprint === writeFingerprint)
       && (run.phase !== 'finished' || run.receipt.status === 'uncertain' && !run.resolution))) {
@@ -493,13 +973,15 @@ export class ConnectorStudioStore {
     const credentialLabel = permit.grant.keyId ? chooseKey(next, permit.grant.keyId).label : undefined
     next.runs.push({ permit, phase: 'prepared', writeFingerprint, receipt: {
       id: runId, version, operation: spec.operation, service: spec.service, resource: spec.resource,
+      ...(spec.output.mode === 'content' ? { outputMode: spec.output.mode } : {}),
       ...(credentialLabel ? { credentialLabel } : {}), status: 'running', at: this.time(),
     } })
     next.requests[req] = { fingerprint, id: runId }
     chooseConnector(next, id).updatedAt = this.time()
     this.commit(next)
+    let value: T | undefined
     try {
-      const rows = await this.runOnPermit(spec, permit, runId, () => {
+      value = await execute(runId, () => {
         const dispatched = this.snapshot()
         const run = chooseRun(dispatched, runId)
         if (run.phase !== 'prepared') return workspaceError(409, permissionChanged)
@@ -517,7 +999,7 @@ export class ConnectorStudioStore {
           connector.revision++
         }
         connector.updatedAt = this.time()
-        finish(run, 'succeeded', this.time(), undefined, spec.output.mode === 'status' ? undefined : rows)
+        finish(run, 'succeeded', this.time(), undefined, sample?.(value))
         this.commit(finished)
       }
     } catch (error) {
@@ -530,7 +1012,8 @@ export class ConnectorStudioStore {
         this.commit(failed)
       }
     }
-    return structuredClone(chooseRun(this.state, runId).receipt)
+    const receipt = structuredClone(chooseRun(this.state, runId).receipt)
+    return { receipt, ...(receipt.status === 'succeeded' && value !== undefined ? { result: value } : {}) }
   }
 
   reconcileWrite(id: string, requestId: string, runId: string, outcome: 'applied' | 'not-applied'): ConnectorReceipt {
@@ -556,35 +1039,44 @@ export class ConnectorStudioStore {
   }
 
   private async runOnPermit(spec: ConnectorSpec, permit: Permit, runId: string, dispatch: () => void, caller?: AbortSignal): Promise<ConnectorRow[]> {
+    return this.withPermit(permit, caller, async signal => {
+      let untrack: (() => void) | undefined
+      try {
+        let secret: string | undefined
+        if (permit.grant.keyId && spec.transport.type === 'http') {
+          const key = chooseKey(this.state, permit.grant.keyId)
+          secret = keyValue(key, await connectorAbortable(this.readKeyRecord(key), signal))
+          if (!secret) throw new ConnectorExecutionError('此密钥当前不可用，请前往密钥区检查。')
+          untrack = this.trackSecret(secret)
+        }
+        this.checkPermit(permit)
+        const mask = await connectorAbortable(this.knownMask(), signal)
+        this.verifyOrdinaryInput(spec, mask)
+        const transport = spec.transport.type === 'mcp' ? { mcp: this.bridge(permit.connectorId, spec.transport.connection) } : this.options.transport
+        return await connectorAbortable(executeConnector(spec, {
+          signal, runId, secret, mcpIdentity: permit.grant.mcpIdentity, transport,
+          mask: additional => this.knownMask(additional),
+          beforeDispatch: () => {
+            signal.throwIfAborted()
+            this.checkPermit(permit)
+            this.verifyOrdinaryInput(spec, mask)
+            dispatch()
+            this.checkPermit(permit)
+          },
+        }), signal)
+      } finally { untrack?.() }
+    })
+  }
+
+  private async withPermit<T>(permit: Permit, caller: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController()
     const deadline = AbortSignal.timeout(CONNECTOR_TIMEOUT_MS)
     const signal = AbortSignal.any([this.lifetime.signal, controller.signal, deadline, ...(caller ? [caller] : [])])
     this.current.set(controller, permit)
-    let untrack: (() => void) | undefined
     try {
       this.checkPermit(permit)
       signal.throwIfAborted()
-      let secret: string | undefined
-      if (permit.grant.keyId) {
-        const key = chooseKey(this.state, permit.grant.keyId)
-        secret = keyValue(key, await connectorAbortable(this.readKeyRecord(key), signal))
-        if (!secret) throw new ConnectorExecutionError('此密钥当前不可用，请前往密钥区检查。')
-        untrack = this.trackSecret(secret)
-      }
-      this.checkPermit(permit)
-      const mask = await connectorAbortable(this.knownMask(), signal)
-      this.verifyOrdinaryInput(spec, mask)
-      const result = await connectorAbortable(executeConnector(spec, {
-        signal, runId, secret, mcpIdentity: permit.grant.mcpIdentity, transport: this.options.transport,
-        mask: additional => this.knownMask(additional),
-        beforeDispatch: () => {
-          signal.throwIfAborted()
-          this.checkPermit(permit)
-          this.verifyOrdinaryInput(spec, mask)
-          dispatch()
-          this.checkPermit(permit)
-        },
-      }), signal)
+      const result = await connectorAbortable(work(signal), signal)
       this.checkPermit(permit)
       signal.throwIfAborted()
       return result
@@ -596,7 +1088,6 @@ export class ConnectorStudioStore {
       throw new ConnectorExecutionError('未能取得服务结果，请核对连接、密钥和操作范围。')
     } finally {
       this.current.delete(controller)
-      untrack?.()
     }
   }
 
@@ -642,7 +1133,7 @@ export class ConnectorStudioStore {
     if (current.state === 'deleted') return workspaceError(404, '该密钥已删除。')
     return {
       id, label: current.label, configured: configured && current.generation === key.generation && current.state === 'ready',
-      bindings: this.state.connectors.filter(row => [row.candidate, row.active].some(slot => slot?.grant?.keyId === id))
+      bindings: this.state.connectors.filter(row => enabledMcp(this.state, row)?.keyId === id || [row.candidate, row.active].some(slot => slot?.grant?.keyId === id))
         .map(row => ({ id: row.id, title: this.view(row.id).title })),
     }
   }
@@ -686,7 +1177,14 @@ export class ConnectorStudioStore {
 
   private verifyCredentialValue(value: string): void {
     const mask = connectorMask([value])
-    const publicData = this.state.connectors.flatMap(connector => [connector.title, ...connector.prompts.map(prompt => prompt.text), ...connector.versions.map(version => JSON.stringify(version.spec))])
+    const publicData = this.state.connectors.flatMap(connector => [
+      connector.title,
+      ...connector.prompts.flatMap(prompt => prompt.mcpCall ? [prompt.text, JSON.stringify(prompt.mcpCall)] : [prompt.text]),
+      ...connector.versions.map(version => JSON.stringify(version.spec)),
+      ...(connector.skill ? [JSON.stringify(connector.skill)] : []),
+      ...[connector.mcpProposal, connector.mcpConnection].flatMap(mcp => mcp
+        ? [JSON.stringify(mcp), decodeURIComponent(new URL(mcp.url).pathname), ...new URL(mcp.url).searchParams.values()] : []),
+    ])
     const receiptSamples = this.state.runs.flatMap(run => run.receipt.sample?.map(row => JSON.stringify(row)) ?? [])
     if ([...publicData, ...receiptSamples, ...this.state.keys.map(key => key.label)].some(mask.known)) {
       return workspaceError(400, '此密钥与已出现的普通内容重合，请从服务端换用一个新密钥。')
@@ -725,7 +1223,9 @@ export class ConnectorStudioStore {
     key.state = 'replacing'
     key.generation++
     for (const connector of next.connectors) {
-      if ([connector.active, connector.candidate].some(slot => slot?.grant?.keyId === id)) connector.revision++
+      const grant = [connector.active, connector.candidate].some(slot => slot?.grant?.keyId === id)
+      const registration = connector.mcpConnection?.keyId === id && revokeMcp(connector)
+      if (grant || registration) connector.revision++
     }
     const recorded: StoredRequest = { fingerprint, id, keyGeneration: key.generation }
     next.requests[req] = recorded
@@ -751,6 +1251,7 @@ export class ConnectorStudioStore {
           if (stored === undefined || !equalSecret(stored, value)) return workspaceError(409, '同一请求标识已用于保存另一份密钥。')
           return this.keyView(key.id)
         }
+        this.verifyCredentialValue(value)
         let stored: ConnectorCredentialRecord | undefined
         try {
           stored = await service.modifyRecord(storedRef(key), async current => {
@@ -793,7 +1294,8 @@ export class ConnectorStudioStore {
         key.generation++
         for (const connector of next.connectors) {
           const slots = [connector.active, connector.candidate].filter(slot => slot?.grant?.keyId === id)
-          if (slots.length) connector.revision++
+          const registration = connector.mcpConnection?.keyId === id && revokeMcp(connector)
+          if (slots.length || registration) connector.revision++
           for (const slot of slots) delete slot?.grant
         }
       }
@@ -850,9 +1352,12 @@ export class ConnectorStudioStore {
   }
 
   private verifyOrdinaryInput(value: unknown, mask: ConnectorMask) {
-    // A key form may start while reading the official records. Recheck its synchronized in-flight values.
-    const tracked = connectorMask(this.trackedSensitiveValues())
-    verifyPlaintext(value, { text: mask.text, known: text => tracked.known(text) || mask.known(text) })
+    verifyPlaintext(value, { text: mask.text, known: text => this.containsKnownCredential(text, mask) })
+  }
+
+  private containsKnownCredential(text: string, mask: ConnectorMask): boolean {
+    // A key form can resume an unfinished write after the credential snapshot was taken.
+    return mask.known(text) || connectorMask(this.trackedSensitiveValues()).known(text)
   }
 
   private async knownMask(additional: readonly string[] = []): Promise<ConnectorMask> {
@@ -874,18 +1379,18 @@ export class ConnectorStudioStore {
       }
       return {
         known(text) { check(); return mask.known(text) },
-        text(text) { check(); return mask.text(text) },
+        text(text, mode) { check(); return mask.text(text, mode) },
       }
     }
   }
 
   async knownSecretIn(text: string): Promise<boolean> { return (await this.knownMask()).known(text) }
 
-  async safeText(text: string): Promise<string>
-  async safeText(text: readonly string[]): Promise<string[]>
-  async safeText(text: string | readonly string[]): Promise<string | string[]> {
+  async safeText(text: string, mode?: 'known-only'): Promise<string>
+  async safeText(text: readonly string[], mode?: 'known-only'): Promise<string[]>
+  async safeText(text: string | readonly string[], mode?: 'known-only'): Promise<string | string[]> {
     const mask = await this.knownMask()
-    return typeof text === 'string' ? mask.text(text) : text.map(mask.text)
+    return typeof text === 'string' ? mask.text(text, mode) : text.map(value => mask.text(value, mode))
   }
 
   async readDocumentation(url: string, caller?: AbortSignal): Promise<string> {
@@ -909,6 +1414,7 @@ export class ConnectorStudioStore {
     this.closed = true
     this.lifetime.abort(new ConnectorExecutionError(permissionChanged))
     for (const controller of this.current.keys()) controller.abort(new ConnectorExecutionError(permissionChanged))
+    for (const connection of this.mountedMcp.keys()) this.unmountMcp(connection)
     this.inFlightSecrets.clear()
     for (const timeout of this.replacedSecrets.values()) clearTimeout(timeout)
     this.replacedSecrets.clear()

@@ -11,6 +11,8 @@ export type Health = 'green' | 'yellow' | 'red'
 
 /** 事实：谁都可以记。 */
 export interface PersonFacts {
+  /** 主人使用的其他称呼，指向同一档案。 */
+  aliases?: string[]
   role?: string
   team?: string
   /** 主归属：组织；与 groups 的跨组织关系标签分开，空值表示未分组。 */
@@ -22,6 +24,23 @@ export interface PersonFacts {
    * 和 team（组织架构上所在的团队）不是一回事。是分类不是评价，所以算事实，谁都可以记。
    */
   groups?: string[]
+}
+
+export const personNameKey = (name: string) => name.trim().normalize('NFKC').toLowerCase()
+
+/** Saved relationships use file IDs. Older records can carry a display name or an unambiguous alias. */
+export function personReferenceResolver(people: readonly Pick<Person, 'id' | 'name' | 'aliases'>[]) {
+  const ids = new Set(people.map(person => person.id))
+  const names = new Map<string, string | undefined>()
+  for (const person of people) for (const label of [person.name, ...person.aliases ?? []]) {
+    const key = personNameKey(label)
+    if (!names.has(key) || names.get(key) === person.id) names.set(key, person.id)
+    else names.set(key, undefined)
+  }
+  return (value: string) => {
+    const id = value.startsWith('person:') ? value.slice('person:'.length) : value
+    return ids.has(id) ? id : names.get(personNameKey(value))
+  }
 }
 
 /** 组名：一行、不含分隔符、最长 20 字。 */

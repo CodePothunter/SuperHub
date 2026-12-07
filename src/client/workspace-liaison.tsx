@@ -102,6 +102,7 @@ function WorkspaceReceiptDocuments({receipts}: {receipts:ChatMessage['workspaces
 function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules'> & { notice: ChatNotice }) {
   return <>
     <p className="v2-notice-text">{notice.text}</p>
+    {notice.schedule?.summary && <Markdown text={notice.schedule.summary} className="v2-markdown"/>}
     {notice.status && <small className="v2-notice-status">{notice.status}</small>}
     {notice.order?.orderDeletedAt ? <small className="v2-notice-status">工单已删除</small>
       : notice.order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(notice.order!.workspaceId, notice.order!.orderId)}>打开工单</button>}
@@ -129,9 +130,9 @@ function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, 
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
-        <WorkspaceReceipts receipts={message.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
+        <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
         <WorkspaceReceiptDocuments receipts={message.workspaces}/>
-        {message.profileImports?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
+        {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
         {material && <SaveMaterialButton source={material}/>}
       </div>}
     </div>

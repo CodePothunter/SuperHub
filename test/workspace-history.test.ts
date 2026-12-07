@@ -216,14 +216,14 @@ describe('历史资料导入与跨端读取', () => {
     expect((await t.call<HistoryDetail>(oldLink,undefined,options)).result.item.title).toBe(original)
 
     t.roster.renamePerson(original,'周岚',original)
-    t.roster.recordPersonFacts('周岚',{fact:'补充原任职时间'})
+    t.roster.recordPersonFacts('周岚',{aliases:['纸鸢七号'],fact:'补充原任职时间'})
     t.restart()
     const directory = (await t.call<PeopleList>('',undefined,options)).result
     expect(directory.items).toHaveLength(2)
     expect(directory.items.filter(item => item.title === '周岚')).toEqual([expect.objectContaining({sourceId:original,id:'person:' + original})])
     const renamed = (await t.call<HistoryDetail>(oldLink,undefined,options)).result
-    expect(renamed).toMatchObject({origin:'roster',item:{sourceId:original,title:'周岚',person:{organization:'示例团队',role:'负责人'}}})
-    for (const text of ['交接已完成','核对离职沟通安排','补充原任职时间']) expect(renamed.body).toContain(text)
+    expect(renamed).toMatchObject({origin:'roster',item:{sourceId:original,title:'周岚',person:{organization:'示例团队',role:'负责人',aliases:['纸鸢七号']}}})
+    for (const text of ['交接已完成','核对离职沟通安排','补充原任职时间','其他称呼　纸鸢七号']) expect(renamed.body).toContain(text)
     const linked = (await t.call<HistoryDetail>(t.detail('person','p-2'),undefined,options)).result
     expect(linked.links).toEqual([{id:'person:' + original,label:'汇报给 ' + original}])
   })

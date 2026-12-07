@@ -2,7 +2,7 @@
  * POC 态势：把花名册（人物、横向线、承诺、会议）汇成作战台和简报用的一份视图。
  */
 import type { Engine } from '../core/engine.ts'
-import { daysBetween, dueState, type Commitment, type DueState, type Line, type Meeting, type Person } from '../core/poc.ts'
+import { daysBetween, dueState, personReferenceResolver, type Commitment, type DueState, type Line, type Meeting, type Person } from '../core/poc.ts'
 import type { Roster } from './roster.ts'
 
 export interface PersonRow extends Omit<Person, 'facts' | 'log' | 'profile'> {
@@ -22,7 +22,7 @@ export interface LineRow extends Omit<Line, 'log' | 'background'> {
   syncIn?: number
 }
 
-export interface CommitmentRow extends Commitment { dueState: DueState; dueIn?: number }
+export interface CommitmentRow extends Commitment { dueState: DueState; dueIn?: number; personId?: string }
 export interface MeetingRow extends Meeting { past: boolean; today: boolean; prepTicket?: string; needsNotes: boolean }
 
 export interface PocState {
@@ -41,24 +41,29 @@ const DUE_ORDER: Record<DueState, number> = { overdue: 0, today: 1, soon: 2, lat
 
 export function pocState(roster: Roster, engine: Engine, clock: { today: string; now: string }, decide: number): PocState {
   const { today, now } = clock
+  const rosterPeople = roster.people()
+  const personOf = personReferenceResolver(rosterPeople)
   const lines = roster.lines()
   const open = roster.ledger().filter(c => c.status === 'open')
-  const row = (c: Commitment): CommitmentRow => ({ ...c, dueState: dueState(c.due, today), ...c.due ? { dueIn: daysBetween(today, c.due) } : {} })
+  const row = (c: Commitment): CommitmentRow => {
+    const personId = personOf(c.who)
+    return { ...c, ...(personId && {personId}), dueState: dueState(c.due, today), ...(c.due && {dueIn: daysBetween(today,c.due)}) }
+  }
   const ledger = open.map(row).sort((a, b) => DUE_ORDER[a.dueState] - DUE_ORDER[b.dueState] || (a.due ?? '9').localeCompare(b.due ?? '9'))
   const isDue = (c: CommitmentRow) => c.dueState === 'overdue' || c.dueState === 'today'
 
-  const people: PersonRow[] = roster.people().map(p => {
+  const people: PersonRow[] = rosterPeople.map(p => {
     const { facts: _f, log: _l, profile: _p, ...rest } = p
-    const mine = ledger.filter(c => c.who === p.id || c.who === p.name)
+    const mine = ledger.filter(c => c.personId === p.id)
     return {
       ...rest,
       ...p.lastContact ? { daysSince: daysBetween(p.lastContact, today) } : {},
-      lines: lines.filter(l => l.partners.includes(p.id)).map(l => l.id),
+      lines: lines.filter(l => l.partners.some(partner => personOf(partner) === p.id)).map(l => l.id),
       owe: mine.filter(c => c.direction === 'mine').length, owed: mine.filter(c => c.direction === 'theirs').length,
       due: mine.filter(isDue).length,
     }
   })
-  const stale = roster.people().filter(p => !p.lastContact || daysBetween(p.lastContact, today) > staleAfter(p)).length
+  const stale = rosterPeople.filter(p => !p.lastContact || daysBetween(p.lastContact, today) > staleAfter(p)).length
 
   const prep = new Map<string, string>()
   for (const { event, disposition } of engine.recentEvents(400)) {

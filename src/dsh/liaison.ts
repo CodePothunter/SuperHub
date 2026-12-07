@@ -73,7 +73,7 @@ export function liaisonGuard(isLiaison: (id: string) => boolean, deny: readonly 
     // DSH 远程模块的工具能在别的机器上开会话、发指令、传文件：工作电脑上的事一律走外务的派工和核验
     if (execution.name.startsWith('remote_'))
       return `接口人不能用 ${execution.name} 直接操作别的机器：工作电脑上的事用 chief_inbox 交给外务，经派工和核验回传。`
-    if (execution.name.startsWith('mcp__')) return '接口人只能经 SuperHub 已授权的资源使用外部应用。查看日程请用 chief_calendar。'
+    if (execution.name.startsWith('mcp__')) return '接口人使用已授权的链接器请用 chief_connectors。查看日程请用 chief_calendar。'
     if (!blocked.has(execution.name) && !DENY_PREFIXES.some(prefix => execution.name.startsWith(prefix))) return undefined
     if (['bash', 'pwsh', 'write', 'edit'].includes(execution.name) || execution.name.startsWith('job_'))
       return `接口人不能用 ${execution.name}。花名册用 chief_record 改；机器上的事用 chief_inbox 交给工程师，写清要做什么、做到什么程度算完成。`

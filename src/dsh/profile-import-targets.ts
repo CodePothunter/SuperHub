@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { SECRET } from '../core/export.ts'
-import { validId } from '../core/poc.ts'
+import { personNameKey, validId } from '../core/poc.ts'
 import type { ProfileImportItem, ProfileImportTarget, ProfileSavedItem, ProfileTargetVersion } from '../core/profile-import.ts'
 import { currentGoal, SUPERHUB_GOALS_FILE, type GoalCandidate, type GoalVersion } from '../core/superhub-goals.ts'
 import { profileDirectory, readProfileFile, writeProfileFile } from './profile-import-files.ts'
-import { formatDoc, parseDoc } from './roster.ts'
+import { formatDoc, parseDoc, personAliases } from './roster.ts'
 import { workspaceError, workspaceFingerprint, type SuperhubGoals } from './superhub-goals.ts'
 
 const SECTIONS = {
@@ -182,16 +182,24 @@ export class ProfileImportTargets {
     if (!item.subject) return []
     const path = join(this.root, 'people')
     const rows = profileDirectory(path) ? readdirSync(path, {withFileTypes: true}) : []
+    const wanted = personNameKey(compare(item.subject))
+    let knownAlias = false
+    let knownName = false
     const existing = rows.flatMap(row => {
       const id = row.name.slice(0, -3)
       if (!row.isFile() || !row.name.endsWith('.md') || !validId(id)) return []
       const rel = 'people/' + row.name
       const doc = readProfileFile(join(this.root, rel))
       const {meta} = parseDoc(doc.text)
-      if (compare(meta.name || id) !== compare(item.subject!)) return []
+      const alias = personAliases(meta.aliases).some(name => personNameKey(compare(name)) === wanted)
+      if (!alias && personNameKey(compare(meta.name || id)) !== wanted) return []
+      if (alias) knownAlias = true
+      else knownName = true
       const label = [meta.name || id, meta.organization, meta.team].filter(Boolean).join(' · ') + '（' + id + '）'
       return choices(rel, doc, '事实', label, item, 'person-' + id)
+        .map(target => ({ ...target, view: { ...target.view, personId: id } }))
     })
+    if (knownAlias || knownName && !existing.length) return existing
     return [{
       kind: 'file', subject: item.subject, label: '人物 · ' + item.subject, doc: {text: '', version: 0}, heading: '事实',
       section: {entry: [], at: 0, append: true, found: false},
