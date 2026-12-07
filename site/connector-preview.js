@@ -22,6 +22,8 @@
   let selected
   let keyState = 'unbound'
   let runs = 0
+  let scheduled = false
+  let processed = false
   let returnFocus
 
   function addMessage(author, copy, own = false) {
@@ -62,6 +64,9 @@
     runButton.hidden = keyState === 'unbound'
     runButton.textContent = runs ? '再次试运行' : '开始试运行'
     runButton.classList.toggle('primary', bound)
+    control('schedule').hidden = scheduled
+    control('due').hidden = !scheduled
+    control('pause').hidden = !scheduled
   }
 
   control('fill').addEventListener('click', () => {
@@ -123,6 +128,10 @@
         break
       case 'unbind':
         keyState = 'revoked'
+        scheduled = false
+        processed = false
+        control('liaison').hidden = true
+        control('job').textContent = ''
         control('receipt').hidden = true
         status.textContent = '已解除绑定。下次读取需要重新授权。'
         break
@@ -157,11 +166,39 @@
     control('receipt-title').focus()
   })
 
+  control('use').addEventListener('click', () => {
+    control('liaison').hidden = false
+    control('service').textContent = '已连接「'+selected.name+'」。接口人可以使用同一条授权。'
+    control('liaison-title').focus()
+  })
+  control('schedule').addEventListener('click', () => {
+    scheduled = true
+    processed = false
+    control('job').textContent = '示例安排已启用，每天 10:00 在接口人对话中回报。'
+    render()
+    control('due').focus()
+  })
+  control('due').addEventListener('click', () => {
+    control('job').textContent = processed ? '这个时段已完成，沿用同一份回执。'
+      : '10:00 已读取昨日清单，共 '+selected.tasks.length+' 项。首项为「'+selected.tasks[0][0]+'」。'
+    processed = true
+  })
+  control('pause').addEventListener('click', () => {
+    scheduled = false
+    control('job').textContent = '定时安排已停用。'
+    render()
+    control('schedule').focus()
+  })
+
   control('reset').addEventListener('click', () => {
     started = false
     selected = undefined
     keyState = 'unbound'
     runs = 0
+    scheduled = false
+    processed = false
+    control('liaison').hidden = true
+    control('job').textContent = ''
     goal.setCustomValidity('')
     create.reset()
     messages.replaceChildren()

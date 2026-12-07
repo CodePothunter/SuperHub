@@ -30,10 +30,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.7.4.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.8.0.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.7.4.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.0.tgz
 dsh web
 ```
 
@@ -217,7 +217,9 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 打开「设置 → 链接器 → 打开链接器」，告诉 DSH 想接入的服务和用途。例如「从我的工作清单读取任务标题和到期日期，只在链接器里显示」，再附上服务的公开 API 文档。需要时在原对话回答追问，核对方案里的目标、资源和操作后试运行。从「密钥区」添加或选择命名密钥，公开读取可以直接确认操作。验证成功后可再次调用，也可以在原对话修改方案或解除绑定。
 
-当前可创建声明式 HTTPS JSON 操作，也可复用 DSH 已连通的 MCP 工具。日历可从试通后的 HTTPS 读取操作持续读回获准数据。
+可创建声明式 HTTPS JSON 操作，也可在链接器对话中接入远程 MCP 并选用密钥区别名。确认服务的使用范围后，可以在链接器对话或当前第二大脑的接口人私聊直接交代要做的事，DSH 会使用服务提供的实际工具。也可以选用 DSH 已注册的 Skill。请求把读到的外部资料纳入「对我的了解」时，接口人会给出带来源的资料核对入口。日历可从试通后的 HTTPS 读取操作持续读回获准数据。
+
+在同一场接口人对话里，可以继续说「小禾就是林澈，把这个称呼记到原档」。你亲口更正的称呼、关系、分类和机构能直接更新人物档案。也可以交代「每天十点读昨天的日志，把人物信息送我核对，有明确待办就在指定工作区建单」。到点执行用当前已授权的读取工具，结果在接口人对话里回报，安排可以在「设置 → 定时安排」停用。
 
 浏览器演示使用虚构清单与示例密钥，可直接体验创建、试运行和解绑。[链你所需 · 链接器的工作机制与安全边界](docs/connectors.md) · [在线演示](https://codepothunter.github.io/SuperHub/#connector-demo) · [密钥流向图解](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 

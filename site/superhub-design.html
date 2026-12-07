@@ -799,14 +799,14 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 <!-- 图 9 -->
 <section id="connector-security" aria-labelledby="connector-security-title">
   <h2 id="connector-security-title"><span class="no">图 9</span>链接器的密钥与业务数据流向</h2>
-  <p class="intro">以「读取工作清单的标题和日期」为例。你在对话里给出需求，在密钥区核对服务、资源和操作范围。</p>
+  <p class="intro">在链接器里连接服务后，当前第二大脑的接口人可以继续使用它。你也可以交代到点使用哪个服务，以及结果应送到哪里。</p>
   <figure aria-labelledby="connector-security-title" aria-describedby="connector-security-caption">
     <div class="connector-flow">
       <div class="connector-flow-pair">
         <div class="connector-flow-lane">
-          <div class="connector-flow-node"><b>链接器对话</b><span>目标、补充说明、服务文档</span></div>
+          <div class="connector-flow-node"><b>链接器与接口人</b><span>连接需求、主人原话、定时安排</span></div>
           <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 发送会话内容</div>
-          <div class="connector-flow-node"><b>DSH 模型</b><span>澄清需求，准备操作草稿</span></div>
+          <div class="connector-flow-node"><b>DSH 模型</b><span>根据任务和实际工具定义选择操作</span></div>
           <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 主人确认的操作</div>
         </div>
         <div class="connector-flow-lane">
@@ -816,19 +816,19 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
           <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 运行时按授权取用</div>
         </div>
       </div>
-      <div class="connector-flow-node connector-flow-run"><b>SuperHub 受托执行端</b><span>核对第二大脑、版本、目标和操作，筛选业务响应</span></div>
+      <div class="connector-flow-node connector-flow-run"><b>SuperHub 受托执行端</b><span>核对第二大脑、当前授权和执行目标，用宿主凭据完成请求</span></div>
       <div class="connector-flow-pair">
         <div class="connector-flow-bottom">
           <div class="connector-flow-edge"><i aria-hidden="true">↕</i> 受限请求与业务响应</div>
           <div class="connector-flow-node"><b>获准的服务</b><span>接收本次请求所需的凭据</span></div>
         </div>
         <div class="connector-flow-bottom">
-          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 返回允许的字段</div>
-          <div class="connector-flow-node connector-flow-result"><b>链接器回执</b><span>任务标题和日期可供主人和制作会话核对</span></div>
+          <div class="connector-flow-edge"><i aria-hidden="true">↓</i> 返回业务结果与执行回执</div>
+          <div class="connector-flow-node connector-flow-result"><b>链接器回执</b><span>私聊读取、资料核对和已授权的工单均有各自回执</span></div>
         </div>
       </div>
     </div>
-    <figcaption id="connector-security-caption">图中展示命名密钥的 HTTP 路径。DSH 的默认凭据文件由本机用户权限保护。同一系统用户下有文件权限的进程仍可读它。获准写入回执或交给模型的任务标题和日期仍可能是私密业务数据。</figcaption>
+    <figcaption id="connector-security-caption">定时安排沿用同一条连接，执行前核对绑定的工具和允许的去向。DSH 的默认凭据文件由本机用户权限保护。同一系统用户下有文件权限的进程仍可读它。获准写入回执或交给模型的任务标题和日期仍可能是私密业务数据。</figcaption>
     <div class="connector-flow-links">
       <a class="demo-back" href="index.html#connector-demo">← 返回「链你所需」演示</a>
       <a class="demo-back" href="https://github.com/CodePothunter/SuperHub/blob/main/docs/connectors.md">阅读《链你所需 · 链接器的工作机制与安全边界》 ↗</a>
