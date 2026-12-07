@@ -68,7 +68,7 @@ export function readPlace(scope: string): Place {
     const drawer = params.get('drawer')
     const fromCalendar = params.get('context') === 'calendar'
     return {view,item:id('item'),connectorContext:fromCalendar ? 'calendar' : undefined,date:fromCalendar ? id('date') : undefined,
-      connectorDrawer:drawer === 'keys' || drawer === 'records' ? drawer : undefined}
+      connectorDrawer:drawer === 'keys' || drawer === 'records' || drawer === 'mcp' || drawer === 'mcp-details' || drawer === 'skills' ? drawer : undefined}
   }
   if (view === 'people' || view === 'history' || view === 'profile') return {view,item:id('item')}
   const panel = params.get('panel')

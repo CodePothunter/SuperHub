@@ -7,8 +7,35 @@
  */
 import { latestSlot, nextSlot, parseClock, slotKey, zonedInstant, type ClockSpec } from './clock.ts'
 
-export type ScheduleContent = 'open-orders' | 'reminder' | 'brief' | 'review' | 'dream'
-export const SCHEDULE_CONTENTS: readonly ScheduleContent[] = ['open-orders', 'reminder', 'brief', 'review', 'dream']
+export const SCHEDULE_CONTENTS = ['open-orders', 'reminder', 'brief', 'review', 'dream', 'connector'] as const
+export type ScheduleContent = typeof SCHEDULE_CONTENTS[number]
+export const CONNECTOR_OUTPUTS = ['profile', 'order', 'session'] as const
+export type ConnectorScheduleOutput = typeof CONNECTOR_OUTPUTS[number]
+export interface ConnectorScheduleBinding {
+  scope: string
+  connectorId: string
+  connection: string
+  tool: string
+  toolFingerprint: string
+}
+export interface ConnectorScheduleGrant extends ConnectorScheduleBinding {
+  ownerRequestId: string
+  ownerMessageId: string
+  instruction: string
+  outputs: ConnectorScheduleOutput[]
+  workspaceId?: string
+}
+export interface ConnectorScheduleResult {
+  text: string
+  /** An owner-requested summary is visible in their private chat. Only text goes to the configured push channel. */
+  summary?: string
+  profileImports: { importId: string }[]
+  workspaces: { id: string; name: string; sessionId: string; sessionTitle: string; delegationId?: string; delegationTitle?: string }[]
+}
+
+export const connectorOutputLabel: Record<ConnectorScheduleOutput, string> = {
+  profile: '核对资料', order: '工单', session: '工作区会话',
+}
 /** 建立者：主人经接口人、接口人自定的跟进、系统内置。 */
 export type ScheduleBy = 'owner' | 'liaison' | 'system'
 /**
@@ -28,6 +55,9 @@ export interface Schedule {
   content: ScheduleContent
   /** reminder 到点说的话；brief / review 的补充要求。 */
   text?: string
+  connector?: ConnectorScheduleGrant
+  /** Protected payload reference kept when a private record is temporarily unavailable. */
+  connectorRef?: string
   enabled: boolean
   by: ScheduleBy
   createdAt: string
@@ -43,6 +73,7 @@ export interface ScheduleInput {
   at?: string
   content?: ScheduleContent
   text?: string
+  connector?: ConnectorScheduleGrant
 }
 
 /** 周期安排错过多久之内仍补投。 */
@@ -60,6 +91,16 @@ const AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/
 
 const fail = (message: string): never => { throw Object.assign(new Error(message), { status: 400 }) }
 export const scheduleGrace = (s: Pick<Schedule, 'at'>) => s.at ? ONCE_GRACE : PERIODIC_GRACE
+
+export function validConnectorGrant(value: unknown): value is ConnectorScheduleGrant {
+  if (!value || typeof value !== 'object') return false
+  const g = value as Record<string, unknown>
+  return ['scope', 'connectorId', 'connection', 'tool', 'toolFingerprint', 'ownerRequestId', 'ownerMessageId'].every(key =>
+    typeof g[key] === 'string' && !!g[key].trim() && g[key].length <= 512)
+    && typeof g.instruction === 'string' && !!g.instruction.trim() && g.instruction.length <= 20000
+    && Array.isArray(g.outputs) && g.outputs.length <= CONNECTOR_OUTPUTS.length && g.outputs.every(v => CONNECTOR_OUTPUTS.includes(v))
+    && (g.workspaceId === undefined || typeof g.workspaceId === 'string' && !!g.workspaceId.trim() && g.workspaceId.length <= 160)
+}
 
 /** 周期写法：解析并拒绝按间隔重复的 `every`。 */
 export function periodicSpec(when: string): Extract<ClockSpec, { kind: 'daily' }> {
@@ -88,6 +129,9 @@ export function validateSchedule(input: ScheduleInput, options: { now?: Date; ti
   if (!title || title.length > TITLE_LIMIT) fail(`title 需要 1 到 ${TITLE_LIMIT} 字，是给主人看的名字，例如「未关闭工单提醒」。`)
   if (input.id !== undefined && !ID.test(input.id)) fail('id 只能用小写字母、数字和短横线，以字母开头，例如 open-orders。')
   if (!input.content || !SCHEDULE_CONTENTS.includes(input.content)) fail(`content 取 ${SCHEDULE_CONTENTS.join(' / ')}。`)
+  if (input.content === 'connector' && !validConnectorGrant(input.connector)) {
+    fail('定时链接器需要已确认的读取工具、主人指令和允许的处理方式。')
+  }
   const when = typeof input.when === 'string' && input.when.trim() ? input.when.trim().toLowerCase().replace(/\s+/g, ' ') : undefined
   const at = typeof input.at === 'string' && input.at.trim() ? input.at.trim() : undefined
   if (!!when === !!at) fail('when（周期）和 at（一次性）要写且只写一个。')
@@ -103,7 +147,8 @@ export function validateSchedule(input: ScheduleInput, options: { now?: Date; ti
   const text = typeof input.text === 'string' ? input.text.replace(/\s+/g, ' ').trim() : ''
   if (text.length > TEXT_LIMIT) fail(`text 最多 ${TEXT_LIMIT} 字。`)
   if (input.content === 'reminder' && !text) fail('reminder 需要 text：到点要提醒主人的那句话。')
-  return { ...input.id !== undefined && { id: input.id }, title, content: input.content!, ...when && { when }, ...at && { at }, ...text && { text } }
+  return { ...input.id !== undefined && { id: input.id }, title, content: input.content!, ...when && { when }, ...at && { at }, ...text && { text },
+    ...input.content === 'connector' && { connector: structuredClone(input.connector!) } }
 }
 
 /** 最近一个已到的时段：周期取最近一次计划时刻，一次性取 at（到了才有）。 */

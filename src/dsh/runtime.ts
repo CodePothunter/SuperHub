@@ -26,7 +26,7 @@ import { CodingGate, llmReviewer } from './coding-gate.ts'
 import { BrainRepo } from './brain.ts'
 import { createProfileImportService, llmProfileOrganizer } from './assistant-import.ts'
 import { inboxDispatchState, LIAISON_HISTORY_MAX, LIAISON_PROMPT, LiaisonChat, offsetSpeech, type ChatMessage, type LiaisonParts } from './chat.ts'
-import { LiaisonTraces, liaisonEditError, workspaceCarryEvents } from './liaison-traces.ts'
+import { LiaisonTraces, liaisonEditError, liaisonRotationHistory, workspaceCarryEvents } from './liaison-traces.ts'
 import { chatAttachmentError, ChatAttachments } from './chat-attachments.ts'
 import { registerCodexApprovals, type CodexApprovalConfig } from './codex-approvals.ts'
 import { contextTokens, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
@@ -39,9 +39,13 @@ import { roomExecution } from './room-execution.ts'
 import { recentTicketReplies } from './room-work.ts'
 import { Connectors } from './connectors.ts'
 import { connectorMcp } from './connector-studio-mcp.ts'
+import { createManagedConnectorMcp } from './connector-studio-managed-mcp.ts'
 import { ConnectorNative } from './connector-studio-native.ts'
 import { connectorStudioRoutes } from './connector-studio-routes.ts'
+import { createConnectorSkills } from './connector-studio-skill.ts'
 import { ConnectorStudioStore } from './connector-studio-store.ts'
+import { createLiaisonConnectors, hasPrivateConnectorResult, type LiaisonConnectors } from './liaison-connectors.ts'
+import { createScheduledConnectors } from './scheduled-connectors.ts'
 import { Discussions } from './discussions.ts'
 import { DshExecutors, ticketDesk, type ParentFor } from './executors.ts'
 import { json, runtimeRoutes, type Route } from './http.ts'
@@ -148,6 +152,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
   const brainScope = workspaceScope(root)
   const releaseLock = acquireLock(root)
   const releases: (() => void)[] = []
+  let releaseManagedMcp: (() => Promise<void>) | undefined
+  const releaseResources = async () => {
+    for (const release of releases.splice(0).reverse()) { try { release() } catch { /* 释放失败不影响其他 */ } }
+    await releaseManagedMcp?.()
+  }
   let stopEngine: (() => void) | undefined
   try {
     const filled = ensureTemplateFiles(root)
@@ -402,13 +411,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const historyFile = () => join(liaisonDir, `${baseId()}.history.json`)
     const handoffFile = (id: string) => join(liaisonDir, `${id}.handoff.md`)
     const workspaceHandoff = (id: string) => join(liaisonDir, `${id}.workspace-context.json`)
-    const workspaceHistory = (id: string): SessionEventLike[] => {
-      if (id !== hqSession()) return []
+    const savedWorkspaceHistory = (id: string): SessionEventLike[] => {
       try {
         const saved = JSON.parse(readFileSync(workspaceHandoff(id), 'utf8')) as {traceId?: string; events?: SessionEventLike[]}
         return saved.traceId === traces.activeTraceId && Array.isArray(saved.events) ? saved.events : []
       } catch { return [] }
     }
+    const workspaceHistory = (id: string) => id === hqSession() ? savedWorkspaceHistory(id) : []
     let archive: ChatMessage[] | undefined
     const archived = (): ChatMessage[] => {
       if (traces.binding) return traces.binding.archived
@@ -421,11 +430,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       archived: archived(),
     }
     let rotating: Promise<void> | undefined
+    let connectorCleanRotation = false
     const parts: LiaisonParts = { current: hqSession, base: baseId,
       offset: () => traces.binding?.segments.at(-1)?.offset ?? earlier().length * PART_SEQ, archived, ready: async () => {
       await rotating
       const agent = hqAgent?.id === hqSession() ? hqAgent : await hq()
-      if (!hasRawConnectorHistory(agent.session?.toolHistory?.())) return
+      if (!connectorCleanRotation && !hasRawConnectorHistory(agent.session?.toolHistory?.())) return
       await maybeRotate()
       await rotating
       if (hqSession() === agent.id) throw Object.assign(new Error('上一轮正在收尾，接口人稍后会在同一段对话中接收你的话。'), { status: 503 })
@@ -596,10 +606,18 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           hqWorkspace ??= (await ctx.workspaceRegistry.create(root, '第二大脑')).id
           await ctx.sessionController.create({ sessionId, workspaceId: hqWorkspace })
         },
-        prepare: async (sessionId, sourceId) => {
-          if (existsSync(handoffFile(sourceId)) && !existsSync(handoffFile(sessionId))) {
-            writeFileSync(handoffFile(sessionId), readFileSync(handoffFile(sourceId)), { mode:0o600 })
+        prepare: async (sessionId, sourceId, traceId) => {
+          const handoff = handoffOf(sourceId)
+          if (handoff) {
+            if (nativeMemory.needsFreshHistory([], liaisonMemoryReader(), [handoff])) {
+              throw liaisonEditError(409, '上一段交接中有已退出当前授权范围的个人记忆，无法从此处继续')
+            }
+            if (!existsSync(handoffFile(sessionId))) writeFileSync(handoffFile(sessionId), handoff, { mode:0o600 })
           }
+          // Only the source segment's initial handoff predates every edit point in that segment.
+          // A branch never inherits owner evidence from the later active segment or the abandoned suffix.
+          const inherited = workspaceCarryEvents(savedWorkspaceHistory(sourceId), source => superhub.ownerTurnOrigin(source))
+          if (inherited.length) writeFileSync(workspaceHandoff(sessionId), JSON.stringify({traceId, events:inherited}), {mode:0o600})
           const child = await openLiaison(sessionId)
           if (hasRawConnectorHistory(child.session?.toolHistory?.())) {
             throw liaisonEditError(409, '这段原生对话包含已退出当前授权范围的连接器上下文，无法从此处继续')
@@ -666,31 +684,36 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       const idle = () => agent?.id === hqSession() && agent.status !== 'running' && !rotating && !chat.sending() && !chat.editingHistory()
         && (agent.inbox?.nextTurn.length ?? 0) + (agent.inbox?.nextStep.length ?? 0) === 0
       if (!agent || !idle()) return
-      const events = agent.session?.snapshotEvents() ?? []
       // 这段上下文里留着已失效的个人记忆（被忘记、收窄或关闭）：每轮结束就换段，不等主人下一句。
-      const restrictedHistory = restricted || memoryCleanRotation || liaisonMemoryStale(events, agent.id)
+      const force = restricted || memoryCleanRotation || connectorCleanRotation || hasRawConnectorHistory(agent.session?.toolHistory?.())
+        || liaisonMemoryStale(agent.session?.snapshotEvents() ?? [], agent.id)
+      // CHIEF_LIAISON_ROTATE_AT：调试用，临时把换段线调低（token 数）
+      const line = force ? 0 : Number(process.env.CHIEF_LIAISON_ROTATE_AT) || rotateLine(await contextWindow(ctx.get('llm'), agent.model?.current()))
+      if (!idle()) return
+      // A new input or tool result may have arrived during the context-window lookup.
+      const events = agent.session?.snapshotEvents() ?? []
       const used = contextTokens(events)
       const legacyConnectors = hasRawConnectorHistory(agent.session?.toolHistory?.())
-      // CHIEF_LIAISON_ROTATE_AT：调试用，临时把换段线调低（token 数）
-      const line = legacyConnectors || restrictedHistory ? 0 : Number(process.env.CHIEF_LIAISON_ROTATE_AT) || rotateLine(await contextWindow(ctx.get('llm'), agent.model?.current()))
-      if ((!restrictedHistory && !legacyConnectors && (!used || used < line)) || !idle()) return
+      const restrictedHistory = restricted || memoryCleanRotation || liaisonMemoryStale(events, agent.id)
+      if (!restrictedHistory && !connectorCleanRotation && !legacyConnectors && (!used || used < line)) return
       const memoryRefs = nativeMemory.historyRefs(events, [handoffOf(agent.id)])
-      const omitHistory = restrictedHistory || nativeExperience.needsFreshHistory(events,{task:''}) || liaisonMemoryStale(events, agent.id)
+      const privateConnector = connectorCleanRotation || legacyConnectors || hasPrivateConnectorResult(events)
+      const cleanHistory = restrictedHistory || nativeExperience.needsFreshHistory(events,{task:''})
+      const omitAttachments = cleanHistory || privateConnector
       rotating = (async () => {
         const previous = hqSession(), next = nextPartId(previous), base = baseId()
-        // The context-window lookup can overlap a completed send. Archive the last idle snapshot.
-        const { messages } = chat.project(agent.session?.snapshotEvents() ?? [])
+        const { messages } = chat.project(events)
+        const carry = liaisonRotationHistory([...workspaceHistory(previous), ...events], messages, {
+          restricted: cleanHistory, connector: privateConnector, origin: source => superhub.ownerTurnOrigin(source),
+        })
         mkdirSync(liaisonDir, { recursive: true, mode: 0o700 })
         // 交接里不放记忆块；上一段用过、仍可用的记忆只留版本标记，以后撤权时新的一段也会换掉。
-        const carried = omitHistory ? '' : memoryBindingLine(memoryRefs ?? [])
-        writeFileSync(handoffFile(next), [stripMemoryBlocks(handoffText(previous, omitHistory ? [] : messages, clock().now.replace('T', ' '))), carried].filter(Boolean).join('\n'))
-        const carry = omitHistory || legacyConnectors ? [] : workspaceCarryEvents([
-          ...workspaceHistory(previous), ...agent.session?.snapshotEvents() ?? [],
-        ])
-        writeFileSync(workspaceHandoff(next), JSON.stringify({traceId:traces.activeTraceId,events:carry}), {mode:0o600})
+        const carried = cleanHistory || privateConnector ? '' : memoryBindingLine(memoryRefs ?? [])
+        writeFileSync(handoffFile(next), [stripMemoryBlocks(handoffText(previous, carry.messages, clock().now.replace('T', ' '))), carried].filter(Boolean).join('\n'), {mode:0o600})
+        writeFileSync(workspaceHandoff(next), JSON.stringify({traceId:traces.activeTraceId,events:carry.events}), {mode:0o600})
         const merged = mergeHistory(archived(), messages.map(m => offsetSpeech(m, parts.offset())), LIAISON_HISTORY_MAX)
         const materials = new Map(merged.flatMap(message => (message.inputAttachments ?? []).map(file => [file.id, file] as const)))
-        for (const [id, file] of omitHistory ? [] : materials) {
+        for (const [id, file] of omitAttachments ? [] : materials) {
           try { inputAttachments.allowRead(next, [file]) }
           catch (error) { ctx.logger.warn('接口人换段未能恢复附件 %s：%s', id, chatAttachmentError(error)) }
         }
@@ -703,7 +726,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           archive = merged
           settings.update({ liaison: { session: next, brain: root, base, parts: [...earlier(), previous] } })
         }
-        if (omitHistory) memoryCleanRotation = false
+        if (cleanHistory || privateConnector) { memoryCleanRotation = false; connectorCleanRotation = false }
         await hq()
         await ctx.sessionController.rename({ sessionId: previous, title: `接口人（第 ${earlier().length} 段，已归档）` }).catch(() => undefined)
         log(`接口人对话换段：${previous} → ${next}（${legacyConnectors ? '更新连接器授权范围' : `上一段用了约 ${used} tokens，线是 ${line}`}）`)
@@ -871,7 +894,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     /** Coding-session approvals answered through the command gate (pending, a decision, or unknown after a restart). */
     let workspaceApproval = (_id: string): string | undefined => undefined
     const WORKSPACE_APPROVAL_LABEL: Record<string, string> = { allowed: '已允许本次', rejected: '已拒绝', expired: '已过期' }
-    function projectNotice(notice: Notice) {
+    function projectNotice(stored: Notice) {
+      const notice = outbox.forOwner(stored)
       const ticket = notice.ticketId ? store.ticket(notice.ticketId) : undefined
       if (ticket?.superhub && ticket.superhub.brainScope !== brainScope) return undefined
       // Older decision receipts did not persist a document target. Bind them to their original round.
@@ -1133,7 +1157,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       organize: llmProfileOrganizer(() => ctx.get('llm'), backgroundModel('extract')),
     })
     releases.push(() => profileImports.dispose())
-    const importer = { prompt: IMPORT_PROMPT, submit: profileImports.submit }
+    const importer = { prompt: IMPORT_PROMPT, submit: profileImports.submit, submitConnector:profileImports.submitConnector,
+      reviewConnector:profileImports.reviewConnector, adoptConnector:profileImports.adoptConnector }
     /** 反哺：把主人确认过的内容整理成别的系统能用的形式（见 src/core/export.ts）。 */
     const cliEnv = process.env.DSH_HOME ? `DSH_HOME=${process.env.DSH_HOME} ` : ''
     const cli = `${cliEnv}${process.execPath} ${join(pluginRoot, 'bin', 'cli.mjs')}`
@@ -1152,15 +1177,29 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     let studioStore: ConnectorStudioStore | undefined
     let connectorSession: ConnectorNative | undefined
     let studioRoutes: Route | undefined
+    let liaisonConnectors: LiaisonConnectors | undefined
     try {
-      const store = new ConnectorStudioStore(root,{credentials:ctx.get('credentials'),transport:{mcp:mcpConnectors}})
+      const managedMcp = opts.connectorIsolation === true ? await createManagedConnectorMcp(ctx).catch(() => undefined) : undefined
+      if (managedMcp) releaseManagedMcp = async () => {
+        try { await managedMcp.dispose() } catch { /* The host may already have closed the MCP scope. */ }
+      }
+      const store = new ConnectorStudioStore(root,{credentials:ctx.get('credentials'),transport:{mcp:mcpConnectors},managedMcp})
+      releases.push(() => store.close())
       await store.restoreKeys()
-      const native = new ConnectorNative(ctx,store,root,brainScope,opts.connectorIsolation === true,mcpConnectors.catalog)
+      const connectorDate = () => ({today:clock().today,timeZone})
+      const native = new ConnectorNative(ctx,store,root,brainScope,opts.connectorIsolation === true,mcpConnectors.catalog,
+        connectorDate,createConnectorSkills(ctx))
+      store.restoreMcp()
       studioStore = store
       connectorSession = native
-      releases.push(() => store.close(),() => native.dispose())
+      releases.push(() => native.dispose())
       studioRoutes = connectorStudioRoutes(brainScope,store,native)
-    } catch { ctx.logger.warn('链接器登记无法加载，其他工作区功能可以继续使用。') }
+      liaisonConnectors = createLiaisonConnectors(store,native,connectorDate)
+    } catch {
+      await releaseManagedMcp?.()
+      releaseManagedMcp = undefined
+      ctx.logger.warn('链接器登记无法加载，其他工作区功能可以继续使用。')
+    }
     const calendarRoutes = workspaceCalendarRoutes({root,scope:brainScope,timeZone,roster,workspaces:workspaceStore,tools:ctx.tools,connectors:studioStore})
     releases.push(() => calendarRoutes.dispose())
     const materials = new WorkspaceMaterials({
@@ -1279,9 +1318,15 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       releases.push(backfill.stop)
     }
     materials.refresh()
-    releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
+    const scheduledConnectors = studioStore && liaisonConnectors ? createScheduledConnectors({
+      root,scope:brainScope,timeZone,store:studioStore,bridge:liaisonConnectors,schedule:id => schedules.get(id),
+      workspaces:workspaceStore,routes:v2Routes,submit:profileImports.submitConnector,llm:() => ctx.get('llm'),model:liaisonModel,
+    }) : undefined
+    releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone, bindConnector:scheduledConnectors?.bindConnector }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
       activeLiaison: id => liaisonActive && id === hqSession(),
-      workspaceHistory,
+      liaisonConnectors,
+      cleanConnectorContext: id => { if (liaisonActive && id === hqSession()) connectorCleanRotation = true },
+      workspaceHistory, archivedProfileImports: () => archived().flatMap(message => message.profileImports ?? []),
       workspaceDialogue: v2Routes.liaisonDialogue, workspaceDialogueStatus: v2Routes.liaisonDialogueStatus, workspaceDialogueCancel: v2Routes.liaisonDialogueCancel,
       liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
       orderAction: v2Routes.orderAction, judgeOrderAction: v2Routes.judgeOrderAction, orderNotices: outbox,
@@ -1316,7 +1361,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
     const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
-      produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'), calendarWeek: day => calendarRoutes.week(day) }) })
+      produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'),
+        calendarWeek: day => calendarRoutes.week(day), runConnector:scheduledConnectors?.runConnector }) })
+    releases.push(() => scheduleRunner.dispose())
     /** 安静时段（22:30 到 8:00，按设置的时区）不推送，攒到早上。 */
     const quietAt = (instant: Date) => { const hhmm = slotKey(instant, timeZone).slice(11); return hhmm >= '22:30' || hhmm < '08:00' }
     const schedulesRoute = scheduleRoutes({ scope: brainScope, timeZone, store: schedules, push: () => notifier() !== undefined,
@@ -1469,13 +1516,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         clearInterval(remotePoll)
         engine.stop()
         discussions.dispose()
-        for (const release of releases.splice(0).reverse()) { try { release() } catch { /* 释放失败不影响其他 */ } }
+        await releaseResources()
         try { await brain.flush() } finally { releaseLock() }
       },
     }
   } catch (error) {
     try { stopEngine?.() } catch { /* 忽略 */ }
-    for (const release of releases.splice(0).reverse()) { try { release() } catch { /* 忽略 */ } }
+    await releaseResources()
     releaseLock()
     throw error
   }

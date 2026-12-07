@@ -12,6 +12,24 @@
 
 从「填入示例」开始，可以选「工作清单」或「个人清单」，绑定示例账号并查看回执。解绑后再试，窗口会提示重新授权。示例账号、对话与结果由页面本地生成，刷新即回到空白。[在线互动演示](https://codepothunter.github.io/SuperHub/#connector-demo)
 
+### 在网页添加远程 MCP
+
+把服务的 HTTPS MCP 地址和用途发给 DSH，或在原对话中打开「添加 MCP 服务」。核对服务名称、地址和认证方式。需要 Bearer 认证时，从密钥区选择已保存的别名。登录主人的网页版可以完成这一步。
+
+点「连接并授权」确认这条链接器的使用范围。状态显示在标题旁，工具清单可在「MCP 服务详情」展开。此后可以在链接器对话或当前第二大脑的接口人私聊交代要做的事。DSH 使用服务发现的工具执行请求并返回结果。服务可能具备写入权限，会在确认连接时提示。较早的连接可打开「确认使用范围」启用直接调用。
+
+如果希望把外部笔记里的人物事实纳入「对我的了解」，可以在接口人私聊直接说明来源、时间范围和用途。接口人读取获准的服务后，会在最新回复附上「核对资料」。打开即可查看来源、引用和建议的档案。采纳条目后写入对应档案。也可以在后续私聊让接口人把这一份核对资料采纳。遇到同名人物或缺少可核对的引句，相应条目留在核对页。你在对话里亲口更正的别名、关系、分类和归属，可直接写到原先的人物卡。
+
+### 从接口人交代定时工作
+
+例如「每天 10 点读昨天的日志，只看以当天日志标签开头的笔记。把人物资料交我核对，有明确待办时在图样工作区建单」。创建回执给出下一次运行时间。打开「设置 → 定时安排」可以查看、停用、恢复或删除。执行发生在运行 DSH 的主机上，并按工作区时区计算前一日。
+
+SuperHub 的同一个定时时钟叫醒这项安排。DSH 模型根据你保存的要求和服务自己的工具定义组织查询、判断哪些记录符合条件，再选择获准的去向。读取外部服务与在 SuperHub 内部建立资料、工单、会话属于不同操作。宿主核对连接、读取工具和目标，每个时段保留自己的执行回执。服务或工具发生变化时，安排会报告实际原因。[定时执行](../src/dsh/scheduled-connectors.ts) · [时段与回执](../src/dsh/schedules.ts)
+
+### 在对话使用 Skill
+
+用「使用 Skill」从 DSH 已注册且允许调用的选项中选择。Skill 提供工作步骤、工具选择和结果整理方式。定时读取使用同一链接器下已启用的 MCP 读取工具，也会参考挂在该链接器上的 Skill。Skill 来源或正文版本发生变化时需要重新选择。Skill 的安装和脚本运行由 DSH 原生环境管理。[DSH rc.5 Skill 注册表](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/skill/skill/README.md)
+
 ## Token 给了谁
 
 ```mermaid
@@ -30,24 +48,30 @@ flowchart LR
 
 DSH 本地凭据服务默认把值保存在宿主主目录的 `.credentials.yaml` 中。未设置 `DSH_HOME` 时，默认主目录为 `~/.dsh`。POSIX 下默认使用仅所有者可读写的文件权限。同一系统用户下有文件访问权的进程仍能读这个文件。链接器依靠制作会话的工具范围、宿主执行检查及受托凭据路径建立应用内边界。[DSH 本地凭据与文件权限](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/credentials-local/README.md#who-can-read-the-file) · [SuperHub 制作会话的工具和请求检查](../src/dsh/connector-studio-native.ts) · [数据流图解](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 
-替换密钥会更新这个命名项，仍获准的绑定会使用新值。解绑撤回这个链接器的本地使用权，停用会关闭后续调用，删除命名密钥会撤销它的所有本地绑定。在服务商侧撤销 Token 需走服务商自己的入口。已经完成的外部操作仍由服务商记录。[SuperHub 链接器存储与授权](../src/dsh/connector-studio-store.ts) · [DSH 授权流程责任](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/authorization/README.md)
+替换密钥会更新这个命名项。已授权的 HTTPS 操作会读取新值。使用该别名的远程 MCP 需要重新连接并确认工具授权。解绑撤回链接器的本地使用权，停用会关闭后续调用，删除命名密钥会撤销它的所有本地绑定。在服务商侧撤销 Token 需走服务商自己的入口。已经完成的外部操作仍由服务商记录。[SuperHub 链接器存储与授权](../src/dsh/connector-studio-store.ts) · [DSH 授权流程责任](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/authorization/README.md)
 
 ## 模型能看见什么
 
-模型会接收你在制作会话中发送的文字、它为本次方案读取的公开文档，以及它获准读取的操作回执。回执可以含业务数据。例如你选择显示标题和日期，两项都可能出现在结果样例和供模型核对的回执里。任务名本身也可能敏感。SuperHub 会按方案筛选字段并检查已知密钥和可识别的回显格式。服务返回的任意文本仍可能包含敏感业务内容。[原生会话与回执入口](../src/dsh/connector-studio-native.ts) · [结果投影与凭据过滤](../src/dsh/connector-studio-execution.ts)
+模型会接收你在链接器对话中发送的文字和用于完成请求的业务结果。直接调用保留服务返回的文本及结构化数据，宿主管理的真实凭据及连接令牌留在宿主。固定方案可按保存的结果字段返回数据。[原生会话与回执入口](../src/dsh/connector-studio-native.ts) · [业务结果与宿主凭据处理](../src/dsh/connector-studio-execution.ts)
 
 制作会话用 DSH 原生工具澄清需求、读取主人提供的公开文档、列出已有 MCP 工具、生成声明式方案和查看回执。SuperHub 限定该会话的工具与模型请求。试运行由主人在窗口触发。HTTP 执行端独立检查当前第二大脑、已授权的方案版本和请求目标，再把需要的密钥送给已确认的公开 HTTPS 接口。它拒绝跳转，并限制响应数据大小。模型拟定的是操作、固定输入与结果字段映射，宿主按这份配置执行。[DSH 工具范围与守卫](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/core/tools/README.md#restrict-tools-per-agent) · [制作会话](../src/dsh/connector-studio-native.ts) · [HTTPS 执行端](../src/dsh/connector-studio-http.ts)
 
 ## 已有账号与其他认证方式
 
-DSH rc.5 提供宿主级 MCP 管理器。SuperHub 的 MCP 路径使用宿主已经配置并连接的工具，绑定时核对具体工具，调用前后检查连接身份。连接重建或工具定义变化后，需要重新确认授权。该连接的账号继续由原配置管理。原始成功响应也可能回显凭据。当前版本只为可确认未配置凭据的 HTTP MCP 筛选并回传业务字段。属于插件、命令行进程或带有认证配置的连接只提供运行状态回执。[MCP 桥接](../src/dsh/connector-studio-mcp.ts) · [DSH 凭据引用与轮换](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/mcp/mcp-client/README.md#runtime-templates-and-credentials)
+新服务由 DSH rc.5 原生 MCP 管理器在 SuperHub 的私有作用域内连接。SuperHub 在宿主读取已选别名，将认证请求固定到主人确认的公开 HTTPS 地址。服务注册、工具和授权随当前第二大脑管理。接口人私聊经当前主人的请求调用同一份授权和运行记录。业务结果送回发起请求的对话。[原生 MCP 管理器](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/mcp/mcp-manager/README.md) · [SuperHub 的宿主接入](../src/dsh/connector-studio-managed-mcp.ts) · [接口人调用桥](../src/dsh/liaison-connectors.ts)
+
+已有的宿主 MCP 连接继续使用原账号配置。绑定时核对具体工具，调用前后检查连接身份。连接重建或工具定义变化后，需要重新授权。当前版本为可确认无凭据的公开 HTTP MCP 筛选并回传业务字段。带认证的已有连接、插件连接和命令行进程提供运行状态回执。[已有 MCP 桥接](../src/dsh/connector-studio-mcp.ts)
 
 SuperHub 在授权前会把缺少只读保证的 MCP 操作标为「可能写入」。如果调用已经交给 DSH 而未能确认结果，回执会标记「结果待核对」，在主人确认实际结果前暂停再次调用。[运行回执](../src/dsh/connector-studio-store.ts)
 
-DSH 的授权服务可以运行已注册插件提供的登录流程，换码、续期和撤销由对应集成负责。普通 MCP 服务如果只返回 OAuth 授权挑战，rc.5 的管理器会将它显示为连接失败。本窗口的授权入口覆盖命名密钥、公开接口确认及已连通的宿主 MCP 操作。需要厂商 CLI 或浏览器登录的服务，能否接入取决于已有的兼容集成，仍需按服务核对。[DSH 授权服务](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/authorization/README.md) · [rc.5 MCP 管理器限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/mcp/mcp-manager/README.md#known-limitations-and-deferred-work)
+DSH 的授权服务可以运行已注册插件提供的登录流程，换码、续期和撤销由对应集成负责。远程 MCP 添加表单覆盖无需认证和已有 Bearer 别名。服务需要 OAuth 或厂商 CLI 时，访问由对应的 DSH 集成提供。[DSH 授权服务](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/credentials/authorization/README.md) · [rc.5 MCP 管理器限制](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/mcp/mcp-manager/README.md#known-limitations-and-deferred-work)
+
+回复某次到点通知，可以让接口人采纳这次的一份资料或部分条目。主人的私聊可查看执行摘要和实际去向。外部推送仅显示运行结果和数量。遇到临时错误，明确标为只读的查询会按该时段重试。
 
 ## 怎样复核
 
 **公开演示。** 在仓库根目录运行 `python3 -m http.server 8080 --bind 127.0.0.1 --directory site`，打开 `http://127.0.0.1:8080/#connector-demo`。在浏览器「网络」面板保留请求记录，从「填入示例」试到「解除绑定」，再试一次并重新授权。Chromium 已在 1440、850、741、390 和 320 像素宽度用键盘走通流程，检查了模拟输入法组合期间的回车、关闭密钥区后的焦点、深色及减少动态效果。演示交互发出的 API 请求和跨站请求均为 0。[演示脚本](../site/connector-preview.js)
 
 **打包宿主。** 用 `dsh --version` 核对 `0.2.2-rc.5`。给 `CHIEF_ACCEPTANCE_PACKAGE` 指定已打包的候选插件，给 `CHIEF_PLAYWRIGHT_PATH` 指定本地 Playwright 模块，再运行 `node --experimental-transform-types scripts/connector-studio-acceptance.mjs`。在隔离宿主上用一次性测试值验收了两种 HTTP 服务、复用已有 MCP、重启和撤权。测试服务确认只有授权调用收到了密钥和轮换后的值。一次成功响应故意在任务标题里回显密钥，浏览器回执和存储、模型请求、原生会话及资料导出均未出现原文。另用真实 DeepSeek 模型根据现场接口文档创建公开服务链接器，取得一条业务回执。这些测试使用合成服务和数据。[链接器宿主验收](../scripts/connector-studio-acceptance.mjs)
+
+用连续的接口人对话、定时拨钟和真实工作区结果复测，可对照完整的验收矩阵。[链接器验收与评测命令](connector-validation.md)

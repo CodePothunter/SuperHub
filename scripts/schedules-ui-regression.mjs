@@ -99,7 +99,12 @@ try {
     await text.fill(words)
     await text.press('Enter')
     const reply = dialog.locator('.v2-turn:not(.mine)').filter({ hasText: expect }).last()
-    await reply.waitFor({ timeout: 40_000 })
+    try { await reply.waitFor({ timeout: 40_000 }) }
+    catch (error) {
+      const last = (await host.api('/chat' + q)).messages.slice(-3)
+      throw new Error('定时安排回执缺少「' + expect + '」。隔离对话结果 ' +
+        JSON.stringify(last.map(({role,text,steps}) => ({role,text,steps:steps?.filter(step=>step.failed)}))), {cause:error})
+    }
     const said = await reply.innerText()
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'detached' })

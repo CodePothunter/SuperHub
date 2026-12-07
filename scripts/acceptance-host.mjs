@@ -26,6 +26,23 @@ export async function until(check, label, timeout = 25_000) {
   throw Error(`等待超时 ${label}`)
 }
 
+/** Isolated real-model evaluations use only the active account, with credential refresh disabled. */
+export async function configureIsolatedCodex(host, credentials = join(homedir(), 'workspace/dsh/home/.credentials.yaml')) {
+  const yaml = (await import('yaml')).default
+  const source = yaml.parse(readFileSync(credentials, 'utf8'))?.records?.['codex-subscription/accounts']?.payload
+  const active = source?.accounts?.find(row => row.id === source.activeId) ?? source?.accounts?.[0]
+  if (!active?.credential?.access) return '日常 DSH 没有已登录的 Codex 订阅'
+  if (active.credential.expires - Date.now() < 2 * 3600_000) return '日常 DSH 访问令牌两小时内到期，隔离环境不能续期'
+  host.install('dsh-codex-subscription@3.2.24')
+  const account = { ...active, credential: { ...active.credential, refresh: 'isolated-eval-refresh-disabled' } }
+  const payload = { ...source, activeId: active.id, accounts: [account] }
+  writeFileSync(join(host.home, '.credentials.yaml'), yaml.stringify({ version: 1, records: {
+    'codex-subscription/accounts': { kind: 'grant', payload },
+  } }), { mode: 0o600 })
+  const patch = join(host.home, 'profiles/web/cordis.patch.yml')
+  writeFileSync(patch, readFileSync(patch, 'utf8') + '- id: codex-subscription\n  config:\n    defaultReasoningEffort: high\n', { mode: 0o600 })
+}
+
 /**
  * `directory` holds the disposable DSH home and brain. DSH's workspace-write sandbox always allows /tmp and the
  * host temp directory, so a check that a write outside the session workspace is refused needs a base elsewhere.

@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
-  assertId, cleanGroups, isDate, isDateTime, validId,
+  assertId, cleanGroups, isDate, isDateTime, personNameKey, validId,
   type Commitment, type Health, type Influence, type Line, type Meeting, type Person, type PersonFacts, type PersonJudgement, type Warmth,
 } from '../core/poc.ts'
 
@@ -90,6 +90,16 @@ function withPersonName(text: string, name: string): string {
 const bullets = (text: string | undefined) => (text ?? '').split('\n').map(l => l.replace(/^[-*]\s+/, '').trim()).filter(Boolean)
 const toBullets = (items: readonly string[]) => items.map(item => `- ${oneLine(item)}`).join('\n')
 const csv = (value: string | undefined) => (value ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean)
+/** The JSON array keeps punctuation inside a name; also read comma-separated aliases in hand-written cards. */
+export function personAliases(value?: string): string[] {
+  if (!value) return []
+  if (!value.startsWith('[')) return value.split(/[,，、]/).map(part => part.trim()).filter(Boolean)
+  try {
+    const aliases: unknown = JSON.parse(value)
+    if (Array.isArray(aliases)) return aliases.filter((entry): entry is string => typeof entry === 'string' && !!entry.trim())
+  } catch { /* An invalid alias field never identifies a person. */ }
+  return []
+}
 const pick = <T extends string>(value: string | undefined, allowed: readonly T[]): T | undefined =>
   allowed.includes(value as T) ? value as T : undefined
 
@@ -127,6 +137,7 @@ export class Roster {
     const m = doc.meta
     return { doc, text, person: {
       id, name: m.name || id, facts: bullets(doc.sections.get('事实')), log: bullets(doc.sections.get('互动')),
+      ...(m.aliases && { aliases: personAliases(m.aliases) }),
       ...m.role ? { role: m.role } : {}, ...m.team ? { team: m.team } : {}, ...m.reports_to ? { reportsTo: m.reports_to } : {},
       ...m.organization?.trim() ? { organization: m.organization.trim() } : {},
       ...m.groups && cleanGroups([m.groups]).length ? { groups: cleanGroups([m.groups]) } : {},
@@ -146,7 +157,7 @@ export class Roster {
 
   /** 改已有档案的显示名，继续用原文件 ID。expectedName 是接口人查到的标题。 */
   renamePerson(personId: unknown, newName: string, expectedName: string): Pick<Person, 'id' | 'name'> {
-    const id = assertId(personId, '人物档案 ID')
+    const id = assertId(typeof personId === 'string' && personId.startsWith('person:') ? personId.slice('person:'.length) : personId, '人物档案 ID')
     const name = newName.trim()
     if (!name || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(newName)) throw new Error('请提供一行有效的人物新姓名。')
     const record = this.readPerson(id)
@@ -157,23 +168,31 @@ export class Roster {
     return { id, name }
   }
 
+  private personRecord(value: string) {
+    if (value.startsWith('person:')) {
+      const id = assertId(value.slice('person:'.length), '人物档案 ID')
+      const record = this.readPerson(id)
+      if (!record) throw new Error(`没有这个人物档案「${id}」，请先核对花名册。`)
+      return record
+    }
+    const wanted = personNameKey(value)
+    const matches = this.ids('people', '.md').flatMap(id => {
+      const record = this.readPerson(id)
+      return record && (id === value || [record.person.name, ...record.person.aliases ?? []].some(name => personNameKey(name) === wanted)) ? [record] : []
+    })
+    if (matches.length > 1) throw new Error(`有多张档案匹配「${value}」，请核对后选用 ${matches.map(({person}) => 'person:' + person.id + '（' + person.name + '）').join('、')}。`)
+    return matches[0]
+  }
+
+  findPerson(value: string): Person | undefined { return this.personRecord(value.trim())?.person }
+
+  private relatedPerson(nameOrId: string): string { return this.findPerson(nameOrId)?.id ?? nameOrId }
+
   /** 沿用唯一匹配的档案。person:<id> 或按 ID 访问的路径可以明确选择。 */
   private ensurePerson(nameOrId: unknown, target?: 'id'): { id: string; doc: Doc } {
     const value = typeof nameOrId === 'string' ? nameOrId.trim() : ''
-    const fromLink = value.startsWith('person:')
-    if (fromLink || target === 'id') {
-      const id = assertId(fromLink ? value.slice('person:'.length) : value, '人物档案 ID')
-      const record = this.readPerson(id)
-      if (record) return { id, doc: record.doc }
-      if (fromLink) throw new Error(`没有这个人物档案「${id}」，请先核对花名册。`)
-    } else {
-      const matches = this.ids('people', '.md').flatMap(id => {
-        const record = this.readPerson(id)
-        return record && (id === value || record.person.name === value) ? [{ id, doc: record.doc }] : []
-      })
-      if (matches.length > 1) throw new Error(`有多张档案匹配「${value}」，请先核对并使用 person:<id> 选择。`)
-      if (matches[0]) return matches[0]
-    }
+    const record = target === 'id' && !value.startsWith('person:') ? this.readPerson(assertId(value, '人物档案 ID')) : this.personRecord(value)
+    if (record) return { id: record.person.id, doc: record.doc }
     const id = assertId(value, '人物')
     return { id, doc: { meta: { name: id }, sections: new Map() } }
   }
@@ -181,6 +200,21 @@ export class Roster {
   /** 记录事实字段（角色、团队、汇报线、组）与一条事实。幕僚与主人都可以调用。groups 整体替换；addGroups / removeGroups 增删。 */
   recordPersonFacts(nameOrId: unknown, facts: PersonFacts & { fact?: string; addGroups?: readonly string[]; removeGroups?: readonly string[] }): string {
     const { id, doc } = this.ensurePerson(nameOrId)
+    if (facts.aliases?.length) {
+      const aliases = personAliases(doc.meta.aliases)
+      const known = new Set([doc.meta.name || id, ...aliases].map(personNameKey))
+      const creating = !this.person(id)
+      for (const entry of facts.aliases) {
+        if (typeof entry !== 'string' || !entry.trim() || entry.length > 80 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(entry)) throw new Error('人物称呼需要 1 到 80 字的单行文字。')
+        if (creating) {
+          const old = this.findPerson(entry)
+          if (old) throw new Error(`「${entry}」已经指向「${old.name}」（person:${old.id}）。请核对此人，沿用原档案或用 person_rename 更名。`)
+        }
+        const key = personNameKey(entry)
+        if (!known.has(key)) { aliases.push(entry.trim()); known.add(key) }
+      }
+      if (aliases.length) doc.meta.aliases = JSON.stringify(aliases)
+    }
     if (facts.groups !== undefined || facts.addGroups?.length || facts.removeGroups?.length) {
       const current = facts.groups !== undefined ? cleanGroups(facts.groups) : cleanGroups([doc.meta.groups ?? ''])
       const remove = new Set(cleanGroups(facts.removeGroups ?? []))
@@ -193,10 +227,13 @@ export class Roster {
       const organization = oneLine(facts.organization).slice(0, 80)
       if (organization) doc.meta.organization = organization; else delete doc.meta.organization
     }
-    if (facts.reportsTo !== undefined) doc.meta.reports_to = facts.reportsTo ? assertId(facts.reportsTo, '汇报对象') : ''
+    if (facts.reportsTo !== undefined) doc.meta.reports_to = facts.reportsTo ? assertId(this.relatedPerson(facts.reportsTo), '汇报对象') : ''
     if (facts.fact?.trim()) {
-      const list = [`${this.today()} ${oneLine(facts.fact).slice(0, 500)}`, ...bullets(doc.sections.get('事实'))].slice(0, MAX_LOG)
-      doc.sections.set('事实', toBullets(list))
+      const statement = oneLine(facts.fact).slice(0, 500)
+      const previous = bullets(doc.sections.get('事实'))
+      if (!previous.some(line => line === statement || isDate(line.slice(0, 10)) && line.slice(10) === ' ' + statement)) {
+        doc.sections.set('事实', toBullets([`${this.today()} ${statement}`, ...previous].slice(0, MAX_LOG)))
+      }
     }
     this.savePerson(id, doc, `人物：${id} 更新事实`)
     return id
@@ -251,7 +288,7 @@ export class Roster {
     const id = assertId(nameOrId, '横向线')
     const doc: Doc = this.readLine(id)?.doc ?? { meta: { name: id }, sections: new Map() }
     if (patch.goal !== undefined) doc.meta.goal = oneLine(patch.goal).slice(0, 200)
-    if (patch.partners !== undefined) doc.meta.partners = patch.partners.map(p => assertId(p, '合作方')).join(', ')
+    if (patch.partners !== undefined) doc.meta.partners = patch.partners.map(p => assertId(this.relatedPerson(p), '合作方')).join(', ')
     if (patch.health !== undefined) doc.meta.health = pick(patch.health, ['green', 'yellow', 'red']) ?? ''
     if (patch.background !== undefined) doc.sections.set('背景', patch.background.trim().slice(0, 4000))
     this.applyLineFacts(doc, patch)
@@ -298,7 +335,7 @@ export class Roster {
 
   addCommitment(input: { direction?: unknown; who?: unknown; what?: unknown; due?: unknown; line?: unknown }): Commitment {
     const what = typeof input.what === 'string' ? oneLine(input.what).slice(0, 300) : ''
-    const who = typeof input.who === 'string' ? oneLine(input.who).slice(0, 40) : ''
+    const who = typeof input.who === 'string' ? this.relatedPerson(oneLine(input.who)).slice(0, 40) : ''
     if (!what || !who) throw new Error('承诺需要写明对方是谁、答应了什么')
     if (input.direction !== 'mine' && input.direction !== 'theirs') throw new Error('方向只能是 mine（我答应别人）或 theirs（别人答应我）')
     const commitment: Commitment = {
@@ -328,7 +365,8 @@ export class Roster {
   addMeeting(input: { title?: unknown; at?: unknown; with?: unknown; line?: unknown }): Meeting {
     const title = typeof input.title === 'string' ? oneLine(input.title).slice(0, 80) : ''
     if (!title || !isDateTime(input.at)) throw new Error('会议需要标题和时间（YYYY-MM-DDTHH:MM）')
-    const people = Array.isArray(input.with) ? input.with.filter(validId).slice(0, 20) : []
+    const people = Array.isArray(input.with) ? [...new Set(input.with.filter((v): v is string => typeof v === 'string')
+      .map(value => this.relatedPerson(value)).filter(validId))].slice(0, 20) : []
     const meeting: Meeting = {
       id: this.nextId('meetings', 'M'), title, at: input.at, with: people, createdAt: new Date().toISOString(),
       ...validId(input.line) ? { line: input.line } : {},

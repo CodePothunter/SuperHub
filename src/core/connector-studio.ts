@@ -14,6 +14,7 @@ export interface ConnectorVersion {
   resource: string
   method: string
   effect: ConnectorEffect
+  outputMode?: 'content'
   inputs?: ConnectorJson
   needsKey: boolean
   keyId?: string
@@ -34,6 +35,9 @@ export interface ConnectorView {
   pendingWrites?: ConnectorReceipt[]
   disabled: boolean
   updatedAt: string
+  mcpStatus?: ConnectorMcpStatus | 'proposed'
+  mcpName?: string
+  skillName?: string
 }
 
 export interface ConnectorMessage {
@@ -50,6 +54,31 @@ export interface ConnectorKey {
   bindings: { id: string; title: string }[]
 }
 
+export type ConnectorMcpAuthentication = 'none' | 'bearer'
+export type ConnectorMcpStatus = 'connecting' | 'connected' | 'failed' | 'disconnected'
+
+export interface ConnectorMcpProposal {
+  name: string
+  url: string
+  authentication: ConnectorMcpAuthentication
+  credentialLabel?: string
+}
+
+export interface ConnectorMcpConnection extends ConnectorMcpProposal {
+  connection: string
+  keyId?: string
+  status: ConnectorMcpStatus
+  direct?: boolean
+  tools: string[]
+  problem?: string
+}
+
+export interface ConnectorMcpSetup {
+  available: boolean
+  proposal?: ConnectorMcpProposal
+  connection?: ConnectorMcpConnection
+}
+
 export interface ConnectorReceipt {
   id: string
   version: string
@@ -59,6 +88,7 @@ export interface ConnectorReceipt {
   credentialLabel?: string
   status: 'running' | 'succeeded' | 'failed' | 'uncertain' | 'cancelled'
   at: string
+  outputMode?: 'content'
   count?: number
   sample?: ConnectorRow[]
   message?: string
@@ -80,7 +110,7 @@ export interface ConnectorMcpOperation {
   tool: string
   args?: { [key: string]: ConnectorJson }
 }
-export type ConnectorOutput = { mode: 'status' } | {
+export type ConnectorOutput = { mode: 'status' } | { mode: 'content' } | {
   mode: 'rows' | 'record'
   root?: string
   fields: Record<string, string>
@@ -192,12 +222,12 @@ function scalar(value: unknown): value is ConnectorScalar {
     || typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)
 }
 
-function fixedJson(value: unknown): ConnectorJson {
+function fixedJson(value: unknown, business = false): ConnectorJson {
   let nodes = 0
   function visit(item: unknown, depth: number): ConnectorJson {
     if (depth > 8 || ++nodes > 256) throw Error('固定输入的层级或字段数过多。')
     if (scalar(item)) {
-      if (typeof item === 'string' && (item.length > 4_096 || findConnectorSecrets(item).length)) {
+      if (typeof item === 'string' && (item.length > 4_096 || !business && findConnectorSecrets(item).length)) {
         throw Error('固定输入过长或包含凭据，请使用密钥区。')
       }
       return item
@@ -210,11 +240,21 @@ function fixedJson(value: unknown): ConnectorJson {
         return visit(descriptor.value, depth + 1)
       })
     }
-    return Object.fromEntries(Object.entries(object(item, '固定输入')).map(([key, child]) => [literalKey(key, '固定输入字段'), visit(child, depth + 1)]))
+    return Object.fromEntries(Object.entries(object(item, '固定输入')).map(([key, child]) => {
+      if (business) {
+        if (!key || key.length > 160 || /[\u0000-\u001f\u007f]/.test(key)
+          || ['__proto__', 'constructor', 'prototype'].includes(key)) throw Error('工具参数字段无效。')
+      } else literalKey(key, '固定输入字段')
+      return [key, visit(child, depth + 1)]
+    }))
   }
   const result = visit(value, 0)
   if (JSON.stringify(result).length > 24_000) throw Error('固定输入过长。')
   return result
+}
+
+export function connectorMcpArguments(value: unknown): Record<string, ConnectorJson> {
+  return fixedJson(object(value, 'MCP 工具参数'), true) as Record<string, ConnectorJson>
 }
 
 /** Parse the exact approved endpoint. The host separately validates and pins its network address. */
@@ -308,10 +348,14 @@ export function parseConnectorSpec(value: unknown): ConnectorSpec {
   } else throw Error('调用方式须为 JSON HTTP 或已有宿主 MCP。')
 
   const outputInput = object(input.output, '结果映射', ['mode', 'root', 'fields'])
-  const mode = choice(outputInput.mode, ['rows', 'record', 'status'] as const, '结果类型')
+  const mode = choice(outputInput.mode, ['rows', 'record', 'status', 'content'] as const, '结果类型')
   let output: ConnectorOutput
   if (mode === 'status') {
     object(outputInput, '状态回执', ['mode'])
+    output = { mode }
+  } else if (mode === 'content') {
+    object(outputInput, '结果正文', ['mode'])
+    if (transport.type !== 'mcp' || effect !== 'read') throw Error('只有远程 MCP 读取方案可以返回结果正文。')
     output = { mode }
   } else {
     const pairs = Object.entries(object(outputInput.fields, '结果字段'))

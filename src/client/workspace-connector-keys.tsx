@@ -17,12 +17,12 @@ export function ConnectorDrawer({ title, caption, side, close, restore, children
     const node = dialog.current!
     const opener = document.activeElement
     node.showModal()
-    heading.current?.focus({preventScroll:true})
     return () => {
       node.close()
       requestAnimationFrame(() => restoreRef.current(opener))
     }
   }, [])
+  useLayoutEffect(() => { heading.current?.focus({preventScroll:true}) }, [title])
   return <dialog ref={dialog} className="connector-drawer" data-side={side} aria-label={title}
     onCancel={event => {event.preventDefault(); close()}}>
     <header>{caption && <span className="connector-kicker"><V2Icon name="lock"/>{caption}</span>}
@@ -41,6 +41,7 @@ export function OperationScope({version}: {version: ConnectorVersion}) {
     <dt>目标</dt><dd>{version.method} {version.target}</dd>
     {version.credentialLabel && <><dt>账号</dt><dd>{version.credentialLabel}</dd></>}
     {version.credentialHeader && <><dt>凭据位置</dt><dd>{version.credentialHeader}</dd></>}
+    {version.outputMode === 'content' && <><dt>结果</dt><dd>在此对话中显示读取内容节选</dd></>}
     {version.calendar && <><dt>日历</dt><dd>{version.calendar === 'busy' ? '仅忙闲' : '日程详情'}</dd></>}
   </dl>{version.inputs !== undefined && <details className="connector-manage" open={mayWrite || undefined}>
     <summary>请求参数 <V2Icon name="down"/></summary><pre>{JSON.stringify(version.inputs,null,2)}</pre></details>}</>

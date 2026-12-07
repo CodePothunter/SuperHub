@@ -61,6 +61,23 @@ it('「经验」面板说明每周整理的时间并指向设置', () => {
   expect(renderToStaticMarkup(<DreamScheduleNote/>)).toContain('每周整理已停用')
 })
 
+it('定时链接器展示实际指令、授权去向，完成通知可打开对应资料和工作', () => {
+  read({...list,schedules:[row({content:'connector',connectorTask:{instruction:'每天核对前一日研究日志',outputs:['profile','session','order']}})]})
+  const settings = renderToStaticMarkup(<ScheduleSettings/>)
+  expect(settings).toContain('每天核对前一日研究日志')
+  expect(settings).toContain('接口人对话、核对资料、工作区会话、工单')
+  expect(isScheduleList({...list,schedules:[row({content:'connector',connectorTask:{instruction:'日志',outputs:['invalid']}})]})).toBe(false)
+  const notice = {key:'schedule:reading:2027-01-01T10:00',at:'2027-01-01T02:00:00Z',text:'读取完成',schedule:{id:'reading',title:'昨日记录',when:'每天 10:00',content:'connector',
+    summary:'私聊里的合成摘要。',profileImports:[{importId:'import-1'}],workspaces:[
+      {id:'area-1',name:'样例组',sessionId:'session-2',sessionTitle:'讨论记录'},
+      {id:'area-1',name:'样例组',sessionId:'session-3',sessionTitle:'核实日期',delegationId:'order-1',delegationTitle:'核实日期'},
+    ]}}
+  vi.spyOn(api,'useChat').mockReturnValue({sessionId:'hq',confirmedMessages:[],observedAt:0,messages:[],notices:[notice],workReplies:[],refresh:vi.fn(),say:vi.fn(),tick:0} as never)
+  const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()}
+    openWorkspace={vi.fn()} openSession={vi.fn()} openDelegation={vi.fn()} openSchedules={vi.fn()}/>)
+  for (const label of ['私聊里的合成摘要。','核对资料','打开对话「讨论记录」','打开工单「核实日期」']) expect(html).toContain(label)
+})
+
 it('接口人对话里的定时提醒带来源标记与「停用这条安排」「在设置中查看」；已停用的不再给停用按钮', () => {
   const notice = (status?: string) => ({ key: 'schedule:open-orders-1a2b:2026-11-26T09:00', at: '2026-11-26T01:00:00.000Z',
     text: '各工作区目前没有未关闭的工单。\n— 来自定时安排「未关闭工单提醒」· 工作日 09:00', schedule: { id: 'open-orders-1a2b', title: '未关闭工单提醒', when: '工作日 09:00' }, ...status && { status } })

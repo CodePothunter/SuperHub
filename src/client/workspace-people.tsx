@@ -29,7 +29,7 @@ export function WorkspacePeople({ selected, open, back }: { selected?: string; o
     const person = item.person
     if (activeOrganization && activeOrganization !== organizationKey(item)) return false
     if (importance && importance !== (person?.influence ?? 'unknown')) return false
-    return !words || [item.title, person?.team, person?.organization, person?.role, item.subtitle, ...(person?.groups ?? [])]
+    return !words || [item.title, person?.team, person?.organization, person?.role, item.subtitle, ...(person?.aliases ?? []), ...(person?.groups ?? [])]
       .some(text => text && searchable(text).includes(words))
   })
   return <section className="v2-people" aria-label="人物名册">
@@ -38,7 +38,7 @@ export function WorkspacePeople({ selected, open, back }: { selected?: string; o
     {data && (items.length ? <>
       <div className="v2-people-tools">
         <label className="v2-people-search"><span>搜索人物</span><span><V2Icon name="search"/>
-          <input type="search" aria-label="搜索人物" placeholder="姓名、机构、职务或关系" value={query} onChange={e => setQuery(e.target.value)}/></span></label>
+          <input type="search" aria-label="搜索人物" placeholder="姓名、称呼、机构、职务或关系" value={query} onChange={e => setQuery(e.target.value)}/></span></label>
         <label>组织<select aria-label="组织" value={activeOrganization} onChange={e => setOrganization(e.target.value)}>
           <option value="">全部组织</option>
           {organizations.map(g => <option key={g.key} value={g.key}>{g.key === 'ungrouped' ? '组织待补' : g.label}</option>)}

@@ -579,11 +579,16 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
 
   const liaisonPosts = new Map<string, Promise<void>>()
 
-  async function postLiaisonDialogue(record: LiaisonDialogueRecord) {
+  async function postLiaisonDialogue(record: LiaisonDialogueRecord, verifySchedule?: () => void) {
     const { workspaceId, sessionId, traceId, question, original, ref } = record
     const requestId = record.actionRequestId ?? original.requestId
     if (!question) return
     const activeSource = () => {
+      if (record.scheduled) {
+        if (!verifySchedule) return false
+        verifySchedule()
+        return true
+      }
       if (!record.liaisonTraceId || !liaisonTrace || liaisonTrace() === record.liaisonTraceId) return true
       let posted: GroupLine | undefined
       if (record.progress.state === 'pending' && record.progress.posting) {
@@ -625,10 +630,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
   }
 
-  function dispatchLiaisonDialogue(record: LiaisonDialogueRecord): Promise<void> {
+  function dispatchLiaisonDialogue(record: LiaisonDialogueRecord, verifySchedule?: () => void): Promise<void> {
     const pending = liaisonPosts.get(record.ref)
     if (pending) return pending
-    const post = Promise.resolve().then(() => postLiaisonDialogue(record)).finally(() => liaisonPosts.delete(record.ref))
+    const post = Promise.resolve().then(() => postLiaisonDialogue(record,verifySchedule)).finally(() => liaisonPosts.delete(record.ref))
     liaisonPosts.set(record.ref, post)
     return post
   }
@@ -660,6 +665,16 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const record = store.beginLiaisonDialogue({...input,liaisonTraceId:liaisonTrace?.()})
     if (record.progress.state === 'pending' || record.progress.state === 'failed') await dispatchLiaisonDialogue(record)
     return liaisonDialogueStatus(input.actionRequestId ?? input.original.requestId) ?? workspaceError(409, '这项请求已交给工单，请打开原工单')
+  }
+
+  async function scheduledDialogue(scheduled: NonNullable<LiaisonDialogueRecord['scheduled']>, actionRequestId: string,
+    workspaceId: string, title: string, handoff: string, owner: LiaisonDialogueRequest['source'], verify: () => void) {
+    current()
+    verify()
+    const record = store.beginLiaisonDialogue({mode:'start',workspaceId,title,handoff,actionRequestId,
+      conversationId:scheduled.id, source:owner, original:owner, question:owner.text}, scheduled)
+    if (record.progress.state === 'pending' || record.progress.state === 'failed') await dispatchLiaisonDialogue(record,verify)
+    return liaisonDialogueStatus(actionRequestId) ?? workspaceError(409,'未能核对定时安排的会话回执')
   }
 
   function liaisonDialogueCancel(input: LiaisonDialogueCancellation) {
@@ -2875,7 +2890,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     return {workspace:store.workspace(workspaceId), delegation, session, state}
   }
-  return Object.assign(route, { assign, liaisonDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, orderAction, judgeOrderAction, follow, followup, notices,
+  return Object.assign(route, { assign, liaisonDialogue, scheduledDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, orderAction, judgeOrderAction, follow, followup, notices,
     materialOriginal, materialSourceState, resolveLearningOriginals, verifyLearningOriginal, recover() {
     if (disposed) return
     if (learning) for (const result of store.resultNotices()) {
@@ -2903,7 +2918,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       await Promise.all([
         postGroupStarts(),
         ...store.pendingLiaisonDialogues().filter(row => !archived(row.workspaceId) && !store.deletedReason(row.workspaceId, row.sessionId))
-          .map(dispatchLiaisonDialogue),
+          .map(row => dispatchLiaisonDialogue(row)),
       ])
     }).catch(() => { /* retried on the next start */ })
     for (const session of store.pendingDialogueEdits()) void resumeActiveEdit(session).catch(() => { /* the stored edit keeps its request */ })

@@ -1,5 +1,7 @@
 import { lookup } from 'node:dns/promises'
+import { addAbortListener } from 'node:events'
 import { readFileSync } from 'node:fs'
+import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
@@ -18,6 +20,12 @@ export interface ConnectorHttpResponse {
   status: number
   body: string
   contentType?: string
+}
+
+interface ConnectorPublicResponse {
+  status: number
+  headers: IncomingMessage['headers']
+  body: AsyncIterable<Buffer>
 }
 
 const reservedV4 = new BlockList()
@@ -84,6 +92,16 @@ export function assertConnectorPublicHost(url: URL): void {
     || /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa|test|invalid)$/i.test(host)) throw blockedTarget()
 }
 
+async function resolvePublicHost(host: string, signal: AbortSignal) {
+  let listener: Disposable | undefined
+  try {
+    const aborted = new Promise<never>((_resolve, reject) => {
+      listener = addAbortListener(signal, () => reject(signal.reason))
+    })
+    return await Promise.race([lookup(`${host}.`, { all: true, order: 'ipv4first' }), aborted])
+  } finally { listener?.[Symbol.dispose]() }
+}
+
 /** Resolve and verify every candidate first, then dial a verified address without resolving again. */
 async function pinPublicAddress(url: URL, signal: AbortSignal) {
   assertConnectorPublicHost(url)
@@ -91,8 +109,11 @@ async function pinPublicAddress(url: URL, signal: AbortSignal) {
   const host = hostName(url)
   const literal = isIP(host)
   let addresses: { address: string; family: number }[]
-  try { addresses = literal ? [{ address: host, family: literal }] : await lookup(`${host}.`, { all: true, order: 'ipv4first' }) }
-  catch { throw new ConnectorPublicHttpError('无法解析该服务地址。') }
+  try { addresses = literal ? [{ address: host, family: literal }] : await resolvePublicHost(host, signal) }
+  catch {
+    signal.throwIfAborted()
+    throw new ConnectorPublicHttpError('无法解析该服务地址。')
+  }
   signal.throwIfAborted()
   const own = localAddresses()
   const selected = addresses[0]
@@ -100,8 +121,23 @@ async function pinPublicAddress(url: URL, signal: AbortSignal) {
   return { host, ...selected }
 }
 
+async function* publicBody(response: IncomingMessage, limit: number): AsyncIterable<Buffer> {
+  let size = 0
+  try {
+    for await (const chunk of response.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+      size += chunk.length
+      if (size > limit) throw new ConnectorPublicHttpError('服务返回的内容超过读取上限。')
+      yield chunk
+    }
+  } catch (error) {
+    if (error instanceof ConnectorPublicHttpError) throw error
+    throw new ConnectorPublicHttpError('未完整收到服务的响应。')
+  }
+}
+
 /** No redirects, OS proxy, ambient authentication, or connection reuse. TLS still checks the approved hostname. */
-export async function connectorPublicRequest(input: ConnectorHttpRequest, limit: number, beforeDispatch: () => void): Promise<ConnectorHttpResponse> {
+export async function connectorPublicExchange<Result>(input: ConnectorHttpRequest, limit: number, beforeDispatch: () => void,
+  read: (response: ConnectorPublicResponse) => Promise<Result>, includeBadRequest = false): Promise<Result> {
   const { url, signal } = input
   const { host, address, family } = await pinPublicAddress(url, signal)
   signal.throwIfAborted()
@@ -116,34 +152,27 @@ export async function connectorPublicRequest(input: ConnectorHttpRequest, limit:
       rejectUnauthorized: true, agent: false, signal,
     }, response => {
       const status = response.statusCode ?? 0
-      const contentType = response.headers['content-type']
-      // Never collect an error body or the destination of a redirect.
-      if (status < 200 || status > 299) {
-        response.destroy()
-        resolve({ status, body: '', contentType })
-        return
-      }
+      // Only the MCP negotiation probe can read a bounded HTTP 400 protocol envelope.
+      const readable = (status >= 200 && status <= 299) || (includeBadRequest && status === 400)
       const encoding = response.headers['content-encoding']?.toLowerCase()
       const declared = Number(response.headers['content-length'])
-      if ((encoding && encoding !== 'identity') || declared > limit) {
+      if (readable && ((encoding && encoding !== 'identity') || declared > limit)) {
         response.destroy()
         reject(new ConnectorPublicHttpError('服务返回的内容过大或编码不受支持。'))
         return
       }
-      let length = 0
-      const chunks: Buffer[] = []
-      response.on('data', (chunk: Buffer) => {
-        length += chunk.length
-        if (length > limit) {
-          response.destroy()
-          reject(new ConnectorPublicHttpError('服务返回的内容超过读取上限。'))
-        } else chunks.push(chunk)
-      })
-      response.once('end', () => resolve({ status, body: Buffer.concat(chunks, length).toString('utf8'), contentType }))
-      response.once('error', () => reject(new ConnectorPublicHttpError('未完整收到服务的响应。')))
-      response.once('aborted', () => reject(new ConnectorPublicHttpError('未完整收到服务的响应。')))
+      const body = publicBody(response, readable ? limit : 0)
+      void read({ status, headers: response.headers, body: readable ? body : (async function* () {})() }).then(resolve, reject).finally(() => response.destroy())
     })
     req.once('error', () => reject(new ConnectorPublicHttpError('未能完成与服务的 HTTPS 请求。')))
     req.end(input.body)
+  })
+}
+
+export function connectorPublicRequest(input: ConnectorHttpRequest, limit: number, beforeDispatch: () => void): Promise<ConnectorHttpResponse> {
+  return connectorPublicExchange(input, limit, beforeDispatch, async ({ status, headers, body }) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of body) chunks.push(chunk)
+    return { status, contentType: headers['content-type'], body: Buffer.concat(chunks).toString('utf8') }
   })
 }

@@ -273,6 +273,23 @@ export function nativeIntakeSource(events: readonly SessionEventLike[]) {
   return input?.source.text.trim() ? input.source : undefined
 }
 
+/** One received native event can carry several signed owner inputs, including an attachment-only boundary. */
+export function nativeOwnerMessages(event: SessionEventLike): (NonNullable<ReturnType<typeof nativeIntakeSource>> | null)[] {
+  const words = (single: SessionEventLike) => {
+    const input = nativeOwnerInput([single])
+    return input?.source.text.trim() ? [input.source] : input?.hasAttachment ? [null] : []
+  }
+  if (event.type !== 'agent/inbox/spliced') return words(event)
+  const data = event.data as {target?: string; inserted?: unknown} | undefined
+  if (!data || data.target === 'next-turn' || !Array.isArray(data.inserted)) return []
+  return data.inserted.flatMap((entry: unknown, index: number) => {
+    if (!entry || typeof entry !== 'object') return []
+    const input = entry as {id?: unknown}
+    const id = typeof input.id === 'string' ? input.id : `${event.seq}:${index}`
+    return words({...event, data: {target: data.target, inserted: [{...input, id}]}})
+  })
+}
+
 /** One immediately preceding human input, including an empty string for an attachment-only input. */
 export function previousNativeOwnerText(events: readonly SessionEventLike[], requestId: string): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {

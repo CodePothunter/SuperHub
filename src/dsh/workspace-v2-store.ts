@@ -131,7 +131,7 @@ type LiaisonDialogueProgress =
   | { state: 'sent'; seq: number }
 
 export type LiaisonDialogueRecord = Omit<LiaisonDialogueRequest, 'sessionId' | 'traceId'>
-  & { ref: string; sessionId: string; traceId: string; progress: LiaisonDialogueProgress }
+  & { ref: string; sessionId: string; traceId: string; progress: LiaisonDialogueProgress; scheduled?: { id:string; slot:string } }
 
 const dialogueRef = (requestId: string) => 'liaison-question-' + workspaceFingerprint(requestId)
 /**
@@ -2041,18 +2041,19 @@ export class WorkspaceV2Store {
   }
 
   /** Saving the session and the pending question together lets the host resume the same group. */
-  beginLiaisonDialogue(input: LiaisonDialogueRequest): LiaisonDialogueRecord {
+  beginLiaisonDialogue(input: LiaisonDialogueRequest, scheduled?: LiaisonDialogueRecord['scheduled']): LiaisonDialogueRecord {
     const { mode, workspaceId, sessionId, traceId, original, question } = input
     const requestId = input.actionRequestId ?? original.requestId
     if (!this.rosterGroups) return workspaceError(503, '当前工作区宿主暂不支持普通群聊')
     this.workspace(workspaceId)
     this.writable(workspaceId)
     const saved = this.liaisonDialogue(requestId)
-    if (input.actionRequestId !== undefined && input.actionRequestId !== input.source.requestId &&
+    if (!scheduled && input.actionRequestId !== undefined && input.actionRequestId !== input.source.requestId &&
       (saved?.original.requestId !== original.requestId || saved.original.text !== original.text)) {
       return workspaceError(400, '请用本轮主人的请求重新开聊，或打开已建立的会话')
     }
     if (saved) {
+      if (saved.scheduled?.id !== scheduled?.id || saved.scheduled?.slot !== scheduled?.slot) return workspaceError(409, '这场会话属于其他请求或定时安排')
       if (saved.workspaceId !== workspaceId || saved.mode !== mode || mode === 'send' && sessionId !== saved.sessionId) {
         return workspaceError(409, '这项请求已有负责会话，请核对已保存的工作区和会话')
       }
@@ -2075,7 +2076,7 @@ export class WorkspaceV2Store {
       const active = mode === 'start' ? INITIAL_WORKSPACE_TRACE : this.assertActiveTrace(session, traceId)
       if (mode === 'start') board.sessions.push(session)
       const record: LiaisonDialogueRecord = {
-        ...structuredClone(input), handoff, ref, sessionId: session.id, traceId: active,
+        ...structuredClone(input), ...(scheduled && {scheduled}), handoff, ref, sessionId: session.id, traceId: active,
         progress: { state: question ? 'pending' : 'created' },
       }
       ;(board.liaisonDialogues ??= {})[ref] = record
@@ -2085,7 +2086,8 @@ export class WorkspaceV2Store {
 
   pendingLiaisonDialogues(): LiaisonDialogueRecord[] {
     this.current()
-    return Object.values(this.board.liaisonDialogues ?? {}).filter(row => row.progress.state === 'pending' || row.progress.state === 'failed')
+    // A scheduled first question is resumed by its original slot after checking the live connector and job.
+    return Object.values(this.board.liaisonDialogues ?? {}).filter(row => !row.scheduled && (row.progress.state === 'pending' || row.progress.state === 'failed'))
   }
 
   saveLiaisonDialogue(requestId: string, progress: LiaisonDialogueProgress) {

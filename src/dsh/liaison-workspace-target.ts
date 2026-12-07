@@ -1,7 +1,7 @@
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import { workspaceArchived, type V2Workspace } from '../core/workspace-v2.ts'
 import type { SessionEventLike } from './ports.ts'
-import { nativeAttachmentOnlyTurn, nativeIntakeSource } from './superhub.ts'
+import { nativeIntakeSource, nativeOwnerMessages } from './superhub.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
 
 export type WorkspaceOwnerSource = NonNullable<ReturnType<typeof nativeIntakeSource>>
@@ -71,23 +71,6 @@ function resultMetadata(events: readonly SessionEventLike[]) {
   return { receipts, choices, origin }
 }
 
-function ownerInputs(event: SessionEventLike): (WorkspaceOwnerSource | null)[] {
-  const textOrAttachment = (single: SessionEventLike) => {
-    const source = nativeIntakeSource([single])
-    return source ? [source] : nativeAttachmentOnlyTurn([single]) ? [null] : []
-  }
-  if (event.type !== 'agent/inbox/spliced') return textOrAttachment(event)
-  const data = event.data as {target?: string; inserted?: unknown} | undefined
-  if (!data || data.target === 'next-turn' || !Array.isArray(data.inserted)) return []
-  // A single native splice can contain multiple individual owner messages. Keep their order and original fallback IDs.
-  return data.inserted.flatMap((value: unknown, index: number) => {
-    if (!value || typeof value !== 'object') return []
-    const input = value as {id?: unknown}
-    const id = typeof input.id === 'string' ? input.id : `${event.seq}:${index}`
-    return textOrAttachment({...event, data: {target: data.target, inserted: [{...input, id}]}})
-  })
-}
-
 /** Prefixes can contribute target evidence. The current owner source always comes from the active native segment. */
 export function workspaceTargetHistory(events: readonly SessionEventLike[], source: WorkspaceOwnerSource,
   previousSegments: readonly SessionEventLike[] = []) {
@@ -103,12 +86,12 @@ export function workspaceTargetHistory(events: readonly SessionEventLike[], sour
     }
     return true
   }
-  const inCurrent = ownerInputs(events[current]!)
+  const inCurrent = nativeOwnerMessages(events[current]!)
   const currentInput = inCurrent.findLastIndex(input => input?.requestId === source.requestId)
   let scanning = stash(currentInput < 0 ? [] : inCurrent.slice(0, currentInput))
   let previousAt = earlier.length ? before.length : undefined
   for (let index = before.length - 1; scanning && index >= 0; index--) {
-    scanning = stash(ownerInputs(before[index]!))
+    scanning = stash(nativeOwnerMessages(before[index]!))
     if (earlier.length) previousAt ??= index
   }
   const { receipts, choices, origin } = resultMetadata(previousAt === undefined ? [] : before.slice(previousAt + 1))

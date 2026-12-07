@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BY_LABEL } from '../core/schedules.ts'
+import { BY_LABEL, connectorOutputLabel } from '../core/schedules.ts'
 import type { NoticeSchedule } from '../dsh/outbox.ts'
 import { useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
@@ -22,7 +22,7 @@ function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
   if (run.status === 'failed') return { text: `失败（${time}${run.attempts && run.attempts > 1 ? `，已试 ${run.attempts} 次` : ''}）：${run.detail ?? '原因未知'}`, tone: 'failed' }
   if (run.status === 'missed') return { text: `已错过：${run.detail ?? run.slot.replace('T', ' ')}`, tone: 'missed' }
   // 每周经验整理静默运行，没有送达的提醒。
-  if (row.content === 'dream') return { text: `已完成 · ${time}` }
+  if (row.content === 'dream' || row.content === 'connector') return { text: `已完成 · ${time}` }
   return { text: `已送达 · ${time}${run.detail ? `（${run.detail}）` : ''}` }
 }
 
@@ -33,7 +33,7 @@ export function ScheduleSettings({ active = true, openTime }: { active?:boolean;
   const [message, setMessage] = useState('')
   const page = query.data
   async function act(row: Row, action: 'enable' | 'disable' | 'remove') {
-    if (action === 'remove' && !window.confirm(`删除定时安排「${row.title}」？删除后不会再提醒，需要时跟接口人说一句重新建立。`)) return
+    if (action === 'remove' && !window.confirm(`删除定时安排「${row.title}」？需要时可以让接口人重新建立。`)) return
     setMessage('')
     const done = await write.post(SCHEDULES + '/' + encodeURIComponent(row.id), { action })
     if (!done) return
@@ -57,6 +57,10 @@ export function ScheduleSettings({ active = true, openTime }: { active?:boolean;
             </div>
             <dl>
               <dt>时间</dt><dd>{row.whenLabel}</dd>
+              {row.connectorTask && <>
+                <dt>执行要求</dt><dd>{row.connectorTask.instruction}</dd>
+                <dt>结果去向</dt><dd>{['接口人对话', ...row.connectorTask.outputs.map(o => connectorOutputLabel[o])].join('、')}</dd>
+              </>}
               <dt>下一次</dt><dd>{row.enabled ? row.nextLabel ?? '近期没有' : '停用中'}</dd>
               <dt>上一次</dt><dd className={last.tone}>{last.text}</dd>
               <dt>建立者</dt><dd>{BY_LABEL[row.by]}</dd>

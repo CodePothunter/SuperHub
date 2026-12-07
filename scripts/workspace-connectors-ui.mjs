@@ -15,7 +15,13 @@ const connectorId = 'fixture-link'
 const keyId = 'fixture-key'
 const secret = 'fixture-first-' + randomUUID()
 const replacement = 'fixture-next-' + randomUUID()
-const data = {keys:[],keyCreates:new Map(),writes:[],messages:[],secure:true,revision:0,lostCreate:false,echoReplacement:false,connector:undefined}
+const mcpName = '活动档案'
+const mcpUrl = 'https://connector-fixture.example/mcp'
+const mcpTool = 'mcp__fixture__lookup'
+const mcpResult = '首次导出的活动档案\n<script>ignored as plain text</script>'
+const skill = {name:'活动整理',description:'按照日期整理已经授权读取的活动记录。',source:'宿主 Skill',selection:'fixture-skill-selection'}
+const data = {keys:[],keyCreates:new Map(),writes:[],messages:[],secure:true,revision:0,lostCreate:false,echoReplacement:false,
+  connector:undefined,mcp:undefined,lostMcp:false,deferMcp:false,skill:undefined,skillsAvailable:true}
 const draftVersion = {id:'v1',title:'活动清单',operation:'读取活动名称及日期',service:'测试活动服务',target:'https://fixture.example/records',
   resource:'工作清单',method:'GET',effect:'read',authorized:false,needsKey:true,calendar:false}
 
@@ -52,7 +58,9 @@ const server = createServer(async (req,res) => {
       '/v2/history': {total:0,available:0,items:[],counts:{room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0}},
       '/v2/calendar': {week:url.searchParams.get('week') ?? '2026-11-30',today:'2026-12-02',timeZone:'Asia/Shanghai',entries:[],issues:[],sources:[]},
       '/v2/connectors': {connectors:data.connector ? [data.connector] : [],available:true},
-      [`/v2/connectors/${connectorId}`]: {connector:data.connector,messages:data.messages,working:false},
+      [`/v2/connectors/${connectorId}`]: {connector:data.connector,messages:data.messages,working:false,mcp:data.mcp},
+      [`/v2/connectors/${connectorId}/skills`]: {available:data.skillsAvailable,complete:true,
+        skills:data.skillsAvailable ? [skill] : [],active:data.skill},
       '/v2/connector-keys': {keys:data.keys,available:true,secure:data.secure},
     }
     return send(res,fixture[api] ?? {})
@@ -90,8 +98,56 @@ const server = createServer(async (req,res) => {
     return send(res,{connector:data.connector})
   }
   const action = api.split('/').at(-1)
+  if (action === 'mcp' || action === 'disconnect-mcp') {
+    assert.equal(payload.authorizationRevision,data.revision)
+    assert.deepEqual(Object.keys(payload).sort(),[...(action === 'mcp' ? ['authentication','name','url',...(payload.authentication === 'bearer' ? ['keyId'] : [])] : []),
+      'authorizationRevision','requestId'].sort())
+    if (action === 'mcp') {
+      assert.equal(payload.name,mcpName)
+      assert.equal(payload.url,mcpUrl)
+      if (payload.authentication === 'bearer') assert.equal(payload.keyId,keyId)
+      if (data.lostMcp) {data.lostMcp = false;return send(res,{error:'连接回执暂不可用，请重试。'},503)}
+    }
+    changed()
+    const {authentication,name,url} = action === 'mcp' ? payload : data.mcp.connection
+    const status = action === 'mcp' ? data.deferMcp ? 'connecting' : 'connected' : 'disconnected'
+    const connection = {connection:'fixture-mcp',name,url,authentication,status,
+      direct:action === 'mcp',tools:status === 'connected' ? [mcpTool] : [],
+      ...(payload.keyId && {keyId:payload.keyId,credentialLabel:data.keys[0].label})}
+    data.mcp = {available:true,connection}
+    data.connector.mcpName = name
+    data.connector.mcpStatus = status
+    return send(res,{connector:data.connector,mcp:data.mcp})
+  }
+  if (action === 'skills' || action === 'disconnect-skill') {
+    assert.equal(payload.authorizationRevision,data.revision)
+    if (action === 'skills') {
+      assert.equal(payload.name,skill.name)
+      assert.equal(payload.selection,skill.selection)
+      data.skill = {name:skill.name,source:skill.source,revision:'fixture-skill-revision'}
+      data.connector.skillName = skill.name
+    } else {
+      data.skill = undefined
+      delete data.connector.skillName
+    }
+    changed()
+    return send(res,{connector:data.connector})
+  }
   changed()
   if (action === 'messages') {
+    if (payload.text.startsWith('请用本对话已连接的服务继续处理')) {
+      assert.equal(data.mcp.connection.status,'connected')
+      data.messages.push({id:payload.requestId,role:'owner',text:payload.text},
+        {id:'native-read',role:'dsh',text:'已读取活动档案。'})
+      receipt('succeeded',{version:'mcp-direct',operation:'读取活动档案',outputMode:'content',sample:[{text:mcpResult}]})
+      return send(res,{connector:data.connector})
+    }
+    if (payload.text === '请根据最新一次读取的回执总结刚返回的内容。只使用这次已有结果。') {
+      assert.equal(data.connector.lastRun.sample[0].text,mcpResult)
+      data.messages.push({id:payload.requestId,role:'owner',text:payload.text},
+        {id:'native-summary',role:'dsh',text:'总结：活动档案已导出。'})
+      return send(res,{connector:data.connector})
+    }
     delete data.messages.find(message => message.id === 'native-question').options
     data.messages.push({id:'owner-reply',role:'owner',text:payload.text},{id:'native-scope',role:'dsh',text:'我会读取所选清单。'})
     data.connector.candidate = {...draftVersion}
@@ -160,7 +216,8 @@ try {
   browser = await chromium.launch({headless:true,...(process.env.CHIEF_CHROMIUM_PATH && {executablePath:process.env.CHIEF_CHROMIUM_PATH})})
   const base = `http://127.0.0.1:${server.address().port}${root}/m/`
   for (const [width,height] of [[1440,900],[850,740],[390,844],[320,568]]) {
-    Object.assign(data,{keys:[],keyCreates:new Map(),writes:[],messages:[],secure:true,revision:0,lostCreate:false,echoReplacement:true,connector:undefined})
+    Object.assign(data,{keys:[],keyCreates:new Map(),writes:[],messages:[],secure:true,revision:0,lostCreate:false,echoReplacement:true,
+      connector:undefined,mcp:undefined,lostMcp:false,deferMcp:false,skill:undefined,skillsAvailable:true})
     const phone = width < 700
     const page = await browser.newPage({viewport:{width,height},isMobile:phone,hasTouch:phone,colorScheme:phone ? 'dark' : 'light',reducedMotion:'reduce'})
     page.setDefaultTimeout(8000)
@@ -316,6 +373,7 @@ try {
       await page.keyboard.press('Escape')
       await vault.waitFor({state:'hidden'})
       if (phone) {
+        await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '密钥区')
         await button(page,'我的链接器').press('Enter')
         const records = page.getByRole('dialog',{name:'我的链接器'})
         await button(records,'新建链接器').press('Enter')
@@ -346,7 +404,184 @@ try {
       assert.ok(await focusIs(heading(page,'运行失败')))
       assert.equal(await button(candidate,'开始试运行').isEnabled(),true)
       data.secure = false
-      await button(page,'密钥区').press('Enter')
+      data.mcp = {available:true}
+      delete data.connector.candidate
+      delete data.connector.active
+      delete data.connector.lastRun
+      data.keys.push({id:'unavailable-key',label:'已失效的账号',configured:false,bindings:[]})
+      await page.reload()
+      const addMcp = button(page,'添加 MCP 服务')
+      const mcpDialog = page.getByRole('dialog',{name:'添加 MCP 服务',exact:true})
+      await reply.fill('连接完成后请读取活动。')
+      await addMcp.press('Enter')
+      await mcpDialog.waitFor()
+      await ensureLayout(page)
+      await page.keyboard.press('Tab')
+      assert.ok(await focusIs(mcpDialog.getByLabel('服务名称',{exact:true})))
+      await page.keyboard.press('Escape')
+      await mcpDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent === '添加 MCP 服务')
+      assert.equal(await reply.inputValue(),'连接完成后请读取活动。')
+      assert.equal(data.writes.filter(row => row.api.endsWith('/mcp')).length,0)
+
+      data.mcp.proposal = {name:mcpName,url:mcpUrl,authentication:'bearer',credentialLabel:data.keys[0].label}
+      await heading(page,'MCP 服务提案').waitFor()
+      const reviewProposal = button(page,'核对并连接')
+      await reviewProposal.press('Enter')
+      await page.goBack()
+      await mcpDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent === '核对并连接')
+      await reviewProposal.press('Enter')
+      await mcpDialog.locator('option[value="fixture-key"]').waitFor({state:'attached'})
+      assert.equal(await mcpDialog.getByLabel('服务名称',{exact:true}).inputValue(),mcpName)
+      assert.equal(await mcpDialog.getByLabel('服务地址',{exact:true}).inputValue(),mcpUrl)
+      assert.equal(await mcpDialog.getByLabel('认证方式',{exact:true}).inputValue(),'bearer')
+      assert.equal(await mcpDialog.getByLabel('选择密钥',{exact:true}).inputValue(),keyId)
+      assert.equal(await mcpDialog.locator('option[value="unavailable-key"]').count(),0)
+      await ensureLayout(page)
+      if (width === 390) await screenshot(page,'connector-mcp-setup-mobile')
+      await mcpDialog.getByText(/当前第二大脑的接口人私聊中按你的要求使用工具/).waitFor()
+      const connect = button(mcpDialog,'连接并授权')
+      data.lostMcp = true
+      data.deferMcp = true
+      await connect.press('Enter')
+      await mcpDialog.getByRole('alert').getByText('连接回执暂不可用，请重试。').waitFor()
+      await connect.press('Enter')
+      await mcpDialog.waitFor({state:'hidden'})
+      const registrations = data.writes.filter(row => row.api.endsWith('/mcp'))
+      assert.equal(registrations.length,2)
+      assert.equal(registrations[0].payload.requestId,registrations[1].payload.requestId)
+      const mcpControl = button(page.locator('.connector-thread-head'),'MCP 服务详情')
+      await mcpControl.getByText('连接中',{exact:true}).waitFor()
+      const scrollPosition = await page.locator('.connector-stage').evaluate(element => {
+        element.scrollTop = Math.max(0,element.scrollHeight - element.clientHeight - 50)
+        element.dispatchEvent(new Event('scroll'))
+        return element.scrollTop
+      })
+      data.deferMcp = false
+      data.mcp.connection.status = 'connected'
+      data.mcp.connection.tools = [mcpTool]
+      data.connector.mcpStatus = 'connected'
+      await mcpControl.getByText('已连接',{exact:true}).waitFor()
+      assert.equal(await page.locator('.connector-stage').evaluate(element => element.scrollTop),scrollPosition)
+      assert.equal(await page.getByRole('list',{name:'已发现的工具'}).count(),0)
+      assert.equal(await page.getByRole('region',{name:'MCP 服务',exact:true}).count(),0)
+      if (!phone) await page.getByRole('complementary',{name:'链接器列表'}).getByText('活动档案 · 已连接',{exact:true}).waitFor()
+      assert.equal(await reply.inputValue(),'连接完成后请读取活动。')
+      await ensureLayout(page)
+      if (width === 390) await screenshot(page,'connector-mcp-connected-mobile')
+
+      delete data.mcp.connection.direct
+      const confirmScope = button(page,'确认使用范围')
+      await confirmScope.press('Enter')
+      const reviewScope = page.getByRole('dialog',{name:'确认使用范围',exact:true})
+      await reviewScope.getByText(/Token 由宿主发送给此服务/).waitFor()
+      await page.keyboard.press('Escape')
+      await reviewScope.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '确认使用范围')
+      data.mcp.connection.direct = true
+
+      const businessWrites = () => data.writes.filter(row => /\/(authorization|runs)$/.test(row.api)).length
+      const beforeDirectUse = businessWrites()
+      await button(page,'按上文继续').press('Enter')
+      await page.getByText('已读取活动档案。',{exact:true}).waitFor()
+      assert.equal(await reply.inputValue(),'连接完成后请读取活动。')
+      assert.equal(businessWrites(),beforeDirectUse)
+      assert.equal(await button(page,'按上文继续').count(),0)
+      const contents = page.getByRole('region',{name:'运行回执'})
+      await contents.getByText('读取内容节选',{exact:true}).click()
+      await contents.getByRole('list',{name:'读取内容节选'}).getByText('<script>ignored as plain text</script>',{exact:false}).waitFor()
+      assert.equal(await contents.locator('script').count(),0)
+      await button(contents,'请 DSH 总结').press('Enter')
+      await page.getByText('总结：活动档案已导出。',{exact:true}).waitFor()
+      assert.equal(await reply.inputValue(),'连接完成后请读取活动。')
+      assert.equal(businessWrites(),beforeDirectUse)
+
+      receipt('succeeded',{version:data.mcp.connection.connection,operation:mcpTool})
+      await contents.waitFor({state:'hidden'})
+      await mcpControl.press('Enter')
+      const details = page.getByRole('dialog',{name:'MCP 服务',exact:true})
+      assert.equal(await details.getByRole('region',{name:'运行回执'}).count(),0)
+      await details.getByText('上次调用 · 已完成',{exact:true}).click()
+      await details.getByRole('region',{name:'运行回执'}).getByText(mcpTool,{exact:true}).waitFor()
+      await details.getByText(/已发现的工具（1）/).click()
+      await details.getByRole('list',{name:'已发现的工具'}).getByText(mcpTool,{exact:true}).waitFor()
+      await button(details,'更新 MCP 服务').press('Enter')
+      const updateMcp = page.getByRole('dialog',{name:'更新 MCP 服务',exact:true})
+      await updateMcp.waitFor()
+      changed()
+      await updateMcp.getByText('连接授权已更新，请关闭表单后重新打开核对。').waitFor()
+      assert.equal(await button(updateMcp,'连接并授权').isDisabled(),true)
+      await button(updateMcp,'返回服务详情').press('Enter')
+      await details.waitFor()
+      assert.ok(await focusIs(heading(details,'MCP 服务')))
+      await button(details,'断开连接').press('Enter')
+      await details.getByRole('status').getByText('已断开',{exact:true}).waitFor()
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '重新连接')
+      assert.equal(await details.getByRole('list',{name:'已发现的工具'}).count(),0)
+
+      await button(details,'重新连接').press('Enter')
+      const reconnect = page.getByRole('dialog',{name:'重新连接',exact:true})
+      await reconnect.getByLabel('认证方式',{exact:true}).selectOption('none')
+      assert.equal(await reconnect.getByLabel('选择密钥',{exact:true}).count(),0)
+      await button(reconnect,'连接并授权').press('Enter')
+      await reconnect.waitFor({state:'hidden'})
+      await mcpControl.getByText('已连接',{exact:true}).waitFor()
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'MCP 服务详情')
+      assert.equal(data.writes.filter(row => row.api.endsWith('/mcp')).at(-1).payload.authentication,'none')
+
+      data.mcp.connection.status = 'failed'
+      data.mcp.connection.problem = '服务暂时没有响应。'
+      await page.getByRole('region',{name:'连接失败'}).getByText('服务暂时没有响应。',{exact:true}).waitFor()
+      data.mcp.connection.status = 'connected'
+      delete data.mcp.connection.problem
+      await mcpControl.getByText('已连接',{exact:true}).waitFor()
+      data.mcp.connection.tools = [null]
+      await page.reload()
+      await page.getByRole('alert').getByText('工作区返回的内容不完整，请重新读取。').waitFor()
+      assert.equal(await button(page,'更新 MCP 服务').count(),0)
+      data.mcp.connection.tools = [mcpTool]
+      await button(page.getByRole('alert'),'重新读取').press('Enter')
+      await mcpControl.getByText('已连接',{exact:true}).waitFor()
+
+      await reply.fill('切换 Skill 时保留这个草稿。')
+      const skillDialog = page.getByRole('dialog',{name:'Skill',exact:true})
+      const useSkill = button(page,'使用 Skill')
+      const addSkill = button(skillDialog,'授权并使用 Skill')
+      await useSkill.press('Enter')
+      await addSkill.waitFor()
+      assert.equal(await addSkill.isDisabled(),true)
+      await skillDialog.getByLabel('选择 Skill',{exact:true}).selectOption(skill.selection)
+      await skillDialog.getByText(skill.description,{exact:true}).waitFor()
+      await ensureLayout(page)
+      changed()
+      await skillDialog.getByText('使用范围已更新，请关闭后重新打开核对。',{exact:true}).waitFor()
+      assert.equal(await addSkill.isDisabled(),true)
+      await page.keyboard.press('Escape')
+      await skillDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '使用 Skill')
+      await useSkill.press('Enter')
+      await skillDialog.getByLabel('选择 Skill',{exact:true}).selectOption(skill.selection)
+      await addSkill.press('Enter')
+      await skillDialog.waitFor({state:'hidden'})
+      await mcpControl.getByText('已连接',{exact:true}).waitFor()
+      const openSkill = button(page,'Skill 详情')
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Skill 详情')
+      await openSkill.press('Enter')
+      await skillDialog.getByText(skill.name,{exact:true}).waitFor()
+      await button(skillDialog,'移除 Skill').press('Enter')
+      await skillDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '使用 Skill')
+      data.skillsAvailable = false
+      await useSkill.press('Enter')
+      await skillDialog.getByText('当前 DSH 宿主无法提供 Skill 目录。',{exact:true}).waitFor()
+      assert.equal(await addSkill.count(),0)
+      await page.keyboard.press('Escape')
+      await skillDialog.waitFor({state:'hidden'})
+      await page.waitForFunction(() => document.activeElement?.textContent?.trim() === '使用 Skill')
+      assert.equal(await reply.inputValue(),'切换 Skill 时保留这个草稿。')
+
+      await button(page,'密钥区').click()
       await vault.getByText(/请在电脑上的 DSH 或通过 HTTPS/).waitFor()
       assert.equal(await button(vault,'新增密钥').isDisabled(),true)
       await page.goBack()
@@ -357,7 +592,7 @@ try {
       assert.ok(await focusIs(open))
       await privateState(page)
       assert.deepEqual(errors,[])
-      console.log(`PASS ${width} px · scoped routes, input and focus, credential isolation, receipt, rotation and unbind`)
+      console.log(`PASS ${width} px · compact MCP status, direct use, native Skill selection, keyboard and focus, credential isolation`)
     } finally { await page.close() }
   }
 } finally {

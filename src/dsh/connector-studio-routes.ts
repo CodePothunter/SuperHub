@@ -15,6 +15,12 @@ function authorizationRevision(value:unknown) {
   return value
 }
 
+function mcpFields(body: Record<string,unknown>, ...fields: string[]) {
+  if (Object.keys(body).some(key => !['scope','requestId','authorizationRevision',...fields].includes(key))) {
+    return workspaceError(400,'请从表单确认 MCP 服务。密钥原文应由密钥区提交。')
+  }
+}
+
 /** Plain HTTP on the separate LAN port can carry approved actions and aliases. The write-only form requires a secure hop. */
 function credentialTransport(request:IncomingMessage | undefined, writing = false) {
   if ((request?.socket as TLSSocket | undefined)?.encrypted === true) return true
@@ -26,7 +32,8 @@ function credentialTransport(request:IncomingMessage | undefined, writing = fals
   return !writing || request.headers.origin === address.origin
 }
 
-export function connectorStudioRoutes(scope:string, store:ConnectorStudioStore, native:ConnectorNative):Route {
+export function connectorStudioRoutes(scope:string, store:ConnectorStudioStore,
+  native:Pick<ConnectorNative,'available'|'detail'|'submit'> & Partial<Pick<ConnectorNative,'skillOptions'|'connectSkill'>>):Route {
   return async ({method,seg,url,body,owner,request},res) => {
     if (seg[0] !== 'v2' || (seg[1] !== 'connectors' && seg[1] !== 'connector-keys')) return false
     if (owner !== true) return workspaceError(403,'请用主人的连接打开链接器。')
@@ -37,7 +44,11 @@ export function connectorStudioRoutes(scope:string, store:ConnectorStudioStore, 
     if (method === 'GET') {
       if (area === 'connector-keys' && !id) return ok({keys:await store.keys(),available:store.credentialsAvailable,secure:credentialTransport(request)})
       if (area === 'connectors' && !id) return ok({connectors:store.list(),available:native.available})
-      if (area === 'connectors' && id && !action) return ok({connector:store.view(id),...await native.detail(id)})
+      if (area === 'connectors' && id && action === 'skills' && native.skillOptions) return ok(await native.skillOptions(id))
+      if (area === 'connectors' && id && !action) {
+        const [detail,mcp] = await Promise.all([native.detail(id),store.mcpSetup(id)])
+        return ok({connector:store.view(id),...detail,mcp})
+      }
       return false
     }
     const requestId = field(body.requestId,'请提供请求标识。')
@@ -55,9 +66,43 @@ export function connectorStudioRoutes(scope:string, store:ConnectorStudioStore, 
       if (!native.available) return workspaceError(503,'请使用启用了制作会话的 DSH 0.2.2-rc.5 Web。')
       const text = field(body.text,'请填写你想连接的服务和用途。')
       if (!id && body.context !== undefined && body.context !== 'calendar') return workspaceError(400,'链接器入口无效。')
-      const connector = id ? await store.appendOwnerMessage(id,requestId,text) : await store.create(requestId,text,body.context === 'calendar' ? 'calendar' : undefined)
+      let mcpCall: {tool:string;arguments:unknown} | undefined
+      if (body.mcpCall !== undefined) {
+        if (!id || !body.mcpCall || typeof body.mcpCall !== 'object' || Array.isArray(body.mcpCall)) return workspaceError(400,'工具使用范围无效。')
+        const call = body.mcpCall as Record<string,unknown>
+        if (Object.keys(call).some(key => key !== 'tool' && key !== 'arguments')) return workspaceError(400,'工具使用范围无效。')
+        mcpCall = {tool:field(call.tool,'请选择要调用的 MCP 工具。'),arguments:call.arguments ?? {}}
+      }
+      const connector = id ? await store.appendOwnerMessage(id,requestId,text,mcpCall)
+        : await store.create(requestId,text,body.context === 'calendar' ? 'calendar' : undefined)
       native.submit(connector.id)
       return ok({connector})
+    }
+    if (action === 'mcp' || action === 'disconnect-mcp') {
+      const revision = authorizationRevision(body.authorizationRevision)
+      if (action === 'mcp') {
+        mcpFields(body,'name','url','authentication','keyId')
+        await store.registerMcp(id,requestId,revision,body)
+      } else {
+        mcpFields(body)
+        store.disconnectMcp(id,requestId,revision)
+      }
+      const mcp = await store.mcpSetup(id)
+      return ok({connector:store.view(id),mcp})
+    }
+    if ((action === 'skills' || action === 'disconnect-skill') && native.connectSkill) {
+      const revision = authorizationRevision(body.authorizationRevision)
+      if (action === 'skills') {
+        mcpFields(body,'name','selection')
+        await native.connectSkill(id,requestId,revision,{
+          name:field(body.name,'请选择 DSH Skill。'),
+          selection:field(body.selection,'请重新读取 DSH Skill 目录。'),
+        })
+      } else {
+        mcpFields(body)
+        await native.connectSkill(id,requestId,revision)
+      }
+      return ok({connector:store.view(id)})
     }
     if (action === 'authorization') {
       return ok({connector:await store.authorize(id,requestId,field(body.version,'请选择要授权的方案。'),

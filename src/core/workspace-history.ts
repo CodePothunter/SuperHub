@@ -21,7 +21,7 @@ export interface HistoryItem {
   subtitle?: string
   at?: string
   material?: {kind:MaterialSource['kind']; workspaceId:string; tags?:string[]}
-  person?: Pick<Person, 'organization' | 'team' | 'role' | 'influence' | 'groups'>
+  person?: Pick<Person, 'organization' | 'team' | 'role' | 'influence' | 'groups' | 'aliases'>
 }
 
 export interface HistoryList {

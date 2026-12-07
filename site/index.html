@@ -181,6 +181,17 @@
       <h3 id="connector-demo-receipt-title" tabindex="-1">试运行成功</h3>
       <p class="connector-demo-muted" id="connector-demo-run-summary"></p>
       <ul class="connector-demo-result" id="connector-demo-result" aria-label="返回的任务"></ul>
+      <div class="connector-demo-actions"><button class="stage-button" id="connector-demo-use" type="button">交给接口人</button></div>
+     </section>
+     <section class="connector-demo-card" id="connector-demo-liaison" aria-labelledby="connector-demo-liaison-title" hidden>
+      <h3 id="connector-demo-liaison-title" tabindex="-1">接口人</h3>
+      <p id="connector-demo-service"></p>
+      <div class="connector-demo-actions">
+       <button class="stage-button" id="connector-demo-schedule" type="button">每天 10:00 读取昨日清单</button>
+       <button class="stage-button" id="connector-demo-due" type="button" hidden>模拟到点</button>
+       <button class="stage-button" id="connector-demo-pause" type="button" hidden>停用安排</button>
+      </div>
+      <p class="connector-demo-muted" id="connector-demo-job" role="status"></p>
      </section>
     </div>
    </div>

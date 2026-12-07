@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { IMPORT_MAX, IMPORT_PROMPT, IMPORT_SOURCES } from '../core/onboarding.ts'
 import {
-  PROFILE_IMPORT_ROOT, isProfileImportDetail, isProfileImportList, isProfileImportReceipt, isProfileItemReceipt, profileImportId,
+  PROFILE_IMPORT_ROOT, isProfileImportDetail, isProfileImportList, isProfileImportReceipt, isProfileItemReceipt, profileImportId, suggestedPersonTarget,
   type ProfileImportDetail, type ProfileImportItem, type ProfileImportReceipt, type ProfileImportStatus, type ProfileImportTarget,
   type ProfileItemReceipt, type ProfileTargetVersion,
 } from '../core/profile-import.ts'
@@ -12,7 +12,7 @@ import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 const labels: Record<ProfileImportStatus, string> = {
   organizing: '正在整理', review: '待核对', processed: '已处理', failed: '整理失败',
 }
-const sourceLabels = { memory: '记忆', conversation: '对话', inference: '推断', unknown: '待核实' }
+const sourceLabels = { memory: '记忆', conversation: '对话', connector: '链接器原文', inference: '推断', unknown: '待核实' }
 const categoryLabels = {
   identity: '身份与背景', stage: '当前阶段', preferences: '偏好', collaboration: '协作方式',
   principles: '原则', goal: '个人目标', person: '人物事实',
@@ -69,7 +69,7 @@ export function WorkspaceProfileImports({ selected, open }: { selected?: string;
             <span className="v2-row-title"><strong>{record.source}</strong><V2Icon name="next"/></span>
             <small><time dateTime={record.at}>{readableTime(record.at)}</time> · {labels[record.status]}{record.pending > 0 && ` · ${record.pending} 条待核对`}</small>
           </button>)}
-        </div> : <p className="v2-quiet">还没有从其他助手导入的资料。</p>)}
+        </div> : <p className="v2-quiet">还没有导入记录。</p>)}
       </section>
     </div>
     {selected && (profileImportId.test(selected) ? <ImportReview key={selected} id={selected}/>
@@ -145,7 +145,9 @@ function ImportReview({ id }: { id: string }) {
     <Issue text={query.error} retry={query.refresh}/>
     {!record && !query.error && <p className="v2-quiet" role="status">正在读取导入记录…</p>}
     {record && <>
-      <p className="v2-profile-meta"><strong>{record.source}</strong><time dateTime={record.at}>{readableTime(record.at)}</time></p>
+      <p className="v2-profile-meta"><strong>{record.source}</strong><time dateTime={record.connector?.at ?? record.at}>
+        {record.connector && '读取于 '}{readableTime(record.connector?.at ?? record.at)}
+      </time></p>
       <p role="status" className="v2-profile-status">{labels[record.status]}{record.total > 0 && ` · ${record.pending} / ${record.total} 条待核对`}</p>
       <Issue text={record.issue}/>
       {record.status === 'failed' && <>
@@ -155,15 +157,19 @@ function ImportReview({ id }: { id: string }) {
         }}>{retry.busy ? '正在重试…' : '重新整理'}</button></div>
         <Issue text={retry.error}/>
       </>}
-      {record.status === 'processed' && !record.items.length && <p className="v2-empty">这份回答里没有可核对的个人资料。</p>}
+      {record.status === 'processed' && !record.items.length && <p className="v2-empty">
+        {record.connector ? '这次读取没有可核对的个人资料。' : '这份回答里没有可核对的个人资料。'}
+      </p>}
       {candidates.length > 0 && <section aria-label="核对条目">
         {candidates.map(item => <ReviewItem key={item.id} importId={id} item={item} refresh={query.refresh}/>)}
       </section>}
       {uncertain.length > 0 && <section aria-labelledby="profile-unverified">
-        <div><h2 id="profile-unverified">待核实</h2><p className="v2-profile-status">先核对助手的推断，保存你确认的表述。</p></div>
+        <div><h2 id="profile-unverified">待核实</h2><p className="v2-profile-status">
+          {record.connector ? '先查阅原文，保存你确认的表述。' : '先核对助手的推断，保存你确认的表述。'}
+        </p></div>
         {uncertain.map(item => <ReviewItem key={item.id} importId={id} item={item} refresh={query.refresh}/>)}
       </section>}
-      <details className="v2-card v2-profile-original"><summary>查看完整回答</summary>
+      <details className="v2-card v2-profile-original"><summary>{record.connector ? '查看返回原文' : '查看完整回答'}</summary>
         <pre className="v2-profile-value" tabIndex={0}>{record.text}</pre>
       </details>
     </>}
@@ -185,6 +191,7 @@ function ReviewItem({ importId, item, refresh }: { importId: string; item: Profi
   const confirmed = receipt && receipt.version >= item.version ? receipt : item
   const needsReadback = confirmed.version > item.version
   const defaultTarget = item.targets.find(target => target.id === item.saved?.targetId)
+    ?? suggestedPersonTarget(item)
     ?? (item.targets.length === 1 ? item.targets[0] : undefined)
   const target = item.targets.find(candidate => candidate.id === (choice || defaultTarget?.id))
   const uncertain = needsConfirmation(item)

@@ -102,6 +102,7 @@ function WorkspaceReceiptDocuments({receipts}: {receipts:ChatMessage['workspaces
 function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules'> & { notice: ChatNotice }) {
   return <>
     <p className="v2-notice-text">{notice.text}</p>
+    {notice.schedule?.summary && <Markdown text={notice.schedule.summary} className="v2-markdown"/>}
     {notice.status && <small className="v2-notice-status">{notice.status}</small>}
     {notice.order?.orderDeletedAt ? <small className="v2-notice-status">工单已删除</small>
       : notice.order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(notice.order!.workspaceId, notice.order!.orderId)}>打开工单</button>}
@@ -129,9 +130,9 @@ function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, 
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
-        <WorkspaceReceipts receipts={message.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
+        <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
         <WorkspaceReceiptDocuments receipts={message.workspaces}/>
-        {message.profileImports?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
+        {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
         {material && <SaveMaterialButton source={material}/>}
       </div>}
     </div>
@@ -347,7 +348,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
           accessory={chatSessionId && <MaterialPicker key={chatSessionId + '/' + (chat.traceId ?? '')} target={{sessionId:chatSessionId}}
             add={files.addReferences} disabled={sending || !!activeEdit}/>}
           status={chat.busy ? '正在等待接口人回复…' : delivered && !draft && !files.items.length ? '已送达接口人' : !chat.sessionId && !chat.error ? '正在连接接口人…' : ''}>
-          <textarea ref={composer} rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
+          <textarea ref={composer} rows={1} aria-label="对接口人说" maxLength={40_000} value={draft} disabled={!chatSessionId || !!activeEdit} placeholder="你想交办什么事？" onChange={event => edit(event.target.value)}
             onKeyDown={event => {
               if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
               if (event.key === 'Escape' && !sending && (reply.value || reply.stale)) {

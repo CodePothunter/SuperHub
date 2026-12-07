@@ -32,6 +32,7 @@ export function isHistoryItem(value: unknown): value is HistoryItem {
       && (value.material.tags === undefined || !!materialTags(value.material.tags)))
     && (value.person === undefined || record(value.person) && optionalText(value.person.organization) && optionalText(value.person.team)
       && optionalText(value.person.role) && (value.person.influence === undefined || value.person.influence === 'high' || value.person.influence === 'mid' || value.person.influence === 'low')
+      && (value.person.aliases === undefined || Array.isArray(value.person.aliases) && value.person.aliases.every(s => typeof s === 'string'))
       && (value.person.groups === undefined || Array.isArray(value.person.groups) && value.person.groups.every(s => typeof s === 'string')))
 }
 function listOf(value: Scoped): value is HistoryList {

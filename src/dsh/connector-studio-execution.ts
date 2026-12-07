@@ -1,5 +1,5 @@
 import { connectorHttpsUrl, connectorSecretField, findConnectorSecrets } from '../core/connector-studio.ts'
-import type { ConnectorJson, ConnectorMcpOperation, ConnectorRow, ConnectorScalar, ConnectorSpec } from '../core/connector-studio.ts'
+import type { ConnectorJson, ConnectorMcpOperation, ConnectorOutput, ConnectorRow, ConnectorScalar, ConnectorSpec } from '../core/connector-studio.ts'
 import { REDACTED } from '../core/redact.ts'
 import { assertConnectorPublicHost, connectorPublicRequest } from './connector-studio-http.ts'
 import type { ConnectorHttpRequest, ConnectorHttpResponse } from './connector-studio-http.ts'
@@ -13,11 +13,13 @@ export interface ConnectorMcpRequest {
   args: Record<string, ConnectorJson>
   identity: string
   signal: AbortSignal
+  includeContent?: boolean
   beforeDispatch(): void
 }
 export interface ConnectorMcpBridge {
   identify(connection: string, tool: string): Promise<string | undefined>
   canProject?(connection: string, tool: string): boolean
+  canReturnContent?(connection: string, tool: string): boolean
   /** Withhold sensitive when the upstream login is opaque. Such calls can publish receipt status. */
   invoke(input: ConnectorMcpRequest): Promise<{ data: unknown; sensitive?: readonly string[] }>
 }
@@ -32,6 +34,7 @@ const MAX_REPLY_BYTES = 1_048_576
 const MAX_DOC_BYTES = 256_000
 const MAX_ROWS = 500
 const MAX_CELL_CHARS = 2_000
+const MAX_CONTENT_EXCERPTS = 5
 export const CONNECTOR_DOC_MAX_CHARS = 28_000
 export const CONNECTOR_TIMEOUT_MS = 15_000
 
@@ -40,7 +43,7 @@ export class ConnectorExecutionError extends Error {}
 
 export interface ConnectorMask {
   known(text: string): boolean
-  text(text: string): string
+  text(text: string, mode?: 'known-only'): string
 }
 
 export function connectorMask(values: readonly string[]): ConnectorMask {
@@ -64,9 +67,11 @@ export function connectorMask(values: readonly string[]): ConnectorMask {
   const needles = [...variants].sort((left, right) => right.length - left.length)
   return {
     known: text => needles.some(value => text.includes(value)),
-    text(text) {
+    text(text, mode) {
       for (const value of needles) text = text.replaceAll(value, REDACTED)
-      for (const match of findConnectorSecrets(text).reverse()) text = text.slice(0, match.start) + REDACTED + text.slice(match.end)
+      if (mode !== 'known-only') {
+        for (const match of findConnectorSecrets(text).reverse()) text = text.slice(0, match.start) + REDACTED + text.slice(match.end)
+      }
       return text
     },
   }
@@ -106,7 +111,7 @@ const scalar = (value: unknown): value is ConnectorScalar => value === null || [
 /** Mask all values and keys before selecting approved, literal result fields. */
 export function projectConnectorRows(spec: ConnectorSpec, value: unknown, mask: ConnectorMask): ConnectorRow[] {
   const { output, calendar } = spec
-  if (output.mode === 'status') return []
+  if (output.mode !== 'rows' && output.mode !== 'record') return []
   const safe = safePayload(value, mask)
   const source = output.root === undefined ? safe : ownData(safe, output.root)
   const array = output.mode === 'rows' ? source : [source]
@@ -124,6 +129,67 @@ export function projectConnectorRows(spec: ConnectorSpec, value: unknown, mask: 
     rows.push(Object.fromEntries(fields))
   }
   return rows
+}
+
+/** Avoid changing provider business values except actual credentials known to the host. */
+export function maskConnectorMcpPayload(value: unknown, mask: ConnectorMask): ConnectorJson | undefined {
+  let visited = 0
+  function visit(item: unknown, depth: number): ConnectorJson | undefined {
+    if (depth > 24 || ++visited > 35_000) throw new ConnectorExecutionError('服务返回的结构超过读取上限。')
+    if (typeof item === 'string') {
+      // MCP providers may return JSON as a text block. Check its decoded strings for escaped credential echoes.
+      if ((item.includes('\\') || mask.known(item)) && /^\s*[\[{"]/.test(item)) {
+        let parsed: unknown
+        try { parsed = JSON.parse(item) } catch { return mask.text(item, 'known-only') }
+        const safe = visit(parsed, depth + 1)
+        if (JSON.stringify(safe) !== JSON.stringify(parsed)) return JSON.stringify(safe) ?? ''
+      }
+      return mask.text(item, 'known-only')
+    }
+    if (typeof item === 'number' || typeof item === 'boolean' || item === null) {
+      return mask.known(String(item)) ? mask.text(String(item), 'known-only') : item
+    }
+    if (Array.isArray(item)) return Array.from(item, (_child, index) => visit(ownData(item, index), depth + 1) ?? null)
+    if (!item || typeof item !== 'object') return undefined
+    if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) return undefined
+    const entries: [string, ConnectorJson][] = []
+    for (const key of Object.keys(item)) {
+      const child = visit(ownData(item, key), depth + 1)
+      if (child !== undefined) entries.push([mask.text(key, 'known-only'), child])
+    }
+    return Object.fromEntries(entries)
+  }
+  return visit(value, 0)
+}
+
+export function readConnectorMcpContent(value: unknown, mask: ConnectorMask): { content: ConnectorJson[]; structuredContent?: ConnectorJson } {
+  const blocks = maskConnectorMcpPayload(ownData(value, 'content'), mask)
+  const structuredContent = maskConnectorMcpPayload(ownData(value, 'structuredContent'), mask)
+  const result = { content: Array.isArray(blocks) ? blocks : [], ...(structuredContent === undefined ? {} : { structuredContent }) }
+  if (Buffer.byteLength(JSON.stringify(result)) > MAX_REPLY_BYTES) throw new ConnectorExecutionError('服务返回的内容超过读取上限。')
+  return result
+}
+
+/** Show excerpts in existing fixed-version receipts. Direct callers can use the full result. */
+function projectConnectorContent(value: unknown, mask: ConnectorMask): ConnectorRow[] {
+  const { content, structuredContent } = readConnectorMcpContent(value, mask)
+  const results = structuredContent != null ? [JSON.stringify(structuredContent)] : content.flatMap(block => {
+    const text = ownData(block, 'text')
+    return ownData(block, 'type') === 'text' && typeof text === 'string' ? [text] : []
+  })
+  const excerpts: ConnectorRow[] = []
+  for (const text of results) {
+    if (!text.trim()) continue
+    for (let start = 0; start < text.length;) {
+      let end = Math.min(start + MAX_CELL_CHARS, text.length)
+      // Keep surrogate pairs intact when cutting between two adjacent excerpts.
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--
+      excerpts.push({ text: text.slice(start, end).toWellFormed() })
+      if (excerpts.length === MAX_CONTENT_EXCERPTS) return excerpts
+      start = end
+    }
+  }
+  return excerpts
 }
 
 export function connectorAbortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -171,32 +237,42 @@ function httpInput(operation: Extract<ConnectorSpec['transport'], { type: 'http'
   return { url: connectorHttpsUrl(operation.url), headers, method: operation.method, body, signal: options.signal }
 }
 
-async function invokeMcp(operation: ConnectorMcpOperation, options: ExecuteConnectorOptions, projectFields: boolean) {
+async function invokeMcp(operation: ConnectorMcpOperation, options: ExecuteConnectorOptions, output: ConnectorOutput['mode']) {
   const { signal, transport, mcpIdentity, beforeDispatch } = options
+  const { connection, tool, args } = operation
   const bridge = transport?.mcp
-  if (!bridge || !mcpIdentity || await bridge.identify(operation.connection, operation.tool) !== mcpIdentity) {
+  if (!bridge || !mcpIdentity || await bridge.identify(connection, tool) !== mcpIdentity) {
     throw new ConnectorExecutionError('已确认的 MCP 工具已不可用，请核对服务状态并重新授权。')
   }
-  if (projectFields && !bridge.canProject?.(operation.connection, operation.tool)) {
+  if (output === 'content' && !bridge.canReturnContent?.(connection, tool)) {
+    throw new ConnectorExecutionError('该连接暂不能安全地返回结果正文。')
+  }
+  if ((output === 'rows' || output === 'record') && !bridge.canProject?.(connection, tool)) {
     throw new ConnectorExecutionError('该 MCP 连接的上游凭据由原服务保管。请选择状态回执，或使用能过滤凭据回显的连接。')
   }
   signal.throwIfAborted()
-  const result = await bridge.invoke({ connection: operation.connection, tool: operation.tool, args: structuredClone(operation.args ?? {}), identity: mcpIdentity, signal, beforeDispatch })
+  const result = await bridge.invoke({ connection, tool, args: structuredClone(args ?? {}), identity: mcpIdentity, signal, beforeDispatch,
+    ...(output === 'content' ? { includeContent: true } : {}),
+  })
   signal.throwIfAborted()
-  if (await bridge.identify(operation.connection, operation.tool) !== mcpIdentity) throw new ConnectorExecutionError('调用期间 MCP 连接已变更。')
+  if (await bridge.identify(connection, tool) !== mcpIdentity) throw new ConnectorExecutionError('调用期间 MCP 连接已变更。')
   return result
 }
 
 export async function executeConnector(spec: ConnectorSpec, options: ExecuteConnectorOptions): Promise<ConnectorRow[]> {
-  const { transport } = spec
+  const { transport, output } = spec
   options.signal.throwIfAborted()
+  if (output.mode === 'content' && (transport.type !== 'mcp' || spec.effect !== 'read')) {
+    throw new ConnectorExecutionError('只有远程 MCP 读取方案可以返回结果正文。')
+  }
   if (transport.type === 'mcp') {
-    const reply = await invokeMcp(transport, options, spec.output.mode !== 'status')
-    if (spec.output.mode === 'status') return []
+    const reply = await invokeMcp(transport, options, output.mode)
+    if (output.mode === 'status') return []
     if (reply.sensitive === undefined) {
       throw new ConnectorExecutionError('本次连接未提供凭据回显过滤信息，已隐藏服务返回的内容。')
     }
-    return projectConnectorRows(spec, reply.data, await options.mask(reply.sensitive))
+    const mask = await options.mask(reply.sensitive)
+    return output.mode === 'content' ? projectConnectorContent(reply.data, mask) : projectConnectorRows(spec, reply.data, mask)
   }
 
   const input = httpInput(transport, options)

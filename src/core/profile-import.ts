@@ -4,7 +4,7 @@ export const profileItemId = /^item-[a-f0-9]{32}$/
 
 export const PROFILE_CATEGORIES = ['identity', 'stage', 'preferences', 'collaboration', 'principles', 'goal', 'person'] as const
 export const PROFILE_IMPORT_STATUSES = ['organizing', 'review', 'processed', 'failed'] as const
-const SOURCE_TYPES = ['memory', 'conversation', 'inference', 'unknown'] as const
+const SOURCE_TYPES = ['memory', 'conversation', 'connector', 'inference', 'unknown'] as const
 const ITEM_STATUSES = ['pending', 'saved', 'skipped'] as const
 
 export type ProfileImportCategory = typeof PROFILE_CATEGORIES[number]
@@ -28,6 +28,8 @@ export interface ProfileImportTarget {
   label: string
   version: ProfileTargetVersion
   current?: string
+  /** Stable roster card for append and replacement choices on that card. */
+  personId?: string
   /** This exact proposed text is already recorded at the destination. */
   match?: boolean
 }
@@ -48,8 +50,22 @@ export interface ProfileImportItem {
   saved?: ProfileSavedItem
 }
 
+/** One known identity can receive a new fact. Homonyms still need a choice of person. */
+export function suggestedPersonTarget(item: Pick<ProfileImportItem, 'category' | 'targets'>): ProfileImportTarget | undefined {
+  if (item.category !== 'person') return
+  const cards = new Set(item.targets.flatMap(target => target.personId ? [target.personId] : []))
+  if (!cards.size) return item.targets.length === 1 && item.targets[0]?.id === 'new' ? item.targets[0] : undefined
+  if (cards.size > 1) return
+  return item.targets.find(target => target.personId && target.match)
+    ?? item.targets.find(target => target.personId && target.id === 'person-' + target.personId)
+}
+
 export interface ProfileImportList { scope: string; imports: ProfileImportSummary[] }
-export interface ProfileImportDetail { scope: string; record: ProfileImportSummary & {text: string; items: ProfileImportItem[]} }
+export interface ProfileConnectorOrigin { connectorId: string; receiptId: string; tool: string; at: string }
+export interface ProfileImportDetail {
+  scope: string
+  record: ProfileImportSummary & {text: string; items: ProfileImportItem[]; connector?: ProfileConnectorOrigin}
+}
 export interface ProfileImportReceipt { scope: string; importId: string; status: ProfileImportStatus }
 export interface ProfileItemReceipt {
   scope: string
@@ -83,7 +99,7 @@ function isSummary(value: unknown): value is ProfileImportSummary {
 
 function isTarget(value: unknown): value is ProfileImportTarget {
   return record(value) && typeof value.id === 'string' && typeof value.label === 'string' && isProfileTargetVersion(value.version)
-    && optionalText(value.current) && (value.match === undefined || typeof value.match === 'boolean')
+    && optionalText(value.current) && optionalText(value.personId) && (value.match === undefined || typeof value.match === 'boolean')
 }
 
 function isSaved(value: unknown): value is ProfileSavedItem {
@@ -105,7 +121,14 @@ export function isProfileImportList(value: unknown): value is ProfileImportList 
 export function isProfileImportDetail(value: unknown): value is ProfileImportDetail {
   if (!scoped(value) || !record(value.record)) return false
   const row = value.record
-  return typeof row.text === 'string' && Array.isArray(row.items) && row.items.every(isItem) && isSummary(row)
+  return typeof row.text === 'string' && Array.isArray(row.items) && row.items.every(isItem)
+    && (row.connector === undefined || isProfileConnectorOrigin(row.connector)) && isSummary(row)
+}
+
+export function isProfileConnectorOrigin(value: unknown): value is ProfileConnectorOrigin {
+  return record(value) && identifier(value.connectorId, /^connector-[a-z0-9_-]{1,120}$/i)
+    && identifier(value.receiptId, /^run-[a-z0-9_-]{1,120}$/i) && identifier(value.tool, /^[a-z0-9_-]{1,64}$/i)
+    && typeof value.at === 'string' && value.at.length <= 64 && Number.isFinite(Date.parse(value.at))
 }
 
 export function isProfileImportReceipt(value: unknown): value is ProfileImportReceipt {

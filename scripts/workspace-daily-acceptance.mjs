@@ -48,6 +48,8 @@ export async function readPeople(page, picture, device) {
   const search = page.getByRole('searchbox', {name:'搜索人物'}).or(page.getByRole('textbox', {name:'搜索人物'}))
   await search.fill('这个人不存在')
   assert.equal(await page.getByRole('button',{name:/试点联系人林老师/}).count(),0)
+  await search.fill('纸鸢七号')
+  await page.getByRole('button',{name:/试点联系人林老师/}).waitFor()
   await search.fill('林老师')
   await picture(page, device+'-people')
   await page.getByRole('button',{name:/试点联系人林老师/}).click()

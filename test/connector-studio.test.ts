@@ -1,14 +1,20 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { findConnectorSecrets, parseConnectorSpec } from '../src/core/connector-studio.ts'
-import { assertConnectorPublicHost, connectorMask } from '../src/dsh/connector-studio-execution.ts'
+import { assertConnectorPublicHost, connectorMask, readConnectorMcpContent } from '../src/dsh/connector-studio-execution.ts'
 import type { ConnectorHttpRequest, ConnectorHttpResponse, ConnectorMcpRequest } from '../src/dsh/connector-studio-execution.ts'
 import { connectorMcp } from '../src/dsh/connector-studio-mcp.ts'
+import type { ManagedConnectorMcp } from '../src/dsh/connector-studio-managed-mcp.ts'
+import { connectorStudioRoutes } from '../src/dsh/connector-studio-routes.ts'
 import { CONNECTOR_STUDIO_FOLDER, ConnectorStudioStore } from '../src/dsh/connector-studio-store.ts'
 import type { ConnectorCredentialRecord, ConnectorCredentials } from '../src/dsh/connector-studio-store.ts'
 import type { HostContext } from '../src/dsh/ports.ts'
+import { serveApi } from '../src/dsh/http.ts'
 
 const original = 'fixture.ordinary/first+forty=8'
 const rotated = 'fixture.ordinary/next+seventy=9'
@@ -40,6 +46,50 @@ class Credentials implements ConnectorCredentials {
   interruptWrite = false
   interruptDelete = false
 }
+
+function managedHost(work: (input: ConnectorMcpRequest, secret?: string) => Promise<unknown> = async () => {}, rawName = 'search') {
+  type Source = Parameters<ManagedConnectorMcp['ensure']>[0]
+  const sources = new Map<string, Source>()
+  const toolName = (connection: string) => {
+    const qualified = `mcp__${connection}__${rawName}`
+    const normalized = qualified.replace(/[^A-Za-z0-9_-]/g, '_')
+    if (qualified === normalized && qualified.length <= 64) return qualified
+    const suffix = createHash('sha256').update(`${connection}\0${rawName}`).digest('hex').slice(0, 12)
+    return `${normalized.slice(0, 51)}_${suffix}`
+  }
+  const identity = (connection: string, tool: string) => sources.has(connection) && toolName(connection) === tool ? connection : undefined
+  const dispatch = vi.fn(work)
+  const native = {
+    ensure: vi.fn(async (source: Source) => { sources.set(source.connection, source) }),
+    status: (connection: string) => sources.has(connection)
+      ? { status: 'connected' as const, tools: [toolName(connection)] } : { status: 'disconnected' as const, tools: [] },
+    catalog: (connection: string) => sources.has(connection) ? { connection, tools: [{ name: toolName(connection), results: 'content' as const,
+      inputSchema: { type: 'object', properties: { keyword: { type: 'string' } }, required: ['keyword'] } }] } : undefined,
+    identify: async (connection: string, tool: string) => identity(connection, tool),
+    canReturnContent: (connection: string, tool: string) => !!identity(connection, tool),
+    identifyUpstreamTool(connection: string, tool: string) {
+      const bound = identity(connection, tool)
+      if (bound) return { identity: bound, upstreamFingerprint: createHash('sha256').update(JSON.stringify(rawName)).digest('hex') }
+    },
+    invoke: async (input: ConnectorMcpRequest) => {
+      const secret = await sources.get(input.connection)?.credential?.()
+      input.beforeDispatch()
+      const data = await dispatch(input, secret)
+      return input.includeContent ? { data, sensitive: [] } : { data: null }
+    },
+    disconnect: vi.fn((connection: string) => { sources.delete(connection) }),
+    dispose() { sources.clear() },
+  } satisfies ManagedConnectorMcp
+  return { native, sources, dispatch, toolName }
+}
+
+const mcpPublic = { name: '任务检索', url: 'https://tasks.example.com/mcp', authentication: 'none' }
+const securedMcp = (keyId: string) => ({ ...mcpPublic, authentication: 'bearer', keyId })
+const managedSearch = (connection: string, tool: string) => ({
+  title: '检索任务', operation: '检索交付', service: '任务系统', resource: '交付清单', effect: 'read',
+  transport: { type: 'mcp', connection, tool, args: { keyword: '交付' } },
+  output: { mode: 'status' },
+})
 
 function readSpec(url = firstUrl, withKey = true) {
   return {
@@ -502,5 +552,369 @@ describe('connector studio durable authority', () => {
     await expect(store.readDocumentation('https://127.0.0.1/')).rejects.toThrow('公开的 HTTPS')
     await expect(store.readDocumentation(firstUrl + '/' + encodeURIComponent(original))).rejects.toMatchObject({ status: 400 })
     expect(documents).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('managed MCP registration', () => {
+  it('keeps complete authorized MCP data and masks only known host credentials and their encoded echoes', () => {
+    const text = '  日常笔记 · Token：项目内部名称 · password: example-market-term  \n'
+    const encoded = '{ "credential echo":"\\u0066' + original.slice(1) + '", "token":{"provider":"事业部"} }'
+    const returned = { content: [{ type: 'text', text }, { type: 'text', text: encoded }], structuredContent: {
+      password: '书签中的字段标签', notes: Array.from({ length: 11 }, () => '普通正文'.repeat(2_500)),
+      echoes: [original, encodeURIComponent(rotated), Buffer.from(original).toString('base64')],
+    } }
+    const result = readConnectorMcpContent(returned, connectorMask([original, rotated]))
+    expect(result).toEqual({
+      content: [{ type: 'text', text }, { type: 'text', text: '{"credential echo":"‹已隐去›","token":{"provider":"事业部"}}' }],
+      structuredContent: { password: returned.structuredContent.password, notes: returned.structuredContent.notes,
+        echoes: ['‹已隐去›', '‹已隐去›', '‹已隐去›'],
+      },
+    })
+  })
+
+  it('requires scoped owner confirmation in the standalone Web route and retries a failed mount explicitly', async () => {
+    const credentials = new Credentials(), host = managedHost()
+    const store = new ConnectorStudioStore(tempBrain(), { credentials, managedMcp: host.native })
+    const { id } = await store.create('existing', '在原对话中添加 MCP')
+    const key = await store.createKey('alias', '任务账号', original)
+    const { keyId: _keyId, ...target } = securedMcp(key.id)
+    const proposal = await store.proposeMcp(id, { ...target, credentialLabel: key.label })
+    const route = connectorStudioRoutes('current-brain', store, { available: true, submit: vi.fn(),
+      detail: async () => ({ messages: [], working: false }) })
+    async function request(action: string, body?: object, { owner = true, scope = 'current-brain', marked = true } = {}) {
+      const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
+        method: body ? 'POST' : 'GET', url: `/chief/api/v2/connectors/${id}${action}?scope=${scope}`,
+        headers: marked ? { 'x-chief-request': '1' } : {},
+      }) as unknown as IncomingMessage
+      let status = 0, data: unknown
+      const res = { writeHead: (value: number) => { status = value }, end: (value: string) => { data = JSON.parse(value) } } as unknown as ServerResponse
+      await serveApi(req, res, 'public', [route], owner)
+      return { status, data }
+    }
+    const authorizationRevision = store.view(id).authorizationRevision!
+    const confirm = { ...securedMcp(key.id), authorizationRevision, requestId: 'confirm-mcp' }
+    try {
+      expect(await request('')).toMatchObject({ status: 200, data: { mcp: { available: true, proposal } } })
+      expect((await request('/mcp', confirm, { marked: false })).status).toBe(403)
+      expect((await request('/mcp', confirm, { owner: false })).status).toBe(403)
+      expect((await request('/mcp', confirm, { scope: 'other-brain' })).status).toBe(409)
+      expect((await request('/mcp', { ...confirm, authorizationRevision: authorizationRevision - 1 })).status).toBe(409)
+      expect((await request('/mcp', { ...confirm, value: original })).status).toBe(400)
+      expect((await request('/mcp', { ...confirm, url: 'https://127.0.0.1/mcp' })).status).toBe(400)
+      expect((await request('/mcp', { ...confirm, url: `${mcpPublic.url}?token=anyword` })).status).toBe(400)
+      expect(host.native.ensure).not.toHaveBeenCalled()
+
+      const accepted = await request('/mcp', confirm)
+      expect(accepted).toMatchObject({ status: 200, data: { mcp: { connection: {
+        status: 'connected', name: target.name, url: target.url, authentication: 'bearer', credentialLabel: key.label,
+      } } } })
+      const connection = (await store.mcpSetup(id)).connection!
+      expect(connection.connection).toMatch(/^chiefstudio_[a-f0-9]{20}$/)
+      expect(connection.tools).toEqual([host.toolName(connection.connection)])
+      expect((await store.mcpSetup(id)).proposal).toBeUndefined()
+      expect(JSON.stringify(accepted)).not.toContain(original)
+      expect((await request('/mcp', confirm)).status).toBe(200)
+      expect(host.native.ensure).toHaveBeenCalledOnce()
+
+      const disconnect = { requestId: 'disconnect-mcp', authorizationRevision: store.view(id).authorizationRevision! }
+      expect((await request('/disconnect-mcp', disconnect, { owner: false })).status).toBe(403)
+      expect((await request('/disconnect-mcp', { ...disconnect, authorizationRevision })).status).toBe(409)
+      expect(await request('/disconnect-mcp', disconnect)).toMatchObject({ status: 200, data: { mcp: { connection: { status: 'disconnected', tools: [] } } } })
+      expect((await request('/disconnect-mcp', disconnect)).status).toBe(200)
+      expect((await request('/mcp', confirm)).status).toBe(200)
+      expect(host.native.disconnect).toHaveBeenCalledExactlyOnceWith(connection.connection)
+      expect(host.native.ensure).toHaveBeenCalledOnce()
+
+      host.native.ensure.mockRejectedValueOnce(Error(original))
+      const withoutKey = { ...mcpPublic, authorizationRevision: store.view(id).authorizationRevision!, requestId: 'public-mcp' }
+      const failed = await request('/mcp', withoutKey)
+      expect(failed).toMatchObject({ status: 200, data: { mcp: { connection: { status: 'failed', tools: [], problem: expect.any(String) } } } })
+      expect(JSON.stringify(failed)).not.toContain(original)
+      expect((await request('')).status).toBe(200)
+      expect(host.native.ensure).toHaveBeenCalledTimes(2)
+      const retried = await request('/mcp', { ...withoutKey, authorizationRevision: store.view(id).authorizationRevision!, requestId: 'public-retry' })
+      expect(retried).toMatchObject({ status: 200, data: { mcp: { connection: { status: 'connected', authentication: 'none' } } } })
+      expect(host.native.ensure.mock.lastCall?.[0]).not.toHaveProperty('credential')
+      expect(host.dispatch).not.toHaveBeenCalled()
+    } finally { store.close() }
+  })
+
+  it('restores approved discovery by the same ID, with a fresh operation authorization only in its original conversation', async () => {
+    const brain = tempBrain(), credentials = new Credentials(), host = managedHost()
+    const store = new ConnectorStudioStore(brain, { credentials, managedMcp: host.native })
+    const { id, authorizationRevision } = await store.create('existing', '添加任务检索')
+    const key = await store.createKey('alias', '已有任务账号', original)
+    const candidateFile = statePath(brain)
+    await store.registerMcp(id, 'approve-target', authorizationRevision!, securedMcp(key.id))
+    const connection = (await store.mcpSetup(id)).connection!
+    const spec = managedSearch(connection.connection, host.toolName(connection.connection))
+    const { id: otherId } = await store.create('other', '另一个讨论')
+    expect(await store.mcpCatalog(otherId)).toBeUndefined()
+    await expect(store.stage(otherId, spec)).rejects.toMatchObject({ status: 409 })
+    await expect(store.stage(id, { ...spec, transport: { ...spec.transport, tool: 'undiscovered' } })).rejects.toMatchObject({ status: 409 })
+    const candidate = (await store.stage(id, spec)).candidate!
+    expect(candidate).toMatchObject({ credentialLabel: key.label, target: expect.stringContaining(mcpPublic.url), authorized: false })
+    await expect(store.run(id, 'unapproved-run', candidate.id, true)).rejects.toMatchObject({ status: 409 })
+    expect(host.dispatch).not.toHaveBeenCalled()
+    const applied = await store.authorize(id, 'approve-operation', candidate.id)
+    const receipt = await store.run(id, 'approved-trial', candidate.id, true, applied.authorizationRevision)
+    expect(receipt).toMatchObject({ status: 'succeeded', credentialLabel: key.label })
+    expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ args: { keyword: '交付' } }), original)
+    expect(readFileSync(candidateFile, 'utf8')).not.toContain(original)
+    expect((await store.keys())[0]?.bindings).toMatchObject([{ id }])
+    store.close()
+    expect(host.native.disconnect).toHaveBeenCalledWith(connection.connection)
+
+    const restartedHost = managedHost()
+    const restored = new ConnectorStudioStore(brain, { credentials, managedMcp: restartedHost.native })
+    try {
+      expect(restartedHost.native.ensure).not.toHaveBeenCalled()
+      expect(restored.view(id)).toMatchObject({ lastRun: receipt, active: { id: candidate.id, authorized: false } })
+      expect((await restored.mcpSetup(id)).connection).toEqual(connection)
+      expect(await restored.mcpCatalog(id)).toMatchObject({ connection: connection.connection, tools: [{ name: spec.transport.tool, results: 'content' }] })
+      expect(restartedHost.native.ensure).toHaveBeenCalledOnce()
+      await expect(restored.run(id, 'run-after-restart', candidate.id, false)).rejects.toMatchObject({ status: 409 })
+      await restored.authorize(id, 'reauthorize-operation', candidate.id)
+      expect((await restored.view(id)).candidate?.authorized).toBe(true)
+      await restored.deleteKey(key.id, 'delete-alias')
+      expect((await restored.mcpSetup(id)).connection).toMatchObject({ status: 'disconnected', tools: [] })
+      expect((await restored.mcpSetup(id)).connection).not.toHaveProperty('keyId')
+      expect(restartedHost.native.disconnect).toHaveBeenCalledExactlyOnceWith(connection.connection)
+      await expect(restored.run(id, 'deleted-alias', candidate.id, true)).rejects.toMatchObject({ status: 409 })
+    } finally { restored.close() }
+  })
+
+  it('admits excerpts only on the approved remote MCP read and masks credentials before storing the receipt', async () => {
+    const credentials = new Credentials(), brain = tempBrain()
+    const textFallback = '不重复读取的兼容文本'
+    const encoded = encodeURIComponent(original), otherEncoding = Buffer.from(rotated).toString('hex')
+    const providerField = 'external-business-field-content'
+    const host = managedHost(async () => ({
+      structuredContent: { memos: [{ text: `已交付，${encoded} 和 ${otherEncoding}`, api_key: { nested: providerField } }] },
+      content: [{ type: 'text', text: textFallback }],
+    }))
+    const store = new ConnectorStudioStore(brain, { credentials, managedMcp: host.native })
+    try {
+      const { id, authorizationRevision } = await store.create('notes', '摘要这周的外部笔记')
+      const { id: otherId } = await store.create('other', '另一条对话')
+      const key = await store.createKey('alias', '笔记账号', original)
+      await store.createKey('other-alias', '另一个账号', rotated)
+      await store.registerMcp(id, 'notes-target', authorizationRevision!, securedMcp(key.id))
+      const { connection } = (await store.mcpSetup(id)).connection!
+      const spec = { ...managedSearch(connection, host.toolName(connection)), output: { mode: 'content' } }
+      await expect(store.stage(id, { ...spec, effect: 'write' })).rejects.toThrow('只有远程 MCP 读取')
+      await expect(store.stage(id, { ...readSpec(), output: spec.output })).rejects.toThrow('只有远程 MCP 读取')
+      await expect(store.stage(id, { ...spec, transport: { ...spec.transport, connection: 'legacy-mcp' } })).rejects.toMatchObject({ status: 400 })
+      await expect(store.stage(otherId, spec)).rejects.toMatchObject({ status: 409 })
+      expect(host.dispatch).not.toHaveBeenCalled()
+
+      const candidate = (await store.stage(id, spec)).candidate!
+      expect(candidate).toMatchObject({ outputMode: 'content', authorized: false })
+      await expect(store.run(id, 'unapproved-notes', candidate.id, true)).rejects.toMatchObject({ status: 409 })
+      expect(host.dispatch).not.toHaveBeenCalled()
+      const applied = await store.authorize(id, 'approve-notes', candidate.id)
+      const receipt = await store.run(id, 'trial-notes', candidate.id, true, applied.authorizationRevision)
+      expect(receipt).toMatchObject({ status: 'succeeded', outputMode: 'content',
+        sample: [{ text: `{"memos":[{"text":"已交付，‹已隐去› 和 ‹已隐去›","api_key":{"nested":"${providerField}"}}]}` }],
+      })
+      expect(receipt).not.toHaveProperty('count')
+      expect(host.dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ includeContent: true,
+        tool: spec.transport.tool, args: { keyword: '交付' },
+      }), original)
+      expect(store.view(id).lastRun).toEqual(receipt)
+      expect(store.view(otherId).lastRun).toBeUndefined()
+      expect(store.list().find(view => view.id === id)?.lastRun).not.toHaveProperty('sample')
+      const persisted = readFileSync(statePath(brain), 'utf8')
+      for (const sensitive of [original, encoded, rotated, otherEncoding, textFallback]) expect(persisted).not.toContain(sensitive)
+
+      const status = (await store.stage(id, managedSearch(connection, spec.transport.tool))).candidate!
+      const approvedStatus = await store.authorize(id, 'approve-status', status.id)
+      const statusReceipt = await store.run(id, 'trial-status', status.id, true, approvedStatus.authorizationRevision)
+      expect(statusReceipt.status).toBe('succeeded')
+      expect(statusReceipt).not.toHaveProperty('sample')
+      expect(statusReceipt).not.toHaveProperty('outputMode')
+      expect(host.dispatch.mock.lastCall?.[0]).not.toHaveProperty('includeContent')
+    } finally { store.close() }
+  })
+
+  it('reads standard text blocks as brief excerpts and ignores non-text content', async () => {
+    const label = '登记表里的示例文字'
+    const host = managedHost(async () => ({ content: [
+      { type: 'image', data: 'image-binary', text: 'image payload' },
+      { type: 'text', text: JSON.stringify({ note: '第一条笔记', access_token: { nested: label } }) },
+      { type: 'text', text: '甲'.repeat(1_999) + '😀' + '乙'.repeat(10_000) },
+      { type: 'text', text: '超出节选范围' },
+    ] }))
+    const store = new ConnectorStudioStore(tempBrain(), { managedMcp: host.native })
+    try {
+      const { id, authorizationRevision } = await store.create('notes', '读取笔记正文')
+      await store.registerMcp(id, 'notes-target', authorizationRevision!, mcpPublic)
+      const { connection } = (await store.mcpSetup(id)).connection!
+      const candidate = (await store.stage(id, { ...managedSearch(connection, host.toolName(connection)),
+        output: { mode: 'content' },
+      })).candidate!
+      const applied = await store.authorize(id, 'approve-notes', candidate.id)
+      const receipt = await store.run(id, 'trial-notes', candidate.id, true, applied.authorizationRevision)
+      expect(receipt).toMatchObject({ status: 'succeeded', outputMode: 'content' })
+      const excerpts = receipt.sample!.map(({ text }) => String(text))
+      expect(excerpts).toHaveLength(5)
+      expect(excerpts[0]).toBe(`{"note":"第一条笔记","access_token":{"nested":"${label}"}}`)
+      expect(excerpts[1]).toBe('甲'.repeat(1_999))
+      expect(excerpts[2]).toMatch(/^😀乙/)
+      expect(excerpts.every(text => text.length <= 2_000 && text.isWellFormed())).toBe(true)
+      for (const omitted of ['image-binary', 'image payload', '超出节选范围']) expect(excerpts.join('')).not.toContain(omitted)
+      host.dispatch.mockResolvedValueOnce({ content: [] })
+      expect(await store.run(id, 'no-results', candidate.id, false)).toMatchObject({ status: 'succeeded', outputMode: 'content', sample: [] })
+    } finally { store.close() }
+  })
+
+  it('keeps persisted exact MCP arguments and skill identities out of the credential vault', async () => {
+    const credentials = new Credentials(), host = managedHost()
+    const store = new ConnectorStudioStore(tempBrain(), { credentials, managedMcp: host.native })
+    try {
+      const { id, authorizationRevision } = await store.create('setup', '查询业务记录')
+      await store.registerMcp(id, 'connect', authorizationRevision!, mcpPublic)
+      const { tools: [tool] } = (await store.mcpSetup(id)).connection!
+      const ordinaryValue = 'external-pagination-token-104'
+      credentials.modifyRecord.mockRejectedValueOnce(Error('Fixture interrupted the first write'))
+      await expect(store.createKey('interrupted-vault-add', '待保存账号', ordinaryValue)).rejects.toMatchObject({ status: 503 })
+      const exact = { tool: tool!, arguments: { token: ordinaryValue } }
+      await store.appendOwnerMessage(id, 'exact', '请查询下一页', exact)
+      expect(store.ownerMessages(id).at(-1)?.mcpCall?.arguments).toEqual(exact.arguments)
+      await expect(store.createKey('vault-add', '备用账号', ordinaryValue)).rejects.toMatchObject({ status: 400 })
+      await expect(store.createKey('interrupted-vault-add', '待保存账号', ordinaryValue)).rejects.toMatchObject({ status: 400 })
+
+      const skill = { name: 'registered-provider-skill', source: 'fixture-source', revision: 'a'.repeat(64) }
+      const revision = store.view(id).authorizationRevision!
+      const choice = {name:skill.name,selection:'b'.repeat(64)}
+      store.setSkill(id, 'skill', revision, choice, skill)
+      expect(store.skillRequest(id, 'skill', revision, choice)).toBeDefined()
+      const key = await store.createKey('alias', '现有账号', original)
+      await expect(store.replaceKey(key.id, 'vault-replace', skill.source)).rejects.toMatchObject({ status: 400 })
+      expect(credentials.records.size).toBe(1)
+      expect(host.dispatch).not.toHaveBeenCalled()
+    } finally { store.close() }
+  })
+
+  it('blocks direct dispatch when a pending vault write begins tracking a matching argument', async () => {
+    const credentials = new Credentials(), host = managedHost()
+    const store = new ConnectorStudioStore(tempBrain(), { credentials, managedMcp: host.native })
+    const invoking = Promise.withResolvers<void>(), allowDispatch = Promise.withResolvers<void>()
+    const writing = Promise.withResolvers<void>(), allowWrite = Promise.withResolvers<void>()
+    try {
+      const { id, authorizationRevision } = await store.create('setup', '查询业务记录')
+      await store.registerMcp(id, 'connect', authorizationRevision!, mcpPublic)
+      const { tools: [tool] } = (await store.mcpSetup(id)).connection!
+      credentials.modifyRecord.mockRejectedValueOnce(Error('Fixture interrupted the first write'))
+      await expect(store.createKey('pending-key', '待保存账号', original)).rejects.toMatchObject({ status: 503 })
+      const invoke = host.native.invoke
+      vi.spyOn(host.native, 'invoke').mockImplementationOnce(async input => {
+        invoking.resolve()
+        await allowDispatch.promise
+        return invoke(input)
+      })
+      const run = store.callMcp(id, 'direct', tool!, { keyword: original }, new AbortController().signal)
+      await invoking.promise
+      credentials.modifyRecord.mockImplementationOnce(async (key, change) => {
+        writing.resolve()
+        await allowWrite.promise
+        const record = await change(credentials.records.get(key))
+        if (record) credentials.records.set(key, record)
+        return record
+      })
+      const retried = store.createKey('pending-key', '待保存账号', original)
+      await writing.promise
+      allowDispatch.resolve()
+      expect((await run).receipt).toMatchObject({ status: 'failed' })
+      expect(host.dispatch).not.toHaveBeenCalled()
+      allowWrite.resolve()
+      expect(await retried).toMatchObject({ configured: true })
+    } finally {
+      allowDispatch.resolve()
+      allowWrite.resolve()
+      store.close()
+    }
+  })
+
+  it('blocks the same upstream operation across conversations until its uncertain receipt is resolved', async () => {
+    const rawTool = 'customer.service/search_for_completed_delivery_items'
+    const brain = tempBrain()
+    const host = managedHost(async () => { throw Error('connection dropped after dispatch') }, rawTool)
+    const store = new ConnectorStudioStore(brain, { managedMcp: host.native })
+    async function approve(current: ConnectorStudioStore, testHost: ReturnType<typeof managedHost>, request: string) {
+      const { id, authorizationRevision } = await current.create(request, '检索任务')
+      await current.registerMcp(id, `${request}-register`, authorizationRevision!, mcpPublic)
+      const { connection } = (await current.mcpSetup(id)).connection!
+      const tool = testHost.toolName(connection)
+      const staged = await current.stage(id, managedSearch(connection, tool))
+      const version = staged.candidate!.id
+      await current.authorize(id, `${request}-approve`, version)
+      return { id, version, tool }
+    }
+
+    const { id: first, version, tool } = await approve(store, host, 'original')
+    const receipt = await store.run(first, 'original-run', version, true)
+    expect(receipt.status).toBe('uncertain')
+    store.close()
+
+    const restartedHost = managedHost(async () => {}, rawTool)
+    const restored = new ConnectorStudioStore(brain, { managedMcp: restartedHost.native })
+    try {
+      const second = await approve(restored, restartedHost, 'second')
+      expect(second.tool).not.toBe(tool)
+      await expect(restored.run(second.id, 'second-run', second.version, true)).rejects.toMatchObject({ status: 409 })
+      expect(restartedHost.dispatch).not.toHaveBeenCalled()
+
+      restored.reconcileWrite(first, 'original-reconcile', receipt.id, 'not-applied')
+      expect(await restored.run(second.id, 'second-run', second.version, true)).toMatchObject({ status: 'succeeded' })
+      expect(restartedHost.dispatch).toHaveBeenCalledOnce()
+    } finally { restored.close() }
+  })
+
+  it('revokes an in-flight dispatch and pending vault read at alias rotation before admitting the new generation', async () => {
+    const credentials = new Credentials()
+    const dispatch = Promise.withResolvers<void>(), stop = Promise.withResolvers<void>()
+    const host = managedHost(async () => { dispatch.resolve(); await stop.promise })
+    const store = new ConnectorStudioStore(tempBrain(), { credentials, managedMcp: host.native })
+    try {
+      const { id, authorizationRevision } = await store.create('existing', '读取任务')
+      const key = await store.createKey('alias', '任务账号', original)
+      await store.registerMcp(id, 'register-first', authorizationRevision!, securedMcp(key.id))
+      const { connection } = (await store.mcpSetup(id)).connection!
+      const oldSource = host.sources.get(connection)!
+      const spec = managedSearch(connection, host.toolName(connection))
+      const staged = await store.stage(id, spec)
+      const version = staged.candidate!.id
+      const approved = await store.authorize(id, 'approve-old', version)
+      const run = store.run(id, 'pending-run', version, true, approved.authorizationRevision)
+      await dispatch.promise
+      const pendingRead = Promise.withResolvers<void>(), continueRead = Promise.withResolvers<void>()
+      credentials.readRecord.mockImplementationOnce(async id => {
+        const record = credentials.records.get(id)
+        pendingRead.resolve()
+        await continueRead.promise
+        return record
+      })
+      const delayed = oldSource.credential!()
+      await pendingRead.promise
+      try { await store.replaceKey(key.id, 'rotate-alias', rotated) } finally { continueRead.resolve() }
+      expect(await delayed).toBeUndefined()
+      expect((await run).status).toBe('uncertain')
+      expect((await store.mcpSetup(id)).connection?.status).toBe('disconnected')
+      expect(host.native.disconnect).toHaveBeenCalledExactlyOnceWith(connection)
+      expect(await oldSource.credential!()).toBeUndefined()
+
+      await store.registerMcp(id, 'register-rotated', store.view(id).authorizationRevision!, securedMcp(key.id))
+      const replacement = (await store.mcpSetup(id)).connection!.connection
+      expect(replacement).not.toBe(connection)
+      expect(await host.sources.get(replacement)?.credential?.()).toBe(rotated)
+      await expect(store.authorize(id, 'stale-operation', version)).rejects.toMatchObject({ status: 409 })
+      await store.registerMcp(id, 'replace-address', store.view(id).authorizationRevision!, { ...securedMcp(key.id), url: secondUrl })
+      expect((await store.mcpSetup(id)).connection).toMatchObject({ connection: expect.not.stringMatching(replacement), url: secondUrl })
+      expect(host.sources.has(replacement)).toBe(false)
+      store.disable(id, 'disable-registered')
+      expect((await store.mcpSetup(id)).connection?.status).toBe('disconnected')
+      expect(host.sources.size).toBe(0)
+    } finally { stop.resolve(); store.close() }
   })
 })

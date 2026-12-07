@@ -4,6 +4,7 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { IntakeContext } from '../core/superhub-intake.ts'
 import type { ChatMessage } from './chat.ts'
 import type { Agent, SessionEventLike } from './ports.ts'
+import { nativeIntakeSource, type SuperhubIntake } from './superhub.ts'
 
 export const INITIAL_LIAISON_TRACE = 'initial'
 
@@ -133,7 +134,7 @@ const inserted = (data: unknown): unknown[] => {
 }
 
 /** A normal segment rotation can carry recent workspace references without copying model or connector context. */
-export function workspaceCarryEvents(events: readonly SessionEventLike[]): SessionEventLike[] {
+export function workspaceCarryEvents(events: readonly SessionEventLike[], ownerOnly?: SuperhubIntake['ownerTurnOrigin']): SessionEventLike[] {
   const toolCalls = new Set<string>()
   const allowedMeta = ['dsh-chief/workspace', 'dsh-chief/workspace-origin', 'dsh-chief/workspace-choices']
   const retained: SessionEventLike[] = []
@@ -148,9 +149,16 @@ export function workspaceCarryEvents(events: readonly SessionEventLike[]): Sessi
           return block.type === 'image' || block.type === 'file' ? [{type:block.type}] : []
         })
         const id = input.id ?? (event.type === 'user/message' ? String(event.seq) : `${event.seq}:${index}`)
-        retained.push({type:'user/message',seq:event.seq,time:event.time,data:{id,source:{kind:'user',rpcId:input.source.rpcId},content}})
+        const row = {type:'user/message',seq:event.seq,time:event.time,data:{id,source:{kind:'user',rpcId:input.source.rpcId},content}}
+        if (ownerOnly) {
+          const source = nativeIntakeSource([row])
+          if (!source || !ownerOnly(source)) continue
+          row.data.content = [{type:'text',text:source.text}]
+        }
+        retained.push(row)
       }
-    } else if (event.type === 'tool/call') {
+    } else if (ownerOnly) continue
+    else if (event.type === 'tool/call') {
       const data = event.data as {name?: string; callId?: string} | undefined
       if (data?.callId && (data.name === 'chief_workspace' || data.name === 'chief_staff')) {
         toolCalls.add(data.callId)
@@ -167,6 +175,20 @@ export function workspaceCarryEvents(events: readonly SessionEventLike[]): Sessi
   let humanMessages = 0
   const start = retained.findLastIndex(event => event.type === 'user/message' && ++humanMessages === 8)
   return retained.slice(Math.max(0, start))
+}
+
+/** Project both the next private prompt and its host-side source index from the same rotation boundary. */
+export function liaisonRotationHistory(events: readonly SessionEventLike[], messages: ChatMessage[],
+  options: {restricted: boolean; connector: boolean; origin: SuperhubIntake['ownerTurnOrigin']}) {
+  if (options.restricted) return {events: [], messages: []}
+  const carried = workspaceCarryEvents(events, options.connector ? options.origin : undefined)
+  if (!options.connector) return {events: carried, messages}
+  const human: ChatMessage[] = []
+  for (const event of carried) {
+    const {text, requestId} = nativeIntakeSource([event])!
+    human.push({role: 'you', seq: event.seq, time: event.time, text, requestId})
+  }
+  return {events: carried, messages: human}
 }
 
 /** An inbox insertion remains a durable acknowledgement even if it was later claimed or cancelled. */

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isLegacyAssistantImport } from './workspace-history-store.ts'
-import { validId, type Commitment } from '../core/poc.ts'
+import { personReferenceResolver, validId, type Commitment } from '../core/poc.ts'
 import { currentGoal, SUPERHUB_GOALS_FILE } from '../core/superhub-goals.ts'
 import { historyItemId, type HistoryDetail, type HistoryItem, type HistoryKind } from '../core/workspace-history.ts'
 import type { V2Attachment } from '../core/workspace-v2.ts'
@@ -104,10 +104,10 @@ export function currentPeopleSources(deps: HistoryDependencies, root = realpathS
     const influence = p.influence && {high:'高',mid:'中',low:'低'}[p.influence]
     const warmth = p.warmth && {warm:'熟络',neutral:'一般',cold:'疏远'}[p.warmth]
     const row = item('person', id, p.name, p.role, p.lastContact)
-    row.person = { organization:p.organization, team:p.team, role:p.role, influence:p.influence, groups:p.groups }
+    row.person = { organization:p.organization, team:p.team, role:p.role, influence:p.influence, groups:p.groups, aliases:p.aliases }
     people.push({ item: row, detail: () => ({
       body: joinText([field('组织',p.organization),field('团队',p.team),field('角色',p.role),field('重要性',influence),
-        field('关系',p.groups?.join('、')),field('关系温度',warmth),field('立场',p.stance),p.profile,notes('事实',p.facts),notes('互动',p.log)]),
+        field('其他称呼',p.aliases?.join('、')),field('关系',p.groups?.join('、')),field('关系温度',warmth),field('立场',p.stance),p.profile,notes('事实',p.facts),notes('互动',p.log)]),
       links: p.reportsTo ? [linked('person',p.reportsTo,'汇报给 ' + p.reportsTo)] : [],
     }) })
   }
@@ -116,6 +116,8 @@ export function currentPeopleSources(deps: HistoryDependencies, root = realpathS
 
 function rosterSources(deps: HistoryDependencies, root: string): HistorySource[] {
   const sources = currentPeopleSources(deps,root)
+  const personOf = personReferenceResolver(sources.map(({item}) => ({id:item.sourceId,name:item.title,aliases:item.person?.aliases})))
+  const personLink = (value: string) => linked('person',personOf(value) ?? value)
   function push(row: HistoryItem, body: string, links: Detail['links'] = []) {
     sources.push({ item: row, detail: () => ({ body, links }) })
   }
@@ -123,7 +125,7 @@ function rosterSources(deps: HistoryDependencies, root: string): HistorySource[]
     const l = deps.roster.line(id)
     if (!l) continue
     push(item('line',id,l.name,l.goal,l.nextSync),joinText([l.goal,l.background,field('阻碍',l.blocker),field('下次对齐',l.nextSync),notes('进展',l.log)]),
-      l.partners.map(p => linked('person',p)))
+      l.partners.map(personLink))
   }
   for (const id of rosterIds(root,'ledger','.json')) {
     const raw = readText(root,join('ledger',id + '.json'))
@@ -135,13 +137,13 @@ function rosterSources(deps: HistoryDependencies, root: string): HistorySource[]
     const status = {open:'进行中',done:'已履行',dropped:'已撤销'}[c.status]
     push(item('commitment',id,c.what,joinText([direction,status],' · '),c.closedAt ?? c.createdAt),
       joinText([direction,c.what,field('状态',status),field('约定日期',c.due),field('完成时间',c.closedAt)]),
-      [linked('person',c.who), ...(c.line ? [linked('line',c.line)] : [])])
+      [personLink(c.who), ...(c.line ? [linked('line',c.line)] : [])])
   }
   for (const id of rosterIds(root,'meetings','.json')) {
     const m = deps.roster.meeting(id)
     if (m?.id !== id) continue
     push(item('meeting',id,m.title,m.at,m.at),joinText([field('时间',m.at),field('参与人',m.with.join('、')),m.notes]),
-      [...m.with.map(p => linked('person',p)), ...(m.line ? [linked('line',m.line)] : [])])
+      [...m.with.map(personLink), ...(m.line ? [linked('line',m.line)] : [])])
   }
   if (local(root, SUPERHUB_GOALS_FILE)) for (const goal of deps.goals.list()) {
     const g = currentGoal(goal)

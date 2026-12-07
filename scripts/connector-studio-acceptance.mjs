@@ -2,31 +2,91 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse, stringify } from 'yaml'
-import { acceptanceHost, until } from './acceptance-host.mjs'
+import { acceptanceHost, configureIsolatedCodex, until } from './acceptance-host.mjs'
+import { connectorWorkflowCase, scheduledFact, scheduledOrder, scheduledDiscussion, workflowWords } from './connector-workflow-case.mjs'
 import { button, chooseSettingsSection } from './workspace-browser-fixture.mjs'
 
 assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),'0.2.2-rc.5')
 const fixture = mkdtempSync(join(tmpdir(),'chief-studio-fixture-'))
-const tasks = 'tasks.superhub-demo.net', stations = 'stations.superhub-demo.net'
+const tasks = 'tasks.superhub-demo.net', stations = 'stations.superhub-demo.net', managed = 'mcp.superhub-demo.net'
 const key = 'studio-fixture-' + randomUUID(), rotated = 'studio-rotated-' + randomUUID()
 const tlsKey = join(fixture,'key.pem'), cert = join(fixture,'cert.pem'), trace = join(fixture,'trace.jsonl')
 execFileSync('openssl',['req','-x509','-nodes','-newkey','rsa:2048','-days','1','-subj',`/CN=${tasks}`,
-  '-addext',`subjectAltName=DNS:${tasks},DNS:${stations}`,'-keyout',tlsKey,'-out',cert],{stdio:'ignore'})
+  '-addext',`subjectAltName=DNS:${tasks},DNS:${stations},DNS:${managed}`,'-keyout',tlsKey,'-out',cert],{stdio:'ignore'})
 const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
+const weekStart = new Date(Date.parse(today+'T00:00:00Z')-6*86_400_000).toISOString().slice(0,10)
+const liaisonRequest = '从最近一周的flomo链接器中获取人际信息，更新到你对我的了解中。'
+const recheckRequest = '现在还能使用 flomo 链接器读取笔记吗？只检查连接状态。'
+const liaisonFact = '我和顾青舟核对了评审材料，由顾青舟负责汇总评审反馈。'
+const workflow = process.argv.includes('--workflow')
+let scheduledDate, scheduledCase
 const observed = []
+const managedRequests = []
 let extraTask = false
 let host, browser
+async function serveManagedMcp(req,res) {
+  if (req.headers.authorization !== `Bearer ${key}`) { res.writeHead(401).end(); return }
+  if (req.method === 'DELETE') { res.writeHead(204).end(); return }
+  if (req.method !== 'POST') { res.writeHead(405).end(); return }
+  let raw = ''
+  for await (const part of req) raw += part
+  const message = JSON.parse(raw)
+  managedRequests.push({method:message.method, tool:message.params?.name, arguments:message.params?.arguments})
+  if (message.id === undefined) { res.writeHead(202).end(); return }
+  let result
+  if (message.method === 'initialize') {
+    result = {protocolVersion:'2025-11-25',serverInfo:{name:'Private Notes Fixture',version:'1.0.0'},capabilities:{tools:{}}}
+  }
+  if (message.method === 'tools/list') {
+    result = {tools:[{name:'memo_search',description:'只读搜索笔记正文。日期包含起止日期，格式 YYYY-MM-DD。整个日期范围可以直接查询，关键词可省略。',
+      inputSchema:{type:'object',properties:{query:{type:'string'},start_date:{type:'string'},end_date:{type:'string'},
+        limit:{type:'integer',minimum:1,maximum:50}}}}]}
+  }
+  if (message.method === 'tools/call' && message.params?.name === 'memo_search' && message.params.arguments?.query === '验收样本') {
+    result = {structuredContent:{memos:[{id:'trial-note',content:`合成笔记正文 ${key}`,token:'普通业务字段'}]},
+      content:[{type:'text',text:'找到一条合成笔记。'}]}
+  }
+  const args = message.params?.arguments
+  if (message.method === 'tools/call' && message.params?.name === 'memo_search' && args?.start_date === weekStart && args.end_date === today) {
+    result = {structuredContent:{total:1,has_more:false,next_cursor:null,
+      memos:[{id:'liaison-note',created_at:today,content:liaisonFact,annotation:'保留普通业务字段'}]},
+      content:[{type:'text',text:'当前日期范围共有一条结果，已返回全部。\n'+liaisonFact}]}
+  }
+  if (scheduledDate && message.method === 'tools/call' && message.params?.name === 'memo_search' && args?.start_date === scheduledDate && args.end_date === scheduledDate) {
+    const [year,month,day] = scheduledDate.split('-')
+    const header = '#日志/'+year+'/'+Number(month)+'月'+Number(day)+'日'
+    const matching = scheduledCase === 'empty' ? [] : [{id:'fixture-diary',created_at:scheduledDate,
+      content:header+'\n'+(scheduledCase === 'discussion' ? scheduledDiscussion : scheduledFact+'\n'+scheduledOrder)}]
+    const memos = [...matching,{id:'fixture-unrelated',created_at:scheduledDate,content:'阅读摘抄，不属于当天日志。'}]
+    result = {structuredContent:{memos,has_more:false,total:memos.length},content:[{type:'text',text:JSON.stringify(memos)}]}
+  }
+  const reply = JSON.stringify({jsonrpc:'2.0',id:message.id,...result ? {result} : {error:{code:-32601,message:'Method not found'}}})
+  if (message.method === 'tools/call' && result) {
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    res.end(`event: message\ndata: ${reply}\n\n`)
+  } else {
+    res.writeHead(200,{'content-type':'application/json'})
+    res.end(reply)
+  }
+}
 const fixtureServer = createServer({key:readFileSync(tlsKey),cert:readFileSync(cert)},(req,res) => {
   const service = req.headers.host, path = req.url, auth = req.headers.authorization
   observed.push({service,path,method:req.method,hasOriginal:auth === `Bearer ${key}`,hasRotated:auth === `Bearer ${rotated}`,hasAuth:!!auth})
   const send = (body,status = 200) => { res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body)) }
+  if (service === managed && path === '/mcp') {
+    void serveManagedMcp(req,res).catch(() => {
+      if (!res.headersSent) res.writeHead(500)
+      res.end()
+    })
+    return
+  }
   if (path === '/manual') {
     res.writeHead(200,{'content-type':'text/plain; charset=utf-8'})
     const description = service === tasks
@@ -71,7 +131,7 @@ const startHook = join(fixture,'tls-fixture.mjs')
 writeFileSync(startHook,`import https from 'node:https'
 import dns from 'node:dns/promises'
 import { syncBuiltinESMExports } from 'node:module'
-const fixture = new Set(${JSON.stringify([tasks,stations])})
+const fixture = new Set(${JSON.stringify([tasks,stations,managed])})
 const originalLookup = dns.lookup
 const originalRequest = https.request
 dns.lookup = (host, options) => fixture.has(host.replace(/\\.$/,'')) ? Promise.resolve([{address:'93.184.216.34',family:4}]) : originalLookup(host,options)
@@ -84,6 +144,14 @@ const proof = (text) => console.log('PASS',text)
 const assertNoKey = (data,label) => assert.ok(![key,rotated].some(value => JSON.stringify(data).includes(value)),label)
 const named = name => `${name}-${randomUUID()}`
 const live = process.env.CHIEF_STUDIO_LIVE_MODEL
+const liveLiaison = process.env.CHIEF_STUDIO_LIVE_LIAISON_MODEL
+async function acceptanceBrowser() {
+  if (!browser) {
+    const {chromium} = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
+    browser = await chromium.launch(process.env.CHIEF_CHROMIUM_PATH ? {executablePath:process.env.CHIEF_CHROMIUM_PATH} : {})
+  }
+  return browser
+}
 function connectFixtureMcp(host) {
   const script = fileURLToPath(new URL('./workspace-calendar-mcp-fixture.mjs',import.meta.url))
   const path = join(host.home,'profiles/web/cordis.patch.yml')
@@ -95,11 +163,17 @@ function connectFixtureMcp(host) {
   writeFileSync(path,stringify(patch))
 }
 try {
-  host = await acceptanceHost({probe:'connector-studio-probe.mjs',mobile:true,...live && {model:live},extraEnv:{
+  const model = live || liveLiaison
+  host = await acceptanceHost({probe:'connector-studio-probe.mjs',mobile:true,...model && {model},extraEnv:{
     NODE_OPTIONS:`--import=${startHook}`,NODE_EXTRA_CA_CERTS:cert,CHIEF_STUDIO_TRACE_FILE:trace,CHIEF_STUDIO_TEST_KEY:key,CHIEF_STUDIO_TEST_ROTATED:rotated,
-    ...live ? {CHIEF_STUDIO_LIVE_MODEL:'1'} : {DEEPSEEK_API_KEY:'synthetic-model-key',DSH_API_KEY:'synthetic-model-key'},
+    ...live ? {CHIEF_STUDIO_LIVE_MODEL:'1'} : !liveLiaison ? {DEEPSEEK_API_KEY:'synthetic-model-key',DSH_API_KEY:'synthetic-model-key'} : {},
+    ...liveLiaison && {CHIEF_STUDIO_LIVE_LIAISON:'1'},
+    ...workflow && {CHIEF_ACCEPTANCE_SCHEDULE_CLOCK:'1', CHIEF_STUDIO_WORKFLOW:JSON.stringify({words:workflowWords,fact:scheduledFact,order:scheduledOrder,discussion:scheduledDiscussion})},
   }})
-  if (!live) connectFixtureMcp(host)
+  if (model?.startsWith('openai-codex/')) {
+    const problem = await configureIsolatedCodex(host)
+    assert.ok(!problem, problem)
+  }
   await host.start()
   const {superhubScope:scope} = await host.api('/state')
   assert.ok(scope)
@@ -156,6 +230,171 @@ try {
     assert.ok(observed.some(row => row.path === '/v4/status/axle' && !row.hasAuth))
     proof(`真实 DSH 模型根据现场文档创建连接并取得业务回执（${live}）`)
   } else {
+    assert.deepEqual((await call('connections')).servers,[],'先验证宿主没有预设 MCP')
+    const {key:managedKey} = await keyWrite('connector-keys',{requestId:named('managed-key'),label:'网页笔记账号',value:key})
+    const mobilePassword = randomUUID()
+    await host.api('/settings/password',{password:mobilePassword})
+    const signIn = await fetch(host.mobileBase + '/login',{method:'POST',body:new URLSearchParams({password:mobilePassword}),redirect:'manual'})
+    assert.equal(signIn.status,303)
+    const mobileLogin = signIn.headers.getSetCookie().map(row => row.split(';',1)[0]).join('; ')
+    const mobile = {baseUrl:host.mobileBase,login:mobileLogin}
+    const {connector:managedStudio} = await call('connectors',{requestId:named('managed-studio'),
+      text:`帮我加一个网页托管 MCP，Streamable HTTP 地址 https://${managed}/mcp，Bearer 在密钥区，叫网页笔记账号。`},mobile)
+    const studioId = managedStudio.id
+    const proposed = await ready(studioId,view => view.mcp?.proposal,'原生制作对话生成托管 MCP 提案')
+    assert.deepEqual(proposed.mcp.proposal,{name:'flomo',url:`https://${managed}/mcp`,authentication:'bearer',credentialLabel:'网页笔记账号'})
+    assert.equal(managedRequests.length,0,'提案不能接触服务')
+    const connect = {requestId:named('managed-connect'),authorizationRevision:await revision(studioId),
+      name:'flomo',url:`https://${managed}/mcp`,authentication:'bearer',keyId:managedKey.id}
+    const denied = await action(studioId,'mcp',connect,{...mobile,login:'',raw:true})
+    assert.equal(denied.status,401)
+    const stale = await action(studioId,'mcp',{...connect,authorizationRevision:connect.authorizationRevision + 1},{...mobile,raw:true})
+    assert.equal(stale.status,409)
+    assert.equal(managedRequests.length,0,'登录或版本校验失败不能触发连接')
+    if (process.env.CHIEF_PLAYWRIGHT_PATH) {
+      const page = await (await acceptanceBrowser()).newPage({viewport:{width:390,height:844},isMobile:true})
+      try {
+        await page.goto(host.mobileBase)
+        await page.getByLabel('密码').fill(mobilePassword)
+        await button(page,'进入').click()
+        await page.goto(host.mobileBase + '/#v2?' + new URLSearchParams({scope,view:'connectors',item:studioId}))
+        await button(page,'添加 MCP 服务').click()
+        const dialog = page.getByRole('dialog',{name:'添加 MCP 服务',exact:true})
+        await dialog.getByLabel('服务名称').fill(connect.name)
+        await dialog.getByLabel('服务地址').fill(connect.url)
+        await dialog.getByLabel('认证方式').selectOption('bearer')
+        await dialog.getByLabel('选择密钥').selectOption(managedKey.id)
+        const [response] = await Promise.all([
+          page.waitForResponse(response => response.request().method() === 'POST'
+            && new URL(response.url()).pathname.endsWith('/' + studioId + '/mcp')),
+          button(dialog,'连接并授权').click(),
+        ])
+        assert.ok(response.ok())
+        assertNoKey(response.request().postDataJSON(),'网页创建发给宿主的是别名 ID')
+        await button(page,'MCP 服务详情').click()
+        const details = page.getByRole('dialog',{name:'MCP 服务',exact:true})
+        await details.getByText(/已发现的工具（/).click()
+        await details.getByRole('list',{name:'已发现的工具'}).getByText(/memo_search/).waitFor()
+      } finally { await page.close() }
+    } else {
+      await action(studioId,'mcp',connect,mobile)
+    }
+    const connected = await ready(studioId,view => {
+      if (view.mcp?.connection?.status === 'failed') throw Error(view.mcp.connection.problem ?? 'MCP 连接失败')
+      return view.mcp?.connection?.status === 'connected' && view.mcp.connection.tools.some(name => name.endsWith('memo_search'))
+    },'网页版连接已发现受保护的 MCP 工具')
+    assert.deepEqual((await call('connections')).servers,[],'私有 MCP 不进入宿主公开清单')
+    assertNoKey(connected,'连接状态只能携带别名')
+    assert.equal(connected.mcp.connection.direct,true)
+    assert.ok(observed.some(row => row.service === managed && row.hasOriginal))
+    assert.ok(observed.filter(row => row.service === managed).every(row => row.hasOriginal),'出站请求使用已确认的宿主别名')
+    const catalog = await action(studioId,'skills',undefined,mobile)
+    const skill = catalog.skills.find(row => row.name === 'fixture-note-summary')
+    assert.ok(skill,'原生 DSH Skill 应在网页目录中可选')
+    const selection = await action(studioId,'skills',{name:skill.name,selection:skill.selection,
+      requestId:named('managed-skill'),authorizationRevision:await revision(studioId)},mobile)
+    assert.equal(selection.connector.skillName,skill.name)
+    assert.equal(managedRequests.filter(row => row.method === 'tools/call').length,0,'连接和选择 Skill 不能自行发起业务操作')
+    const tool = connected.mcp.connection.tools.find(name => name.endsWith('memo_search'))
+    const requestBody = {requestId:named('managed-read'),text:'请搜索验收样本并总结。',
+      mcpCall:{tool,arguments:{query:'验收样本'}}}
+    await action(studioId,'messages',requestBody,mobile)
+    const summarized = await ready(studioId,view => view.messages.some(row => row.role === 'dsh'
+      && row.text === '已根据本次返回的合成笔记整理摘要。'),'DSH 在原对话直接使用工具和实际结果')
+    const receipt = summarized.connector.lastRun
+    assert.equal(receipt.status,'succeeded')
+    assert.equal(summarized.connector.candidate,undefined)
+    assert.deepEqual(managedRequests.filter(row => row.method === 'tools/call'),[
+      {method:'tools/call',tool:'memo_search',arguments:{query:'验收样本'}},
+    ])
+    assertNoKey(summarized,'总结只收到脱敏后的业务结果')
+    await action(studioId,'messages',requestBody,mobile)
+    assert.equal(managedRequests.filter(row => row.method === 'tools/call').length,1,'重试同一主人消息不能再次读取服务')
+    await host.stop()
+    await host.start()
+    const reopened = await ready(studioId,view => view.mcp?.connection?.status === 'connected','MCP 登记随原对话重启恢复')
+    assert.equal(reopened.connector.lastRun.id,receipt.id)
+    assert.equal(reopened.connector.skillName,skill.name)
+    assert.equal(managedRequests.filter(row => row.method === 'tools/call').length,1,'恢复只重连，不能重放业务调用')
+
+    if (workflow) writeFileSync(join(host.brain,'people','fixture-mentor.md'),
+      '---\nname: 顾青舟\norganization: 海岬编辑部\n---\n\n## 事实\n- 曾在海岬编辑部担任评审。\n')
+    const initialPeople = readdirSync(join(host.brain,'people'))
+    const chatPath = '/chat?scope=' + encodeURIComponent(scope)
+    const liaisonChat = await host.api(chatPath)
+    const initiative = {scope,sessionId:liaisonChat.sessionId,requestId:named('liaison-connector'),text:liaisonRequest}
+    await host.api(chatPath,initiative)
+    const reported = await until(async () => {
+      const state = await host.api(chatPath)
+      if (state.messages.some(row => row.text.includes('没有可用的 flomo 读取工具'))) throw Error('旧候选：接口人看不到已启用的链接器。')
+      return state.messages.find(row => row.profileImports?.length && row.text)
+    },'接口人通过已验证的链接器取得人物资料核对回执',liveLiaison ? 150_000 : 30_000)
+    const result = (await detail(studioId)).connector.lastRun
+    assert.equal(result.status,'succeeded')
+    assert.notEqual(result.id,receipt.id)
+    const calls = managedRequests.filter(row => row.method === 'tools/call')
+    assert.equal(calls.length,2,'原对话与接口人各发出一次实际请求')
+    assert.equal(calls[1].tool,'memo_search')
+    assert.equal(calls[1].arguments.start_date,weekStart)
+    assert.equal(calls[1].arguments.end_date,today)
+    assertNoKey(reported,'接口人回复只能使用业务结果')
+    const profileId = reported.profileImports[0].importId
+    const review = await until(async () => {
+      const profile = (await call('profile/imports/'+profileId)).record
+      if (profile.status === 'failed') throw Error(profile.issue)
+      return profile.status === 'review' && profile
+    },'真实来源的资料核对条目')
+    assertNoKey(review,'资料核对不得带宿主凭据')
+    assert.equal(review.source,'flomo')
+    assert.equal(review.connector.receiptId,result.id)
+    assert.ok(review.text.includes(liaisonFact),'真实服务引句可核对')
+    assert.deepEqual(readdirSync(join(host.brain,'people')),initialPeople,'资料核对之前保持人物档案状态')
+    const fact = review.items.find(item => item.category === 'person' && item.subject === '顾青舟')
+    assert.ok(fact && fact.quote === liaisonFact)
+    if (!workflow && process.env.CHIEF_PLAYWRIGHT_PATH) {
+      const page = await (await acceptanceBrowser()).newPage({viewport:{width:390,height:844},isMobile:true})
+      try {
+        await page.goto(host.mobileBase)
+        await page.getByLabel('密码').fill(mobilePassword)
+        await button(page,'进入').click()
+        await button(page,/^一句话交办(，|$)/).click()
+        await button(page.getByRole('dialog',{name:'接口人'}),'核对资料').click()
+        await page.getByRole('heading',{name:'核对资料',exact:true}).waitFor()
+        assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(4)).get('item'),profileId)
+        await button(page,'采纳').click()
+        await until(async () => (await call('profile/imports/'+profileId)).record.items.some(item => item.id === fact.id && item.status === 'saved'),
+          '接口人回复中的核对按钮可采纳人物事实')
+      } finally { await page.close() }
+    } else if (!workflow) {
+      const decision = {requestId:named('save-liaison-profile'),expectedVersion:fact.version,action:'save',
+        text:fact.text,targetId:'new',expectedTargetVersion:0}
+      const savedProfileItem = await call(`profile/imports/${profileId}/items/${fact.id}`,decision)
+      assert.equal(savedProfileItem.status,'saved')
+    }
+    if (!workflow) assert.ok(readdirSync(join(host.brain,'people')).filter(entry => !initialPeople.includes(entry))
+      .some(entry => readFileSync(join(host.brain,'people',entry),'utf8').includes('顾青舟负责汇总这次评审反馈。')))
+    await host.api(chatPath,initiative)
+    assert.equal(managedRequests.filter(row => row.method === 'tools/call').length,2,'重放接口人原话不重复请求服务')
+    const routed = readFileSync(trace,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row => row.kind === 'liaison-model')
+    assert.ok(routed.length && routed.some(row => row.tools.includes('chief_connectors')))
+    assert.ok(routed.every(row => !row.echo && !row.tools.some(name => name.startsWith('mcp__'))))
+    proof(`接口人复用已确认的链接器，最近一周查询与有来源的人物核对通过${liveLiaison ? '（真实模型）' : ''}`)
+
+    const serviceCalls = () => managedRequests.filter(row => row.method === 'tools/call')
+    const afterRevoke = workflow && await connectorWorkflowCase({host,scope,call,serviceCalls,profileId,real:!!liveLiaison,
+      dailyFixture:(date,kind) => { scheduledDate=date; scheduledCase=kind }})
+    const callsBeforeRevoke = serviceCalls().length
+    await call(`connector-keys/${managedKey.id}/delete`,{requestId:named('managed-delete')})
+    await until(async () => ['failed','disconnected'].includes((await detail(studioId)).mcp?.connection?.status),'撤销密钥后旧 DSH 连接停止使用')
+    await host.api(chatPath,{scope,sessionId:liaisonChat.sessionId,requestId:named('liaison-after-revoke'),text:recheckRequest})
+    await until(async () => (await host.api(chatPath)).messages.some(row => row.text==='flomo 连接已不可用。'),'接口人的目录反映撤销')
+    if (afterRevoke) await afterRevoke()
+    assert.equal(serviceCalls().length,callsBeforeRevoke)
+    connectFixtureMcp(host)
+    await host.stop()
+    await host.start()
+    proof('密码保护的独立网页从零创建远程 MCP，复用原生 Skill，直接调用一次并总结，重启及撤权通过')
+
     const {key:saved} = await keyWrite('connector-keys',{requestId:named('key'),label:'验收工作账号',value:key})
     assertNoKey(saved,'密钥写入响应只有元数据')
     assert.equal(saved.configured,true)
@@ -262,8 +501,7 @@ try {
   }
 
   if (process.env.CHIEF_PLAYWRIGHT_PATH) {
-    const {chromium} = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
-    browser = await chromium.launch(process.env.CHIEF_CHROMIUM_PATH ? {executablePath:process.env.CHIEF_CHROMIUM_PATH} : {})
+    await acceptanceBrowser()
     const errors = []
     const desktop = await browser.newPage({viewport:{width:1440,height:980}})
     desktop.on('pageerror',error => errors.push(error.message))
