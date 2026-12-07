@@ -27,7 +27,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { acceptanceHost, delay, until } from './acceptance-host.mjs'
+import { execFileSync } from 'node:child_process'
+import { acceptanceHost, configureIsolatedCodex, delay, until } from './acceptance-host.mjs'
 import { slotKey } from '../src/core/clock.ts'
 import { ScheduleStore } from '../src/dsh/schedules.ts'
 
@@ -608,18 +609,6 @@ const CASES = picked.length || scenario !== 'all' ? allCases.filter(item => incl
 /** Cases that enter the pass table; with --case the prerequisite turns only set up the conversation. */
 const SCORED = picked.length ? CASES.filter(item => picked.includes(item.id)) : CASES
 
-/** The isolated host may only ever use the owner's current access token; the refresh token is replaced. */
-async function codexCredentials(home) {
-  const yaml = (await import('yaml')).default
-  const doc = yaml.parse(readFileSync(CREDENTIALS, 'utf8'))
-  const payload = doc?.records?.['codex-subscription/accounts']?.payload
-  const active = payload?.accounts?.find(row => row.id === payload.activeId) ?? payload?.accounts?.[0]
-  if (!active?.credential?.access) return '日常 DSH 没有已登录的 Codex 订阅'
-  if (active.credential.expires - Date.now() < 2 * 3600_000) return 'Codex 订阅的访问令牌两小时内到期（隔离宿主不允许刷新）'
-  const isolated = { ...payload, activeId: active.id, accounts: [{ ...active, credential: { ...active.credential, refresh: 'isolated-eval-refresh-disabled' } }] }
-  writeFileSync(join(home, '.credentials.yaml'), yaml.stringify({ version: 1, records: { 'codex-subscription/accounts': { kind: 'grant', payload: isolated } } }), { mode: 0o600 })
-}
-
 async function startHost(model) {
   const host = await acceptanceHost({ keep: KEEP_FAILED, probe: 'liaison-core-probe.mjs', directory: process.env.CHIEF_ROUTING_DIR || join(homedir(), '.cache', 'chief-acceptance'), model,
     extraEnv: { CHIEF_ACCEPTANCE_REAL_MODEL: '1', ...(CASES.some(item => item.orderEnd) && { CHIEF_ACCEPTANCE_SCHEDULE_CLOCK: '1' }) } })
@@ -633,11 +622,8 @@ async function startHost(model) {
 async function configureHost(host, model) {
   // A fresh brain's built-in schedules (早报、晚报 off; weekly experience on Sunday evening) leave owner turns alone.
   if (model.startsWith('openai-codex/')) {
-    host.install('dsh-codex-subscription@3.2.24')
-    const problem = await codexCredentials(host.home)
-    if (problem) { rmSync(host.work, { recursive: true, force: true }); return { problem } }
-    const patch = join(host.home, 'profiles/web/cordis.patch.yml')
-    writeFileSync(patch, `${readFileSync(patch, 'utf8')}- id: codex-subscription\n  config:\n    defaultReasoningEffort: high\n`, { mode: 0o600 })
+    const problem = await configureIsolatedCodex(host, CREDENTIALS)
+    if (problem) { await host.dispose(); return { problem } }
   }
   projectRoot = join(host.work, 'projects')
   for (const name of ['landing', 'landing-api']) mkdirSync(join(projectRoot, name), { recursive: true, mode: 0o700 })
@@ -854,7 +840,8 @@ for (const row of table) console.log(`| ${row.said} | ${row.expect} | ${row.pass
 console.log(`总计 ${total}/${all}（${Math.round(total / all * 100)}%）`)
 if (process.env.CHIEF_ROUTING_EVIDENCE) {
   mkdirSync(dirname(process.env.CHIEF_ROUTING_EVIDENCE), { recursive: true })
-  writeFileSync(process.env.CHIEF_ROUTING_EVIDENCE, JSON.stringify({ checkedAt: new Date().toISOString(), host: 'DSH 0.2.2-rc.1', model, note, candidate: process.env.CHIEF_ACCEPTANCE_PACKAGE, table, runs }, null, 2))
+  const hostVersion = execFileSync('dsh', ['--version'], {encoding:'utf8'}).trim()
+  writeFileSync(process.env.CHIEF_ROUTING_EVIDENCE, JSON.stringify({ checkedAt: new Date().toISOString(), host: 'DSH ' + hostVersion, model, note, candidate: process.env.CHIEF_ACCEPTANCE_PACKAGE, table, runs }, null, 2))
 }
 if (table.some(row => !row.ok)) {
   if (KEEP_FAILED) for (const run of runs.filter(run => run.turns.some(turn => !turn.pass))) console.log('未通过的隔离宿主保留在', run.host)

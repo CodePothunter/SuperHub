@@ -177,7 +177,7 @@ try {
   codexStaff(host.brain)
   writeFileSync(join(host.brain,'me.md'), '# 关于我\n\n## 工作偏好\n\n负责人已确认的试点偏好。\n')
   mkdirSync(join(host.brain,'people'),{recursive:true})
-  writeFileSync(join(host.brain,'people','trial-lin.md'), '---\nname: 试点联系人林老师\norganization: 客户团队\ninfluence: high\n---\n\n## 画像\n\n是试点的资料对接人。\n')
+  writeFileSync(join(host.brain,'people','trial-lin.md'), '---\nname: 试点联系人林老师\naliases: ["纸鸢七号"]\norganization: 客户团队\ninfluence: high\n---\n\n## 画像\n\n是试点的资料对接人。\n')
   connectTestCalendar(host)
   await host.start()
   const password = randomUUID()
