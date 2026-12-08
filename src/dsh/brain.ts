@@ -267,17 +267,19 @@ export class BrainRepo implements Brain {
     try {
       // 自己写过的路径：存在的要加，被删掉的（例如幕僚退休时移走的角色卡）也要把删除记下来，所以已被 git 跟踪的也算
       const ownPaths = own.map(([path]) => path)
-      const tracked = ownPaths.length ? new Set((await exec('git', ['-c', 'core.quotePath=false', 'ls-files', '--', ...ownPaths], { cwd: this.root })).stdout.split('\n').filter(Boolean)) : new Set<string>()
+      const literal = (path: string) => ':(top,literal)' + path
+      const tracked = ownPaths.length ? new Set((await exec('git', ['ls-files', '-z', '--', ...ownPaths.map(literal)], { cwd: this.root })).stdout.split('\0').filter(Boolean)) : new Set<string>()
       // Old brains keep their existing ignore rules. This pathspec also protects their pending import material.
-      const paths = all ? ['.'] : [...STAFF_WRITABLE.filter(p => existsSync(join(this.root, p))), ...ownPaths.filter(p => existsSync(join(this.root, p)) || tracked.has(p))]
+      const paths = all ? ['.'] : [...STAFF_WRITABLE.filter(p => existsSync(join(this.root, p))), ...ownPaths.filter(p => existsSync(join(this.root, p)) || tracked.has(p)).map(literal)]
       if (!paths.length) return
       const excluded = PRIVATE_OPS.map(name => ':(top,exclude)ops/' + name)
       await exec('git', ['-c', 'core.quotePath=false', 'add', '-A', '--', ...paths, ...excluded], { cwd: this.root })
-      const { stdout } = await exec('git', ['diff', '--cached', '--name-only'], { cwd: this.root })
-      if (!stdout.trim()) return
+      const { stdout } = await exec('git', ['diff', '--cached', '--no-renames', '--name-only', '-z', '--', ...paths, ...excluded], { cwd: this.root })
+      const changed = stdout.split('\0').filter(Boolean)
+      if (!changed.length) return
       const subject = messages.length === 1 ? messages[0]! : `${messages[0]} 等 ${messages.length} 项`
       const body = messages.length > 1 ? `\n\n${messages.map(m => `- ${m}`).join('\n')}` : ''
-      await exec('git', ['commit', '-q', '-m', `chief: ${subject}${body}`], { cwd: this.root })
+      await exec('git', ['commit', '-q', '--only', '-m', `chief: ${subject}${body}`, '--', ...changed.map(literal)], { cwd: this.root })
     } finally {
       // 提交完成（或失败）后才从待提交集合移除，期间这些文件不会被误报为"受保护文件被改动"。
       // 提交期间又被写过的文件（序号变了）留给下一次提交。

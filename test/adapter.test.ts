@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -133,6 +133,27 @@ describe('接口人对话', () => {
 
 import { execFileSync } from 'node:child_process'
 describe('第二大脑的 git 提交', () => {
+  it('只提交实际改动的资料，文件名里的方括号按原样处理', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'brain-files-'))
+    const git = (...args: string[]) => execFileSync('git', args, { cwd:root, encoding:'utf8' })
+    git('init', '-q')
+    git('config','user.name','fixture')
+    git('config','user.email','fixture@example.test')
+    mkdirSync(join(root,'notes'))
+    for (const name of ['notes/[ab].md','notes/a.md','goals.md']) writeFileSync(join(root,name),'before\n')
+    git('add','.')
+    git('commit','-qm','initial')
+    writeFileSync(join(root,'goals.md'),'owner staged\n')
+    git('add','goals.md')
+    writeFileSync(join(root,'notes/a.md'),'separate edit\n')
+    unlinkSync(join(root,'notes/[ab].md'))
+    const brain = new BrainRepo(root)
+    brain.commit('接口人整理资料', {paths:['notes/[ab].md']})
+    await brain.flush()
+    expect(git('diff-tree','--no-commit-id','--name-status','-r','HEAD').trim()).toBe('D\tnotes/[ab].md')
+    expect(git('diff','--cached','--name-only').trim()).toBe('goals.md')
+    expect(git('diff','--name-only').trim()).toBe('notes/a.md')
+  })
   it('幕僚退休：角色卡的移动作为一次完整提交（删除也记下）', async () => {
     const root = mkdtempSync(join(tmpdir(), 'brain-git-'))
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, encoding: 'utf8' })

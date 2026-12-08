@@ -1,4 +1,7 @@
-import { HISTORY_KINDS, LIBRARY_TYPE_LABELS, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
+import { lstatSync } from 'node:fs'
+import { basename, dirname, extname, join } from 'node:path'
+import { validId } from '../core/poc.ts'
+import { HISTORY_KINDS, historyItemId, LIBRARY_TYPE_LABELS, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
 import { materialTextKey, type MaterialFilters } from '../core/workspace-materials.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
@@ -27,12 +30,14 @@ function personOrder(a: HistoryItem, b: HistoryItem) {
 }
 
 export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pick<WorkspaceMaterials,'historyItems'|'historyMatches'|'filterOptions'>): Route & {
-  personName(id:string):string|undefined; personDetail(id:string):Promise<HistoryDetail>; dispose(): void
+  personName(id:string):string|undefined; personDetail(id:string):Promise<HistoryDetail>
+  sourceChanged(relativePath:string, present:boolean):Promise<void>; dispose(): void
 } {
   const { scope } = deps
   const store = new WorkspaceHistoryStore(deps.brain.root,scope)
   let disposed = false
   let updating: Promise<void> = Promise.resolve()
+  let changesDuringImport: Map<string,boolean> | undefined
   const current = () => { if (disposed) workspaceError(409,'第二大脑已切换，请重新打开资料') }
 
   function update<T>(run: () => T | Promise<T>) {
@@ -83,6 +88,7 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
       index.entries[sourceId] = row
     }
     current()
+    for (const [sourceId,present] of changesDuringImport ?? []) markSource(index,sourceId,present)
     receipt.total = Object.values(index.entries).filter(visibleHistorySnapshot).length
     if (receipt.total > sources.size) receipt.retained = receipt.total - sources.size
     index.importedAt = receipt.importedAt
@@ -92,7 +98,35 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
   }
   function importHistory(id: unknown) {
     if (typeof id !== 'string' || !requestIdPattern.test(id)) return workspaceError(400,'请提供有效的导入请求标识')
-    return update(() => capture(id))
+    return update(async () => {
+      changesDuringImport = new Map()
+      try { return await capture(id) }
+      finally { changesDuringImport = undefined }
+    })
+  }
+
+  function markSource(index: HistoryIndex, sourceId: string, present: boolean) {
+    const snapshot = index.entries[sourceId]
+    if (!visibleHistorySnapshot(snapshot) || Boolean(snapshot.sourceRemoved) === !present) return false
+    if (present) delete snapshot.sourceRemoved
+    else snapshot.sourceRemoved = true
+    return true
+  }
+
+  /** Only the people directory overlays saved snapshots onto live files. Other views already distinguish the two. */
+  async function sourceChanged(relativePath: string, present: boolean) {
+    if (dirname(relativePath) !== 'people' || extname(relativePath) !== '.md') return
+    const person = basename(relativePath,'.md')
+    if (!validId(person)) return
+    // The runtime may have closed this view while an already-authorized file write is finishing.
+    // Its native result belongs to this store until the file service is drained and the brain lock is released.
+    const file = lstatSync(join(deps.brain.root,relativePath),{throwIfNoEntry:false})
+    if (present ? !file?.isFile() : file !== undefined) return
+    const sourceId = historyItemId('person',person)
+    // Persist before yielding from the DSH observation. A running import also has an unpublished snapshot.
+    changesDuringImport?.set(sourceId,present)
+    const index = store.load()
+    if (markSource(index,sourceId,present)) store.save(index)
   }
   function deleteHistory(id: string, requestId: unknown) {
     if (typeof requestId !== 'string' || !requestIdPattern.test(requestId)) return workspaceError(400,'请提供有效的资料删除请求标识')
@@ -159,7 +193,8 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
     try {
       const imported = store.load().entries
       for (const snapshot of onlyId ? [imported[onlyId]] : Object.values(imported)) {
-        if (visibleHistorySnapshot(snapshot) && snapshot.item.kind === 'person') entries.set(snapshot.item.id,{ item:snapshot.item, snapshot })
+        if (!visibleHistorySnapshot(snapshot) || snapshot.item.kind !== 'person' || (!onlyId && snapshot.sourceRemoved)) continue
+        entries.set(snapshot.item.id,{ item:snapshot.item, snapshot })
       }
     } catch { issues.push('暂时无法读取已导入的人物。') }
     try {
@@ -233,5 +268,5 @@ export function workspaceHistoryRoutes(deps: HistoryDependencies, materials?: Pi
     }
     return workspaceError(404,'没有这个历史资料操作')
   }
-  return Object.assign(route,{ personName,personDetail,dispose() { disposed = true } })
+  return Object.assign(route,{ personName,personDetail,sourceChanged,dispose() { disposed = true } })
 }

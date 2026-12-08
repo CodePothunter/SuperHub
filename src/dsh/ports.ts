@@ -34,6 +34,9 @@ export interface Agent {
     append?(type: string, data: unknown): unknown
   }
   readonly ctx?: {
+    /** Mount an official tool plugin in this agent's Cordis scope only. */
+    plugin?(plugin: object, config: object): { await(): Promise<unknown>; dispose(): Promise<void> }
+    effect?(setup: () => () => void): void
     systemPrompt?: {
       section(section: { name: string; order: number; text: string | (() => string); interpolate?: boolean }): () => void
       context?(context: {name: string; order: number; text: () => string; interpolate?: boolean; required?: boolean}): () => void
@@ -154,6 +157,7 @@ export type PreToolDecision = { kind: 'allow' } | { kind: 'deny'; reason: string
 export interface NativeToolCall {
   readonly name: string
   readonly callId: string
+  readonly token?: symbol
   readonly agent?: Agent
   readonly arguments: unknown
   readonly signal: AbortSignal
@@ -161,6 +165,8 @@ export interface NativeToolCall {
 
 /** dsh-tools */
 export interface ToolExecution { readonly signal: AbortSignal; readonly agent?: Agent; readonly callId?: string }
+/** The local rc.5 filesystem provider resolves targetKey to the canonical host path. */
+export interface NativeFileTarget { readonly targetKey: string; readonly displayPath: string }
 export interface Tools {
   /** 某个视角（不传是全局，传 Agent 是它限制之后的视角）下能看到的工具定义。 */
   get?(name: string, scope?: unknown): object | undefined
@@ -169,7 +175,7 @@ export interface Tools {
   /** Host service invocation through the normal tool execution pipeline, outside an agent turn. */
   execute?(input: {signal: AbortSignal; calls: {type: 'tool-call'; id: string; name: string; arguments: string}[]}): Promise<{results: readonly {result: {isError: boolean; value?: unknown}}[]}>
   /** 执行前拦截：返回字符串表示拒绝这次调用（模型会看到这句话）。不管工具注册在哪个作用域都生效。 */
-  guard?(guard: (execution: { readonly name: string; readonly callId?: string; readonly agent?: { readonly id: string }; readonly arguments?: unknown }) => string | undefined): () => void
+  guard?(guard: (execution: { readonly name: string; readonly callId?: string; readonly token?: symbol; readonly agent?: Agent; readonly arguments?: unknown }) => string | undefined): () => void
   register(definition: {
     name: string
     description: string
@@ -285,7 +291,9 @@ export interface HostContext {
   get(name: 'agentTeams'): NativeTeams | undefined
   get(name: 'connection'): Connection | undefined
   get(name: 'approval'): { config: { policy?: 'ask' | 'never' }; overrideOf(session: NonNullable<Agent['session']>): 'ask' | 'never' | undefined; setPolicy(agent: Agent, policy: 'ask' | 'never'): void } | undefined
-  get(name: 'workingDirectory'): { get(session: NonNullable<Agent['session']>): string } | undefined
+  get(name: 'workingDirectory'): { get(session: NonNullable<Agent['session']>): string; set?(agent:Agent,path:string):Promise<string> } | undefined
+  get(name: 'fs'): { resolve(path: string, options: {cwd: string; signal?: AbortSignal}): Promise<NativeFileTarget> } | undefined
+  get(name: 'profileContext'): { installAnchor: string } | undefined
   /** dsh-sandbox-policy：按会话解析文件沙箱模式（会话覆盖 > 部署默认）。 */
   get(name: 'sandboxPolicy'): { resolve(request?: { session?: NonNullable<Agent['session']> }): { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } } | undefined
   get(name: 'subprocess'): Subprocess | undefined
@@ -301,7 +309,10 @@ export interface HostContext {
   on?(name: 'llm/stream', listener: (options: LlmToolRequest, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>, options?: {prepend?: boolean}): () => void
   on?(name: 'tools/execute', listener: (call: NativeToolCall, next: () => Promise<unknown>) => Promise<unknown>): () => void
   /** 工具执行前的策略瀑布（dsh-tools pipeline）：可等待；`deny` 的理由给模型看，之后不再执行 guard 与工具体。 */
-  on?(name: 'tools/pre-execute', listener: (call: NativeToolCall, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>): () => void
+  on?(name: 'tools/pre-execute', listener: (call: NativeToolCall, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>, options?: {prepend?: boolean}): () => void
+  on?(name: 'fs/write-intent' | 'fs/edit-intent' | 'fs/delete-intent', listener: (target: NativeFileTarget, actor: NativeToolCall | undefined, next: () => unknown) => unknown, options?: {prepend?: boolean}): () => void
+  on?(name: 'fs/observed', listener: (target: NativeFileTarget, observation: {kind:'present'|'absent'}, actor: NativeToolCall | undefined) => void): () => void
+  on?(name: 'working-directory/access', listener: (request:{agent:Agent; path:string|null; signal:AbortSignal}, next:() => Promise<string>) => Promise<string>, options?:{prepend?:boolean}): () => void
   on?(name: 'approval/request', listener: (request: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>, options?: { prepend?: boolean }): () => void
   effect(fn: () => (() => void | Promise<void>) | void): void
 }

@@ -29,7 +29,8 @@ import { inboxDispatchState, LIAISON_HISTORY_MAX, LIAISON_PROMPT, LiaisonChat, o
 import { LiaisonTraces, liaisonEditError, liaisonRotationHistory, workspaceCarryEvents } from './liaison-traces.ts'
 import { chatAttachmentError, ChatAttachments } from './chat-attachments.ts'
 import { registerCodexApprovals, type CodexApprovalConfig } from './codex-approvals.ts'
-import { contextTokens, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
+import { contextTokens, deniedLiaisonTool, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
+import { fileAccessUnavailable, installLiaisonFiles, liaisonFileTool } from './liaison-files.ts'
 import { applySelection, backgroundSelection, canonicalSelection, contextWindow, liaisonSelection } from './models.ts'
 import type { BackgroundRole } from '../core/model-roles.ts'
 import { Worklines } from './worklines.ts'
@@ -151,10 +152,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
   mkdirSync(join(root, 'ops'), { recursive: true })
   const brainScope = workspaceScope(root)
   const releaseLock = acquireLock(root)
-  const releases: (() => void)[] = []
+  const releases: (() => void | Promise<void>)[] = []
   let releaseManagedMcp: (() => Promise<void>) | undefined
+  let releaseLiaisonFiles: (() => Promise<void>) | undefined
   const releaseResources = async () => {
-    for (const release of releases.splice(0).reverse()) { try { release() } catch { /* 释放失败不影响其他 */ } }
+    await releaseLiaisonFiles?.()
+    for (const release of releases.splice(0).reverse()) { try { await release() } catch { /* 释放失败不影响其他 */ } }
     await releaseManagedMcp?.()
   }
   let stopEngine: (() => void) | undefined
@@ -467,12 +470,27 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
      * 执行拦截安装失败时立即报告，注册表屏蔽无法覆盖会话自己的工具。
      */
     let guarded = false
+    let liaisonActive = true
+    let fileIndexReady = false
+    let liaisonFiles: ReturnType<typeof installLiaisonFiles>
     try {
-      const off = ctx.tools.guard?.(liaisonGuard(isLiaison, undefined, id => id !== hqSession() && traces.nativeIds().has(id)))
+      const off = ctx.tools.guard?.(liaisonGuard(isLiaison, undefined, id => id !== hqSession() && traces.nativeIds().has(id),
+        call => liaisonFiles ? liaisonFiles.guard(call) : fileAccessUnavailable))
       if (off) { releases.push(off); guarded = true }
     } catch (error) { ctx.logger.warn('接口人的工具拦截没装上：%s', String(error)) }
-    if (!guarded) flag('接口人的执行时工具拦截未启用。请在修复前关闭手机访问；沙箱可能仍提供命令或写文件工具。')
-    const toolVisibility = new LiaisonToolVisibility(ctx.tools, isLiaison)
+    if (!guarded) flag('宿主未提供接口人执行守卫，接口人会话暂不可用。')
+    if (guarded) liaisonFiles = installLiaisonFiles(ctx, {root, isLiaison, owner: agent => {
+      if (!fileIndexReady || !liaisonActive || agent.id !== hqSession()) return
+      const source = nativeIntakeSource(agent.session?.snapshotEvents() ?? [])
+      if (!source) return
+      return {requestId:source.requestId, operation:superhub.ownerTurnOrigin(source)?.operation}
+    }, patchUnavailable: reason => flag(`DSH 原生批量编辑暂不可用，仍可查看和逐项编辑资料。${reason}`), changed(path, present) {
+      brain.commit('接口人整理资料', {paths:[path]})
+      void historyRoutes.sourceChanged(path, present).catch(error => flag(`资料索引更新失败：${String(error)}`))
+    }})
+    releaseLiaisonFiles = liaisonFiles?.dispose
+    const toolVisibility = new LiaisonToolVisibility(ctx.tools, isLiaison,
+      name => liaisonFileTool(name) ? !liaisonFiles : deniedLiaisonTool(name))
     releases.push(() => toolVisibility.dispose())
     let requestAudit: LiaisonToolStatus['requestAudit'] = 'unavailable'
     try {
@@ -503,6 +521,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     }))
 
     const openLiaison = async (sessionId: string, createMissing = false): Promise<Agent> => {
+      if (!guarded) throw Error('接口人执行守卫未就绪，请检查 DSH 宿主。')
       let result = await ctx.sessionController.resolveAgent(sessionId)
       if ('error' in result) {
         if (!createMissing || result.error.code !== 'session/not-found') throw new Error(`接口人会话不可用：${result.error.code}`)
@@ -518,6 +537,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         if (renamed && typeof renamed === 'object' && 'error' in renamed) ctx.logger.warn('接口人会话改名失败：%o', renamed)
       }
       const agent = result.agent
+      if (sessionId === hqSession()) await liaisonFiles?.attach(agent)
       if (!briefed.has(agent)) {
         briefed.add(agent)
         try {
@@ -560,7 +580,6 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       return agent
     }
     const hq = () => openLiaison(hqSession(), !traces.binding)
-    let liaisonActive = true
     releases.push(() => { liaisonActive = false })
     const chat = new LiaisonChat(ctx.sessionController, parts, hq,
       () => [
@@ -1219,6 +1238,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     })
     releases.push(() => materials.dispose())
     const historyRoutes = workspaceHistoryRoutes({brain,rooms,roster,goals,scope:brainScope}, materials)
+    fileIndexReady = true
     releases.push(() => historyRoutes.dispose())
     const dialogue = createV2DialogueSource({ ctx, root, scope: brainScope, codex: opts.codex, gate, internalDirectories: [chiefHome], experience,
       onCodingResult(result) {
