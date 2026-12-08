@@ -10,6 +10,7 @@
  *      交接只需要最近的原话和"去哪里查"，不再让模型另写交接笔记。
  */
 import { MEMORY_STORE_REFUSAL, touchesMemoryStore } from '../core/personal-memory.ts'
+import { fileAccessUnavailable, liaisonFileTool } from './liaison-files.ts'
 import type { ChatMessage } from './chat.ts'
 import type { Agent, LlmToolRequest, PendingInput, SessionEventLike, Tools } from './ports.ts'
 
@@ -19,7 +20,7 @@ import type { Agent, LlmToolRequest, PendingInput, SessionEventLike, Tools } fro
  * 接口人不能用的工具：
  *   - 只在 DSH 原生界面里显示的交互（弹窗提问、展示页）：作战台和手机上看不到，会让对话卡住；
  *   - 绕过工单的派活方式（临时子代理、团队、目标、内置定时）：幕僚团的活一律走 chief_inbox，才能被追踪和核验；
- *   - 直接写文件、跑命令、管插件：花名册只经 chief_record 写入，机器上的事交给工程师幕僚，插件由主人自己管。
+ *   - 跑命令和管理插件属于宿主。DSH 文件工具只有在当前第二大脑的资料范围校验启用后才开放。
  *     手机能经公网端口跟接口人说话，接口人手里不能有 shell。
  */
 export const LIAISON_DENY = [
@@ -27,7 +28,7 @@ export const LIAISON_DENY = [
   'subagent', 'subagent_fork', 'subagent_claude_code', 'subagent_codex', 'spawn_teammate', 'send_message', 'wait_agent', 'interrupt_agent', 'list_agents',
   'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update', 'workflow',
   'create_goal', 'update_goal', 'get_goal', 'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
-  'write', 'edit', 'bash', 'pwsh', 'job_output', 'job_kill',
+  'write', 'edit', 'apply_patch', 'bash', 'pwsh', 'job_output', 'job_kill',
 ] as const
 
 /** 远程操作、后台命令与直接派活的整类工具；新挂载的执行器也适用。 */
@@ -44,8 +45,8 @@ export function hasRawConnectorHistory(history?: LlmToolRequest['toolHistory']):
     || history.updates.some(update => update.additions.some(tool => tool.name.startsWith('mcp__'))))
 }
 
-/** 这几样一旦漏掉，接口人就能绕过花名册直接改文件或跑命令：限制没生效时必须报警。 */
-export const MUST_DENY = ['write', 'edit', 'bash', 'pwsh'] as const
+/** 宿主命令不属于接口人的资料工具。 */
+export const MUST_DENY = ['bash', 'pwsh'] as const
 
 /**
  * 只保留本机真实注册了的工具名。DSH 的 restrict() 对不认识的名字会整体抛错，
@@ -62,21 +63,23 @@ export function knownDeny(exists: (name: string) => boolean, deny: readonly stri
  * 只拦接口人自己（各段会话）；接口人派出的幕僚照常有自己的工具。
  */
 export function liaisonGuard(isLiaison: (id: string) => boolean, deny: readonly string[] = LIAISON_DENY,
-  inactive?: (id: string) => boolean) {
+  inactive?: (id: string) => boolean, files?: (call: {name:string; agent?:Agent; token?:symbol}) => string | undefined) {
   const blocked = new Set(deny)
-  return (execution: { readonly name: string; readonly agent?: { readonly id: string }; readonly arguments?: unknown }): string | undefined => {
+  return (execution: { readonly name: string; readonly agent?: Agent; readonly token?: symbol; readonly arguments?: unknown }): string | undefined => {
     const id = execution.agent?.id
     if (!id || !isLiaison(id)) return undefined
     if (inactive?.(id)) return '这次工具调用来自编辑前的对话，请在当前对话继续。'
+    if (liaisonFileTool(execution.name) && files) return files(execution)
     // 不靠沙箱的防护：任何工具的参数（命令文本、文件路径）碰到个人记忆库目录都拒绝。
     if (touchesMemoryStore(execution.arguments)) return MEMORY_STORE_REFUSAL
+    if (liaisonFileTool(execution.name)) return fileAccessUnavailable
     // DSH 远程模块的工具能在别的机器上开会话、发指令、传文件：工作电脑上的事一律走外务的派工和核验
     if (execution.name.startsWith('remote_'))
       return `接口人不能用 ${execution.name} 直接操作别的机器：工作电脑上的事用 chief_inbox 交给外务，经派工和核验回传。`
     if (execution.name.startsWith('mcp__')) return '接口人使用已授权的链接器请用 chief_connectors。查看日程请用 chief_calendar。'
     if (!blocked.has(execution.name) && !DENY_PREFIXES.some(prefix => execution.name.startsWith(prefix))) return undefined
-    if (['bash', 'pwsh', 'write', 'edit'].includes(execution.name) || execution.name.startsWith('job_'))
-      return `接口人不能用 ${execution.name}。花名册用 chief_record 改；机器上的事用 chief_inbox 交给工程师，写清要做什么、做到什么程度算完成。`
+    if (['bash', 'pwsh'].includes(execution.name) || execution.name.startsWith('job_'))
+      return `接口人不能用 ${execution.name}。资料用 DSH 文件工具整理，机器上的事用 chief_inbox 交给工程师。`
     if (execution.name === 'ask_user_question') return '接口人不能弹窗提问（作战台和手机上看不到）：直接在回复里用一句话问。'
     return `接口人不能用 ${execution.name}：一件事交给一位幕僚用 chief_inbox 交办；要多位或每位幕僚各自回答、一起讨论用 chief_room discuss。这样才能被追踪和核验。`
   }

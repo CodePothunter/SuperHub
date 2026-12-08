@@ -69,7 +69,7 @@ function fixture(materials?: Parameters<typeof workspaceHistoryRoutes>[1]) {
   }
   const detail = (kind: Parameters<typeof historyItemId>[0],sourceId: string) => '/' + encodeURIComponent(historyItemId(kind,sourceId))
   const importWith = (requestId: string) => call<HistoryImport>('/import',{requestId})
-  return {directory,root,scope,file,store,brain,events,rooms,roster,call,detail,ticket,importWith,restart,run,dispatch,routes,deps}
+  return {directory,root,scope,file,store,brain,events,rooms,roster,call,detail,ticket,importWith,restart,run,dispatch,get routes() { return routes },deps}
 }
 
 type CleanupReceipt = { previewId: string; removedPeople: number; editedDocuments: number; objectsToPurge: number; applied?: true; purgedObjects?: number }
@@ -226,6 +226,77 @@ describe('历史资料导入与跨端读取', () => {
     for (const text of ['交接已完成','核对离职沟通安排','补充原任职时间','其他称呼　纸鸢七号']) expect(renamed.body).toContain(text)
     const linked = (await t.call<HistoryDetail>(t.detail('person','p-2'),undefined,options)).result
     expect(linked.links).toEqual([{id:'person:' + original,label:'汇报给 ' + original}])
+  })
+
+  it('已确认移除的原档案只在历史和旧链接中可见，同路径重建会恢复实时显示', async () => {
+    const t = fixture()
+    const options = {resource:'people'} as const
+    const directory = async () => (await t.call<PeopleList>('',undefined,options)).result.items.map(item => item.sourceId)
+    const path = join('people','早期记录.md')
+    const oldLink = t.detail('person','早期记录')
+    t.roster.recordPersonFacts('现用记录',{fact:'已核实的联系方式'})
+    t.roster.recordPersonFacts('早期记录',{fact:'上次会议的原话'})
+    await t.importWith('initial')
+
+    rmSync(join(t.root,path))
+    await Promise.all([t.importWith('concurrent'),t.routes.sourceChanged(path,false),t.routes.sourceChanged(path,false)])
+    t.restart()
+    expect(await directory()).toEqual(['现用记录'])
+    for (const resource of ['people','history'] as const) {
+      const detail = await t.call<HistoryDetail>(oldLink,undefined,{resource})
+      expect(detail.result).toMatchObject({origin:'import',item:{sourceId:'早期记录'}})
+      expect(detail.result.body).toContain('上次会议的原话')
+    }
+
+    t.roster.recordPersonFacts('早期记录',{fact:'原位置的新记录'})
+    await t.routes.sourceChanged(path,true)
+    await t.routes.sourceChanged(path,false) // A late observation predating the new file.
+    expect(await directory()).toContain('早期记录')
+    expect((await t.call<HistoryDetail>(oldLink,undefined,options)).result.body).toContain('原位置的新记录')
+    renameSync(join(t.root,path),join(t.directory,'手工归档.md'))
+    t.restart()
+    expect(await directory()).toContain('早期记录')
+  })
+
+  it.each(['完成导入','切换并重启'])('原生删除在资料导入等待时立即持久化，%s后不恢复旧卡', async finish => {
+    const t = fixture()
+    t.roster.recordPersonFacts('旧来源',{fact:'历史原句'})
+    await t.importWith('first')
+    t.roster.recordPersonFacts('新来源',{fact:'第一次收录的原句'})
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+    const view = t.rooms.view.bind(t.rooms)
+    const paused = vi.spyOn(t.rooms,'view').mockImplementationOnce(async (...args) => {
+      entered.resolve()
+      await resume.promise
+      return view(...args)
+    })
+    const importing = t.importWith('second')
+    try {
+      await entered.promise
+      const original = t.routes
+      if (finish === '切换并重启') original.dispose()
+      const observed = ['旧来源','新来源'].map(name => {
+        const path = join('people',name+'.md')
+        rmSync(join(t.root,path))
+        return original.sourceChanged(path,false)
+      })
+      const receipts = Promise.allSettled(observed)
+      if (finish === '切换并重启') t.restart()
+      const directory = () => t.call<PeopleList>('',undefined,{resource:'people'})
+      expect((await directory()).result.items).toHaveLength(0)
+      resume.resolve()
+      expect((await importing).code).toBe(finish === '完成导入' ? 200 : 409)
+      expect((await receipts).every(result => result.status === 'fulfilled')).toBe(true)
+      t.restart()
+      expect((await directory()).result.items).toHaveLength(0)
+      expect((await t.call<HistoryDetail>(t.detail('person','旧来源'))).result.body).toContain('历史原句')
+      if (finish === '完成导入')
+        expect((await t.call<HistoryDetail>(t.detail('person','新来源'))).result.body).toContain('第一次收录的原句')
+    } finally {
+      resume.resolve()
+      await importing
+      paused.mockRestore()
+    }
   })
 
   it('读回公开群聊及快照，重复和并发导入不重复派工', async () => {

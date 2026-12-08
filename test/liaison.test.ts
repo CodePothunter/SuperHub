@@ -210,7 +210,7 @@ describe('接口人的执行拦截', () => {
   const guard = liaisonGuard(id => id === 'hq' || id === 'hq-p2')
   it('拦接口人各段会话的 bash / write / 子代理', () => {
     expect(guard({ name: 'bash', agent: { id: 'hq' } })).toMatch(/chief_inbox 交给工程师/)
-    expect(guard({ name: 'write', agent: { id: 'hq-p2' } })).toMatch(/chief_record/)
+    expect(guard({ name: 'write', agent: { id: 'hq-p2' } })).toMatch(/范围校验/)
     expect(guard({ name: 'spawn_teammate', agent: { id: 'hq' } })).toMatch(/chief_inbox/)
     expect(guard({ name: 'ask_user_question', agent: { id: 'hq' } })).toMatch(/回复里/)
   })
@@ -223,6 +223,6 @@ describe('接口人的执行拦截', () => {
     expect(guard({ name: 'bash', agent: { id: 'staff-child' } })).toBeUndefined()
     expect(guard({ name: 'bash' })).toBeUndefined()
     expect(guard({ name: 'chief_record', agent: { id: 'hq' } })).toBeUndefined()
-    expect(guard({ name: 'read', agent: { id: 'hq' } })).toBeUndefined()
+    expect(guard({ name: 'read', agent: { id: 'hq' } })).toMatch(/范围校验/)
   })
 })

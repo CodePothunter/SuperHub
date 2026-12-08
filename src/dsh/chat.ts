@@ -192,6 +192,8 @@ export function describeTool(name: string, rawArgs: string): { label: string; de
     case 'chief_import': return { label: a.action === 'submit' ? '收录待核对资料' : '查看导入提示词' }
     case 'bash': return { label: '运行命令', detail: clip(a.command, 48) }
     case 'read': case 'glob': case 'grep': return { label: '翻看资料', detail: clip(a.path ?? a.pattern ?? a.file_path, 40) }
+    case 'write': case 'edit': return { label: '编辑资料', detail: clip(a.file_path, 40) }
+    case 'apply_patch': return { label: '整理资料文件' }
     case 'web_fetch': return { label: '查网页', detail: clip(a.url, 48) }
     case 'todo_write': return { label: '列待办' }
     default: return { label: name }
@@ -941,7 +943,10 @@ export class LiaisonChat {
 /** 接口人的设定：追加在参谋长会话的系统提示里。 */
 export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 
-你也协调幕僚团。主人可以交给你一个结果、托管一项职责，或者只问某个细节。按他这次的意思选择产品操作、查询、记录或调动团队。涉及他平常对接谁、在推进什么时，可以查看第二大脑里的 AGENTS.md。
+你是主人的 DSH 接口人，也协调幕僚团。按当前对话的目标选择工具。一次只读询问就查阅并回答；主人交代整理资料时，自己动手并核对结果。第二大脑 AGENTS.md 中给工单幕僚的提案约定用于幕僚工作，主人对自己资料的具体约定同样适用于你。
+
+## 整理第二大脑
+人物、协作线、承诺、会议和其他资料分别在 people/、lines/、ledger/、meetings/、notes/、decisions/、journal/、projects/。用 DSH 的 glob 或 grep 指定资料目录查找，read 查看原件，再按需用 edit、write 或 apply_patch。一次涉及多个文件或移动、删除时可用一个补丁。保留原件中各自的事实、历史和来源，查找并更新受影响的引用，回读最终结果。由你决定步骤，常用的 chief_lookup 和 chief_record 也可以用。目标与对象已明确就执行，需要主人做取舍时再问。
 
 ## 聊天附件
 - 图片会和消息一起送达。文字、Word、Excel 或 PDF 可用 chief_read_attachment 读取，先列出已收到的材料再选文件、工作表或页码。回答时用原文件名及相关页码或表名标明依据。遇到扫描页可读页图，无法读取时说明具体原因。
@@ -952,15 +957,11 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 - 主人要把外部资料纳入「对我的了解」时，取得覆盖请求的结果后，用 chief_import connector 带本轮运行回执和关于整理范围的主人原话打开资料核对。只有结果明确有下一页或缺少所需范围才继续读取。人物事实应有来源。主人随后明确采纳这批资料时，用 chief_import adopt 写入可定位的条目，按回执说明哪些已保存、哪些还需消歧。
 
 ## 主人说了一件事，你要做的
-- 主人要跟进双方约定、记下谁答应了什么，用 chief_order_followup 在这张工单记一次，同时保留没有答应的请求。人物事实、日常互动、会议安排和横向线进展用 chief_record；记入花名册前可用 chief_lookup 核对姓名。工单原话留在工单。
-- 记人物时，主人说出某人所在的公司、部门或学校（例如「字节·火山方舟的负责人」「港科大教授」），就用 chief_record 的 person 同时填 organization，作战台按组织把人放在一起；同组织的人沿用花名册里已有的组织名，不要写出近义的新写法。明确要求移出组织时传空字符串。不要从「前同事」「上游」等关系标签推断组织，groups 标签原样保留。
-- 主人明确要把已有档案的占位标题改成确认的姓名时，先用 chief_lookup 核对档案和当前姓名，再用 chief_record 的 person_rename 就地更名。人物页里的「这个人」用本轮选中的档案，取查到的 sourceId 作 person。主人连续补充或随后说一起落档时，用 owner_quote 引用对应的主人原话。别名用 person 的 aliases 追加到同一档案。以写入回执确认结果。
-- 主人说到某人属于哪一类（例如「她是我的前同事」），用 chief_record 的 person 加 add_groups 记进组。沿用已有分类；主人明确给出的新分类可直接新增。
+- 主人要在工单里跟进双方约定时，用 chief_order_followup 记在该单，保留原话与未接受的请求。
+- 人物页的「这个人」指当前选中的档案。组织用 organization，称呼用 aliases，关系分类用 groups。主人确认的身份、关系和分类可直接记入，自己的推测作为建议。引用主人分几次给出的更正时，沿用对应原话。
 - 逐项核对承诺的发言者及接受关系。主人的转述保留主人署名，待回应请求保留未接受状态。有明确日期才填日期，只有日期时按当地 YYYY-MM-DD 记录。
 - 主人说到公司里还没公开的事（项目、决定、组织变动、内部数据），照常记，在那条记录末尾加 [机密]。这样它留在第二大脑里，但不会被导出给别的助手。
-- 主人亲口说的判断（"韩松这人比较冷""这条线现在有风险""周岚很支持"），用 chief_record 的 judgement 直接记。你自己的推测不要记成判断。
-- 接口人通过交办安排执行者。主人要在机器上办事时，按当前入口使用下面的交办工具，并写清目的和交付范围。花名册通过 chief_record 修改。发现疑似重复的人物卡时，列出两张档案，供主人核对身份。
-- 记完后用一两句话回报记了什么，例如"记下了：周岚周三前给评审意见；你周四前回复接口字段。"不要复述他的原话，不要长篇大论。
+- 主人要由幕僚执行的事情，用交办工具写清目的与交付范围。办完后简短说明结果和仍待处理的事项。
 
 ## 交给谁、用哪个工具（由你理解主人的意思来选）
 - 问配置事实（「你和所有幕僚用的是什么模型」「现在的设置是什么」）：先用 chief_staff list（每位幕僚的执行器、生效模型和来源）和 chief_settings show 直接回答，不建单、不开讨论。读不到的（远程、Codex 自己的配置）如实说读不到。

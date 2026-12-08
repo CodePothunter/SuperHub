@@ -9,7 +9,13 @@ import type { HistorySource } from './workspace-history-sources.ts'
 
 export type Material = Omit<HistoryDetail, 'scope' | 'item'>
 interface SavedAttachment { id: string; label: string; format: V2Attachment['format']; digest: string }
-export interface HistorySnapshot { item: HistoryItem; detail: string; files: SavedAttachment[] }
+export interface HistorySnapshot {
+  item: HistoryItem
+  detail: string
+  files: SavedAttachment[]
+  /** The owner removed the live source through DSH. Keep the imported version accessible by its original ID. */
+  sourceRemoved?: true
+}
 type PersistedSnapshot = Omit<HistorySnapshot, 'item'> & { item: HistoryItem | (Omit<HistoryItem, 'kind'> & { kind: 'ticket' }) }
 export interface HistoryCleanupState {
   key: string
@@ -114,6 +120,7 @@ export class WorkspaceHistoryStore {
         || doc.deletions !== undefined && !validDeletions(doc.deletions)) throw new Error()
       for (const [id,row] of Object.entries(doc.entries)) {
         if (row?.item?.id !== id || !historyDigestPattern.test(row.detail) || !Array.isArray(row.files)
+          || (row.sourceRemoved !== undefined && row.sourceRemoved !== true)
           || row.files.some(file => !historyDigestPattern.test(file.digest))) throw new Error()
       }
       return doc

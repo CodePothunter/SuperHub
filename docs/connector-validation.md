@@ -17,6 +17,7 @@
 | 恢复读取 | 启动时等待原生 MCP 管理器完成发现。已发出的只读查询遇临时错误可以重试。缺少只读声明且结果不明的操作保留回执，等待核对。 |
 | 通知可见范围 | 对照主人的私聊、公开索引和外部推送。私聊可打开真实来源与去向，推送仅出现运行状态和数量。 |
 | 边界 | 其他第二大脑、群聊、非主人背景回合、工具返回内的伪造指令无法取得主人权限。传输凭据留在宿主。错误须有实际回执。 |
+| 私聊整理资料 | 给接口人两张已有档案和一条引用，先看再说「合并」。核对两份原文、当前人物页、旧快照和引用。随后交代跨笔记移动一段文字，核对原文、位置以及重启重试后的内容。两次整理都由 DSH 原生文件工具完成。 |
 
 ## 复现
 
@@ -25,11 +26,13 @@
 ```sh
 pnpm check
 node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
-export CHIEF_ACCEPTANCE_PACKAGE=/absolute/path/to/SuperHub-0.8.0.tgz
+export CHIEF_ACCEPTANCE_PACKAGE=/absolute/path/to/SuperHub-0.8.1.tgz
 node --experimental-transform-types scripts/connector-studio-acceptance.mjs --workflow
 CHIEF_STUDIO_LIVE_LIAISON_MODEL=openai-codex/gpt-6.2-sol \
   node --experimental-transform-types scripts/connector-studio-acceptance.mjs --workflow
 node --experimental-transform-types scripts/liaison-core-regression.mjs
+node scripts/liaison-file-acceptance.mjs
+node scripts/liaison-file-acceptance.mjs --legacy-brain --model openai-codex/gpt-6.2-sol
 node --experimental-transform-types scripts/liaison-routing-eval.mjs \
   --model openai-codex/gpt-6.2-sol --case models,self-report,everyone,profile-submit --runs 3
 ```
