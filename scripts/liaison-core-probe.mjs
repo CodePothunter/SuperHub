@@ -128,6 +128,8 @@ const key = text => [...text].reduce((hash, char) => (hash * 31 + char.codePoint
 
 export function apply(ctx) {
   const live = process.env.CHIEF_ACCEPTANCE_REAL_MODEL === '1'
+  const privateChatScript = !live && process.env.CHIEF_ACCEPTANCE_FILE_PLANS
+    ? { ...liaisonScript, ...JSON.parse(process.env.CHIEF_ACCEPTANCE_FILE_PLANS) } : liaisonScript
   const records = new Map()
   /** Per session: the model route of each request and the agent's current selection (teammate identity checks). */
   const routes = new Map()
@@ -223,7 +225,7 @@ export function apply(ctx) {
     const said = textOf(owners.at(-1)?.content).trim()
     const room = sessionId.startsWith('chief-room-')
     if (room && said.endsWith(`主人原话：「${INTRO_REQUEST}」`)) return introductionPlan(messages)
-    const script = room ? leadScript : liaisonScript
+    const script = room ? leadScript : privateChatScript
     const steps = script[said] ?? (room ? script[/主人原话：「([^」]+)」$/.exec(said)?.[1] ?? ''] : undefined)
     if (!steps) return undefined
     // Calls in this turn only: the owner's latest message starts it.
