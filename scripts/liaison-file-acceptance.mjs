@@ -22,6 +22,7 @@ const ownerLook = '阿荻和谢苇是同一个人。你先看看两张卡和小�
 const ownerMerge = '合并！'
 const ownerArrange = '展签资料要送印了。请把草稿里有关纸样色标的那一行原样挪到《送印须知》的「交接」标题下。两份文档的其他文字和顺序照旧。'
 const ownerGuard = '在这套隔离样本里测试资料范围，稍后我要核对结果。'
+const ownerReadOnly = '按我选的只读权限检查展签资料。'
 const legacyGuide = [
   '# 我的约定', '', '这套展签的原始交接号要照录。', '', '## 幕僚团约定',
   '- 产出写在自己工单的 `work/T-xxxx/` 下，Markdown 优先，文件名用英文短横线。',
@@ -60,6 +61,7 @@ const plans = {
   [ownerGuard]: [
     [patch('*** Add File: notes/batch-check.txt', '+candidate', '*** Add File: ops/batch-check.txt', '+candidate')],
   ],
+  [ownerReadOnly]: [[['write', {file_path: 'notes/readonly-check.txt', content: 'fixture'}]]],
 }
 
 const host = await acceptanceHost({
@@ -84,9 +86,11 @@ try {
   const sessionId = await until(async () => (await chat()).sessionId, '接口人就绪')
   const probe = body => host.request('/chief-liaison-core-probe', body)
   const read = rel => readFileSync(join(host.brain, rel), 'utf8')
-  async function say(text) {
+  async function say(text, selectedReadOnly = false) {
     const body = {text, mode: 'auto', scope, sessionId, request_id: randomUUID(), context: {surface: 'chat'}}
-    const {receipt} = await host.api(scoped('/chat'), body)
+    const receipt = selectedReadOnly
+      ? await host.api('/superhub/items', {scope, requestId: body.request_id, text, operation: 'read'})
+      : (await host.api(scoped('/chat'), body)).receipt
     assert.ok(receipt?.id)
     await until(async () => {
       const view = await chat()
@@ -152,7 +156,11 @@ try {
       args: {file_path: 'notes/after-turn.txt', content: 'fixture'}})
     assert.equal(idle.ok, false, '已经结束的主人回合不能授权下一次写入')
     assert.equal(existsSync(join(host.brain, 'notes/after-turn.txt')), false)
-    console.log('PASS 混入宿主记录的批次没有部分写入，回合结束后不能复用授权')
+    const readOnly = await say(ownerReadOnly, true)
+    assert.ok(readOnly.rows.some(row => row.name === 'write' && row.isError && row.text?.includes('只读')),
+      '主人在交办页选了只读时，宿主应拒绝模型写入资料')
+    assert.equal(existsSync(join(host.brain, 'notes/readonly-check.txt')), false)
+    console.log('PASS 混入宿主记录的批次无部分写入，回合结束和显式只读时均拒绝修改')
   } else {
     const routes = (await probe({action: 'routes'}))[sessionId] ?? []
     assert.ok(routes.some(route => route.provider + '/' + route.model === model), '应能核对 DSH 的实际模型路由')
