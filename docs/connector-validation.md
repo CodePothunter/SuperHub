@@ -29,7 +29,7 @@
 ```sh
 pnpm check
 node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
-export CHIEF_ACCEPTANCE_PACKAGE=/absolute/path/to/SuperHub-0.8.1.tgz
+export CHIEF_ACCEPTANCE_PACKAGE=/absolute/path/to/SuperHub-0.8.2.tgz
 node --experimental-transform-types scripts/connector-studio-acceptance.mjs --workflow
 CHIEF_STUDIO_LIVE_LIAISON_MODEL=openai-codex/gpt-6.2-sol \
   node --experimental-transform-types scripts/connector-studio-acceptance.mjs --workflow
