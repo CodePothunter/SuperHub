@@ -10,26 +10,29 @@ import {
   isProfileImportDetail, isProfileImportList, isProfileImportReceipt, isProfileItemReceipt, PROFILE_IMPORT_ROOT, suggestedPersonTarget,
   type ProfileImportDetail, type ProfileImportList, type ProfileImportReceipt, type ProfileItemReceipt,
 } from '../src/core/profile-import.ts'
-import { createProfileImportService, llmProfileOrganizer, type ProfileConnectorEvidence, type ProfileOrganizer } from '../src/dsh/assistant-import.ts'
+import { createProfileImportService, type ProfileConnectorEvidence, type ProfileOrganizer } from '../src/dsh/assistant-import.ts'
 import { BrainRepo } from '../src/dsh/brain.ts'
 import { serveApi } from '../src/dsh/http.ts'
-import type { Llm } from '../src/dsh/ports.ts'
+import type { Agent, HostContext } from '../src/dsh/ports.ts'
+import { dshProfileEditor, type ProfileEditor } from '../src/dsh/profile-reconciliation.ts'
 import { SuperhubGoals } from '../src/dsh/superhub-goals.ts'
 import { readBrainFile } from '../src/dsh/view.ts'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const clean of cleanups.splice(0).reverse()) clean() })
 const scope = 'owner-brain'
-function fixture(organize: ProfileOrganizer, committed?: (message: string, paths: string[]) => void) {
+function fixture(organize: ProfileOrganizer | {edit:ProfileEditor}, committed?: (message: string, paths: string[]) => void) {
   const root = mkdtempSync(join(tmpdir(), 'chief-profile-'))
   cleanups.push(() => rmSync(root, {recursive: true, force: true}))
   let goals = new SuperhubGoals(root, () => {})
-  let service = createProfileImportService({root, scope, organize, goals, committed})
+  const editor = (choice: typeof organize) => typeof choice === 'function' ? {organize:choice}
+    : {...choice,preview:(_before:string,after:string) => after}
+  let service = createProfileImportService({root, scope, ...editor(organize), goals, committed})
   cleanups.push(() => service.dispose())
   const restart = (changed = organize) => {
     service.dispose()
     goals = new SuperhubGoals(root, () => {})
-    service = createProfileImportService({root, scope, organize: changed, goals, committed})
+    service = createProfileImportService({root, scope, ...editor(changed), goals, committed})
   }
   async function call<T>(path = '', body?: Record<string, unknown>, opts?: {scope?: string; owner?: boolean; marker?: boolean; desktop?: boolean}) {
     const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
@@ -243,18 +246,6 @@ describe('其他助手的个人资料导入', () => {
     expect(readFileSync(outside, 'utf8')).toBe('其他脑的资料')
   })
 
-  it('整理模型只收到原始回答，使用结构化答复并且没有工具和用户档案', async () => {
-    const stream = vi.fn<Llm['stream'] & object>(async function* () {
-      yield {type: 'text-delta', text: '{"items":[]}'}
-    })
-    const organize = llmProfileOrganizer(() => ({stream} as unknown as Llm), () => ({provider: 'test', model: 'test'}))
-    const reply = '不知道'
-    expect(await organize(reply, new AbortController().signal)).toEqual({items: []})
-    expect(stream.mock.calls[0]?.[0]).toMatchObject({
-      tools: [], messages: [{role: 'user', content: [{type: 'text', text: JSON.stringify({助手原始回答: reply})}]}],
-    })
-  })
-
   it('旧脑的自动 Git 提交和普通文件读取都排除原始回答与未确认资料', async () => {
     const t = fixture(async () => ({items: []}))
     const git = (...args: string[]) => execFileSync('git', args, {cwd: t.root, encoding: 'utf8'})
@@ -357,7 +348,7 @@ describe('链接器资料核对', () => {
     expect(readdirSync(join(t.root,'people'))).toHaveLength(1)
   })
 
-  it('浏览器粘贴的来源字段不能冒充链接器证据，原生整理时只提交返回原文', async () => {
+  it('浏览器粘贴的来源字段不能冒充链接器证据', async () => {
     const t = fixture(async () => ({items: []}))
     const forged = await t.call<ProfileImportReceipt>('', {
       source: 'flomo', text: evidence.text, connector: origin, requestId: 'manual',
@@ -366,15 +357,295 @@ describe('链接器资料核对', () => {
     const manual = await t.detail(forged.data.importId)
     expect(manual.source).toBe('其他')
     expect(manual).not.toHaveProperty('connector')
+  })
+})
 
-    const stream = vi.fn<Llm['stream'] & object>(async function* () {
-      yield {type: 'text-delta', text: '{"items":[]}'}
+describe('按当前档案整理来源事实', () => {
+  const origin = {connectorId:'connector-journal',service:'合成日志',tool:'mcp__journal__read',at:'2026-10-10T00:00:00Z'}
+  const packet = (text: string, key: string) => ({...origin, receiptId:'run-' + key, text})
+  const card = '---\nname: 青笛\n---\n\n## 事实\n'
+  const folder = 'people'
+  const paid = '10 月 2 日，青笛转来一笔 35 元的车费。'
+  const extra = '过了一天，青笛又转来 45 元的材料费。'
+  const savedPayment = '10 月 2 日收到青笛转来的车费 35 元。'
+  const edited = (edit: ProfileEditor) => ({edit})
+
+  it('一次编辑任务能看到已有档案和旧出处，并区分同一引句里的旧事和另一笔付款', async () => {
+    const old = fixture(async () => ({items:[rec(paid,savedPayment,'person',{subject:'青笛'})]}))
+    mkdirSync(join(old.root,folder))
+    const path = join(old.root,folder,'reed.md')
+    writeFileSync(path,card)
+    const first = old.submitConnector(packet(paid,'a'))
+    await old.getReady(first.importId)
+    expect(old.service().adoptConnector(first.importId,'adopt-a').saved).toBe(1)
+    const expanded = paid + extra
+    const secondPayment = '10 月 3 日收到青笛转来的材料费 45 元。'
+    const edit = vi.fn<ProfileEditor>(async input => {
+      const previous = input.current.find(target => target.current === savedPayment)
+      const add = input.current.find(target => target.kind === 'append' && target.label.includes('青笛'))!
+      if (previous) expect(previous.previous).toContain(paid)
+      expect(input.source).toBe(expanded)
+      expect(JSON.stringify(input)).not.toContain('无关人士的隐私')
+      return {items:[
+        {...(previous ? {kind:'covered',target:previous.id} : {kind:'add',target:add.id,text:savedPayment}),quote:paid,subject:'青笛',
+          ...(input.prior && {prior:[input.prior[0]!.id]})},
+        ...input.prior ? [] : [{kind:'add',target:add.id,quote:expanded,text:secondPayment,subject:'青笛'}],
+      ]}
     })
-    const organize = llmProfileOrganizer(() => ({stream} as unknown as Llm), () => ({provider: 'test', model: 'test'}))
-    await organize(evidence.text, new AbortController().signal, origin)
-    expect(stream.mock.calls[0]?.[0]).toMatchObject({
-      system: expect.stringContaining('姓名须在同一条引句中'),
-      tools: [], messages: [{role: 'user', content: [{type: 'text', text: JSON.stringify({链接器返回: evidence.text})}]}],
+    writeFileSync(join(old.root,folder,'other.md'),card.replace('青笛','其他人')+'- 无关人士的隐私\n')
+    old.restart(edited(edit))
+    const batch = old.submitConnector(packet(expanded,'b'),'import-b')
+    const {items,pending} = await old.getReady(batch.importId)
+    expect(edit).toHaveBeenCalledOnce()
+    expect(pending).toBe(1)
+    expect(items[0]).toMatchObject({status:'covered',proposal:{kind:'covered',before:savedPayment}})
+    expect(items[1]).toMatchObject({status:'pending',proposal:{kind:'add'},text:secondPayment})
+    expect(old.service().adoptConnector(batch.importId,'adopt-b')).toMatchObject({saved:1,alreadySaved:1,remaining:[]})
+    expect(readFileSync(path,'utf8')).toBe(card+'\n- '+savedPayment+'\n\n- '+secondPayment+'\n')
+    expect(old.service().adoptConnector(batch.importId,'adopt-b')).toMatchObject({saved:0,alreadySaved:2})
+    writeFileSync(path,card+'- 另一条原始记录。\n- '+secondPayment+'\n')
+    const reopened = await old.detail(batch.importId)
+    expect(reopened).toMatchObject({pending:1,status:'review',items:[{status:'pending',proposal:{stale:true}},{status:'saved'}]})
+    expect(old.service().adoptConnector(batch.importId,'stale')).toMatchObject({saved:0,remaining:[items[0]!.id]})
+    expect((await old.call('/'+batch.importId+'/retry',{requestId:'replan'})).status).toBe(200)
+    const renewed=await old.getReady(batch.importId)
+    expect(renewed.items.find(item=>item.id===items[0]!.id)).toMatchObject({version:2,proposal:{kind:'add'}})
+    expect(renewed.items.find(item=>item.id===items[1]!.id)).toMatchObject({status:'saved',version:2})
+  })
+
+  it('同一段的已记事实并入改写证据，剪出的无主语补充可绑定完整原句',async()=>{
+    const extra='收据放在图纸袋。', quote=paid+' '+extra, after=savedPayment+extra
+    const t=fixture(edited(async input => {
+      const target=input.current.find(row=>row.current===savedPayment)!.id
+      return {items:[{kind:'covered',target,quote:paid,subject:'青笛'},
+        {kind:'revise',target,quote:extra,text:after,subject:'青笛'}]}
+    }))
+    mkdirSync(join(t.root,folder))
+    const path=join(t.root,folder,'reed.md')
+    writeFileSync(path,card+'- '+savedPayment+'\n')
+    const {importId}=t.submitConnector(packet(quote,'receipt'))
+    const review=await t.getReady(importId)
+    expect(review.items).toMatchObject([{quote,text:after,proposal:{kind:'revise',evidence:[quote,paid]}}])
+    expect(t.service().adoptConnector(importId,'one-revision')).toMatchObject({status:'processed',saved:1,remaining:[]})
+    expect(readFileSync(path,'utf8')).toBe(card+'- '+after+'\n')
+  })
+
+  it('一位同名者没有可编辑段落时仍算身份歧义，主人仍可明确选择另一位',async()=>{
+    const quote='和青笛核对样本。'
+    const t=fixture(edited(async input=>({items:[{kind:'add',quote,text:quote,subject:'青笛',
+      target:input.current.find(row=>row.kind==='append' && row.personId==='card-a')!.id}]})))
+    mkdirSync(join(t.root,folder))
+    const path=join(t.root,folder,'card-a.md'), other=join(t.root,folder,'card-b.md')
+    const unusual=card+'- 旧资料。\n\n## 事实\n- 另一段。\n'
+    writeFileSync(path,card)
+    writeFileSync(other,unusual)
+    const {importId}=t.submitConnector(packet(quote,'homonym'))
+    const [item]=(await t.getReady(importId)).items
+    expect(item?.proposal?.kind).toBe('clarify')
+    expect(t.service().adoptConnector(importId,'ambiguous')).toMatchObject({saved:0,remaining:[item!.id]})
+    const target=item!.targets.find(row=>row.id==='person-card-a')!
+    const approved=await t.call(decide(importId,item!.id),{requestId:'specified-person',expectedVersion:1,
+      action:'save',text:quote,targetId:target.id,expectedTargetVersion:target.version})
+    expect(approved.status).toBe(200)
+    expect(readFileSync(path,'utf8')).toContain(quote)
+    expect(readFileSync(other,'utf8')).toBe(unusual)
+  })
+
+  it('改写和迁移一段时保留原细节、其余段落、证据、换行和私密性', async () => {
+    const a='聚会时我因反复被劝酒而紧张。', b='无酒精饮品让我自在。', c='青石岗走完了；改天想去北岭。'
+    const prior='我喜欢在人少的地方相聚。\r\n我会早点回家。'
+    const merged='我喜欢在人少的地方相聚，也会早点回家。反复被劝酒让我紧张，选择无酒精饮品更自在。'
+    const trip='去过青石岗，北岭还在计划中。'
+    const edit: ProfileEditor = async input => {
+      expect(JSON.stringify(input)).not.toContain('注释不用于整理')
+      const before=input.current.find(r=>r.current===prior)!
+      return {items:[
+        {quote:a,quotes:[b],kind:'revise',target:before.id,heading:'心理健康',text:merged},
+        {quote:c,kind:'add',heading:'出行经历',text:trip},
+      ]}
+    }
+    const t=fixture(edited(edit))
+    const file=join(t.root,'me.md')
+    const original='# 关于我\r\n\r\n## 偏好\r\n'+prior+'\r\n\r\n<!-- 注释不用于整理 -->\r\n\r\n## 我的记录\r\n- 不相干的段落保持顺序。'
+    writeFileSync(file,original)
+    const {importId}=t.submitConnector(packet(a+' [机密]\n\n'+b+'\n\n'+c,'topics'))
+    const review=await t.getReady(importId)
+    expect(review.items).toHaveLength(2)
+    expect(review.items[0]).toMatchObject({text:merged,confidential:true,
+      proposal:{sourceHeading:'偏好',heading:'心理健康',kind:'revise',before:prior,evidence:[a,b]}})
+    expect(readFileSync(file,'utf8')).toBe(original)
+    const adopt=()=>t.service().adoptConnector(importId,'adopt-topics')
+    expect(adopt()).toMatchObject({saved:2,remaining:[]})
+    const applied=readFileSync(file,'utf8')
+    expect(applied).toContain('## 心理健康\r\n\r\n- '+merged+' [机密]\r\n')
+    expect(applied).toMatch(new RegExp('## 出行经历\\r\\n\\r\\n- '+trip+'$'))
+    expect(applied).toContain('<!-- 注释不用于整理 -->\r\n\r\n## 我的记录\r\n- 不相干的段落保持顺序。')
+    expect(applied.split('我会早点回家')).toHaveLength(1)
+    expect(applied).not.toContain('主人日志')
+    expect((await t.detail(importId)).items[0]?.targets[0]?.current).toBe(merged+' [机密]')
+    t.restart()
+    expect(adopt()).toMatchObject({alreadySaved:2,saved:0})
+    expect(readFileSync(file,'utf8')).toBe(applied)
+  })
+
+  it('给改稿绑定唯一的段落，容许邻段更新，同段编辑或伪造位置返回冲突', async () => {
+    const text='今天收到第二版封面。', after='已检查第一版封面，今天收到第二版。'
+    const t=fixture(edited(async input => ({items:[
+      {quote:text,kind:'revise',target:input.current.find(target=>target.current?.includes('第一版'))!.id,text:after},
+    ]})))
+    const file=join(t.root,'me.md')
+    writeFileSync(file,'## 读书会\n### 印刷品\n- 已检查第一版封面。\n\n## 备注\n- 旧备注。\n')
+    const {importId}=t.submitConnector(packet(text,'stale'))
+    const item=(await t.getReady(importId)).items[0]!
+    const choice=item.targets[0]!
+    const body={action:'save',text:after,targetId:choice.id,expectedVersion:1,expectedTargetVersion:choice.version,requestId:'edit'}
+    writeFileSync(file,readFileSync(file,'utf8').replace('旧备注','新备注'))
+    const fresh=(await t.detail(importId)).items[0]!
+    expect(fresh.proposal?.stale).toBeUndefined()
+    expect(fresh.targets[0]?.version).toBe(choice.version)
+    expect((await t.call(decide(importId,item.id),{...body,targetId:'new'})).status).toBe(409)
+    expect((await t.call(decide(importId,item.id),body)).status).toBe(200)
+    expect(readFileSync(file,'utf8')).toContain('新备注')
+    const another=t.submitConnector(packet(text,'new-reference'),'second-reference')
+    const changed=(await t.getReady(another.importId)).items[0]!
+    writeFileSync(file,readFileSync(file,'utf8').replace(after,'主人刚改过的现值。'))
+    expect((await t.detail(another.importId)).items[0]?.proposal?.stale).toBe(true)
+    expect(t.service().adoptConnector(another.importId,'after-edit')).toMatchObject({saved:0,remaining:[changed.id]})
+    expect(readFileSync(file,'utf8')).toContain('主人刚改过的现值。')
+  })
+
+  it('按字面保存编辑好的段落，标题、引文及项目符号不会改变相邻内容层级',async()=>{
+    const source='我收藏了一句题记。'
+    const before='黄昏整理印刷样本。'
+    const literal='## 档案只收这句题记'
+    const t=fixture(edited(async input=>({items:[{kind:'revise',quote:source,text:literal,
+      target:input.current.find(target=>target.current===before)!.id}]})))
+    const path=join(t.root,'me.md')
+    const prefix='## 印制\n\n', tail='\n\n旁文保留。\n\n## 桌记\n\n别动这个章节。'
+    writeFileSync(path,prefix+before+tail)
+    const {importId}=t.submitConnector(packet(source,'literal-prose'))
+    const {items}=await t.getReady(importId)
+    expect(t.service().adoptConnector(importId,'literal-save').saved).toBe(1)
+    expect(readFileSync(path,'utf8')).toBe(prefix+'&#35;# 档案只收这句题记'+tail)
+    const readback=(await t.detail(importId)).items[0]!
+    expect(readback).toMatchObject({id:items[0]?.id,saved:{text:literal},targets:[{current:literal}]})
+  })
+
+  it('拒绝遗漏旧待办、猜测位置和无效标题，保留先前的人工决定', async () => {
+    const a='我习惯带水。', b='我希望回家后读书。'
+    const t=fixture(async()=>({items:[rec(a),rec(b)]}))
+    const {importId}=t.submitConnector(packet(a+'\n\n'+b,'bad'))
+    const initial=await t.getReady(importId)
+    await t.call(decide(importId,initial.items[0]!.id),{action:'skip',expectedVersion:1,requestId:'skip-a'})
+    const prior = [initial.items[1]!.id]
+    const edit=vi.fn<ProfileEditor>().mockResolvedValueOnce({items:[]})
+      .mockResolvedValueOnce({items:[{quote:b,kind:'add',heading:'../private',text:b,prior}]})
+      .mockResolvedValueOnce({items:[{quote:b,kind:'covered',target:'arbitrary-file',prior}]})
+      .mockImplementation(async input=>({items:[{quote:b,kind:'add',heading:'阅读习惯',text:b,prior:input.prior?.map(row=>row.id)}]}))
+    t.restart(edited(edit))
+    expect((await t.detail(importId)).items[1]?.proposal).toMatchObject({stale:true})
+    expect(t.service().adoptConnector(importId,'legacy-adopt')).toMatchObject({saved:0,remaining:[initial.items[1]!.id]})
+    for(const key of ['missing','heading','foreign']) {
+      await t.call('/'+importId+'/retry',{requestId:key})
+      await vi.waitFor(async()=>expect((await t.detail(importId)).status).toBe('failed'))
+      expect(existsSync(join(t.root,'me.md'))).toBe(false)
+      expect((await t.detail(importId)).items[0]?.status).toBe('skipped')
+    }
+    await t.call('/'+importId+'/retry',{requestId:'good'})
+    const next=await t.getReady(importId)
+    expect(next.items.map(row=>[row.status,row.version])).toEqual([['skipped',2],['pending',2]])
+    expect(edit).toHaveBeenCalledTimes(4)
+  })
+
+  it('第二条来源归并到同一待核对建议，采纳后凭档案读回；不把未采纳说成已写入', async () => {
+    const first='我每周六检修望远镜。', second='望远镜的日常检修固定在周六。'
+    const edit: ProfileEditor = async ({source,current}) => {
+      const same=current.find(row=>row.kind==='pending' && row.current===first)
+      return {items:[same ? {kind:'covered',quote:source,target:same.id}
+        : {kind:'add',quote:source,heading:'设备维护',text:first}]}
+    }
+    const t=fixture(edited(edit))
+    const one=t.submitConnector(packet(first,'original'))
+    await t.getReady(one.importId)
+    const two=t.submitConnector(packet(second,'incoming'),'incoming')
+    const linked=await vi.waitFor(async()=>{
+      const review=await t.detail(two.importId)
+      expect(review.status).toBe('processed')
+      return review.items[0]!
     })
+    expect(linked.proposal?.linked).toMatchObject({importId:one.importId,recorded:false})
+    expect(t.service().adoptConnector(two.importId,'accept-incoming')).toMatchObject({saved:0,alreadySaved:0,alreadyPending:1})
+    expect(existsSync(join(t.root,'me.md'))).toBe(false)
+    expect((await t.detail(one.importId)).items[0]?.proposal?.references).toEqual([{importId:two.importId,source:'合成日志',quote:second}])
+    expect(t.service().adoptConnector(one.importId,'accept-first')).toMatchObject({saved:1})
+    expect((await t.detail(two.importId)).items[0]?.proposal?.linked?.recorded).toBe(true)
+    expect(readFileSync(join(t.root,'me.md'),'utf8').split(first)).toHaveLength(2)
+  })
+
+  it('同批不同事实可批量采纳，其他批的不同标题也必须用新档案再核对',async()=>{
+    const a='我周六装订试刊。', b='周日给试刊贴封签。', second='试刊在星期六已装订。'
+    const t=fixture(edited(async ({source}) => ({items:source===second
+      ? [{kind:'add',quote:second,heading:'制作记录',text:second}]
+      : [{kind:'add',quote:a,heading:'试刊',text:a},{kind:'add',quote:b,heading:'试刊',text:b}]})))
+    // Simulate both editing turns having read a blank archive before either proposed paragraph is accepted.
+    const one=t.submitConnector(packet(a+'\n\n'+b,'two-facts'))
+    const two=t.submitConnector(packet(second,'second-head'),'second-head')
+    await Promise.all([t.getReady(one.importId),t.getReady(two.importId)])
+    expect(t.service().adoptConnector(one.importId,'accept-two')).toMatchObject({saved:2,remaining:[]})
+    const after=readFileSync(join(t.root,'me.md'),'utf8')
+    expect(after).toContain('## 试刊')
+    expect(after).toContain(a)
+    expect(after).toContain(b)
+    const other=(await t.detail(two.importId)).items[0]!
+    expect(other.proposal?.stale).toBe(true)
+    expect(t.service().adoptConnector(two.importId,'retry-stale')).toMatchObject({saved:0,remaining:[other.id]})
+    expect(readFileSync(join(t.root,'me.md'),'utf8')).toBe(after)
+  })
+})
+
+describe('原生 DSH 资料编辑任务', () => {
+  it('只提供工具作用域内的资料目录和结构化建议，结束后释放本次注册', async () => {
+    const parent = {id:'liaison'} as Agent
+    const selection = {provider:'provider',model:'medium',reasoningEffort:'low'}
+    const clean = vi.fn()
+    const restrict = vi.fn(() => clean)
+    let created: (value: {agent:Agent}) => void
+    let filter: (call: {name:string;agent?:Agent}) => unknown
+    let execute: (args: Record<string,unknown>, actor: {agent?:Agent;signal:AbortSignal}) => Promise<unknown>
+    const dispose = vi.fn(async () => {})
+    const signal = new AbortController().signal
+    const read = vi.fn(() => ({current:[]}))
+    const register = (tool: {name:string;execute:typeof execute}) => {
+      expect(tool.name).toBe('chief_profile_context')
+      execute=tool.execute
+      return clean
+    }
+    const startActivation = vi.fn(async (input: {childId:string;parent:Agent;prompt:{text:string}[];agentOptions:unknown;delivery:string}) => {
+      const agent = {id:input.childId,ctx:{tools:{restrict,register}}} as unknown as Agent
+      created({agent})
+      expect(input.parent).toBe(parent)
+      expect(input.delivery).toBe('caller')
+      expect(input.agentOptions).toEqual(selection)
+      expect(input.prompt[0]?.text?.split('\n').at(-1)).toBe(JSON.stringify({source:'可核对的原文。',current:[]}))
+      expect(filter({agent,name:'bash'})).toMatch(/只可读取/)
+      expect(filter({agent,name:'structured_output'})).toBeUndefined()
+      expect(filter({agent:parent,name:'bash'})).toBeUndefined()
+      expect(await execute({query:'原文',path:'/private'},{agent,signal})).toEqual({current:[]})
+      await expect(execute({query:'原文'},{agent:parent,signal})).rejects.toThrow()
+      return {childId:input.childId,dispose,result:Promise.resolve({output:[],stopReason:'completed',structured:{items:[]}})}
+    })
+    const ctx = {
+      on: (_kind:string, fn:typeof created) => {created=fn;return clean},
+      tools: {
+        guard(fn:typeof filter) {filter=fn;return clean},
+      },
+      subagents: {rootOf:()=>parent,getProvider:()=>({capabilities:{outputSchema:true,agentOptions:true}}),startActivation},
+    } as unknown as HostContext
+    expect(await dshProfileEditor(ctx,async()=>parent,()=>selection)({source:'可核对的原文。',current:[]},read,signal)).toEqual({items:[]})
+    expect(startActivation).toHaveBeenCalledOnce()
+    expect(restrict).toHaveBeenCalledExactlyOnceWith({allow:[]})
+    expect(read).toHaveBeenCalledExactlyOnceWith({query:'原文'})
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(clean).toHaveBeenCalledTimes(4)
   })
 })

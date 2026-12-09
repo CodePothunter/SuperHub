@@ -5,8 +5,8 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { MessageReply } from '../core/message-reply.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
-import { CODING_PERMISSIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
+import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
+import { CODING_PERMISSIONS, ORDER_ACTIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
 import { isWorkspaceColor, WORKSPACE_COLORS, type WorkspaceColor } from '../core/workspace-colors.ts'
 import { nextSlot } from '../core/clock.ts'
@@ -110,6 +110,7 @@ export interface LiaisonOrderContext {
   actionRequestId?: string
   original: LiaisonOwnerTurn
   source: LiaisonOwnerTurn
+  /** A separate owner-authored input admitted by the current private liaison turn. */
   conversationId: string
   orderMode: 'explicit' | 'fallback'
   authorizationQuote?: string
@@ -453,6 +454,23 @@ export const workspaceScope = (root: string) => createHash('sha256').update('dsh
 export const workspaceBoardFile = (scope: string) => join('ops','superhub-v2',workspaceFingerprint(scope) + '.json')
 
 const BUDGET_USED = '这张工单的对话额度已用完'
+
+const orderActionNeedsSession = (action: unknown) => action !== 'complete' && action !== 'cancel'
+
+/** Undefined means a change is possible. Null means the requested state is already satisfied. */
+function orderActionPrecondition(order: V2Delegation, action: unknown): string | null | undefined {
+  if (order.status === 'closed') return action === 'cancel' ? null : '这张工单已经关闭'
+  if (order.status === 'done') {
+    if (action === 'complete') return null
+    if (action !== 'reopen') return '这张工单已经完成，重新打开后才能继续'
+    return
+  }
+  if (action === 'reopen' || action === 'pause' && order.paused) return null
+  if (action === 'resume') {
+    if (!order.remainingTurns) return BUDGET_USED
+    if (!order.paused && order.status !== 'waiting') return null
+  }
+}
 export const UNKNOWN_TURN = '上次发言的派发结果待核对，请先查看原会话'
 const now = () => new Date().toISOString()
 
@@ -1727,8 +1745,13 @@ export class WorkspaceV2Store {
   }
   /** The order has an enabled recurring schedule, whether or not it can run now (a paused order keeps it). */
   hasSchedule(order: Pick<V2Delegation, 'id'>) {
+    return !!this.activeOrderSchedule(order)
+  }
+
+  activeOrderSchedule(order: Pick<V2Delegation, 'id'>) {
     this.current()
-    return !!this.board.followups?.[order.id]?.schedule?.enabled
+    const schedule = this.board.followups?.[order.id]?.schedule
+    return schedule?.enabled ? {...schedule} : undefined
   }
 
   /**
@@ -2465,9 +2488,17 @@ export class WorkspaceV2Store {
     })
   }
 
+  /** Choices advertised to read clients use the same state rules as applying an order action. */
+  orderActions(order: V2Delegation) {
+    if (workspaceArchived(this.workspace(order.workspaceId))) return []
+    const hasSession = !this.deletedReason(order.workspaceId, order.sessionId)
+    return (Object.keys(ORDER_ACTIONS) as V2DelegationAction[])
+      .filter(action => (hasSession || !orderActionNeedsSession(action)) && orderActionPrecondition(order, action) === undefined)
+  }
+
   act(mutation: Mutation, workspaceId: string, id: string, body: Body, at = new Date(), recordEnded = false) {
     const current = this.delegation(workspaceId, id)
-    if (body.action !== 'complete' && body.action !== 'cancel' || body.from !== undefined) this.session(workspaceId, current.sessionId)
+    if (orderActionNeedsSession(body.action) || body.from !== undefined) this.session(workspaceId, current.sessionId)
     return this.write(mutation, board => {
       writable(board, workspaceId)
       const delegation = findDelegation(board, workspaceId, id)
@@ -2476,27 +2507,22 @@ export class WorkspaceV2Store {
       }
       const action = body.action
       if (recordEnded && orderEnded(delegation)) return {delegation}
+      const prerequisite = orderActionPrecondition(delegation, action)
       if (delegation.status === 'closed') {
-        if (action === 'cancel') return { delegation }
-        return workspaceError(409, '这张工单已经关闭')
+        return prerequisite ? workspaceError(409, prerequisite) : {delegation}
       }
       if (body.stopSchedule !== undefined && (action !== 'complete' || body.stopSchedule !== true)) return workspaceError(400, '只有收单可以同时停止周期安排')
       // A choice taken on a liaison message of this order (`from`: that message).
       const origin = body.from === undefined ? undefined : messageOrigin(board, delegation, body.from, action)
-      if (delegation.status === 'done') {
-        if (action === 'complete') return { delegation }
-        if (action !== 'reopen') return workspaceError(409, '这张工单已经完成，重新打开后才能继续')
-      } else if (action === 'reopen') return { delegation }
+      if (prerequisite === null) return {delegation}
+      if (prerequisite) return workspaceError(409, prerequisite)
       switch (action) {
         case 'pause':
-          if (delegation.paused) return { delegation }
           delegation.paused = true
           delegation.status = 'waiting'
           delegation.reason = '你已暂停，等待恢复'
           break
         case 'resume':
-          if (!delegation.remainingTurns) return workspaceError(409, BUDGET_USED)
-          if (!delegation.paused && delegation.status !== 'waiting') return { delegation }
           if (delegation.paused) {
             const schedule = board.followups?.[id]?.schedule
             if (schedule?.enabled) {
@@ -2605,11 +2631,16 @@ export class WorkspaceV2Store {
     })
   }
 
-  setSessionClosed(mutation: Mutation, workspaceId: string, id: string, closed: boolean) {
+  setSessionClosed(mutation: Mutation, workspaceId: string, id: string, closed: boolean, expectedVersion?: unknown) {
     return this.write(mutation, board => {
       writable(board, workspaceId)
       const session = findSession(board, workspaceId, id)
-      session.closed = closed
+      const version = session.lifecycleVersion ?? 0
+      if (expectedVersion !== undefined && expectedVersion !== version) return workspaceError(409, '会话状态已变更，请重新读取后再操作')
+      if (session.closed !== closed) {
+        session.closed = closed
+        session.lifecycleVersion = version + 1
+      }
       return { session }
     })
   }

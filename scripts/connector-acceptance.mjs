@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { acceptanceHost, delay, until } from './acceptance-host.mjs'
+import { acceptanceHost, delay, liaisonBindingOf, until } from './acceptance-host.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'chief-connector-probe-'))
 const secret = 'chief-fixture-' + randomUUID(), probeFile = join(dir, 'probe.txt')
@@ -37,7 +37,7 @@ globalThis.fetch = (target, init) => {
 }
 `)
 const host = await acceptanceHost({ probe: 'acceptance-surface-probe.mjs', mobile: true,
-  extraEnv: { NODE_OPTIONS: `--import=${hook}`, CHIEF_PROBE_FILE: probeFile, CHIEF_LIAISON_ROTATE_AT: '1' } })
+  extraEnv: { NODE_OPTIONS: `--import=${hook}`, CHIEF_PROBE_FILE: probeFile, CHIEF_FIXTURE_SESSION_CHOICE: 'new' } })
 console.log('Connector native host', host.work)
 const evidence = { scope: 'packaged DSH, native sessions and tool dispatch, isolated synthetic upstream', work: host.work, cases: [] }
 const target = resolve(process.env.CHIEF_CONNECTOR_EVIDENCE ?? 'artifacts/acceptance/connector-matrix-20261118.json')
@@ -158,15 +158,25 @@ try {
   })
 
   await run('T15', '换段前后接口人都拒绝工作端直接操作', async () => {
+    const {scope} = await host.api('/v2/bootstrap')
     const chat = await host.api('/chat')
-    const settings = () => JSON.parse(readFileSync(host.settingsFile, 'utf8')).liaison
+    const settings = () => liaisonBindingOf(host,scope)
     const initial = settings()?.session ?? chat.sessionId
     const policy = id => probe({ session: id }, 'policy', { name: 'remote_fixture_forward' })
     const before = await probe({ session: initial }, 'tool', { name: 'remote_fixture_forward' })
     assert.equal(before.ok, false)
     const initialPolicy = await policy(initial)
     assert.ok(initialPolicy.guard)
-    await host.api('/chat', { sessionId: chat.sessionId, text: '供验收的换段请求。' })
+    async function say(text) {
+      await host.api('/chat',{scope,sessionId:chat.sessionId,requestId:randomUUID(),context:{surface:'today'},text})
+      await until(async () => {
+        const view = await host.api('/chat')
+        const lastInput = view.messages.findLast(row => row.role === 'you' && row.text === text)
+        return !view.busy && lastInput && view.messages.some(row => row.role === 'liaison' && row.seq > lastInput.seq)
+      },'验收主页回合完成')
+    }
+    await say('先准备这一轮。')
+    await say('另起一件事，供验收的换段请求。')
     const next = await until(() => settings()?.session !== initial && settings()?.session, '接口人原生换段')
     const after = await probe({ session: next }, 'tool', { name: 'remote_fixture_forward' })
     assert.equal(after.ok, false)

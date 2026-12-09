@@ -100,7 +100,6 @@ async function checkProfileImport(desktop, mobile, scope, list) {
   await button(liaison,'发送').click()
   await button(liaison,'核对资料').click()
   await desktop.getByRole('heading',{name:'核对资料',exact:true}).waitFor()
-  await desktop.getByLabel('保存到').selectOption('new')
   await button(desktop,'采纳').click()
   const fromChat = new URLSearchParams(new URL(desktop.url()).hash.slice(4)).get('item')
   assert.ok(fromChat && fromChat !== importId)

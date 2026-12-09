@@ -1755,6 +1755,58 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     return result
   }
 
+  function setClosed(mutation: Mutation, before: V2Session, closed: boolean, expectedVersion?: unknown) {
+    const {workspaceId,id} = before
+    const result = store.setSessionClosed(mutation, workspaceId, id, closed, expectedVersion)
+    const after = store.session(workspaceId, id)
+    if (coordinate && roster(before) && before.closed !== after.closed) {
+      if (after.closed) {
+        groups?.loaded(id)?.stop()
+        store.stopEngagement(id)
+      } else recoverGroupLedger()
+    }
+    return result
+  }
+
+  const sessionCommands: Record<string, {
+    label: string
+    available: (session: V2Session) => boolean
+    revision?: (session: V2Session) => string | undefined
+    run: (mutation: Mutation, session: V2Session, body: Record<string,unknown>) => {session:V2Session; stopped?:boolean}
+  }> = {
+    close: {label:'关闭会话并保留历史',available:session => !session.closed,
+      run:(mutation,session,body) => setClosed(mutation,session,true,body.expectedVersion)},
+    reopen: {label:'恢复会话',available:session => session.closed,
+      run:(mutation,session,body) => setClosed(mutation,session,false,body.expectedVersion)},
+    'stop-waiting': {label:'取消等待项目目录的这轮发言，保留会话与工单',
+      available:session => !session.closed && !!flights.get(session.id)?.waiting,
+      revision:session => flights.get(session.id)?.requestId, run:(mutation,session) => {
+        const flight = flights.get(session.id)
+        const replay = store.receipt(mutation)?.kind === 'mutation'
+        const pendingRow = flight?.waiting ? store.pendingStarts(session.id).find(row => row.requestId === flight.requestId) : undefined
+        const result = store.stopWaiting(mutation,session.workspaceId,session.id,flight?.waiting ? flight.requestId : undefined)
+        if (!replay && flight?.waiting) {
+          flight.controller.abort()
+          const words = [...pendingRow?.kind === 'interject' ? [{id:pendingRow.requestId,text:pendingRow.text,replySource:pendingRow.replySource}] : [],
+            ...pendingRow?.merged ?? []]
+          for (const row of words) {
+            try { source.markInterjection?.(structuredClone(session),{...row,...pendingRow?.delegationId && {workOrderId:pendingRow.delegationId}},'unsent') }
+            catch { /* The stopped receipt remains the record. */ }
+          }
+        }
+        return {session:result.session,stopped:!replay && !!flight?.waiting}
+      }},
+  }
+  const sessionActions = (session: V2Session) => workspaceArchived(store.workspace(session.workspaceId)) ? {}
+    : Object.fromEntries(Object.entries(sessionCommands).filter(([,command]) => command.available(session)).map(([action,command]) =>
+      [action,{label:command.label,...command.revision && {revision:command.revision(session)}}]))
+
+  function sessionAction(mutation: Mutation, workspaceId: string, id: string, action: string, body: Record<string,unknown>) {
+    current()
+    if (!Object.hasOwn(sessionCommands,action)) return workspaceError(400,'请选择实际会话操作')
+    return sessionCommands[action]!.run(mutation,store.session(workspaceId,id),body)
+  }
+
   function judgeOrderAction(order: V2Delegation, text: string, signal: AbortSignal) {
     if (!judge) return workspaceError(503, '接口人模型暂时无法核对关闭或收单指令')
     return judgeCommand(judge, {text, title: order.title, promise: order.promise,
@@ -2610,16 +2662,8 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       }
       if (child === 'sessions' && childId && seg.length === 6) {
         const session = store.session(workspaceId, childId)
-        if (action === 'close' || action === 'reopen') {
-          const closed = action === 'close'
-          const result = store.setSessionClosed(mutation, workspaceId, session.id, closed)
-          if (coordinate && roster(session) && session.closed !== closed) {
-            if (closed) {
-              groups?.loaded(session.id)?.stop()
-              store.stopEngagement(session.id)
-            } else recoverGroupLedger()
-          }
-          return ok(result)
+        if (action && Object.hasOwn(sessionCommands,action)) {
+          return ok(sessionAction(mutation,workspaceId,session.id,action,body))
         }
         if (action === 'stop') {
           if (!roster(session)) return workspaceError(409, '只有群聊可以叫停成员，编程会话请用工单操作')
@@ -2630,23 +2674,6 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           engine.stop(memberId as string | undefined)
           const stopped = store.stopEngagement(session.id, memberId as string | undefined)
           return ok({session: store.session(workspaceId, childId), stopped: stopped || engine.ledger.lastSeq > before, group: groupView(session, engine)})
-        }
-        if (action === 'stop-waiting') {
-          const flight = flights.get(session.id)
-          const replay = store.receipt(mutation)?.kind === 'mutation'
-          const pendingRow = flight?.waiting ? store.pendingStarts(session.id).find(row => row.requestId === flight.requestId) : undefined
-          const result = store.stopWaiting(mutation, workspaceId, session.id, flight?.waiting ? flight.requestId : undefined)
-          if (!replay && flight?.waiting) {
-            flight.controller.abort()
-            // Words that waited with this turn are not delivered.
-            const words = [...pendingRow?.kind === 'interject' ? [{id: pendingRow.requestId, text: pendingRow.text, replySource: pendingRow.replySource}] : [],
-              ...pendingRow?.merged ?? []]
-            for (const row of words) {
-              try { source.markInterjection?.(structuredClone(session), {...row, ...(pendingRow?.delegationId && {workOrderId: pendingRow.delegationId})}, 'unsent') }
-              catch { /* The stopped receipt remains the record. */ }
-            }
-          }
-          return ok({session: result.session, stopped: !replay && !!flight?.waiting})
         }
         if (action === 'messages') {
           if (body.wait !== undefined && body.wait !== false) return workspaceError(400, '请求格式无效')
@@ -2890,7 +2917,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     return {workspace:store.workspace(workspaceId), delegation, session, state}
   }
-  return Object.assign(route, { assign, liaisonDialogue, scheduledDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, orderAction, judgeOrderAction, follow, followup, notices,
+  return Object.assign(route, { assign, liaisonDialogue, scheduledDialogue, liaisonDialogueStatus, liaisonDialogueCancel, liaisonOrderDocuments, orderAction, sessionAction, sessionActions, judgeOrderAction, follow, followup, notices,
     materialOriginal, materialSourceState, resolveLearningOriginals, verifyLearningOriginal, recover() {
     if (disposed) return
     if (learning) for (const result of store.resultNotices()) {

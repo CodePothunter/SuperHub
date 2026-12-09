@@ -1,5 +1,5 @@
 /** The packaged acceptance host sends only synthetic data to this model fixture. */
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 
 export const inject = ['llm','settings','skills']
 
@@ -53,12 +53,22 @@ function workflowReply(messages, question) {
 
 function response({messages,sessionId,tools=[]}) {
   if (!sessionId?.startsWith('chief-connector-')) {
-    const profile = messages.length === 1 ? parsed(said(messages[0]))?.链接器返回 : undefined
-    if (typeof profile === 'string' && workflow && profile.includes(workflow.fact)) return text(JSON.stringify({items:[
-      {category:'person',subject:'杜云',text:workflow.fact,quote:workflow.fact,confidential:false}]}))
-    if (typeof profile === 'string') return text(JSON.stringify({items:profile.includes(liaisonFact) ? [
-      {category:'person',subject:'顾青舟',text:'顾青舟负责汇总这次评审反馈。',quote:liaisonFact,confidential:false},
-    ] : []}))
+    if (tools.some(tool => tool.name === 'structured_output')) {
+      const profile = messages.filter(row=>row.role==='user').flatMap(row=>said(row).split('\n')).map(parsed)
+        .find(input=>typeof input?.source==='string' && Array.isArray(input.current))
+      if (profile) {
+        const items = []
+        for (const [subject, quote, content] of [
+          ['顾青舟',liaisonFact,'顾青舟负责汇总这次评审反馈。'],
+          ...(workflow ? [['杜云',workflow.fact,workflow.fact]] : []),
+        ]) {
+          if (!profile.source.includes(quote)) continue
+          const location = profile.current.find(row=>row.kind==='append' && row.subject===subject)
+          items.push({kind:'add',category:'person',subject,quote,text:content,...(location && {target:location.id})})
+        }
+        return call('profile-fixture-output','structured_output',{items})
+      }
+    }
     const question = latestLiaisonQuestion(messages)
     if (workflow && followups.includes(question)) return workflowReply(messages,question)
     if (question === liaisonRequest || question === recheckRequest) {
@@ -196,6 +206,12 @@ export function apply(ctx) {
     if (session.id.startsWith('chief-connector-')) trace('event',{event:event.type,session:session.id,echo:echo(event.data)})
   })
   ctx.on('llm/stream',(request,next) => {
+    if (process.env.CHIEF_STUDIO_REVIEW_FLAG && existsSync(process.env.CHIEF_STUDIO_REVIEW_FLAG)) {
+      if (request.tools?.some(tool=>tool.name==='chief_profile_context')) trace('profile-model',{
+        model:request.provider+'/'+request.model,effort:request.reasoningEffort,echo:echo(request.messages),
+      })
+      return next()
+    }
     const job = workflow && parsed(said(request.messages?.at(-1) ?? {}))
     if (job && job.previousDay && Array.isArray(job.pages) && job.instruction) {
       if (process.env.CHIEF_STUDIO_LIVE_LIAISON === '1') return next()

@@ -169,7 +169,8 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
     liaisonOrderDocuments: workspaceRoutes.liaisonOrderDocuments,
-    orderAction: workspaceRoutes.orderAction, judgeOrderAction: workspaceRoutes.judgeOrderAction, orderNotices,
+    orderAction:workspaceRoutes.orderAction, sessionAction:workspaceRoutes.sessionAction, sessionActions:workspaceRoutes.sessionActions,
+    judgeOrderAction:workspaceRoutes.judgeOrderAction, orderNotices,
     activeLiaison: options.activeLiaison, workspaceHistory: options.workspaceHistory, modelDefaults: () => defaults, memoryTouched: options.memoryTouched, memoryOwnerChanged: options.memoryOwnerChanged,
     liaisonConnectors: options.liaisonConnectors,
     memoryRefsOf: options.memoryRefsOf, memoryUsed: options.memoryUsed, memoryInOrders: options.memoryInOrders,
@@ -1021,6 +1022,38 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     await vi.waitFor(() => expect(f.memberCalls).toEqual(['liaison', 'engineer']))
   })
 
+  it('从今天给已加入个人工作区的幕僚续办原任务，保留委托且隔离早先的私话', async () => {
+    const refs = [{factId:'private-older-message',revision:1}]
+    const f = host({groups:true,memoryInOrders:()=>true,memoryRefsOf:()=>refs})
+    const {workspace} = f.workspaceStore.assign('prepare-personal','建好个人交办')
+    f.staffStore.apply(workspace.id,{action:'join',staffId:'strategist',duty:'撰写方案',requestId:'join-personal-strategy'})
+    const note = '这是另外一件私人往事，和工作无关。'
+    const request = '请谋士写场地交接方案。'
+    const authorization = '可以按刚才交代的要求办理。'
+    for (const [requestId,text] of [['material',note],['assignment',request],['now-authorized',authorization]] as const) {
+      await f.intake.submit({scope,requestId,text,context:{surface:'today'}},{channel:'chat'})
+    }
+    const events = [...f.ownerTurn(note,'material'),...f.ownerTurn(request,'assignment'),...f.ownerTurn(authorization,'now-authorized')]
+    const execution = f.liaison(events)
+    const args = {action:'assign',staff_name:'谋士',title:'场地交接',promise:'可实施的场地交接稿',handoff:'可能混入的私人文字标记',
+      request_source_id:'assignment',order_quote:authorization}
+    await expect(f.call('chief_workspace',{...args,request_source_id:'forged-rpc'},execution)).rejects.toThrow()
+    expect(f.workspaceStore.assignedOrder('assignment')).toBeUndefined()
+    const selected = await f.call('chief_workspace',args,execution)
+    const order = f.workspaceStore.assignedOrder('assignment')!
+    expect(selected).toMatchObject({workspace:{id:workspace.id},order:{id:order.id},message:expect.stringContaining('@谋士')})
+    expect(order).toMatchObject({workspaceId:workspace.id,staffId:'strategist',owner:'谋士'})
+    const conversation = f.workspaceStore.session(workspace.id,order.sessionId)
+    await vi.waitFor(() => {
+      const sent = f.groups!.lines(conversation).filter(line => line.workOrderId === order.id && line.quote)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]?.quote?.text).not.toContain(note)
+      expect(sent[0]?.quote?.text).toContain(request)
+      expect(sent[0]?.text).not.toContain('可能混入的私人文字标记')
+    })
+    expect(await f.call('chief_workspace',args,execution)).toMatchObject({order:{id:order.id}})
+  })
+
   it('项目目录：create 与 set_directory 绑定主人给的目录，assign 只在本轮原话写明目录时带上，不合法时什么也不保存', async () => {
     const f = host()
     const project = realpathSync(mkdtempSync(join(tmpdir(), 'chief-liaison-project-')))
@@ -1378,6 +1411,21 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     expect(list).toHaveBeenCalledOnce()
   })
 
+  it('主页只查阅时可调用已授权读取，明确的强制只读仍拒绝不可核验的远程工具', async () => {
+    const invoke = vi.fn(async () => ({receipt:{id:'run-query',status:'succeeded'},result:{content:[]}}))
+    const f = host({activeLiaison:()=>true,liaisonConnectors:{call:invoke} as unknown as LiaisonConnectors})
+    const text = '先查一下这个链接器的笔记，告诉我结果。'
+    const args = {action:'call',connector_id:'notes',connection:'current',tool:'lookup',operation:'read',owner_quote:text}
+    await f.intake.submit({scope,text,requestId:'home-query',context:{surface:'today'}},{channel:'chat'})
+    await f.intake.limitLiaisonTurnToRead({requestId:'home-query',text})
+    const query = f.liaison(f.ownerTurn(text,'home-query'))
+    await expect(f.call('chief_connectors',args,query)).resolves.toMatchObject({receipt:{id:'run-query'}})
+    await expect(f.call('chief_connectors',{...args,operation:'write'},query)).rejects.toThrow('未调用外部写入')
+    await f.intake.submit({scope,text,requestId:'forced-query',operation:'read'},{channel:'owner'})
+    await expect(f.call('chief_connectors',args,f.liaison(f.ownerTurn(text,'forced-query')))).rejects.toThrow('强制只读')
+    expect(invoke).toHaveBeenCalledOnce()
+  })
+
   it('链接器读取后，接连补充的主人原话能在确认时写回同一人物，别名、组织、事实和组可查', async () => {
     const f = host({activeLiaison: id => id === 'hq'})
     const id = 'contact-14'
@@ -1501,7 +1549,7 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     }
     const events = f.ownerTurn(prior,'old-human')
     events.push({type:'tool/result',seq:3,time:3,data:{meta:{[PRIVATE_CONNECTOR_RESULT]:true},text:'青岑转到另一家画廊'}})
-    history = liaisonRotationHistory(events,[],{restricted:false,connector:true,origin:row => f.intake.ownerTurnOrigin(row)}).events
+    history = liaisonRotationHistory(events,row => f.intake.ownerTurnOrigin(row)).events
     const state = f.liaison(f.ownerTurn(confirm,'new-human'))
     await f.call('chief_record',{kind:'person',person:'person:青岑',organization:'松间画室',owner_quote:prior},state)
     await expect(f.call('chief_record',{kind:'person',person:'person:青岑',organization:'另一家画廊',owner_quote:'青岑转到另一家画廊'},state)).rejects.toThrow('找不到')
@@ -2405,3 +2453,131 @@ describe('chief_memory（主人查看、更正和忘记记忆）', () => {
   })
 })
 
+
+describe('从普通接口人私聊读取工作区对象并办理其当前可用的操作', () => {
+  type Fixture = ReturnType<typeof host>
+  type Row = {kind:'order'|'session'; id:string; ref?:string; state:string; version:number; actions:string[]}
+  const objectRows = (result:Record<string,unknown>) => result.resources as Row[]
+  const seed = (f:Fixture, space:string, title:string) => {
+    const body = {requestId:'space-' + space, name:space}
+    const workspace = f.workspaceStore.createWorkspace(mutationKey(['seed','space'], body), body).workspace
+    const order = {requestId:'order-' + f.workspaceStore.orderReferences().length,title}
+    return f.workspaceStore.createDelegation(mutationKey(['seed','order'],order),workspace,order).delegation
+  }
+  const read = async (f:Fixture, events:SessionEventLike[], criteria:Record<string,unknown>, caller = 'chief_workspace') => {
+    const args = {action:'inspect_resources', ...criteria}
+    const result = await f.call('chief_workspace',args,f.liaison(events))
+    const id = 'call-' + events.length
+    const receipt:SessionEventLike[] = [
+      {type:'tool/call',seq:events.length + 1,time:events.length + 1,data:{name:caller,callId:id}},
+      {type:'tool/result',seq:events.length + 2,time:events.length + 2,data:{
+        message:{toolCallId:id},meta:f.registered.get('chief_workspace')!.output.presentationMeta!(args,result)}},
+    ]
+    return {rows:objectRows(result), receipt}
+  }
+  const apply = (f:Fixture, events:SessionEventLike[], ref:string | undefined, transition:string, operation_args?: Record<string,unknown>) =>
+    f.call('chief_workspace',{action:'apply_transition',resource_ref:ref,transition,...operation_args && {operation_args}},f.liaison(events))
+
+  it('从今天定位一张单及负责会话，跨回合分别收单和关闭，可在原会话重放且保存历史',async () => {
+    const f = host()
+    const target = seed(f,'garden','梧桐巷校稿'), other = seed(f,'orchard','白鹭湾索引')
+    const old = f.ownerTurn('先只看梧桐巷校稿和它的负责会话','inspect-before')
+    const {rows,receipt} = await read(f,old,{query:'梧桐巷',resource_kind:'order'})
+    expect(rows.map(row => row.id)).toEqual([target.id,target.sessionId])
+    expect(rows[0]?.actions).toContain('complete')
+    expect(rows[1]?.actions).toEqual(['close'])
+    expect(f.workspaceStore.delegation(target.workspaceId,target.id).status).toBe('accepted')
+    const next = [...old,...receipt,...f.ownerTurn('这件可以收单了，对话也一起关闭','close-both')]
+    expect(await apply(f,next,rows[0]?.ref,'complete')).toMatchObject({order:{id:target.id,status:'done'}})
+    expect(await apply(f,next,rows[1]?.ref,'close')).toMatchObject({session:{id:target.sessionId,closed:true}})
+    const generation = f.workspaceStore.delegation(target.workspaceId,target.id).generation
+    expect(await apply(f,next,rows[0]?.ref,'complete')).toMatchObject({order:{id:target.id,status:'done',generation}})
+    const closed = f.workspaceStore.session(target.workspaceId,target.sessionId)
+    expect(closed).toMatchObject({closed:true,lifecycleVersion:1})
+    expect(f.workspaceStore.delegation(other.workspaceId,other.id).status).toBe('accepted')
+    expect(f.workspaceStore.session(other.workspaceId,other.sessionId).closed).toBe(false)
+    const reopen = f.ownerTurn('把梧桐巷那场对话重新打开','resume-chat')
+    const again = await read(f,reopen,{query:'梧桐巷'})
+    expect(await apply(f,[...reopen,...again.receipt],again.rows.find(row => row.kind === 'session')?.ref,'reopen'))
+      .toMatchObject({session:{id:target.sessionId,closed:false}})
+    expect(await apply(f,next,rows[1]?.ref,'close')).toMatchObject({replayed:true,priorState:'closed',session:{id:target.sessionId,closed:false}})
+    expect(f.workspaceStore.session(target.workspaceId,target.sessionId)).toMatchObject({closed:false,lifecycleVersion:2})
+    expect(f.workspaceStore.delegation(target.workspaceId,target.id).status).toBe('done')
+  })
+
+  it('检查同名、假回执、明确只读、本轮工作区、同一回合外的旧版本及状态往返',async () => {
+    const f = host()
+    const first = seed(f,'garden','同名校稿'), second = seed(f,'orchard','同名校稿')
+    const old = f.ownerTurn('有哪些同名校稿单','inspect-matches')
+    const candidates = await read(f,old,{query:'同名校稿',resource_kind:'order'})
+    expect(candidates.rows.filter(row => row.kind === 'order')).toEqual(expect.arrayContaining([
+      expect.objectContaining({id:first.id,workspace:'garden',ref:expect.any(String)}),
+      expect.objectContaining({id:second.id,workspace:'orchard',ref:expect.any(String)}),
+    ]))
+    const narrowedByModel = await read(f,[...old,...candidates.receipt],{query:first.id,resource_kind:'order'})
+    expect(narrowedByModel.rows.filter(row => row.kind === 'order')).toEqual([expect.objectContaining({id:first.id,ref:expect.any(String)})])
+    const old2 = f.ownerTurn('garden 工作区中同名校稿那张单和会话','inspect-specific')
+    const scoped = await read(f,old2,{name:'garden',query:'同名校稿',resource_kind:'order'})
+    const session = scoped.rows.find(row => row.kind === 'session')!, order = scoped.rows.find(row => row.kind === 'order')!
+    const forged = await read(f,old2,{name:'garden',query:'同名校稿',resource_kind:'order'},'other_tool')
+    await expect(apply(f,[...old2,...forged.receipt],session.ref,'close')).rejects.toThrow('实际回执')
+    await expect(apply(f,old2,order.ref,'cancel')).rejects.toThrow('实际回执')
+    const words = '看看这个单'
+    await f.intake.submit({scope,requestId:'read-only-state',text:words,operation:'read'},{channel:'owner'})
+    await expect(apply(f,[...old2,...scoped.receipt,...f.ownerTurn(words,'read-only-state')],order.ref,'cancel')).rejects.toThrow('只读')
+    const homepage = '先看看这个单，不要动它。'
+    await f.intake.submit({scope,requestId:'home-read-only',text:homepage,context:{surface:'today'}},{channel:'chat'})
+    await f.intake.limitLiaisonTurnToRead({requestId:'home-read-only',text:homepage})
+    await expect(apply(f,[...old2,...scoped.receipt,...f.ownerTurn(homepage,'home-read-only')],order.ref,'cancel')).rejects.toThrow('只读')
+    const outside = '这张单可以收了'
+    await f.intake.submit({scope,requestId:'elsewhere',text:outside,context:{surface:'workspace',selectedId:second.workspaceId}},{channel:'chat'})
+    await expect(apply(f,[...old2,...scoped.receipt,...f.ownerTurn(outside,'elsewhere')],order.ref,'complete')).rejects.toThrow('本轮工作区')
+    const later = [...old2,...scoped.receipt,...f.ownerTurn('我们先换件事','middle'),...f.ownerTurn('现在可以收单','two-later')]
+    await expect(apply(f,later,order.ref,'complete')).rejects.toThrow('实际回执')
+    f.workspaceRoutes.sessionAction(mutationKey(['web'],{requestId:'manual-close'}),first.workspaceId,first.sessionId,'close',{expectedVersion:0})
+    f.workspaceRoutes.sessionAction(mutationKey(['web'],{requestId:'manual-reopen'}),first.workspaceId,first.sessionId,'reopen',{expectedVersion:1})
+    await expect(apply(f,[...old2,...scoped.receipt],session.ref,'close')).rejects.toThrow('已变更')
+    expect(f.workspaceStore.session(first.workspaceId,first.sessionId)).toMatchObject({closed:false,lifecycleVersion:2})
+    expect(f.workspaceStore.delegation(first.workspaceId,first.id).status).toBe('accepted')
+  })
+
+  it('班表是独立副作用；读回过期的工单、删除的会话或归档工作区均不能写入',async () => {
+    const f = host({orderJudge:async () => 'complete'})
+    const job = seed(f,'garden','花境图纸')
+    const turn = f.ownerTurn('把花境图纸收单并关对话','resolve-order')
+    const first = await read(f,turn,{query:'花境图纸',resource_kind:'order'})
+    const order = first.rows.find(row => row.kind === 'order')!
+    f.workspaceStore.saveFollowup(job.workspaceId,job.id,job.generation,mutationKey(['cycle'],{requestId:'keep-schedule'}),state => {
+      state.schedule = {enabled:true,weekday:1,time:'09:00',enabledAt:new Date().toISOString(),revision:'current-cycle'}
+      return undefined
+    })
+    await expect(apply(f,[...turn,...first.receipt],order.ref,'complete')).rejects.toThrow('已变更')
+    const next = await read(f,turn,{query:'花境图纸',resource_kind:'order'})
+    const result = await apply(f,[...turn,...next.receipt],next.rows[0]?.ref,'complete')
+    expect(result.confirmation).toBe('complete-and-stop-schedule')
+    expect(f.workspaceStore.hasSchedule(job)).toBe(true)
+    expect(f.workspaceStore.delegation(job.workspaceId,job.id).status).toBe('accepted')
+    expect(await apply(f,[...turn,...next.receipt],next.rows[0]?.ref,'complete',{stopSchedule:false})).toMatchObject({order:{status:'done'}})
+    expect(f.workspaceStore.hasSchedule(job)).toBe(true)
+  })
+
+  it('发现本来已有的领域操作，修改多个可区分的工单，只改变主人指定的操作范围',async () => {
+    const f = host({orderJudge:async () => { throw new Error('正常域操作无需二次判意') }})
+    const one = seed(f,'garden','核对季度物料'), two = seed(f,'orchard','核对季度物料')
+    const other = seed(f,'gallery','核对季度物料')
+    const turn = f.ownerTurn('花园和果园两份核对都改成只看装箱版本，展厅那份先不动。','narrow-pair')
+    const shown = await read(f,turn,{query:'核对季度物料',resource_kind:'order'})
+    const ref = (id:string) => shown.rows.find(row => row.id === id)?.ref
+    expect(shown.rows.find(row => row.id === one.id)).toMatchObject({
+      actionGuide:{narrow:{label:'更新工单操作范围',parameters:{boundary:'新的操作范围'}}},
+    })
+    const confirmed = [...turn,...shown.receipt]
+    await expect(apply(f,confirmed,ref(one.id),'narrow',{expectedGeneration:4})).rejects.toThrow('所需的参数')
+    for (const order of [one,two]) {
+      expect(await apply(f,confirmed,ref(order.id),'narrow',{boundary:'只核对装箱版本'}))
+        .toMatchObject({order:{id:order.id,status:'accepted',generation:order.generation + 1}})
+      expect(f.workspaceStore.delegation(order.workspaceId,order.id)).toMatchObject({boundary:'只核对装箱版本'})
+    }
+    expect(f.workspaceStore.delegation(other.workspaceId,other.id)).toMatchObject({generation:other.generation,boundary:other.boundary})
+  })
+})

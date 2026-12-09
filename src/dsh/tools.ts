@@ -50,7 +50,8 @@ import { followupParameters, liaisonOrderFollowup, type OrderFollowupAccess } fr
 import { hasWorkspaceTarget, workspaceListRow, workspaceMatches, workspaceOwnerEvidence, workspaceQuoted, workspaceRequestSource,
   workspaceSessionTarget, workspaceSourceMeta, workspaceTarget, WorkspaceTargetChoices, workspaceTargetHistory, workspaceTargetProperties } from './liaison-workspace-target.ts'
 import { BRIEF_GUIDE, interimOrderBrief } from './workspace-order-brief.ts'
-import { liaisonOrderTarget } from './liaison-work-order-action.ts'
+import { liaisonOrderTarget, quotedOrderTargets } from './liaison-work-order-action.ts'
+import { applyResourceTransition, inspectResources, observedResources, RESOURCE_STATES, resourceMetadata, type ResourceView } from './liaison-resources.ts'
 import type { Notice, Outbox } from './outbox.ts'
 import type { MessageReplySource } from '../core/message-reply.ts'
 import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
@@ -118,10 +119,10 @@ const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknow
     sourceMessageId?: string
     documents?: V2DocumentReceipt[]
   }
-  const evidence = workspaceSourceMeta(value)
+  const evidence = {...workspaceSourceMeta(value), ...resourceMetadata((value as {resources?: ResourceView[]}).resources)}
   if (!workspace) return evidence
   const action = (args as {action?: string} | undefined)?.action
-  const orderStatus = action === 'close_order' || action === 'complete_order' ? order?.status : undefined
+  const orderStatus = action === 'close_order' || action === 'complete_order' || action === 'apply_transition' ? order?.status : undefined
   return { ...evidence, 'dsh-chief/workspace': {
     id: workspace.id, name: workspace.name,
     ...(delegation && {delegationId: delegation.id, delegationTitle: delegation.title,
@@ -214,7 +215,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   liaisonConnectors?: LiaisonConnectors;
   cleanConnectorContext?: (sessionId: string) => void;
   liaisonOrderDocuments?: ReturnType<typeof workspaceV2Routes>['liaisonOrderDocuments'];
-  orderAction?: ReturnType<typeof workspaceV2Routes>['orderAction']; judgeOrderAction?: ReturnType<typeof workspaceV2Routes>['judgeOrderAction'];
+  orderAction?: ReturnType<typeof workspaceV2Routes>['orderAction']; sessionAction?: ReturnType<typeof workspaceV2Routes>['sessionAction'];
+  sessionActions?: ReturnType<typeof workspaceV2Routes>['sessionActions']; judgeOrderAction?: ReturnType<typeof workspaceV2Routes>['judgeOrderAction'];
   orderNotices?: Pick<Outbox, 'recent' | 'get' | 'forOwner'>;
   replyOrderReferences?: (source: MessageReplySource) => Promise<{workspaceId: string; orderId: string}[]>;
   archivedProfileImports?: () => readonly {importId:string}[];
@@ -222,9 +224,15 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   workspaceDialogueCancel?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueCancel'];
   liaisonSource?: NonNullable<Parameters<typeof liaisonOrderFollowup>[5]> }): (() => void)[] {
   const { engine, brain, roster, inputAttachments } = deps
-  const attachmentWriteGuard = (agent: Agent | undefined) => {
-    if (agent && deps.isLiaison(agent.id) && nativeAttachmentOnlyTurn(agent.session?.snapshotEvents() ?? [])) {
+  const ownerWriteGuard = (agent: Agent | undefined) => {
+    if (!agent || !deps.isLiaison(agent.id)) return
+    const events = agent.session?.snapshotEvents() ?? []
+    if (nativeAttachmentOnlyTurn(events)) {
       throw new Error('本轮只有聊天附件。请主人用文字确认要执行的操作。')
+    }
+    const source = nativeIntakeSource(events)
+    if (source && deps.superhub?.ownerTurnOrigin(source)?.operation === 'read') {
+      throw new Error('主人本轮指定了只读，未修改工作区状态。')
     }
   }
   const guard = (execution: ToolExecution, write = true) => {
@@ -232,7 +240,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     if (agent && deps.rooms?.containsAgent(agent.id)) throw new Error('讨论成员不能代主人改变授权或设置。查看可用 chief_ticket（action=view）、chief_brief、chief_lookup；需要主人决定时用 chief_room_note 的 ask_owner，需要执行时由讨论接口人用 request_execution 提交工单。')
     if (isStaffDescendant(execution as ToolExecution & { agent?: { id: string } }, deps.isLiaison, deps.lookup))
       throw new Error('幕僚团的执行者不能以主人身份执行这个操作。')
-    if (write) attachmentWriteGuard(agent)
+    if (write) ownerWriteGuard(agent)
   }
   const str = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined
   /** ④：工单交办因接收者不能用其中的私事而不带私事重拟时，回执里告诉接口人（再由它告诉主人）。 */
@@ -282,7 +290,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     if (quote !== undefined && (typeof quote !== 'string' || !quote.trim() || !source.text.includes(quote))) {
       throw new Error('请逐字引用主人本轮说明这项操作的原话。')
     }
-    return { sessionId, requestId: source.requestId, operation: origin.operation }
+    return {sessionId,requestId:source.requestId,operation:origin.operation,explicitReadOnly:origin.explicitReadOnly}
   }
   const connectorResultTurns = new Map<string, string>()
   const connectorContact = (execution: ToolExecution) => {
@@ -302,7 +310,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     const previous = original !== turn.source ? original : history.previous
     const previousOrigin = previous && deps.superhub?.ownerTurnOrigin(previous)
     const useSavedTarget = (args.action === 'session_status' || args.action === 'cancel_session_request') && !hasWorkspaceTarget(args)
-    const space = useSavedTarget ? undefined
+    const usePersonalAssignment = args.action === 'assign' && original !== turn.source && !hasWorkspaceTarget(args)
+      && args.request_source !== 'receipt' && origin?.context?.surface === 'today' && previousOrigin?.context?.surface === 'today'
+    const space = useSavedTarget || usePersonalAssignment ? undefined
       : workspaceTarget(deps.workspaceStore, args, {source: turn.source, history, original, context: origin?.context,
           previousContext: previousOrigin?.context, priorName}, required)
     const actionRequestId = args.request_source === 'receipt' ? history.actionRequestId ?? original.requestId : original.requestId
@@ -590,7 +600,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         if (!connection || !tool) throw new Error('请先查这个链接器的工具列表，再使用返回的连接与工具名。')
         if (args.operation !== 'read' && args.operation !== 'write') throw new Error('请按外部工具的行为填写 read 或 write。')
         // The work-order owner's hard read-only choice cannot be satisfied by an arbitrary remote tool declaration.
-        if (turn.operation === 'read') throw new Error('主人选定了强制只读。目前无法由宿主验证远程链接器工具的只读行为。')
+        if (turn.explicitReadOnly) throw new Error('主人选定了强制只读。目前无法由宿主验证远程链接器工具的只读行为。')
+        if (turn.operation === 'read' && args.operation === 'write') throw new Error('本轮只查阅资料，未调用外部写入。')
         const result = await bridge.call({ connectorId, connection, tool, args:args.arguments ?? {}, turn }, execution.signal)
         const current = connectorOwner(execution, args.owner_quote)
         if (current.requestId !== turn.requestId || current.sessionId !== turn.sessionId) throw new Error('这次调用所属的主人回合已结束。')
@@ -686,14 +697,20 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     register({
       ...WORKSPACE_TOOL,
       parameters: { type: 'object', required: ['action'], properties: {
-        action: { type: 'string', enum: ['list', 'list_sessions', 'session_status', 'start_session', 'send_session', 'cancel_session_request', 'create', 'update_workspace', 'set_directory', 'assign', 'list_staff', 'remember_staff', 'remember_experience', 'list_orders', 'read_order', 'follow_order', 'close_order', 'complete_order'] },
+        action: { type: 'string', enum: ['list', 'inspect_resources', 'apply_transition', 'list_sessions', 'session_status', 'start_session', 'send_session', 'cancel_session_request', 'create', 'update_workspace', 'set_directory', 'assign', 'list_staff', 'remember_staff', 'remember_experience', 'list_orders', 'read_order', 'follow_order', 'close_order', 'complete_order'] },
         ...workspaceTargetProperties,
         name: { type: 'string', description: '主人点名的工作区全名。create 用它命名。其他操作用它定位已有区。改名时新名称另用 new_name。' },
-        query: { type: 'string', maxLength: 240, description: 'list 可用名称、目标或负责人的一段文字缩小范围。省略读取工作区清单。' },
+        query: { type: 'string', maxLength: 240, description: 'inspect_resources 按工单、会话或工作区的名称片段、对象编号查找。list 按工作区名称、目标或负责人查找。' },
+        resource_kind: {type:'string', enum:['order','session'], description:'inspect_resources 可选，只按工单或会话查找，结果也包含关联对象。'},
+        resource_state: {type:'string', enum:[...RESOURCE_STATES], description:'inspect_resources 可按可见状态缩小查找，如 paused（已暂停）、waiting（等待中）、done（已完成）、open（会话开放中）。'},
+        resource_ref: {type:'string', description:'apply_transition 使用 inspect_resources 实际返回的 ref。每个对象使用自己的 ref。'},
+        transition: {type:'string', description:'apply_transition 使用该对象 actions 中的操作名。业务语义和参数见对象的 actionGuide。'},
+        operation_args: {type:'object',description:'apply_transition 可选。按该动作 actionGuide 的 parameters 填选项。'},
         session_id: { type: 'string', maxLength: 160, description: 'send_session 使用 list_sessions 或「打开对话」回执的实际会话 ID。主人本轮打开的会话可省略。' },
         session_quote: { type: 'string', maxLength: 300, description: 'send_session 使用主人点名的会话标题或 ID，或摘录本轮指向上轮会话回执的短语。' },
         trace_id: { type: 'string', maxLength: 160, description: 'send_session 沿用 list_sessions 或会话回执的 traceId，以便核对当前版本。' },
         request_source: { type: 'string', enum: ['current', 'previous', 'pending', 'receipt'], description: '原问题或原任务的出处。previous 指紧邻上条主人原话，pending 指上轮候选回执尚待办理的问题，receipt 指上一轮实际对话或工单回执对应的原任务。本轮主人消息决定是否行动。' },
+        request_source_id: {type:'string', maxLength:160, description:'选择对话里已核实的一条较早主人原话的请求 ID，与 request_source 二选一。本轮主人消息授权执行，较早原话提供原任务。'},
         question: { type: 'string', maxLength: 40000, description: 'start_session 和 send_session 的主人问题。逐字摘录 request_source 中完整的一段，不改写。start_session 仅建空对话时省略。' },
         new_session_quote: { type: 'string', maxLength: 500, description: '主人明确要求把上一件事另开一场新的对话时，start_session 摘录本轮要求再开一场的原话。' },
         cancel_quote: { type: 'string', maxLength: 500, description: 'cancel_session_request 必填。逐字摘录主人本轮要取消尚未投递请求的原话。' },
@@ -712,7 +729,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         experience_id:{type:'string',description:'修订、停用经验时使用本轮可核对的现有编号。'},
         experience_version:{type:'integer',minimum:1,description:'修订、停用经验时使用本轮可核对的现有版本。'},
         global_scope_quote:{type:'string',description:'只有主人明确要求所有工作区使用同一做法时，才用连续原话注明全局范围。'},
-        staff_name:{type:'string',description:'assign、start_session 或 send_session 可用。照录主人点名的本区幕僚；list_staff 可核实。主人只提 Codex、Claude Code 等工具名时不填。'},
+        staff_name:{type:'string',description:'assign、start_session 或 send_session 可用。照录主人点名的幕僚；首页未选项目的 assign 在「我的交办」中核对成员。list_staff 可核实。主人只提 Codex、Claude Code 等工具名时不填。'},
         session_title:{type:'string',maxLength:48,description:'可选的新会话短名。沿用现有会话时保留已有名称。'},
         work_order_id: { type: 'string', description: '已有工作区工单的实际 ID。close_order 或 complete_order 只对主人明确指向的单使用，指代选区、提醒或回执时可省略，由宿主核对。read_order 与 follow_order 可用接单回执或 list_orders 得到的 ID。' },
         order_action_quote: { type: 'string', maxLength: 500, description: 'close_order 与 complete_order 必填。逐字摘录主人本轮明确要求现在关闭或标为完成的话，包含其限制条件。' },
@@ -746,9 +763,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         const namedStaff = (space: V2Workspace | undefined, originalText = source.text) => {
           const name = str(args.staff_name)
           if (!name) return
-          if (!space || !deps.staffStore || !originalText.includes(name) && !source.text.includes(name)) {
-            throw new Error('请从项目交办，沿用主人本轮点名的幕僚。')
-          }
+          if (!originalText.includes(name) && !source.text.includes(name)) throw new Error('请使用主人点名的幕僚。')
+          if (!space || !deps.staffStore) throw new Error('未找到具名幕僚可接单的工作区，请用 list_staff 核对「我的交办」或已指定的项目。')
           const members = deps.staffStore.view(space.id).members.filter(row => row.name === name)
           if (members.length !== 1) throw new Error('本区没有唯一匹配的幕僚，请先用 list_staff 核对。')
           return members[0]
@@ -763,6 +779,44 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             ? new WorkspaceTargetChoices(matches, source.requestId).result() : undefined
           return { workspaces: matches.map(workspaceListRow), ...(selected && {selected}), ...choices,
             message: choices?.message ?? (query ? `找到 ${matches.length} 个匹配的工作区。` : `本脑有 ${all.length} 个工作区。`) }
+        }
+        if (args.action === 'inspect_resources' || args.action === 'apply_transition') {
+          if (deps.groupTurn?.(conversationId)) throw new Error('工作区对象操作由主人的接口人私聊发起。')
+          const writing = args.action === 'apply_transition'
+          if (writing && origin?.operation === 'read') throw new Error('主人本轮指定了只读，工作区状态未更改。')
+          const reply = origin?.replySource
+          const scope = origin?.context?.surface === 'workspace' ? origin.context.selectedId : undefined
+          const replyOrders = reply?.source.kind === 'liaison' && !reply.unavailable ? await deps.replyOrderReferences?.(reply.source) : undefined
+          assertCurrentOwner()
+          const anchored = reply?.source.kind === 'schedule'
+            ? quotedOrderTargets(store, {notice:reply.unavailable ? undefined : deps.orderNotices?.get(reply.source.id)}, scope)
+            : replyOrders?.length ? quotedOrderTargets(store, {refs:replyOrders}, scope) : undefined
+          if (!writing) {
+            const kind = args.resource_kind
+            if (kind !== undefined && kind !== 'order' && kind !== 'session') throw new Error('对象类型须为 order 或 session')
+            const state = str(args.resource_state)
+            if (state && !RESOURCE_STATES.some(value => value === state)) throw new Error('请使用有效的对象状态')
+            // Reads may use workspace identities returned by a previous search. The page's scope still constrains every read and write.
+            let workspaceId = str(args.workspace_id)
+            const name = str(args.name)
+            if (name) {
+              const matches = store.list().filter(space => space.name === name && (!workspaceId || space.id === workspaceId))
+              if (matches.length !== 1) throw new Error('请通过工作区清单核对区名与编号。')
+              workspaceId = matches[0]!.id
+            } else if (!workspaceId && hasWorkspaceTarget(args)) workspaceId = workspaceSelection(args, turn, true).space!.id
+            const anchors = anchored?.map(order => ({kind:'order' as const, id:order.id, workspaceId:order.workspaceId}))
+            return inspectResources(store, {query:str(args.query), kind, state, offset:offsetOf(), context:origin?.context, workspaceId, anchors}, deps)
+          }
+          const seen = observedResources([...deps.workspaceHistory?.(conversationId) ?? [], ...events], source.requestId)
+          const ref = seen.find(row => row.ref === args.resource_ref)
+          if (!ref) throw new Error('请先用 inspect_resources 读取目标，使用当前或上一轮实际回执中的 ref。')
+          if (scope && ref.workspaceId !== scope) throw new Error('对象不在本轮工作区。')
+          if (anchored && !anchored.some(order => order.workspaceId === ref.workspaceId
+            && (ref.kind === 'order' ? order.id : order.sessionId) === ref.id)) throw new Error('对象与主人选中的原消息不同。')
+          refuseArchived(store.workspace(ref.workspaceId))
+          const action = str(args.transition)
+          if (!action) throw new Error('请从对象返回的 actions 中选择状态变更。')
+          return applyResourceTransition(store, deps, ref, action, args.operation_args, source.requestId)
         }
         if (args.action === 'list_sessions') {
           const {space} = workspaceSelection(args, turn, true)
@@ -782,11 +836,14 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           return liaisonDialogueReceipt(recorded, original.requestId)
         }
         if (args.action === 'list_staff') {
-          const {space} = workspaceSelection(args, turn, true)
+          const target = workspaceSelection(args, turn, false).space
+          const personal = !target && store.personalWorkspaceId()
+          const space = target ?? (personal ? store.workspace(personal) : undefined)
+          if (!space) throw new Error('尚无默认个人工作区。可按名称查询主人要操作的工作区。')
           if (!deps.staffStore) throw new Error('当前宿主无法查询工作区幕僚。')
           const defaults = deps.modelDefaults?.() ?? { liaisonPinned: false }
           const cards = brain.staff()
-          return {workspace: {id: space!.id, name: space!.name}, members:deps.staffStore.view(space!.id).members.map(member => {
+          return {workspace: {id: space.id, name: space.name}, members:deps.staffStore.view(space.id).members.map(member => {
             const native = cards.find(card => card.id === member.id)
             const effective = native && effectiveModel(native, defaults)
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
@@ -860,7 +917,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             const {id:workspaceId,name} = store.workspace(order.workspaceId)
             const documents = await deps.liaisonOrderDocuments?.(workspaceId, order.id)
             const location = session ? '已读回工单及其负责会话。' : '已读回工单，来源会话已删除。'
-            return {workspace:{id:workspaceId,name},order,delegation:{id:order.id,title:order.title,sessionId:order.sessionId},
+            const {resources} = inspectResources(store, {anchors:[{kind:'order',workspaceId,id:order.id}], workspaceId, offset:0}, deps)
+            return {workspace:{id:workspaceId,name},order,delegation:{id:order.id,title:order.title,sessionId:order.sessionId},resources,
               ...(session && {session:{id:session.id,title:session.title,executor:session.executor}}), ...(documents?.length && {documents}),
               message:location + (documents?.length ? '本轮回执可直接打开已交付文档。' : '')}
           }
@@ -920,7 +978,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             order: {id: actual.id, title: actual.title, status: actual.status, generation: actual.generation},
             message: `「${workspace.name}」的「${actual.title}」${actual.status === desired && !alreadyEnded ? '已办理，状态为' : '当前状态为'}${label}。可打开原工单查看。`}
         }
-        const carriedRequest = args.request_source !== undefined && args.request_source !== 'current'
+        const carriedRequest = args.request_source_id !== undefined || args.request_source !== undefined && args.request_source !== 'current'
         const reliesOnPage = args.target_source === 'page' || !hasWorkspaceTarget(args) && !carriedRequest
           || args.workspace_id === origin?.context?.selectedId && args.workspace_id !== undefined && !args.name && !args.target_quote
         if (origin?.context?.surface === 'workspace' && origin.context.sessionId && !focus?.session && !archivedHere && reliesOnPage) {
@@ -1048,7 +1106,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           if (reporting !== undefined && !isEngagementReporting(reporting)) throw new Error('请选择有效的成果汇报约定。')
           if (!deps.assign) throw new Error('当前宿主无法接手新工单。')
           if (args.executor !== undefined && args.executor !== 'dsh' && args.executor !== 'codex' && args.executor !== 'claude-code') throw new Error('请选择工作区团队、Codex 或 Claude Code。')
-          const {space: target, original, actionRequestId} = workspaceSelection(args, turn, carriedRequest)
+          const {space, history, original, actionRequestId} = workspaceSelection(args, turn, carriedRequest)
+          const personalId = !space && args.staff_name ? store.personalWorkspaceId() : undefined
+          const target = personalId ? store.workspace(personalId) : space
           if (target) refuseArchived(target)
           const selected = target?.id
           if (origin?.context?.surface === 'workspace' && origin.context.selectedId === selected && origin.context.sessionId && !focus?.session) {
@@ -1077,7 +1137,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           if (orderMode === 'fallback' && !assigned && previousDialogue?.state !== 'failed') {
             throw new Error('主人允许用工单备用。请先尝试原定的普通对话，只有核实未能投递后才改用工单。')
           }
-          const named = namedStaff(target)
+          const named = namedStaff(target, original.text)
           const handoff = handoffArg(args.handoff)
           const directory = ownerDirectory(args.directory, [source.text]) || undefined
           const { workspace, delegation, session, memoryRedraft } = assigned
@@ -1508,7 +1568,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       },
       output: { schema: OBJECT, render: (_a, v) => textOut((v as { message: string }).message) },
       execute: async (args, execution) => {
-        attachmentWriteGuard((execution as ToolExecution & {agent?: Agent}).agent)
+        ownerWriteGuard((execution as ToolExecution & {agent?: Agent}).agent)
         const done = (message: string) => ({ message })
         switch (args.kind) {
           case 'interaction': {
@@ -1654,7 +1714,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         const self = args.for === 'self'
         let by: 'owner' | 'liaison' = 'liaison'
         if (self) {
-          attachmentWriteGuard((execution as ToolExecution & { agent?: Agent }).agent)
+          ownerWriteGuard((execution as ToolExecution & { agent?: Agent }).agent)
           if (str(args.when) || !str(args.at)) throw new Error('for=self 只能定一次性的跟进：用 at（YYYY-MM-DDTHH:MM），不要用 when。主人要的周期提醒用 for=owner。')
           if (args.content !== undefined && args.content !== 'reminder') throw new Error('for=self 只能是 reminder：写清到时候要检查什么。')
           const existing = str(args.id) ? store.get(str(args.id)!) : undefined

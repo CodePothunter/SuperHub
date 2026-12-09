@@ -12,6 +12,11 @@ export function apply(ctx) {
   })
   for (const name of ['fixture_write', 'fixture_read_named_write', 'remote_fixture_forward']) noop(name)
   if (process.env.CHIEF_ACCEPTANCE_REAL_MODEL !== '1') ctx.on('llm/stream', (request, next) => {
+    if (request.system?.includes('判断主页接口人该续聊还是另开会话')) return (async function* () {
+      const text = process.env.CHIEF_FIXTURE_SESSION_CHOICE === 'new' ? 'new' : 'continue'
+      yield {type:'text-delta',index:0,text}
+      yield {type:'finish',reason:{kind:'stop'}}
+    })()
     const agent = ctx.agents.get(request.sessionId)
     if (!agent) return next()
     calls.set(agent.id, (calls.get(agent.id) ?? 0) + 1)

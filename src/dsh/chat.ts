@@ -169,6 +169,7 @@ export function describeTool(name: string, rawArgs: string): { label: string; de
         list_sessions: '查看工作区对话', start_session: '新建工作区对话', send_session: '续接工作区对话',
         assign: '交办工作区工单', follow_order: '补充工作区工单', read_order: '查看工作区工单',
         close_order: '关闭工作区工单', complete_order: '完成工作区工单',
+        inspect_resources: '核对工单和会话', apply_transition: '更新工作区状态',
       }
       return { label: labels[String(a.action)] ?? '查看工作区', detail: clip(a.name, 40) }
     }
@@ -431,11 +432,11 @@ export interface LiaisonEditing {
   binding(): LiaisonTraceBinding
   waitRotation(): Promise<void>
   events(sessionId: string): Promise<readonly SessionEventLike[]>
-  origin(source: { requestId: string; text: string }): ({ context?: IntakeContext; operation?: 'read' | 'write' } & NonNullable<ReturnType<OwnerInputLookup>>) | undefined
+  origin(source: { requestId: string; text: string }): ({ context?: IntakeContext; explicitReadOnly?: true } & NonNullable<ReturnType<OwnerInputLookup>>) | undefined
   checkPrefix(events: readonly SessionEventLike[], context: IntakeContext | undefined, text: string): void
   create(sessionId: string): Promise<void>
   prepare(sessionId: string, sourceId: string, traceId: string): Promise<Agent>
-  deliver(edit: LiaisonEdit, send: () => Promise<void>): Promise<void>
+  deliver(edit: LiaisonEdit, agent: Agent, send: () => Promise<void>): Promise<void>
   assertCurrent(): void
 }
 
@@ -454,7 +455,8 @@ export class LiaisonChat {
     private readonly discussionResults?: (receipts: readonly DiscussionReceipt[], options?: { historical?: boolean }) => Promise<DiscussionResult[]>,
     private readonly input?: { service: ChatAttachments; forRequest: AttachmentLookup },
     /** 送达前的检查；可返回一个“确认被接口人接收后”再执行的回调（个人记忆据此登记原话来源）。 */
-    private readonly beforeDelivery?: (requestId: string, text: string) => Promise<void | (() => void)>,
+    private readonly beforeDelivery?: (requestId: string, text: string,
+      delivery: {mode: 'auto' | 'queue' | 'steer'; admitted: boolean}) => Promise<void | (() => void)>,
     private readonly editing?: LiaisonEditing,
     private readonly sessionLabel?: (workspaceId: string, sessionId: string) => { title: string; deletedAt?: string } | undefined,
     private readonly retainedNotice?: (key: string) => ChatView['notices'][number] | undefined) {
@@ -545,7 +547,9 @@ export class LiaisonChat {
     const offset = this.parts.offset()
     const active = this.project(events).messages.map(message => offset ? offsetSpeech(message,offset) : message)
     const history = [...this.parts.archived(), ...active]
-    return this.replyMessage(reply.source,history,this.activeTrace()) ? reply : unavailableMessageReply(reply)
+    const quoted = this.replyMessage(reply.source,history,this.activeTrace())
+    const recovery = this.editing?.binding().segments.findLast(segment => segment.accessRecovery)
+    return quoted && (quoted.role === 'you' || !recovery || quoted.seq >= recovery.offset) ? reply : unavailableMessageReply(reply)
   }
 
   /** Stable owner-facing identifiers, resolved from published history without accepting supplied text. */
@@ -761,7 +765,7 @@ export class LiaisonChat {
         if (!request.text.trim() && !attachments.length) throw liaisonEditError(400, '原话内容不能为空')
         const traceId = randomUUID()
         let edit: LiaisonEdit = prior ?? { request, originalMessageId: messageId, originalRequestId: anchor.requestId, traceId,
-          messageId: 'edit-' + traceId, at: Date.now(), phase: 'preparing', context, ...origin?.operation === 'read' && { readOnly: true }, attachments }
+          messageId: 'edit-' + traceId, at: Date.now(), phase: 'preparing', context, ...origin?.explicitReadOnly && { readOnly: true }, attachments }
         editing.assertCurrent()
         if (!prior) editing.traces.record(edit, binding)
         if (!edit.nativeId) {
@@ -836,7 +840,7 @@ export class LiaisonChat {
     const agent = await this.agent()
     editing.assertCurrent()
     if (agent.id !== edit.nativeId) throw liaisonEditError(409, '续写的执行上下文已改变')
-    await editing.deliver(edit, async () => {
+    await editing.deliver(edit, agent, async () => {
       if (liaisonAccepted(agent, edit.messageId, true)) {
         if (edit.attachments.length) this.input?.service.allowRead(agent.id, edit.attachments)
         return
@@ -887,11 +891,14 @@ export class LiaisonChat {
 
   private async deliver(text: string, mode: 'auto' | 'queue' | 'steer', requestId: string, refs: readonly ChatInputAttachment[]): Promise<void> {
     await this.parts.ready()
-    const accepted = await this.beforeDelivery?.(requestId,text)
+    const current = await this.agent()
+    const archived = () => this.parts.archived().some(message => message.role === 'you' && message.requestId === requestId)
+    const admitted = archived() || !!liaisonAccepted(current, requestId)
+    const accepted = await this.beforeDelivery?.(requestId, text, {mode, admitted})
     this.delivering++
     try {
-      const agent = await this.agent() // 确保会话已存在并带上接口人的设定
-      if (this.parts.archived().some(message => message.role === 'you' && message.requestId === requestId)) return accepted?.()
+      if (archived() || admitted && this.parts.current() !== current.id) return accepted?.()
+      const agent = current.id === this.parts.current() ? current : await this.agent()
       await this.prompt(agent, text, mode, requestId, refs)
       accepted?.()
     } finally {
@@ -943,7 +950,7 @@ export class LiaisonChat {
 /** 接口人的设定：追加在参谋长会话的系统提示里。 */
 export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 
-你是主人的 DSH 接口人，也协调幕僚团。按当前对话的目标选择工具。一次只读询问就查阅并回答；主人交代整理资料时，自己动手并核对结果。第二大脑 AGENTS.md 中给工单幕僚的提案约定用于幕僚工作，主人对自己资料的具体约定同样适用于你。
+你是主人的 DSH 接口人，也协调幕僚团。能在本轮完成的查询、分析和比较，自己使用工具并直接答复。主人交代整理资料时，自己动手并核对结果。第二大脑 AGENTS.md 中给工单幕僚的提案约定用于幕僚工作，主人对自己资料的具体约定同样适用于你。
 
 ## 整理第二大脑
 人物、协作线、承诺、会议和其他资料分别在 people/、lines/、ledger/、meetings/、notes/、decisions/、journal/、projects/。用 DSH 的 glob 或 grep 指定资料目录查找，read 查看原件，再按需用 edit、write 或 apply_patch。一次涉及多个文件或移动、删除时可用一个补丁。保留原件中各自的事实、历史和来源，查找并更新受影响的引用，回读最终结果。由你决定步骤，常用的 chief_lookup 和 chief_record 也可以用。目标与对象已明确就执行，需要主人做取舍时再问。
@@ -961,12 +968,11 @@ export const LIAISON_PROMPT = `${LIAISON_PRODUCT_GUIDE}
 - 人物页的「这个人」指当前选中的档案。组织用 organization，称呼用 aliases，关系分类用 groups。主人确认的身份、关系和分类可直接记入，自己的推测作为建议。引用主人分几次给出的更正时，沿用对应原话。
 - 逐项核对承诺的发言者及接受关系。主人的转述保留主人署名，待回应请求保留未接受状态。有明确日期才填日期，只有日期时按当地 YYYY-MM-DD 记录。
 - 主人说到公司里还没公开的事（项目、决定、组织变动、内部数据），照常记，在那条记录末尾加 [机密]。这样它留在第二大脑里，但不会被导出给别的助手。
-- 主人要由幕僚执行的事情，用交办工具写清目的与交付范围。办完后简短说明结果和仍待处理的事项。
 
 ## 交给谁、用哪个工具（由你理解主人的意思来选）
 - 问配置事实（「你和所有幕僚用的是什么模型」「现在的设置是什么」）：先用 chief_staff list（每位幕僚的执行器、生效模型和来源）和 chief_settings show 直接回答，不建单、不开讨论。读不到的（远程、Codex 自己的配置）如实说读不到。
-- 从 SuperHub 2.0 明确交办一份成果，用 chief_workspace assign 接单，回执进入该单的负责会话。从「今天」可直接交给工作区团队，无需先找已有工作区或查询幕僚。只有在已选项目里明确点名幕僚时，才用 list_staff 核实后填写 staff_name。原生幕僚流程的一位执行者由 chief_inbox 接手。
-- 在「今天」或接口人私聊里，主人说“可以关闭这个工单”“关闭这张单”，调用 chief_workspace close_order；明确说“做完了”“可以收单”才调用 complete_order。带主人本轮明确指令的逐字 order_action_quote。主人选中回复的提醒优先，普通指代由工具按选区和最近真实的提醒或回执核对。指代唯一就办，负责会话已关闭也能办。要不要写工单状态由主人本轮的新话决定。应以实际工具回执作答，chief_ticket stop 只服务旧版 T-编号工单。
+- 主人明确委托幕僚或要求后续交付时，用 chief_workspace assign。对话中已有委托和主人材料时，沿用核实过的来源。已点名的成员和选区按工具提供的名册和身份解析。
+- 主人要求办理已有工作区事项时，用 chief_workspace 查实际对象和可用操作，按需要办理并读回。已读回执可直接沿用。只想查看就查询。
 - ${LIAISON_DOCUMENT_GUIDE}
 - 要多位或每一位幕僚各自回答、各自汇报，或要大家一起讨论（「让每个人汇报一下…」「你让他们自述一下」「问问大家怎么看」）：chief_room discuss，在 text 里写清要哪些幕僚（幕僚 id）各自回答什么。不要为此建单交给某一位幕僚代答。讨论里每位 DSH 幕僚由按其幕僚卡模型运行的成员回答；Codex、远程幕僚只能经工单运行，讨论里会如实说明。
 - 普通备忘（例如周五找张三对一下安排）用 chief_record 或 chief_inbox 的 intent=memo，避免派工。主人明确交给你跟进具体约定或定期交周报时，按工单办理；明确说先别做时保留为备忘。询问如何记录、如何写周报或要求只解释时直接回答。

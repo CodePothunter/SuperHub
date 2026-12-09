@@ -5,7 +5,9 @@ export const profileItemId = /^item-[a-f0-9]{32}$/
 export const PROFILE_CATEGORIES = ['identity', 'stage', 'preferences', 'collaboration', 'principles', 'goal', 'person'] as const
 export const PROFILE_IMPORT_STATUSES = ['organizing', 'review', 'processed', 'failed'] as const
 const SOURCE_TYPES = ['memory', 'conversation', 'connector', 'inference', 'unknown'] as const
-const ITEM_STATUSES = ['pending', 'saved', 'skipped'] as const
+const ITEM_STATUSES = ['pending', 'saved', 'skipped', 'covered'] as const
+export const PROFILE_REVISIONS = ['covered', 'revise', 'add', 'clarify'] as const
+export const PROFILE_PARAGRAPH_MAX = 4000
 
 export type ProfileImportCategory = typeof PROFILE_CATEGORIES[number]
 export type ProfileImportStatus = typeof PROFILE_IMPORT_STATUSES[number]
@@ -36,6 +38,22 @@ export interface ProfileImportTarget {
 
 export interface ProfileSavedItem { targetId: string; label: string; text: string }
 
+interface ProfileEvidenceLink { importId: string; source: string; quote: string }
+export interface ProfileProposal {
+  kind: typeof PROFILE_REVISIONS[number]
+  targetId?: string
+  label?: string
+  heading?: string
+  sourceLabel?: string
+  sourceHeading?: string
+  before?: string
+  evidence?: string[]
+  references?: ProfileEvidenceLink[]
+  linked?: {importId: string; itemId: string; source: string; recorded?: boolean}
+  reason?: string
+  stale?: boolean
+}
+
 export interface ProfileImportItem {
   id: string
   version: number
@@ -48,6 +66,7 @@ export interface ProfileImportItem {
   subject?: string
   targets: ProfileImportTarget[]
   saved?: ProfileSavedItem
+  proposal?: ProfileProposal
 }
 
 /** One known identity can receive a new fact. Homonyms still need a choice of person. */
@@ -106,11 +125,24 @@ function isSaved(value: unknown): value is ProfileSavedItem {
   return record(value) && typeof value.targetId === 'string' && typeof value.label === 'string' && typeof value.text === 'string'
 }
 
+function isProposal(value: unknown): value is ProfileProposal {
+  return record(value) && option(PROFILE_REVISIONS, value.kind)
+    && [value.targetId, value.label, value.heading, value.sourceLabel, value.sourceHeading, value.before, value.reason].every(optionalText)
+    && (value.stale === undefined || typeof value.stale === 'boolean')
+    && (value.evidence === undefined || Array.isArray(value.evidence) && value.evidence.every(quote => typeof quote === 'string'))
+    && (value.references === undefined || Array.isArray(value.references) && value.references.every(item => record(item)
+      && identifier(item.importId,profileImportId) && typeof item.source === 'string' && typeof item.quote === 'string'))
+    && (value.linked === undefined || record(value.linked) && identifier(value.linked.importId,profileImportId)
+      && identifier(value.linked.itemId,profileItemId) && typeof value.linked.source === 'string'
+      && (value.linked.recorded === undefined || typeof value.linked.recorded === 'boolean'))
+}
+
 function isItem(value: unknown): value is ProfileImportItem {
   return record(value) && identifier(value.id, profileItemId) && integer(value.version, 1)
     && isProfileImportCategory(value.category) && typeof value.text === 'string' && typeof value.quote === 'string'
     && option(SOURCE_TYPES, value.sourceType) && typeof value.confidential === 'boolean' && optionalText(value.subject)
-    && Array.isArray(value.targets) && value.targets.every(isTarget)
+    && Array.isArray(value.targets) && value.targets.every(isTarget) && (value.proposal === undefined || isProposal(value.proposal))
+    && (value.status !== 'covered' || value.proposal?.kind === 'covered')
     && (value.status === 'saved' ? isSaved(value.saved) : option(ITEM_STATUSES, value.status) && value.saved === undefined)
 }
 

@@ -428,8 +428,8 @@ export function memoryHandoff(tool: string, args: Record<string, unknown> | unde
   if (tool === 'chief_ticket') return action === 'reply'
   return false
 }
-export const MEMORY_HANDOFF_REFUSAL = '这一轮或这段对话已经用到主人的个人记忆，不能在这里建单、派单、开会话或转交执行，调用没有执行。'
-  + '请先回复主人：本轮结束后会换一段不带记忆的新对话，请主人重新说一次要交办的事；转交时用主人的原话，不要带上记忆里的内容。'
+export const MEMORY_HANDOFF_REFUSAL = '这条转交路径无法按接收者核对个人记忆的权限，刚才的调用没有执行。'
+  + '请在当前私聊继续，按原委托和主人提供的资料办理；有交付成果的任务可用 chief_workspace assign，由工作区按最终接收者核对。'
 
 // ───── 子任务 ④：派生产物（工单、派单、报告、通知、附件、资料）带记忆标记、按最终接收者现查 ─────
 

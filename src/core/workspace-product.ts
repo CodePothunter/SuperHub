@@ -28,9 +28,10 @@ export const WORKSPACE_TOOL = {
     '主人接着说「就启动吧，带工单也行」或问「刚才那场怎么样」，而上次已有普通对话回执时，本轮调用 {"action":"session_status"}。这个读取会重新给出「打开对话」按钮，使用实际群聊的进度。',
     '两轮说的是同一个待办事项时，request_source=previous 带回上条原问题。此前若返回了待选择的工作区候选，request_source=pending 可带回那件事。此前若已完成对话或工单动作，也可用 request_source=receipt 指回该回执的原任务。以本轮主人原话决定是开始、改口、继续等候还是取消。主人改了问题时，从本轮取得新问题。「你帮我做就行，带工单也行，你就启动吧」优先用 start_session 继续上轮的普通对话，沿用已指明的项目和原问题，无需重新点名。已收到对话回执时回到原对话。确实未能送达并且主人允许工单备用时，assign 带 order_mode=fallback 和本轮 order_quote。主人明确改用工单时用 explicit 并照录本轮授权。',
     '建工作区用 create，name 用原名，主人已经给了 goal 或 directory 时可一并写入。改已有工作区名称或目标用 update_workspace，只给明确要改的新名称 new_name 或 goal。清空目标填空字符串和 clear_goal_quote。改绑目录用 set_directory，directory 照录主人给的绝对路径，解除时填空字符串。查询本区幕僚用 list_staff，创建和配置专属幕僚用 chief_staff。归档工作区只读，可从实际工作区页面恢复。',
-    '主人明确托付一份新成果时用 assign，title 概括主题，promise 说明交付约定。负责人按群聊分工由接口人 @，不再选择执行者，executor 不用填。主人本轮点名某位幕僚时可先 list_staff 核实，staff_name 照录称呼，交办会直接 @ 此人。只提 Codex、Claude Code 等工具名时不用填 staff_name。主人本轮原话为这一单明确写出目录时，directory 按原话设置。handoff 写你的交办说明，宿主会附上主人的原话。从已选群聊交办通常沿用该群。从「今天」交办且没有指定项目时进入「我的交办」。',
+    '主人明确托付一份新成果时用 assign，title 概括主题，promise 说明交付约定。负责人按群聊分工由接口人 @，不再选择执行者，executor 不用填。主人点名的幕僚用 staff_name 照录，交办会直接 @ 此人。「今天」没有指定项目时直接到「我的交办」，点名成员也从这个工作区核对，无需让主人另报项目。只提 Codex、Claude Code 等工具名时不用填 staff_name。主人为本单明确写出目录时，directory 按原话设置。从已选群聊交办通常沿用该群。',
+    'handoff 写交付所需的工作说明。任务依赖上文主人给过的材料时用 material_source，紧邻原委托前的主人消息用 previous，或填当前对话列出的原话 ID。宿主把对应的原资料一并引用，接手人可以从原文工作。后续仅补充、说明指代或授权时，按原任务 ID 接续，核对是否已有工单。',
     '查看已有工单用 list_orders、read_order。补充或改要求用 follow_order，当前点开的工单可以直接继续。在本段对话最近开出的工单中，按主人所述认出是哪一张，用那次回执 order.id 续办，无需主人另报工单号。本段对话以外的工单需要选中或点明编号。已退役的原生工单（T-编号）用 assign 新开工作区工单，在 handoff 保留旧编号、已有结论和受阻原因。',
-    '明确说“关闭这张单”“可以关闭这个工单”“取消这项查询”，当轮用 close_order，写成已关闭。明确说“做完了”“可以收单”才用 complete_order，写成已完成。两个动作都带本轮 order_action_quote。只说“这张单”时可省略工单 ID，由宿主按主人回复的原消息、当前选区或实际提醒及回执定位。工单身份明确就直接办理，负责会话已关闭也可以办。若返回候选才请主人选一张。查询和否定不改变状态。以实际工具回执为准。',
+    '办理已有工单或对话时，先用 inspect_resources 确认对象、关联和 actionGuide。可按标题片段、状态或工作区查，回复提醒时沿用其中的真实对象。用 apply_transition 传该对象的 ref、操作名和所需参数，按主人要求组合操作，报告每项实际结果。仅问现状、假设或否定时只查阅。有多个候选时先根据关系和状态继续查证。证据仍不足才向主人确认。close_order 和 complete_order 是旧入口。',
     '主人要取消尚待投递的普通对话时，cancel_session_request 使用原请求及本轮 cancel_quote。主人只问用法、举例或查阅时给出只读答复。报告创建、送达、答复或实际配置时以工具返回为据。',
   ].join('\n'),
 } as const

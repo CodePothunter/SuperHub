@@ -464,7 +464,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     <footer className="v2-chat-foot">{jobs.filter(j => !embedded || j.id !== job?.id).map(j => <button key={j.id} className="v2-link" onClick={() => openDelegation(j.id)}><V2Icon name="work"/>打开工单「{j.title}」</button>)}
       {!closed && !readOnlySource && !archived && <button className="v2-link" onClick={() => newOrder(session.id)}>新建工单</button>}
       {canReopen && <button className="v2-button" disabled={sessionAction.busy} onClick={async () => {
-        await sessionAction.post(path + '/reopen', {})
+        await sessionAction.post(path + '/reopen', {expectedVersion:session.lifecycleVersion ?? 0})
         await Promise.all([transcript.refresh(), changed()])
       }}>恢复会话</button>}
       {!closed && !readOnlySource && !archived && <button className="v2-link v2-close-chat" disabled={sessionAction.busy} onClick={() => setConfirmClose(true)}>关闭会话</button>}
@@ -473,7 +473,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     {canReopen && <Issue text={sessionAction.error}/>}
     {confirmClose && !archived && <V2Dialog title="关闭会话？" meta={session.title} close={() => setConfirmClose(false)}><p>关闭后仍可阅读发言和工单。</p><Issue text={sessionAction.error}/>
       <button className="v2-button primary" disabled={sessionAction.busy} onClick={async () => {
-        const receipt = await sessionAction.post<Scoped & {session:V2Session}>(path + '/close', {})
+        const receipt = await sessionAction.post<Scoped & {session:V2Session}>(path + '/close', {expectedVersion:session.lifecycleVersion ?? 0})
         if (receipt) setConfirmClose(false)
         await Promise.all([transcript.refresh(),changed()])
       }}>确认关闭</button></V2Dialog>}

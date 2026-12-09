@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parse, stringify } from 'yaml'
 import { acceptanceHost, configureIsolatedCodex, until } from './acceptance-host.mjs'
 import { connectorWorkflowCase, scheduledFact, scheduledOrder, scheduledDiscussion, workflowWords } from './connector-workflow-case.mjs'
+import { checkDiaryReconciliation, diaryBatches } from './connector-reconciliation-case.mjs'
 import { button, chooseSettingsSection } from './workspace-browser-fixture.mjs'
 
 assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),'0.2.2-rc.5')
@@ -26,6 +27,10 @@ const liaisonRequest = '从最近一周的flomo链接器中获取人际信息，
 const recheckRequest = '现在还能使用 flomo 链接器读取笔记吗？只检查连接状态。'
 const liaisonFact = '我和顾青舟核对了评审材料，由顾青舟负责汇总评审反馈。'
 const workflow = process.argv.includes('--workflow')
+const reviewModel = process.env.CHIEF_STUDIO_RECONCILIATION_MODEL
+const reviewLiaison = process.env.CHIEF_STUDIO_RECONCILIATION_LIAISON_MODEL
+const reviewEffort = process.env.CHIEF_STUDIO_RECONCILIATION_EFFORT
+const reviewLive = join(fixture, 'live-diary-review')
 let scheduledDate, scheduledCase
 const observed = []
 const managedRequests = []
@@ -66,6 +71,11 @@ async function serveManagedMcp(req,res) {
       content:header+'\n'+(scheduledCase === 'discussion' ? scheduledDiscussion : scheduledFact+'\n'+scheduledOrder)}]
     const memos = [...matching,{id:'fixture-unrelated',created_at:scheduledDate,content:'阅读摘抄，不属于当天日志。'}]
     result = {structuredContent:{memos,has_more:false,total:memos.length},content:[{type:'text',text:JSON.stringify(memos)}]}
+  }
+  const batch = reviewModel && diaryBatches.find(row => typeof args?.query === 'string' && args.query.includes(row.key))
+  if (batch && message.method === 'tools/call' && message.params?.name === 'memo_search') {
+    const memos = [{id:batch.key, content:batch.body}]
+    result = {structuredContent:{memos,has_more:false,total:1},content:[{type:'text',text:batch.body}]}
   }
   const reply = JSON.stringify({jsonrpc:'2.0',id:message.id,...result ? {result} : {error:{code:-32601,message:'Method not found'}}})
   if (message.method === 'tools/call' && result) {
@@ -163,16 +173,23 @@ function connectFixtureMcp(host) {
   writeFileSync(path,stringify(patch))
 }
 try {
-  const model = live || liveLiaison
+  const model = live || liveLiaison || reviewLiaison || reviewModel
   host = await acceptanceHost({probe:'connector-studio-probe.mjs',mobile:true,...model && {model},extraEnv:{
     NODE_OPTIONS:`--import=${startHook}`,NODE_EXTRA_CA_CERTS:cert,CHIEF_STUDIO_TRACE_FILE:trace,CHIEF_STUDIO_TEST_KEY:key,CHIEF_STUDIO_TEST_ROTATED:rotated,
-    ...live ? {CHIEF_STUDIO_LIVE_MODEL:'1'} : !liveLiaison ? {DEEPSEEK_API_KEY:'synthetic-model-key',DSH_API_KEY:'synthetic-model-key'} : {},
+    ...live ? {CHIEF_STUDIO_LIVE_MODEL:'1'} : !model ? {DEEPSEEK_API_KEY:'synthetic-model-key',DSH_API_KEY:'synthetic-model-key'} : {},
     ...liveLiaison && {CHIEF_STUDIO_LIVE_LIAISON:'1'},
+    ...reviewModel && {CHIEF_STUDIO_REVIEW_FLAG:reviewLive},
     ...workflow && {CHIEF_ACCEPTANCE_SCHEDULE_CLOCK:'1', CHIEF_STUDIO_WORKFLOW:JSON.stringify({words:workflowWords,fact:scheduledFact,order:scheduledOrder,discussion:scheduledDiscussion})},
   }})
   if (model?.startsWith('openai-codex/')) {
     const problem = await configureIsolatedCodex(host)
     assert.ok(!problem, problem)
+  }
+  if (reviewModel) {
+    assert.equal(reviewModel.split('/')[0],model.split('/')[0],'对照模型使用已配置凭据的同一家服务')
+    const settings = JSON.parse(readFileSync(host.settingsFile,'utf8'))
+    settings.backgroundModels = {...settings.backgroundModels,extract:{model:reviewModel,...(reviewEffort && {effort:reviewEffort})}}
+    writeFileSync(host.settingsFile,JSON.stringify(settings),{mode:0o600})
   }
   await host.start()
   const {superhubScope:scope} = await host.api('/state')
@@ -366,8 +383,10 @@ try {
           '接口人回复中的核对按钮可采纳人物事实')
       } finally { await page.close() }
     } else if (!workflow) {
+      const target = fact.targets.find(row => row.id === fact.proposal?.targetId)
+      assert.ok(target,'人物事实有已核验的采纳目标')
       const decision = {requestId:named('save-liaison-profile'),expectedVersion:fact.version,action:'save',
-        text:fact.text,targetId:'new',expectedTargetVersion:0}
+        text:fact.text,targetId:target.id,expectedTargetVersion:target.version}
       const savedProfileItem = await call(`profile/imports/${profileId}/items/${fact.id}`,decision)
       assert.equal(savedProfileItem.status,'saved')
     }
@@ -381,8 +400,18 @@ try {
     proof(`接口人复用已确认的链接器，最近一周查询与有来源的人物核对通过${liveLiaison ? '（真实模型）' : ''}`)
 
     const serviceCalls = () => managedRequests.filter(row => row.method === 'tools/call')
+    // The follow-up that accepts “刚才那一份” needs to precede the two independent diary imports.
     const afterRevoke = workflow && await connectorWorkflowCase({host,scope,call,serviceCalls,profileId,real:!!liveLiaison,
       dailyFixture:(date,kind) => { scheduledDate=date; scheduledCase=kind }})
+    if (reviewModel) {
+      writeFileSync(reviewLive, '1', {mode:0o600})
+      try { await checkDiaryReconciliation({host,call,scope,requests:managedRequests}) }
+      finally { rmSync(reviewLive, {force:true}) }
+      const calls = readFileSync(trace,'utf8').split('\n').filter(Boolean).map(JSON.parse).filter(row=>row.kind==='profile-model')
+      assert.ok(calls.length >= 2,'两批资料各经过真实模型')
+      assert.ok(calls.every(row=>row.model===reviewModel && (!reviewEffort || row.effort===reviewEffort) && !row.echo),
+        '资料编辑使用实际提取槽位，且模型请求未包含凭据')
+    }
     const callsBeforeRevoke = serviceCalls().length
     await call(`connector-keys/${managedKey.id}/delete`,{requestId:named('managed-delete')})
     await until(async () => ['failed','disconnected'].includes((await detail(studioId)).mcp?.connection?.status),'撤销密钥后旧 DSH 连接停止使用')

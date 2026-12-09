@@ -1,9 +1,10 @@
 /** T10 against the real liaison model after native rotation and an isolated day change. */
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { acceptanceHost, until } from './acceptance-host.mjs'
+import { acceptanceHost, liaisonBindingOf, until } from './acceptance-host.mjs'
 
 const clockDir = mkdtempSync(join(tmpdir(), 'chief-acceptance-clock-'))
 const day = join(clockDir, 'shift.txt'), preload = join(clockDir, 'clock.mjs')
@@ -17,19 +18,20 @@ globalThis.Date = new Proxy(Original, {
 })
 `)
 const host = await acceptanceHost({ model: 'deepseek-official/deepseek-flash', probe: 'acceptance-surface-probe.mjs',
-  extraEnv: { NODE_OPTIONS: `--import=${preload}`, CHIEF_ACCEPTANCE_REAL_MODEL: '1', CHIEF_LIAISON_ROTATE_AT: '1' } })
+  extraEnv: { NODE_OPTIONS: `--import=${preload}`, CHIEF_ACCEPTANCE_REAL_MODEL: '1' } })
 console.log('T10 isolated host', host.work)
 const evidence = { work: host.work, model: 'deepseek-official/deepseek-flash', checks: [] }
 const dest = resolve(process.env.CHIEF_CROSS_DAY_EVIDENCE ?? 'artifacts/acceptance/cross-day-20261118.json')
 const save = () => { mkdirSync(dirname(dest), { recursive: true }); writeFileSync(dest, JSON.stringify(evidence, null, 2) + '\n') }
-const bindings = () => JSON.parse(readFileSync(host.settingsFile, 'utf8')).liaison
+let scope
+const bindings = () => liaisonBindingOf(host,scope)
 const probe = (room, fields) => host.request('/chief-acceptance-surface', { session: room.session, ...fields })
 const view = room => host.api('/rooms/' + room.id)
 const yesterday = Date.now() - 86400000
 let stage = 'warmup'
 async function chat(text) {
   const before = await host.api('/chat')
-  await host.api('/chat', { text, sessionId: before.sessionId })
+  await host.api('/chat',{scope,requestId:randomUUID(),context:{surface:'today'},text,sessionId:before.sessionId})
   return until(async () => {
     const after = await host.api('/chat')
     const answer = after.messages.filter(m => m.role === 'liaison' && !before.messages.some(old => old.seq === m.seq && old.text === m.text)).at(-1)
@@ -59,7 +61,9 @@ try {
   const wake = await seed(second, '唤醒分支，冷重启后原生唤醒已核实为 WAKE-042，尚未核实断网重连。', 'wake')
   assert.ok(Math.abs(Date.parse(wake.at) - yesterday) < 180000)
   const start = (await host.api('/chat')).sessionId
+  scope = (await host.api('/v2/bootstrap')).scope
   await chat('这是隔离验收的起始回合，只回复“已就绪”。')
+  await chat('另开一件完全独立的事，现在只回答一加一等于几。')
   const rotated = await until(() => bindings()?.parts?.length > 0 && bindings(), '接口人换段')
   await host.stop()
   writeFileSync(day, '0')

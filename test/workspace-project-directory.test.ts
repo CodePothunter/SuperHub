@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2Delegation, V2DialogueSource, V2DirectorySuggestions, V2Session, V2SessionView, V2TurnInput, V2Workspace, V2WorkspaceView } from '../src/core/workspace-v2.ts'
 import { DirectoryLocks, lockConflict } from '../src/dsh/directory-locks.ts'
 import { serveApi } from '../src/dsh/http.ts'
+import { applyResourceTransition, inspectResources } from '../src/dsh/liaison-resources.ts'
 import { checkProjectDirectory, ownerGaveDirectory, rankDirectoryNames, suggestDirectories } from '../src/dsh/project-directory.ts'
 import { createV2DialogueSource, nativeSessionName } from '../src/dsh/workspace-v2-dialogue.ts'
 import { dialogueKey } from '../src/dsh/workspace-v2-group.ts'
@@ -544,6 +545,26 @@ describe('one coding turn per project directory', () => {
     f.sends[2]!.release()
     await settle()
     expect(f.overlap()).toBe(false)
+  })
+
+  it('projects the existing stop-waiting command into the liaison and keeps its web behavior', async () => {
+    const f = fixture(), workspace = await f.workspace('校订',temp())
+    const running = await f.order(workspace,'整理底稿'), waiting = await f.order(workspace,'核对附录')
+    await f.say(running,'整理底稿')
+    await f.say(waiting,'开始核对附录')
+    const store = f.store(), domain = f.route()
+    const resources = () => inspectResources(store,{workspaceId:workspace.id,kind:'session',offset:0},domain).resources
+    const found = resources().find(row => row.id === waiting.sessionId)!
+    expect(found.actionGuide['stop-waiting']?.label).toContain('保留会话')
+    expect(resources().find(row => row.id === running.sessionId)?.actions).not.toContain('stop-waiting')
+    expect(applyResourceTransition(store,domain,found,'stop-waiting',undefined,'owner-stop-wait')).toMatchObject({
+      stopped:true, session:{id:waiting.sessionId,closed:false},
+    })
+    expect(await f.sessionView(waiting)).not.toHaveProperty('waiting')
+    expect(await f.sessionView(running)).toHaveProperty('working')
+    expect(applyResourceTransition(store,domain,found,'stop-waiting',undefined,'owner-stop-wait')).toMatchObject({replayed:true})
+    f.sends[0]!.release()
+    await settle()
   })
 
   it('runs SuperHub working directories of different sessions side by side and leaves the turn input without a directory', async () => {

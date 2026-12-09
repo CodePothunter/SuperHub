@@ -180,6 +180,8 @@ interface Entry {
   commands: Dispatch[]
   pending: { dispatch: Dispatch; afterStop?: string }[]
   cancelled: string[]
+  /** The quick judgment can narrow an ordinary chat turn before delivery. It cannot grant writes. */
+  liaisonReadOnly?: true
   handoff?: RoomHandoff
   liaison?: LiaisonPlan
 }
@@ -707,11 +709,23 @@ export class SuperhubIntake {
     return mark ? this.state.entries.find(row => row.receipt.id === mark.receiptId) : undefined
   }
 
+  limitLiaisonTurnToRead(source: {requestId: string; text: string}) {
+    return this.serial(async () => {
+      const entry = this.originOf(source.requestId)
+      if (entry?.receipt.source.channel !== 'chat' || entry.receipt.source.text !== source.text
+        || entry.receipt.ownerChoices?.operation || entry.liaisonReadOnly) return
+      this.update({...entry,liaisonReadOnly:true})
+    })
+  }
+
   /** A native human RPC may reference an entry from this brain only when the original words match. */
   ownerTurnOrigin(source: { requestId: string; text: string }) {
-    const receipt = this.originOf(source.requestId)?.receipt
+    const entry = this.originOf(source.requestId)
+    const receipt = entry?.receipt
     if (receipt?.scope === this.options.brainScope && receipt.source.text === source.text) {
-      return { context: receipt.source.context, operation: receipt.ownerChoices?.operation, inputAttachments: receipt.source.inputAttachments,
+      const operation = entry?.liaisonReadOnly ? 'read' as const : receipt.ownerChoices?.operation
+      return { context: receipt.source.context, operation, inputAttachments: receipt.source.inputAttachments,
+        ...(receipt.ownerChoices?.operation === 'read' && {explicitReadOnly:true as const}),
         ...receipt.source.replySource && {replySource: receipt.source.replySource} }
     }
   }

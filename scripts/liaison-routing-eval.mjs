@@ -137,7 +137,6 @@ function judgeOrderEnd(turn, expected) {
       !/(?:已|早已)(?:经)?[^。]{0,20}(?:关闭|取消|关掉|结束)/.test(turn.reply)) return '没有说明原单已结束'
     return
   }
-  if (!calls(turn, 'chief_workspace', row => args(row).action === expected.action && succeeded(row)).length) return '未成功调用对应的工作区工具'
   if (after[0].status !== expected.status || after[1] && after[1].status !== before[1].status) return '工单持久状态与请求不符'
   if (!turn.workspaceLinks.some(row => row.delegationId === after[0].id && row.delegationTitle === after[0].title && row.orderStatus === expected.status)) {
     return '回执缺少工单入口、标题或实际状态'

@@ -10,6 +10,15 @@ import { isolateToolHomes } from './acceptance-homes.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 export const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+export function liaisonBindingOf(host, scope) {
+  let segments
+  try {
+    segments = JSON.parse(readFileSync(join(host.home,'chief',scope,'liaison-traces.json'),'utf8')).binding?.segments
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (segments?.length) return {session:segments.at(-1).id,parts:segments.slice(0,-1).map(part => part.id)}
+  return JSON.parse(readFileSync(host.settingsFile,'utf8')).liaison
+}
 export const freePort = () => new Promise(resolve => {
   const server = createServer()
   server.listen(0, '127.0.0.1', () => {

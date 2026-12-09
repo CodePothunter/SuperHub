@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage } from '../src/dsh/chat.ts'
-import { contextTokens, handoffText, knownDeny, leakedTools, liaisonGuard, mergeHistory, nextPartId, rotateLine, SteerCutter, STEER_CUT } from '../src/dsh/liaison.ts'
-import { findModel } from '../src/dsh/models.ts'
+import { handoffText, judgeLiaisonSession, knownDeny, leakedTools, liaisonGuard, mergeHistory, nextPartId, SteerCutter, STEER_CUT } from '../src/dsh/liaison.ts'
+import { backgroundSelection, findModel } from '../src/dsh/models.ts'
 import type { Agent, Llm, PendingInput } from '../src/dsh/ports.ts'
 import { migrateStaffNames } from '../src/dsh/scaffold.ts'
 import { SettingsStore } from '../src/dsh/settings.ts'
@@ -98,19 +98,39 @@ describe('插话即时生效', () => {
 })
 
 describe('长对话换段', () => {
-  it('换段线：窗口的 60%，有上限；没声明窗口按 128k', () => {
-    expect(rotateLine(200_000)).toBe(120_000)
-    expect(rotateLine(1_000_000)).toBe(160_000)
-    expect(rotateLine(undefined)).toBe(76_800)
+  it('用快速判断槽选择新的话题或续办，且只给判断模型有限的会话文字', async () => {
+    const lead = {provider:'daily', model:'main', reasoningEffort:'high'}
+    const quick = backgroundSelection({backgroundModels:{quick:{model:'other/fast',effort:'low'}}},'quick',lead)
+    const recent = [{role:'you' as const,text:'请编辑展览解说词。'}]
+    const calls: {provider:string; model:string; reasoningEffort?:string}[] = []
+    let answer = 'new'
+    const llm: Pick<Llm, 'stream'> = {async *stream(input) {
+      calls.push(input)
+      expect(input.tools).toEqual([])
+      expect(input.messages[0]?.content[0]?.text).toContain('展览解说词')
+      yield {type:'text-delta',text:answer}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }}
+    expect(await judgeLiaisonSession(llm,quick,recent,'另起一件事')).toEqual({decision:'new',readOnly:false})
+    answer = 'continue read'
+    expect(await judgeLiaisonSession(llm,backgroundSelection({},'quick',lead),recent,'先看看刚才的第二版')).toEqual({decision:'continue',readOnly:true})
+    expect(calls).toMatchObject([{model:'fast',reasoningEffort:'low'},{model:'main',reasoningEffort:'high'}])
   })
-  it('用量取最近一次模型回复', () => {
-    expect(contextTokens([
-      { type: 'assistant/message', data: { usage: { totalTokens: 10 } } },
-      { type: 'tool/result', data: {} },
-      { type: 'assistant/message', data: { usage: { totalTokens: 97_023 } } },
-      { type: 'turn/end', data: {} },
-    ])).toBe(97_023)
-    expect(contextTokens([])).toBeUndefined()
+  it('快速判断超时或响应无效时续聊，迟到的另开决定被忽略', async () => {
+    const selected = {provider:'test',model:'fast'}
+    const recent = [{role:'you' as const,text:'整理剧场道具'}]
+    const controller = new AbortController()
+    const pending = Promise.withResolvers<void>()
+    const result = judgeLiaisonSession({async *stream() {
+      await pending.promise
+      yield {type:'text-delta',text:'new'}
+    }},selected,recent,'就按刚才那样',undefined,controller.signal)
+    controller.abort()
+    expect(await result).toEqual({decision:'continue',readOnly:false})
+    pending.resolve()
+    expect(await judgeLiaisonSession({async *stream() {
+      yield {type:'text-delta',text:'new because the message is short'}
+    }},selected,recent,'就按刚才那样')).toEqual({decision:'continue',readOnly:false})
   })
   it('段号递增', () => {
     expect(nextPartId('chief-liaison-abc')).toBe('chief-liaison-abc-p2')
