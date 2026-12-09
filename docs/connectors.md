@@ -30,6 +30,8 @@
 
 SuperHub 的同一个定时时钟叫醒这项安排。DSH 模型根据你保存的要求和服务自己的工具定义组织查询、判断哪些记录符合条件，再选择获准的去向。读取外部服务与在 SuperHub 内部建立资料、工单、会话属于不同操作。宿主核对连接、读取工具和目标，每个时段保留自己的执行回执。服务或工具发生变化时，安排会报告实际原因。[定时执行](../src/dsh/scheduled-connectors.ts) · [时段与回执](../src/dsh/schedules.ts)
 
+收到「核对资料」回执后，可以查看整理模型如何用这段日志更新已有档案。重读到同一事件时，核对页会列出对应的已有记录。有新细节时，先展示原段落和修改后的全文，包括原有事实与新增条件。原始引句和服务回执可单独查看。在网页采纳，或明确让接口人采纳，都按同一份建议核对目标并保存。[资料核对](../src/dsh/assistant-import.ts)
+
 ### 在对话使用 Skill
 
 用「使用 Skill」从 DSH 已注册且允许调用的选项中选择。Skill 提供工作步骤、工具选择和结果整理方式。定时读取使用同一链接器下已启用的 MCP 读取工具，也会参考挂在该链接器上的 Skill。Skill 来源或正文版本发生变化时需要重新选择。Skill 的安装和脚本运行由 DSH 原生环境管理。[DSH rc.5 Skill 注册表](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/skill/skill/README.md)

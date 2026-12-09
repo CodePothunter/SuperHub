@@ -30,10 +30,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.8.1.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.8.2.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.1.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.2.tgz
 dsh web
 ```
 
@@ -223,11 +223,17 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 接口人也能直接整理第二大脑里的资料。比如「把两次访谈里还没解决的问题收进一份笔记，在原处留下链接」。它会自己查找原件，用 DSH 的文件工具更新相关资料，再读回结果。你可以在同一场私聊里继续更正或补充。
 
+工单和会话也可以在这场私聊里办理。例如先问「核对旧样的单现在怎样，在哪个对话里处理？」再说「这张可以收单了，把负责的对话也关闭」。接口人能查到对应对象及当前可用的操作。收单后工单显示已完成，关闭的对话仍可查阅。以后单独恢复会话，工单会保留已完成状态。
+
+主页由「快速判断」决定继续当前任务还是另开会话。追问、改稿或补充授权会沿用相关上下文，新任务也可从同一入口发起。模型和思考深度随设置生效。[后台模型分工](docs/models.md)
+
 浏览器演示使用虚构清单与示例密钥，可直接体验创建、试运行和解绑。[链你所需 · 链接器的工作机制与安全边界](docs/connectors.md) · [在线演示](https://codepothunter.github.io/SuperHub/#connector-demo) · [密钥流向图解](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 
 ## 导入与导出
 
 换个工具，默契不用从零开始。在「今天 → 导入 → 从别的助手导入」复制提示词，发给你常用的助手，再把它对你的了解贴回来。在「核对资料」逐条查看原话和依据，选择采纳、修改后采纳或跳过。也可以把回答交给接口人，从回执进入核对页。
+
+从日志导入时，整理模型会先对照现有段落。已经记录的一笔付款归在「已记录」。如果新的日志交代了之前那次不适在什么情况下缓解，核对页会并列展示原段落和拟改成的全文。你能在保存前看清增加了什么，来源引句单独保留。新主题也可以有自己的章节。
 
 「导出」会整理你已确认的本人资料、协作约定与当前有效目标。文本可以带到 ChatGPT 或 Claude。本机的 Codex、Claude Code 可按导出页说明配置指令文件或会话启动背景。标记为 `[机密]` 的内容会被过滤。
 

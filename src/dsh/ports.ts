@@ -44,6 +44,7 @@ export interface Agent {
     tools?: {
       restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
       guard?: Tools['guard']
+      register?: Tools['register']
     }
   }
   /** 这个会话往后每一步用的模型；select 只影响这个会话，不改 profile 默认。 */

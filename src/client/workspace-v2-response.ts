@@ -56,6 +56,7 @@ function acceptance(value: unknown): value is V2Acceptance {
 const tier = (value: unknown) => CODING_PERMISSIONS.some(item => item === value)
 function session(value: unknown): value is V2Session {
   return record(value) && strings(value, 'id', 'workspaceId', 'title', 'createdAt') && typeof value.closed === 'boolean'
+    && (value.lifecycleVersion === undefined || typeof value.lifecycleVersion === 'number' && Number.isSafeInteger(value.lifecycleVersion) && value.lifecycleVersion >= 0)
     && (value.kind === 'coding' && (value.executor === 'codex' || value.executor === 'claude-code') || value.kind === 'group' && value.executor === 'dsh')
     && Array.isArray(value.delegationIds) && value.delegationIds.every(id => typeof id === 'string')
     && (value.engine === undefined || value.engine === 'roster' && value.kind === 'group') && optionalText(value.directory)

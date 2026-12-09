@@ -10,7 +10,15 @@ import type { V2DocumentAsset } from './workspace-document-media.ts'
 
 /** Public SuperHub 2.0 objects. Native handles and filesystem paths stay with the source. */
 export type V2Executor = 'codex' | 'claude-code' | 'dsh'
-export type V2DelegationAction = 'pause' | 'resume' | 'narrow' | 'cancel' | 'complete' | 'reopen'
+export const ORDER_ACTIONS = {
+  pause: {label: '暂停工单'},
+  resume: {label: '恢复执行'},
+  narrow: {label: '更新工单操作范围', parameters: {boundary: '新的操作范围'}},
+  cancel: {label: '取消工单', parameters: {reason: '取消理由（可选）'}},
+  complete: {label: '收单', parameters: {stopSchedule: '有启用的周期安排时填 true 一并停用，或填 false 保留'}},
+  reopen: {label: '重新打开已完成工单'},
+} as const
+export type V2DelegationAction = keyof typeof ORDER_ACTIONS
 
 export interface V2Workspace {
   id: string
@@ -164,6 +172,8 @@ export interface V2Session {
   /** Original single-order binding and the end of the unlabelled historical data. */
   legacyMessageOrder?: { id: string; through: string }
   closed: boolean
+  /** Increments on each close or reopen, including on older sessions starting at 0. */
+  lifecycleVersion?: number
   createdAt: string
   /** Explicit deletion in this workspace. Independent of whether the conversation was closed. */
   deletedAt?: string

@@ -75,14 +75,18 @@ function resultMetadata(events: readonly SessionEventLike[]) {
 export function workspaceTargetHistory(events: readonly SessionEventLike[], source: WorkspaceOwnerSource,
   previousSegments: readonly SessionEventLike[] = []) {
   const current = events.findLastIndex(event => nativeIntakeSource([event])?.requestId === source.requestId)
-  if (current < 0) return {previous: undefined, receipts: [], choices: undefined, pending: undefined, origin: undefined,
+  if (current < 0) return {previous: undefined, earlier: [], receipts: [], choices: undefined, pending: undefined, origin: undefined,
     actionRequestId: undefined, originWorkspaceId: undefined}
   const before = [...previousSegments, ...events.slice(0, current)]
   const earlier: WorkspaceOwnerSource[] = []
+  const received = new Set([source.requestId])
   const stash = (inputs: (WorkspaceOwnerSource | null)[]) => {
     for (const input of inputs.reverse()) {
       if (!input) return false
-      if (input.requestId !== source.requestId) earlier.push(input)
+      if (!received.has(input.requestId)) {
+        received.add(input.requestId)
+        earlier.push(input)
+      }
     }
     return true
   }
@@ -97,7 +101,7 @@ export function workspaceTargetHistory(events: readonly SessionEventLike[], sour
   const { receipts, choices, origin } = resultMetadata(previousAt === undefined ? [] : before.slice(previousAt + 1))
   const actionIsCurrentHistory = origin && earlier.some(prior => prior.requestId === origin.actionRequestId)
   return {
-    previous: earlier[0], receipts, choices,
+    previous: earlier[0], earlier: earlier.slice(0, 8), receipts, choices,
     pending: choices && earlier.find(prior => prior.requestId === choices.originalRequestId),
     origin: actionIsCurrentHistory ? earlier.find(prior => prior.requestId === origin.originalRequestId) : undefined,
     actionRequestId: actionIsCurrentHistory ? origin.actionRequestId : undefined,
@@ -132,6 +136,13 @@ export function workspaceSourceMeta(value: unknown) {
 }
 
 export function workspaceRequestSource(args: Args, source: WorkspaceOwnerSource, history: WorkspaceHistory) {
+  if (args.request_source_id !== undefined) {
+    const id = wording(args.request_source_id)
+    if (args.request_source !== undefined || !id) throw new Error('请只选一个可核对的主人原话来源。')
+    const original = history.earlier.find(prior => prior.requestId === id)
+    if (!original) throw new Error('在当前对话中找不到这条主人原话。')
+    return original
+  }
   if (args.request_source === undefined || args.request_source === 'current') return source
   const original = args.request_source === 'previous' ? history.previous : args.request_source === 'pending' ? history.pending
     : args.request_source === 'receipt' ? history.origin : undefined

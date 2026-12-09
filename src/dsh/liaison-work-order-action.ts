@@ -73,6 +73,21 @@ function noticeOrders(notice: Notice, store: WorkspaceV2Store, orders: readonly 
   return snapshot ? {refs: snapshot.shown, total: snapshot.total, at} : legacySummary(notice, at, store, orders)
 }
 
+/** Owner-selected sources constrain actions by their attested objects, even when several orders appear together. */
+export function quotedOrderTargets(store: WorkspaceV2Store, input: {notice?: Notice; refs?: readonly OrderRef[]}, workspaceId?: string) {
+  const refs = input.notice ? noticeOrders(input.notice, store, store.orderReferences())?.refs ?? [] : input.refs ?? []
+  const visible = refs.filter(ref => !workspaceId || workspaceId === ref.workspaceId)
+  if (!visible.length) throw new Error('你回复的原消息在当前范围没有可核对的工单。')
+  return visible.map(ref => {
+    const order = store.delegation(ref.workspaceId, ref.orderId)
+    if (!orderEnded(order) && (ref.generation !== undefined && ref.generation !== order.generation
+      || ref.legacyNoticeAt !== undefined && store.hasOrderCompletionAtOrAfter(order, ref.legacyNoticeAt))) {
+      throw new Error('提醒发出后这张工单已变更，请打开原工单或重新查找当前状态。')
+    }
+    return order
+  })
+}
+
 /** Count only successful work-order cards published before this owner input. A list or a lookup during the new turn is
  * useful to the model, but is not authorization to choose its own target. */
 function previousReceipt(events: readonly SessionEventLike[], before: number): Candidates | undefined {
@@ -130,8 +145,8 @@ export function liaisonOrderContext(store: WorkspaceV2Store, source: {at?: strin
     return order && workspace ? [{工单号: order.id, 标题: order.title, 工作区: workspace.name,
       状态: order.deletedAt ? '已删除' : order.status}] : []
   })
-  return '主人看到的最近一条工单相关提醒或实际回执，共 ' + recent.total + ' 张。以下只是定位资料。'
-    + '主人说“这张单”时，能确定是唯一一张就可直接调用 chief_workspace 的关闭或完成操作，work_order_id 可省略。'
+  return '主人看到的最近一条工单相关提醒或实际回执，共 ' + recent.total + ' 张。以下是可核对的对象线索。'
+    + '根据主人本轮要求，用 chief_workspace 的 inspect_resources 查看对应编号的当前对象、关联与操作。'
     + '本轮明确回复某条原消息时，按选中的原消息处理。\n' + JSON.stringify(entries)
 }
 

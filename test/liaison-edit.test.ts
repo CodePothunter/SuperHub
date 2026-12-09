@@ -40,7 +40,7 @@ it('normal segment carry keeps only owner inputs and scoped workspace receipt fi
   expect(JSON.stringify(retained)).not.toMatch(/payload|private connector metadata|unadmitted|old-1/)
 })
 
-it('链接器换段后的私聊原话和宿主依据都保留已登记的发言；撤回个人记忆或经验时清空两者', () => {
+it('链接器或撤权后的换段保留已验证的主人发言，剔除工具、助手转述及未接收的原话', () => {
   const rows: SessionEventLike[] = []
   const first = '松塔是我的同事。', second = '她的正式姓名是夏晴。'
   const origins = new Map([['first',first],['second',second]])
@@ -55,18 +55,15 @@ it('链接器换段后的私聊原话和宿主依据都保留已登记的发言�
   event(rows,'user/message',{...owner('second','private-agent'),source:{kind:'agent-message',senderSessionId:'crew'}})
   event(rows,'agent/inbox/spliced',{target:'next-turn',inserted:[owner('second','private-queued')]})
   for (let index = 0; index < 10; index++) event(rows,'user/message',owner('second','private-altered-' + index))
-  const projected = [{role:'liaison' as const,seq:33,time:34,text:'private-assistant-text'}]
-  const rotated = liaisonRotationHistory(rows,projected,{restricted:false,connector:true,origin})
+  event(rows,'assistant/message',{message:{content:[{type:'text',text:'private-assistant-text'}]}})
+  const rotated = liaisonRotationHistory(rows,origin)
   expect(rotated.events.map(event => nativeIntakeSource([event])?.text)).toEqual([first,second])
   expect(rotated.messages.map(row => row.text)).toEqual([first,second])
   expect(handoffText('old',rotated.messages,'2026-12-07')).toContain(second)
   expect(JSON.stringify(rotated)).not.toMatch(/private|attachment|tool\/|agent-message/)
-  for (const connector of [false,true]) {
-    expect(liaisonRotationHistory(rows,projected,{restricted:true,connector,origin})).toEqual({events:[],messages:[]})
-  }
 })
 
-function fixture() {
+function fixture(origin: LiaisonEditing['origin'] = () => undefined) {
   const dir = mkdtempSync(join(tmpdir(), 'chief-liaison-edit-')), file = join(dir, 'traces.json')
   const original: SessionEventLike[] = []
   turn(original, 'a', '保留我')
@@ -112,8 +109,8 @@ function fixture() {
     const current = () => binding().segments.at(-1)!.id
     const prepare = vi.fn<LiaisonEditing['prepare']>(async id => resolve(id))
     const editing: LiaisonEditing = { traces, binding, waitRotation: async () => {}, events: async id => native.get(id)!,
-      origin: () => undefined, checkPrefix: () => {}, create: async id => { native.set(id, []) },
-      prepare, deliver: async (_edit, send) => send(), assertCurrent: () => {} }
+      origin, checkPrefix: () => {}, create: async id => { native.set(id, []) },
+      prepare, deliver: async (_edit, _agent, send) => send(), assertCurrent: () => {} }
     const parts = { base: () => traces.sessionId, current, offset: () => binding().segments.at(-1)!.offset,
       archived: () => binding().archived, ready: async () => {} }
     const chat = new LiaisonChat(controller, parts, async () => resolve(current()),
@@ -126,6 +123,17 @@ const edit = { sessionId: 'hq', requestId: 'edit-one', expectedTraceId: 'initial
 const words = async (chat: LiaisonChat, trace?: string) => (await chat.view(undefined, trace)).messages.filter(message => message.role === 'you').map(message => message.text)
 
 describe('接口人编辑历史消息', () => {
+  it.each([
+    ['快速判断的只读', {operation:'read'}, undefined],
+    ['主人明确选择的只读', {operation:'read',explicitReadOnly:true}, true],
+  ] as const)('改稿区分%s是否应继承', async (_label, origin, readOnly) => {
+    const f = fixture(() => ({context:undefined,...origin}))
+    const anchor = chatCursor((await f.chat.view()).messages.find(row => row.requestId === 'b')!)
+    await f.chat.edit(anchor, edit)
+    expect(f.traces.edit(edit.requestId)?.readOnly).toBe(readOnly)
+    expect(f.prompt).toHaveBeenCalledTimes(1)
+  })
+
   it('按精确光标 fork 重复原话，冻结旧消息、清空旧输入并让同请求只派发一次', async () => {
     const f = fixture()
     const initial = (await f.chat.view()).messages

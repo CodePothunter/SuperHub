@@ -70,6 +70,19 @@ function response({ messages, sessionId, tools, system }) {
   const coordinated = coordinate(messages)
   if (coordinated) return coordinated
   const systemPrompt = systemText(system)
+  if (systemPrompt.includes('判断主页接口人该续聊还是另开会话')) return text('continue')
+  if (tools?.some(tool => tool.name === 'structured_output')) {
+    const packet = messages.flatMap(message => said(message).split('\n')).find(line => line.startsWith('{"current":') || line.startsWith('{"source":'))
+    const input = packet && JSON.parse(packet)
+    if (typeof input?.source === 'string' && Array.isArray(input.current)) {
+      const target = input.current.find(row => row.kind === 'append' && row.category === 'preferences')
+      const items = input.source.trim().split('\n').filter(quote => !quote.startsWith('这是另一个助手')).map(quote => ({
+        kind:'add', category:'preferences', quote, ...(target && {target:target.id}),
+        text:quote.replace(/\s*\[[^\]]+\]/g,'').trim(),
+      }))
+      return call('profile-output','structured_output',{items})
+    }
+  }
   const recommendsMaterials = systemPrompt.includes('从已发布的对话、交付文档、工单回报和决定中筛选')
   if (recommendsMaterials || systemPrompt.includes('为资料整理主题标签')) {
     const input = JSON.parse(said(messages[0]))
@@ -83,15 +96,6 @@ function response({ messages, sessionId, tools, system }) {
       tags: /现场检查|继续核对首页入口/.test(row.text) ? [adoptedTag] : ['交接记录']}))))
   }
   const history = messages.map(said).join('\n')
-  if (typeof system === 'string' && system.startsWith('你负责整理其他助手对主人的了解。')) {
-    const original = JSON.parse(messages[0].content[0].text).助手原始回答
-    const items = original.trim().split('\n').filter(quote => !quote.startsWith('这是另一个助手')).map(quote => ({
-      category:'preferences',
-      quote,
-      text:quote.replace(/\s*\[[^\]]+\]/g,'').trim(),
-    }))
-    return text(JSON.stringify({items}))
-  }
   // 定时安排的早报、晚报：接口人的模型只依据快照撰写（scripts/schedules-ui-regression.mjs）。
   // 晚报模拟模型故障：定时安排先按 10 分钟间隔重试，第三次失败才在接口人对话里说明原因。
   if (typeof system === 'string' && system.startsWith('你是主人的接口人，正在写今天的晚报')) return { type: 'error', message: '模型服务暂时不可用（夹具）' }

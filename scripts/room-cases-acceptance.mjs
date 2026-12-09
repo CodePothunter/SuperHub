@@ -1,12 +1,12 @@
 /** Additional native T03, T06, T09, T12 fault and lifecycle checks. */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { FileStore } from '../src/core/store.ts'
-import { acceptanceHost, until } from './acceptance-host.mjs'
+import { acceptanceHost, liaisonBindingOf, until } from './acceptance-host.mjs'
 
 const file = resolve(process.env.CHIEF_ROOM_CASE_EVIDENCE ?? 'artifacts/acceptance/room-cases-20261118.json')
 const proof = { scope: 'native DSH, deterministic model responses', checks: [] }
@@ -144,33 +144,51 @@ import { syncBuiltinESMExports } from 'node:module'
 const write = fs.writeFileSync
 fs.writeFileSync = function(file, ...args) {
  const result = write(file, ...args)
- if (String(file).includes('/chief/liaison/') && String(file).endsWith('.history.json') && !fs.existsSync(${JSON.stringify(marker)})) {
-  write(${JSON.stringify(marker)}, 'archive flushed')
+ if (String(file).includes('/liaison-traces.json.') && String(file).endsWith('.tmp') && !fs.existsSync(${JSON.stringify(marker)})) {
+  write(${JSON.stringify(marker)}, 'archive prepared')
   process.kill(process.pid, 'SIGKILL')
  }
  return result
 }
 syncBuiltinESMExports()
 `)
-  const rotating = await acceptanceHost({ probe: 'acceptance-surface-probe.mjs', extraEnv: { CHIEF_LIAISON_ROTATE_AT: '1', NODE_OPTIONS: `--import=${preload}` } })
+  const rotating = await acceptanceHost({ probe:'acceptance-surface-probe.mjs',
+    extraEnv:{CHIEF_FIXTURE_SESSION_CHOICE:'new',NODE_OPTIONS:`--import=${preload}`} })
   try {
     await rotating.start(); await rotating.api('/pause', { paused: true })
     const chat = await rotating.api('/chat')
-    await rotating.api('/chat', { sessionId: chat.sessionId, text: '换段崩溃前只出现一次的主人原话。' })
+    const {scope} = await rotating.api('/v2/bootstrap')
+    const post = (text,requestId = randomUUID()) => rotating.api('/chat',
+      {scope,sessionId:chat.sessionId,context:{surface:'today'},text,requestId})
+    await post('换段崩溃前只出现一次的主人原话。')
+    await until(async () => {
+      const view = await rotating.api('/chat')
+      return !view.busy && view.messages.some(row => row.role === 'liaison' && row.text === '原生验收回合完成')
+    },'换段前的回合完成')
+    const retry = randomUUID()
+    await assert.rejects(post('崩溃恢复后继续。',retry))
     await until(() => existsSync(marker), '换段落盘注入崩溃')
     await rotating.stop(true)
     await rotating.start(); await rotating.api('/pause', { paused: true })
-    let after = await rotating.api('/chat')
-    assert.equal(after.messages.filter(m => m.role === 'you' && m.text.includes('换段崩溃前')).length, 1)
-    await rotating.api('/chat', { sessionId: chat.sessionId, text: '崩溃恢复后继续。' })
-    await until(() => readJson(rotating.settingsFile).liaison?.parts?.length, '崩溃恢复后绑定新段')
+    const find = (view, part) => view.messages.filter(message => message.role === 'you' && message.text.includes(part))
+    const recovered = await until(async () => {
+      const view = await rotating.api('/chat')
+      return find(view,'换段崩溃前').length && view
+    },'绑定切换前强杀后回读原会话')
+    assert.equal(find(recovered,'换段崩溃前').length,1,'绑定切换前的原话只回显一次')
+    await post('崩溃恢复后继续。',retry)
+    await until(async () => {
+      const view = await rotating.api('/chat')
+      return liaisonBindingOf(rotating,scope)?.parts?.length && find(view,'崩溃恢复后继续').length && !view.busy
+    },'崩溃恢复后绑定新段并接收原请求')
     for (let i = 0; i < 2; i++) { await rotating.stop(); await rotating.start(); await rotating.api('/pause', { paused: true }) }
-    after = await rotating.api('/chat')
+    const after = await rotating.api('/chat')
     assert.equal(after.sessionId, chat.sessionId)
-    assert.equal(after.messages.filter(m => m.role === 'you' && m.text.includes('换段崩溃前')).length, 1)
-    assert.equal(after.messages.filter(m => m.role === 'you' && m.text.includes('崩溃恢复后继续')).length, 1)
-    return { first: chat.sessionId, parts: readJson(rotating.settingsFile).liaison.parts, repeatedCrashes: 1, cleanRestarts: 2 }
-  } finally { await rotating.stop() }
+    assert.equal(find(after,'换段崩溃前').length,1,'两次重启后旧段原话只回显一次')
+    assert.equal(find(after,'崩溃恢复后继续').length,1,'同请求重试后新段原话只回显一次')
+    assert.equal(liaisonBindingOf(rotating,scope).parts.length,1)
+    return { first:chat.sessionId,parts:liaisonBindingOf(rotating,scope).parts,repeatedCrashes:1,cleanRestarts:2 }
+  } finally { await rotating.dispose() }
 })
 
 const push = []

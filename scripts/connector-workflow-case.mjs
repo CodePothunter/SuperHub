@@ -82,9 +82,16 @@ export async function connectorWorkflowCase({host, scope, call, serviceCalls, da
   const project=await call('workspaces/'+projectId)
   assert.equal(project.orders.length,1,'工作区应收到实际工单')
   assert.equal(project.sessions.filter(s=>!s.delegationIds?.length).length,0,'无额外会议')
-  const reviewList=(await call('profile/imports')).imports
-  const records=await Promise.all(reviewList.map(x=>call('profile/imports/'+x.id)))
-  assert.ok(records.some(v=>v.record.items.some(i=>i.quote.includes(scheduledFact))),'定时读取的资料应有来源')
+  const scheduledReview = await until(async () => {
+    const candidates = (await call('profile/imports')).imports.filter(candidate=>candidate.id!==profileId)
+    for (const {id} of candidates) {
+      const {record} = await call('profile/imports/'+id)
+      if (!record.text.includes(scheduledFact)) continue
+      if (record.status==='failed') throw Error(record.issue ?? '定时资料整理失败')
+      if (record.items.some(item=>item.quote.includes(scheduledFact))) return record
+    }
+  }, '定时资料经过原生整理后可读回来源', real ? 150_000 : 30_000)
+  assert.ok(scheduledReview.connector?.receiptId,'定时读取的资料应有来源回执')
   await host.stop()
   await host.start()
   await tick()

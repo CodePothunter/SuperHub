@@ -11,6 +11,10 @@ export const INITIAL_LIAISON_TRACE = 'initial'
 export interface LiaisonSegment {
   id: string
   offset: number
+  /** The request that selected this segment, before its native prompt was admitted. */
+  startedBy?: string
+  /** Earlier assistant prose may depend on authority that no longer applies. */
+  accessRecovery?: true
 }
 
 export interface LiaisonTraceBinding {
@@ -136,7 +140,7 @@ const inserted = (data: unknown): unknown[] => {
 /** A normal segment rotation can carry recent workspace references without copying model or connector context. */
 export function workspaceCarryEvents(events: readonly SessionEventLike[], ownerOnly?: SuperhubIntake['ownerTurnOrigin']): SessionEventLike[] {
   const toolCalls = new Set<string>()
-  const allowedMeta = ['dsh-chief/workspace', 'dsh-chief/workspace-origin', 'dsh-chief/workspace-choices']
+  const allowedMeta = ['dsh-chief/workspace', 'dsh-chief/workspace-origin', 'dsh-chief/workspace-choices', 'dsh-chief/workspace-resources']
   const retained: SessionEventLike[] = []
   for (const event of events) {
     if (event.type === 'user/message' || event.type === 'agent/inbox/spliced') {
@@ -177,18 +181,15 @@ export function workspaceCarryEvents(events: readonly SessionEventLike[], ownerO
   return retained.slice(Math.max(0, start))
 }
 
-/** Project both the next private prompt and its host-side source index from the same rotation boundary. */
-export function liaisonRotationHistory(events: readonly SessionEventLike[], messages: ChatMessage[],
-  options: {restricted: boolean; connector: boolean; origin: SuperhubIntake['ownerTurnOrigin']}) {
-  if (options.restricted) return {events: [], messages: []}
-  const carried = workspaceCarryEvents(events, options.connector ? options.origin : undefined)
-  if (!options.connector) return {events: carried, messages}
+/** Recover the owner's admitted words after a change in access. Model prose and tool payloads stay in the archive. */
+export function liaisonRotationHistory(events: readonly SessionEventLike[], origin: SuperhubIntake['ownerTurnOrigin']) {
+  const carried = workspaceCarryEvents(events, origin)
   const human: ChatMessage[] = []
   for (const event of carried) {
     const {text, requestId} = nativeIntakeSource([event])!
     human.push({role: 'you', seq: event.seq, time: event.time, text, requestId})
   }
-  return {events: carried, messages: human}
+  return {events:carried,messages:human}
 }
 
 /** An inbox insertion remains a durable acknowledgement even if it was later claimed or cancelled. */

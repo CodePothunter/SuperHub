@@ -24,14 +24,15 @@ import { captureUiSource, UI_SOURCE_PROOF_FILENAME } from '../../scripts/ui-sour
 import { approvalNotice, commandApprovals, commandSummary } from './approvals.ts'
 import { CodingGate, llmReviewer } from './coding-gate.ts'
 import { BrainRepo } from './brain.ts'
-import { createProfileImportService, llmProfileOrganizer } from './assistant-import.ts'
+import { createProfileImportService } from './assistant-import.ts'
+import { dshProfileEditor, dshProfilePatch } from './profile-reconciliation.ts'
 import { inboxDispatchState, LIAISON_HISTORY_MAX, LIAISON_PROMPT, LiaisonChat, offsetSpeech, type ChatMessage, type LiaisonParts } from './chat.ts'
-import { LiaisonTraces, liaisonEditError, liaisonRotationHistory, workspaceCarryEvents } from './liaison-traces.ts'
+import { LiaisonTraces, liaisonEditError, liaisonRotationHistory, workspaceCarryEvents, type LiaisonTraceBinding } from './liaison-traces.ts'
 import { chatAttachmentError, ChatAttachments } from './chat-attachments.ts'
 import { registerCodexApprovals, type CodexApprovalConfig } from './codex-approvals.ts'
-import { contextTokens, deniedLiaisonTool, handoffText, hasRawConnectorHistory, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, rotateLine, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
+import { deniedLiaisonTool, handoffText, hasRawConnectorHistory, judgeLiaisonSession, liaisonGuard, LiaisonToolVisibility, mergeHistory, nextPartId, SteerCutter, type LiaisonToolStatus } from './liaison.ts'
 import { fileAccessUnavailable, installLiaisonFiles, liaisonFileTool } from './liaison-files.ts'
-import { applySelection, backgroundSelection, canonicalSelection, contextWindow, liaisonSelection } from './models.ts'
+import { applySelection, backgroundSelection, canonicalSelection, liaisonSelection } from './models.ts'
 import type { BackgroundRole } from '../core/model-roles.ts'
 import { Worklines } from './worklines.ts'
 import { NativeRooms } from './rooms.ts'
@@ -45,7 +46,7 @@ import { ConnectorNative } from './connector-studio-native.ts'
 import { connectorStudioRoutes } from './connector-studio-routes.ts'
 import { createConnectorSkills } from './connector-studio-skill.ts'
 import { ConnectorStudioStore } from './connector-studio-store.ts'
-import { createLiaisonConnectors, hasPrivateConnectorResult, type LiaisonConnectors } from './liaison-connectors.ts'
+import { createLiaisonConnectors, type LiaisonConnectors } from './liaison-connectors.ts'
 import { createScheduledConnectors } from './scheduled-connectors.ts'
 import { Discussions } from './discussions.ts'
 import { DshExecutors, ticketDesk, type ParentFor } from './executors.ts'
@@ -56,12 +57,13 @@ import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
 import { llmEngagementCoordinator } from './workspace-engagement.ts'
 import { llmCommandJudge } from './workspace-order-command.ts'
 import { liaisonOrderContext } from './liaison-work-order-action.ts'
+import { workspaceTargetHistory } from './liaison-workspace-target.ts'
 import { liaisonSurfaceContext } from '../core/workspace-product.ts'
 import { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { createExperienceLearning } from './workspace-experience-learning.ts'
 import { commandExperienceEvidence, readExperienceEvidence } from './workspace-experience-evidence.ts'
 import { NativeExperience } from './workspace-native-experience.ts'
-import { groupSourceId, liaisonSourceId, memoryBindingLine, mergeMemoryRefs, stripMemoryBlocks, type MemoryExecutor, type MemoryRef, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
+import { groupSourceId, liaisonSourceId, mergeMemoryRefs, stripMemoryBlocks, type MemoryExecutor, type MemoryRef, type MemoryReader, type MemorySourceRef } from '../core/personal-memory.ts'
 import { createPersonalMemory, llmMemoryModel, memorySourceWorkspace } from './personal-memory.ts'
 import { NativePersonalMemory } from './personal-memory-native.ts'
 import type { MemoryDirectory } from './workspace-memory-control.ts'
@@ -350,14 +352,15 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
      * 主人一句私聊进接口人之前：准备本轮记忆（排除这句本身），返回“接口人确认收到后”登记原话来源的回调。
      * 没被接口人接收的话不会成为来源。
      */
-    const liaisonMemoryTurn = async (requestId: string, text: string, context: IntakeContext | undefined) => {
+    const liaisonMemoryTurn = async (requestId: string, text: string, context: IntakeContext | undefined, recent?: ChatMessage[]) => {
       const workspaceId = memorySourceWorkspace(context, c => workspaceStore.focus(c))
       const source: MemorySourceRef = {sourceId: liaisonSourceId(requestId), channel: 'liaison', revision: 'r1',
         ...workspaceId && {workspaceId}, sessionId: baseId(), messageId: requestId}
       let recentLines: string[] = []
       try {
-        recentLines = hqAgent ? chat.project(hqAgent.session?.snapshotEvents() ?? []).messages.slice(-6)
-          .map(message => `${message.role === 'you' ? '主人' : '接口人'}：${stripMemoryBlocks(message.text).replace(/\s+/g, ' ').slice(0, 300)}`) : []
+        const messages = recent ?? (hqAgent ? chat.project(hqAgent.session?.snapshotEvents() ?? []).messages : [])
+        recentLines = messages.slice(-6)
+          .map(message => `${message.role === 'you' ? '主人' : '接口人'}：${stripMemoryBlocks(message.text).replace(/\s+/g, ' ').slice(0, 300)}`)
       } catch { recentLines = [] }
       const prepared = await nativeMemory.prepare('liaison', {reader: liaisonMemoryReader(workspaceId), turnId: source.sourceId, sessionId: baseId(),
         ownerText: text, recentLines, currentSource: source}, {turnId: source.sourceId, sessionId: baseId(), executorId: LIAISON_MEMBER_ID})
@@ -393,7 +396,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     // ───────────── 接口人会话 ─────────────
     /**
      * 接口人会话：所有子代理的默认父节点，也是主人对话的入口；不承载工单状态。
-     * 对话太长时换一段新会话（liaison.ts）：hqSession 是当前这一段，之前的段记在设置里，仍算接口人自己。
+     * hqSession 是当前原生段。主页仍按同一个逻辑会话读取各段历史。
      */
     let hqWorkspace: string | undefined
     let titled: string | undefined
@@ -420,7 +423,6 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         return saved.traceId === traces.activeTraceId && Array.isArray(saved.events) ? saved.events : []
       } catch { return [] }
     }
-    const workspaceHistory = (id: string) => id === hqSession() ? savedWorkspaceHistory(id) : []
     let archive: ChatMessage[] | undefined
     const archived = (): ChatMessage[] => {
       if (traces.binding) return traces.binding.archived
@@ -428,10 +430,18 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       try { archive = JSON.parse(readFileSync(historyFile(), 'utf8')) as ChatMessage[] } catch { archive = [] }
       return archive
     }
-    const traceBinding = () => traces.binding ?? {
+    const traceBinding = (): LiaisonTraceBinding => traces.binding ?? {
       segments: [...earlier(), hqSession()].map((id, index) => ({ id, offset: index * PART_SEQ })),
       archived: archived(),
     }
+    const ownerOrigin = (source: {requestId:string;text:string}) => superhub.ownerTurnOrigin(source)
+    const legacyHandoff = (id: string) => !traces.binding && !!legacyBinding()?.parts?.length
+      && !savedWorkspaceHistory(id).length
+    const legacyOwnerEvents = () => archived().slice(-30).flatMap(message => message.role === 'you' && message.requestId
+      ? [{type:'user/message',seq:message.seq,time:message.time,data:{source:{kind:'user',rpcId:message.requestId},
+        content:[{type:'text',text:message.text}]}}] : [])
+    const workspaceHistory = (id: string) => id !== hqSession() ? []
+      : legacyHandoff(id) ? workspaceCarryEvents(legacyOwnerEvents(),ownerOrigin) : savedWorkspaceHistory(id)
     let rotating: Promise<void> | undefined
     let connectorCleanRotation = false
     const parts: LiaisonParts = { current: hqSession, base: baseId,
@@ -439,7 +449,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       await rotating
       const agent = hqAgent?.id === hqSession() ? hqAgent : await hq()
       if (!connectorCleanRotation && !hasRawConnectorHistory(agent.session?.toolHistory?.())) return
-      await maybeRotate()
+      await rotateLiaison(agent, 'access')
       await rotating
       if (hqSession() === agent.id) throw Object.assign(new Error('上一轮正在收尾，接口人稍后会在同一段对话中接收你的话。'), { status: 503 })
     } }
@@ -542,7 +552,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         briefed.add(agent)
         try {
           // 换段后的新会话：交接内容接在设定后面，进系统提示（不占一轮对话，重启后也还在）
-          const handoff = existsSync(handoffFile(sessionId)) ? readFileSync(handoffFile(sessionId), 'utf8') : ''
+          const legacy = legacyHandoff(sessionId) ? liaisonRotationHistory(legacyOwnerEvents(),ownerOrigin).messages : []
+          const handoff = legacy.length ? handoffText(earlier().at(-1)!,legacy,clock().now.replace('T',' ')) : handoffOf(sessionId)
           const prompt = handoff ? `${LIAISON_PROMPT}\n\n${handoff}` : LIAISON_PROMPT
           const system = agent.ctx?.systemPrompt
           const currentContext = () => {
@@ -559,10 +570,15 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
             const memory = ownerTurn ? nativeMemory.prompt(agent.id, liaisonSourceId(ownerTurn.requestId)) : ''
             const nativeEvents = agent.session?.snapshotEvents() ?? []
             const boundary = ownerTurn ? nativeEvents.findLastIndex(event => nativeIntakeSource([event])?.requestId === ownerTurn.requestId) : -1
+            const previous = workspaceHistory(agent.id)
             const orderContext = ownerTurn && !origin?.replySource ? liaisonOrderContext(workspaceStore, ownerTurn, outbox.recent(30),
-              [...workspaceHistory(agent.id), ...boundary < 0 ? [] : nativeEvents.slice(0, boundary)]) : ''
+              [...previous, ...boundary < 0 ? [] : nativeEvents.slice(0, boundary)]) : ''
+            const ownerSources = ownerTurn ? workspaceTargetHistory(nativeEvents,ownerTurn,previous).earlier
+              .filter(source => ownerOrigin(source)).map(source => ({id:source.requestId,text:source.text.slice(0,140)})) : []
+            const sourceContext = ownerSources.length
+              ? '〔最近经宿主验证的主人原话，可用于定位先前委托或材料〕' + JSON.stringify(ownerSources) : ''
             const reply = origin?.replySource && chat.replyInTurn(origin.replySource,agent.session?.snapshotEvents() ?? [])
-            return [surface, inherited, memory, messageReplyContext(reply), orderContext].filter(Boolean).join('\n\n')
+            return [surface, inherited, memory, messageReplyContext(reply), orderContext, sourceContext].filter(Boolean).join('\n\n')
           }
           const dynamic = system?.context?.({name:'dsh-chief-liaison-turn',order:130,required:true,interpolate:false,text:currentContext})
           if (dynamic) releases.push(dynamic)
@@ -591,19 +607,39 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       () => recentTicketReplies(store.tickets(), rooms.list()), (workspaceId,orderId) => workspaceStore.reference(workspaceId,'order',orderId),
       (receipts, options) => rooms.discussionResults(receipts, options),
       { service: inputAttachments, forRequest: source => superhub.ownerTurnOrigin(source)?.inputAttachments },
-      async (requestId, text) => {
-        const context = superhub.ownerTurnOrigin({requestId,text})?.context
+      async (requestId, text, delivery) => {
+        const origin = superhub.ownerTurnOrigin({requestId,text}), context = origin?.context
+        const agent = hqAgent
+        if (!agent || delivery.admitted) return (await liaisonMemoryTurn(requestId, text, context)).register
         const query = {workspaceId: workspaceStore.focus(context)?.workspace.id, task:text}
-        const history = () => hqAgent?.session?.snapshotEvents() ?? []
-        // 历史里留着已失效的经验或个人记忆（被忘记、停用、收窄或关闭）：先换一段干净的。
-        const needsFresh = () => !!hqAgent && (nativeExperience.needsFreshHistory(history(),query) || liaisonMemoryStale(history(), hqAgent.id))
-        if (needsFresh()) {
-          await maybeRotate(true)
-          if (needsFresh()) throw Object.assign(Error('接口人正在处理原工作区的消息。请等本轮结束后重新发送，届时会用当前范围打开新一段。'),{status:409})
+        const events = agent.session?.snapshotEvents() ?? []
+        const lastSeq = events.at(-1)?.seq
+        const needsFresh = (rows: readonly SessionEventLike[]) => nativeExperience.needsFreshHistory(rows,query) || liaisonMemoryStale(rows, agent.id)
+        const restricted = needsFresh(events)
+        const activeLines = restricted ? [] : chat.project(events).messages
+        const recent = activeLines.length >= 2 ? activeLines : [...ownedLiaisonHistory(agent.id,events).messages, ...activeLines.filter(line => line.role !== 'you')]
+        const homepage = context?.surface === 'today'
+        const eligible = origin && (homepage || !origin.operation) && delivery.mode !== 'steer' && text.trim()
+          && idleLiaison(agent) && traceBinding().segments.at(-1)?.startedBy !== requestId
+        const trace = traces.activeTraceId
+        const reply = origin?.replySource && !restricted ? chat.replyInTurn(origin.replySource,events)?.text : undefined
+        const [choice, memory] = await Promise.all([
+          eligible ? judgeLiaisonSession(ctx.get('llm'), backgroundModel('quick')(), recent, text, reply) : undefined,
+          liaisonMemoryTurn(requestId, text, context, recent),
+        ])
+        await rotating
+        if (!liaisonActive || traces.activeTraceId !== trace) throw liaisonEditError(409, '接口人对话已变更，请刷新后继续')
+        if (choice?.readOnly) await superhub.limitLiaisonTurnToRead({requestId,text})
+        if (agent.id !== hqSession()) return memory.register // An access recovery already moved this turn to its safe segment.
+        const latest = agent.session?.snapshotEvents() ?? []
+        const stable = latest.at(-1)?.seq === lastSeq
+        const fresh = needsFresh(latest) || memory.prepared.optOut
+          && (nativeMemory.historyRefs(latest, [handoffOf(agent.id)]) ?? [null]).length > 0
+        if (homepage && choice?.decision === 'new' && stable) await rotateLiaison(agent, 'topic', requestId)
+        if (fresh && agent.id === hqSession()) {
+          await rotateLiaison(agent, 'access', requestId)
+          if (agent.id === hqSession()) throw liaisonEditError(409, '原回合仍在收尾。请稍后继续，你的原话仍保留在主页。')
         }
-        const memory = await liaisonMemoryTurn(requestId, text, context)
-        // 主人说这次别用记忆，而这段上下文里已有记忆：换一段干净的（接口人忙时做不到，就只是本轮不再注入）。
-        if (memory.prepared.optOut && hqAgent && (nativeMemory.historyRefs(history(), [handoffOf(hqAgent.id)]) ?? [null]).length) await maybeRotate(true)
         return memory.register
       }, {
         traces, binding: traceBinding,
@@ -643,15 +679,22 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           }
           return child
         },
-        deliver: async (edit, send) => {
+        deliver: async (edit, agent, send) => {
           const receipt = await superhub.submit({ scope: brainScope, requestId: edit.messageId, text: edit.request.text, context: edit.context },
             { channel: 'chat', sessionId: baseId(), chatMode: 'queue', inputAttachments: edit.attachments, readOnly: edit.readOnly })
           // 改稿：旧那句的来源作废（只靠它的记忆停用），新版本被接口人接收后按新原话登记。
           if (edit.originalRequestId) {
             try { personalMemory.supersedeOwnerSource(liaisonSourceId(edit.originalRequestId)) } catch (error) { memoryFailure(error) }
           }
-          const memory = await liaisonMemoryTurn(edit.messageId, receipt.source.text, edit.context)
-          await superhub.deliver(receipt.id, receipt.items[0]!.id, receipt.source.text, edit.messageId, send)
+          const text = receipt.source.text
+          const recent = chat.project(agent.session?.snapshotEvents() ?? []).messages
+          const [memory, choice] = await Promise.all([
+            liaisonMemoryTurn(edit.messageId, text, edit.context),
+            edit.phase === 'ready' && !edit.readOnly && text.trim()
+              ? judgeLiaisonSession(ctx.get('llm'), backgroundModel('quick')(), recent, text) : undefined,
+          ])
+          if (choice?.readOnly) await superhub.limitLiaisonTurnToRead({requestId:edit.messageId,text})
+          await superhub.deliver(receipt.id, receipt.items[0]!.id, text, edit.messageId, send)
           memory.register()
         },
         assertCurrent: () => {
@@ -664,23 +707,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         return notice && projectNotice(notice)
       })
 
-    /**
-     * 换段：一轮结束、接口人闲着、上下文超过线时，开一段新会话。
-     * 旧的一段原样留着（DSH 里能打开），作战台把它的消息归档后接在前面；新的一段从交接内容开始。
-     */
-    /**
-     * 接口人这段上下文带着个人记忆时拒绝过一次转交（建单、派单等）：本轮结束后换一段不带历史的新对话，
-     * 主人重说一次就能交办，工单里不会混进记忆。④ 上线后由派生产物的权限标记接手。
-     */
-    let memoryCleanRotation = false
-    /** 接口人这一轮或这段上下文（含换段交接）里已经有个人记忆：转交类工具要挡住。 */
+    /** Recipient authorization uses the memory references, without resetting the owner's session on refusal. */
     const liaisonMemoryTouched = (agentId: string) => {
       if (!isLiaison(agentId)) return false
       const agent = hqAgent?.id === agentId ? hqAgent : ctx.agents?.get?.(agentId) as unknown as Agent | undefined
-      const refs = nativeMemory.touched('liaison') ? undefined : nativeMemory.historyRefs(agent?.session?.snapshotEvents() ?? [], [handoffOf(agentId)])
-      if (refs !== undefined && !refs.length) return false
-      memoryCleanRotation = true
-      return true
+      const refs = nativeMemory.historyRefs(agent?.session?.snapshotEvents() ?? [], [handoffOf(agentId)])
+      return nativeMemory.touched('liaison') || refs === undefined || refs.length > 0
     }
     /**
      * ④：接口人这一轮和这段上下文（含换段交接）里用过的个人记忆版本：本轮召回送进去的、历史里留着的、chief_memory 读到的。
@@ -698,87 +730,80 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       try { turn = source ? personalMemory.turnRefs(liaisonSourceId(source.requestId)) : [] } catch { return undefined }
       return mergeMemoryRefs(history, current, turn)
     }
-    const maybeRotate = async (restricted = false) => {
-      const agent = hqAgent
-      const idle = () => agent?.id === hqSession() && agent.status !== 'running' && !rotating && !chat.sending() && !chat.editingHistory()
-        && (agent.inbox?.nextTurn.length ?? 0) + (agent.inbox?.nextStep.length ?? 0) === 0
-      if (!agent || !idle()) return
-      // 这段上下文里留着已失效的个人记忆（被忘记、收窄或关闭）：每轮结束就换段，不等主人下一句。
-      const force = restricted || memoryCleanRotation || connectorCleanRotation || hasRawConnectorHistory(agent.session?.toolHistory?.())
-        || liaisonMemoryStale(agent.session?.snapshotEvents() ?? [], agent.id)
-      // CHIEF_LIAISON_ROTATE_AT：调试用，临时把换段线调低（token 数）
-      const line = force ? 0 : Number(process.env.CHIEF_LIAISON_ROTATE_AT) || rotateLine(await contextWindow(ctx.get('llm'), agent.model?.current()))
-      if (!idle()) return
-      // A new input or tool result may have arrived during the context-window lookup.
+    const idleLiaison = (agent: Agent) => liaisonActive && agent.id === hqSession() && agent.status !== 'running'
+      && !rotating && !chat.sending() && !chat.editingHistory()
+      && (agent.inbox?.nextTurn.length ?? 0) + (agent.inbox?.nextStep.length ?? 0) === 0
+    const ownedLiaisonHistory = (id: string, events: readonly SessionEventLike[]) => liaisonRotationHistory(
+      [...workspaceHistory(id), ...events], ownerOrigin)
+
+    const rotateLiaison = async (agent: Agent, reason: 'topic' | 'access', requestId?: string) => {
+      if (!idleLiaison(agent)) return
+      const previous = agent.id, next = nextPartId(previous), trace = traces.activeTraceId
       const events = agent.session?.snapshotEvents() ?? []
-      const used = contextTokens(events)
-      const legacyConnectors = hasRawConnectorHistory(agent.session?.toolHistory?.())
-      const restrictedHistory = restricted || memoryCleanRotation || liaisonMemoryStale(events, agent.id)
-      if (!restrictedHistory && !connectorCleanRotation && !legacyConnectors && (!used || used < line)) return
-      const memoryRefs = nativeMemory.historyRefs(events, [handoffOf(agent.id)])
-      const privateConnector = connectorCleanRotation || legacyConnectors || hasPrivateConnectorResult(events)
-      const cleanHistory = restrictedHistory || nativeExperience.needsFreshHistory(events,{task:''})
-      const omitAttachments = cleanHistory || privateConnector
+      const lastSeq = events.at(-1)?.seq
+      const bound = traceBinding()
+      const offset = parts.offset()
+      const carry = reason === 'access' ? ownedLiaisonHistory(previous, events) : {messages: [], events: []}
       rotating = (async () => {
-        const previous = hqSession(), next = nextPartId(previous), base = baseId()
-        const { messages } = chat.project(events)
-        const carry = liaisonRotationHistory([...workspaceHistory(previous), ...events], messages, {
-          restricted: cleanHistory, connector: privateConnector, origin: source => superhub.ownerTurnOrigin(source),
+        mkdirSync(liaisonDir, { recursive:true, mode:0o700 })
+        writeFileSync(handoffFile(next), carry.messages.length
+          ? handoffText(previous,carry.messages,clock().now.replace('T',' ')) : '', {mode:0o600})
+        writeFileSync(workspaceHandoff(next),JSON.stringify({traceId:trace,events:carry.events}),{mode:0o600})
+
+        hqWorkspace ??= (await ctx.workspaceRegistry.create(root,'第二大脑')).id
+        const created = await ctx.sessionController.create({sessionId:next,workspaceId:hqWorkspace})
+        if (created && typeof created === 'object' && 'sessionId' in created && created.sessionId !== next) {
+          throw Error('DSH 返回了不同的接口人会话')
+        }
+        // A native (non-web) turn may have arrived while the blank session was being created.
+        if (!liaisonActive || hqSession() !== previous || traces.activeTraceId !== trace || agent.status === 'running'
+          || agent.session?.snapshotEvents().at(-1)?.seq !== lastSeq) return
+        for (const event of carry.events) {
+          const source = nativeIntakeSource([event])
+          const files = source && ownerOrigin(source)?.inputAttachments
+          if (files?.length) {
+            try { inputAttachments.allowRead(next,files) }
+            catch (error) { ctx.logger.warn('接口人恢复原话附件失败：%s',chatAttachmentError(error)) }
+          }
+        }
+        const messages = chat.project(events).messages
+        const startedBy = requestId ?? (!nativeIntakeSource(events) ? bound.segments.at(-1)?.startedBy : undefined)
+        traces.rotate({
+          archived:mergeHistory(bound.archived,messages.map(message => offsetSpeech(message,offset)),LIAISON_HISTORY_MAX),
+          segments:[...bound.segments,{id:next,offset:offset + PART_SEQ,...startedBy && {startedBy},
+            ...reason === 'access' && {accessRecovery:true}}],
         })
-        mkdirSync(liaisonDir, { recursive: true, mode: 0o700 })
-        // 交接里不放记忆块；上一段用过、仍可用的记忆只留版本标记，以后撤权时新的一段也会换掉。
-        const carried = cleanHistory || privateConnector ? '' : memoryBindingLine(memoryRefs ?? [])
-        writeFileSync(handoffFile(next), [stripMemoryBlocks(handoffText(previous, carry.messages, clock().now.replace('T', ' '))), carried].filter(Boolean).join('\n'), {mode:0o600})
-        writeFileSync(workspaceHandoff(next), JSON.stringify({traceId:traces.activeTraceId,events:carry.events}), {mode:0o600})
-        const merged = mergeHistory(archived(), messages.map(m => offsetSpeech(m, parts.offset())), LIAISON_HISTORY_MAX)
-        const materials = new Map(merged.flatMap(message => (message.inputAttachments ?? []).map(file => [file.id, file] as const)))
-        for (const [id, file] of omitAttachments ? [] : materials) {
-          try { inputAttachments.allowRead(next, [file]) }
-          catch (error) { ctx.logger.warn('接口人换段未能恢复附件 %s：%s', id, chatAttachmentError(error)) }
-        }
-        hqWorkspace ??= (await ctx.workspaceRegistry.create(root, '第二大脑')).id
-        await ctx.sessionController.create({ sessionId: next, workspaceId: hqWorkspace })
-        if (traces.binding) {
-          traces.rotate({ archived: merged, segments: [...traces.binding.segments, { id: next, offset: parts.offset() + PART_SEQ }] })
-        } else {
-          writeFileSync(join(liaisonDir, `${base}.history.json`), JSON.stringify(merged))
-          archive = merged
-          settings.update({ liaison: { session: next, brain: root, base, parts: [...earlier(), previous] } })
-        }
-        if (cleanHistory || privateConnector) { memoryCleanRotation = false; connectorCleanRotation = false }
+        connectorCleanRotation = false
         await hq()
-        await ctx.sessionController.rename({ sessionId: previous, title: `接口人（第 ${earlier().length} 段，已归档）` }).catch(() => undefined)
-        log(`接口人对话换段：${previous} → ${next}（${legacyConnectors ? '更新连接器授权范围' : `上一段用了约 ${used} tokens，线是 ${line}`}）`)
+        await ctx.sessionController.rename({sessionId:previous,title:`接口人（第 ${earlier().length} 段，已归档）`}).catch(() => undefined)
+        log(`接口人对话换段：${previous} → ${next}（${reason === 'topic' ? '快速判断选择新任务' : '恢复当前授权范围'}）`)
       })().finally(() => { rotating = undefined })
       await rotating
     }
 
-    /** 接口人会话的事件：插话即时生效；每轮结束检查要不要换段。 */
+    /** DSH handles ordinary context compaction. Outside an owner turn only access changes require a new segment. */
     const cutter = new SteerCutter(() => hqAgent)
-    let rotateCheck: ReturnType<typeof setTimeout> | undefined
+    let accessCheck: ReturnType<typeof setTimeout> | undefined
+    const needsAccessRecovery = (agent: Agent) => connectorCleanRotation || hasRawConnectorHistory(agent.session?.toolHistory?.())
+      || liaisonMemoryStale(agent.session?.snapshotEvents() ?? [], agent.id)
+    const recoverAccess = () => {
+      const agent = hqAgent
+      if (agent && needsAccessRecovery(agent)) void rotateLiaison(agent,'access').catch(e => flag(`接口人恢复授权范围失败：${String(e)}`))
+    }
     const offEvents = ctx.on?.('session/event', (session, event) => {
       if (event.type === 'turn/end') { nativeExperience.finishTurn(session.id); nativeMemory.finishTurn(session.id) }
       if (session.id !== hqSession()) return
       cutter.observe(event)
-      if (event.type === 'turn/end') {
-        clearTimeout(rotateCheck)
-        rotateCheck = setTimeout(() => { void maybeRotate().catch(e => flag(`接口人对话换段失败：${String(e)}`)) }, 2_000)
+      if (event.type === 'turn/end' && hqAgent && needsAccessRecovery(hqAgent)) {
+        clearTimeout(accessCheck)
+        accessCheck = setTimeout(recoverAccess, 2_000)
       }
     })
     if (typeof offEvents === 'function') releases.push(offEvents)
-    else ctx.logger.warn('收不到会话事件：主人插话要等接口人这一步做完，长对话也不会自动换段')
-    /**
-     * 个人记忆在两轮之间被收回（删除会话、改稿、忘记、收窄或关闭个人记忆）：接口人闲着时立即换段，
-     * 不让下一轮（包括不经聊天入口的原生回合）带着失效的记忆发出请求而被拒。接口人忙时由本轮结束的换段检查接手。
-     */
-    const liaisonMemoryChanged = () => {
-      const agent = hqAgent
-      if (!agent || rotating || !liaisonMemoryStale(agent.session?.snapshotEvents() ?? [], agent.id)) return
-      void maybeRotate(true).catch(e => flag(`接口人对话换段失败：${String(e)}`))
-    }
-    releases.push(personalMemory.onChange(liaisonMemoryChanged))
-    releases.push(settings.onChange((next, prev) => { if (next.personalMemory !== prev.personalMemory) liaisonMemoryChanged() }))
-    releases.push(() => clearTimeout(rotateCheck))
+    else ctx.logger.warn('收不到会话事件：主人插话要等接口人这一步做完')
+    releases.push(personalMemory.onChange(recoverAccess))
+    releases.push(settings.onChange((next, prev) => { if (next.personalMemory !== prev.personalMemory) recoverAccess() }))
+    releases.push(() => clearTimeout(accessCheck))
 
     /**
      * 工坊会话：改第二大脑以外的仓库（rules.yaml 的 workspaces）时用作子代理的父会话。
@@ -1172,8 +1197,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       rollback: () => startDeploy(['--rollback']),
       status: () => ({ build: typeof __BUILD__ === 'string' ? __BUILD__ : 'dev', dev, deploying, recent: deploys().slice(-5).map(({ ok, title, detail, at }) => ({ ok, title, detail, at })) }),
     }
+    const profilePatch = await dshProfilePatch(ctx).catch(() => undefined)
     const profileImports = createProfileImportService({ root, scope: brainScope, goals, committed: commitPaths,
-      organize: llmProfileOrganizer(() => ctx.get('llm'), backgroundModel('extract')),
+      edit: dshProfileEditor(ctx, hq, backgroundModel('extract')), preview:profilePatch,
     })
     releases.push(() => profileImports.dispose())
     const importer = { prompt: IMPORT_PROMPT, submit: profileImports.submit, submitConnector:profileImports.submitConnector,
@@ -1349,7 +1375,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       workspaceHistory, archivedProfileImports: () => archived().flatMap(message => message.profileImports ?? []),
       workspaceDialogue: v2Routes.liaisonDialogue, workspaceDialogueStatus: v2Routes.liaisonDialogueStatus, workspaceDialogueCancel: v2Routes.liaisonDialogueCancel,
       liaisonOrderDocuments: v2Routes.liaisonOrderDocuments,
-      orderAction: v2Routes.orderAction, judgeOrderAction: v2Routes.judgeOrderAction, orderNotices: outbox,
+      orderAction:v2Routes.orderAction, sessionAction:v2Routes.sessionAction, sessionActions:v2Routes.sessionActions,
+      judgeOrderAction:v2Routes.judgeOrderAction, orderNotices:outbox,
       replyOrderReferences: chat.replyOrderReferences.bind(chat),
       liaisonSource: chat.source.bind(chat),
       memoryTouched: agentId => liaisonMemoryTouched(agentId) || dshMembers.memoryTouched(agentId),
@@ -1503,7 +1530,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         .catch(e => ctx.logger.warn('读取工作电脑回传失败：%s', String(e)))
     }, REMOTE_INTERVAL)
     void chat.recoverEdit().catch(e => ctx.logger.warn('接口人续写接收状态待核对：%s', String(e)))
-      .then(() => hq()).then(agent => hasRawConnectorHistory(agent.session?.toolHistory?.()) ? maybeRotate() : undefined)
+      .then(() => hq()).then(recoverAccess)
       .catch(e => ctx.logger.warn('接口人会话初始化失败：%s', String(e)))
     // 热重载只处理已经加载的旧段，避免为诊断把全部历史上下文都加载进内存。
     // Agents.get 的实际返回值是存活 Agent；ports 只声明了其他调用处需要的祖先头信息。
