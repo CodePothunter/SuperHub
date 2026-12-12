@@ -71,8 +71,11 @@ function scheduler(state?:GroupSchedulerState) {
 const book = (s:GroupScheduler) => s.snapshot().planBudget as PlanBudget
 const reserve = (s:GroupScheduler,row:PlanAttempt) => s.replayPlan({type:'reserve',row,current:check(row.member)}).status
 const dispatch = (s:GroupScheduler,row:PlanAttempt,current=check(row.member)) => s.replayPlan({type:'dispatch',key:planKey(row),current,triggerSeq:1})
-const settle = (s:GroupScheduler,row:PlanAttempt,actual:Partial<typeof usage> = usage) =>
-  s.replayPlan({type:'settle',key:planKey(row),actual,actions:2,result:'versioned-output'}).status
+function settle(s:GroupScheduler,row:PlanAttempt,actual:Partial<typeof usage> = usage) {
+  const call = book(s).receipts.find(r => r.key === planKey(row))?.callId
+  if (call) s.finished(call)
+  return s.replayPlan({type:'settle',key:planKey(row),actual,actions:2,result:'versioned-output'}).status
+}
 
 describe('可回放的预留与回执', () => {
   const a = attempt('a'), b = attempt('b'), c = attempt('c')
@@ -107,6 +110,7 @@ describe('可回放的预留与回执', () => {
     reserve(s,a)
     s.replayPlan({type:'unknown',key:planKey(a)})
     expect(dispatch(s,a)).toEqual({status:'unknown',effects:[]})
+    expect(settle(s,a)).toBe('unconfirmed')
     expect(reserve(s,{...a,attempt:2})).toBe('blocked')
     reserve(s,b)
     reserve(s,c)
@@ -176,4 +180,19 @@ it('已叫停的步骤即使完成结算也不能在同一计划重试；写入�
   settle(s,a)
   expect(reserve(s,b)).toBe('reserved')
   expect(reserve(s,{...a,attempt:2,kind:'retry'})).toBe('blocked')
+})
+
+it.each([{turns:0},{}])('在跑回合先结束再结算，派发过的回合不能按零或缺失用量冲销 %j', actual => {
+  const s = scheduler()
+  s.replayPlan({type:'revise',limit:{...limit,slots:1,hard:{turns:1}}})
+  const a = attempt('a'), b = attempt('b')
+  reserve(s,a)
+  dispatch(s,a)
+  const recovered = scheduler(s.snapshot())
+  expect(recovered.replayPlan({type:'settle',key:planKey(a),actual,actions:0}).status).toBe('running')
+  expect(reserve(recovered,b)).toBe('queue')
+  expect(recovered.calls.map(c => c.memberId)).toEqual(['a'])
+  expect(settle(recovered,a,actual)).toBe('settled')
+  expect(planTotals(book(recovered),'order').used.turns).toBe(1)
+  expect(reserve(recovered,b)).toBe('exhausted')
 })

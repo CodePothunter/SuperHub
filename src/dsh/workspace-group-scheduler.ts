@@ -472,6 +472,10 @@ export class GroupScheduler {
     const row = book.receipts.find(r => r.key === event.key)
     if (!row) return {status:'missing',effects}
     if (event.type === 'settle') {
+      // A usage report is not proof that the member stopped. Keep the slot and every reservation
+      // until the scheduler actually retires this call, including after recovery or during approval.
+      if (row.callId && this.calls.some(call => call.id === row.callId)) return {status:'running',effects}
+      if (!row.callId || !Object.hasOwn(this.state.engagementDispatches ?? {},row.key)) return {status:'unconfirmed',effects}
       return {status:settlePlan(book,event.key,event.actual,event.actions,event.result) ? 'settled' : 'ignored',effects}
     }
     if (event.type === 'unknown' && (row.state === 'reserved' || row.state === 'dispatched')) row.state = 'unknown'

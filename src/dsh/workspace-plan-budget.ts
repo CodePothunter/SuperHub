@@ -117,7 +117,8 @@ export function settlePlan(book: PlanBudget, key: string, actual: PlanAmounts, a
   amounts(actual)
   if (!natural(actions)) throw new Error('外部动作次数无效')
   row.state = 'settled'
-  row.actual = {...actual}
+  // Dispatch itself proves at least one admitted turn. Adapter usage can add to it, never refund it.
+  row.actual = {...actual,turns:Math.max(1,actual.turns ?? 0)}
   row.actions = actions
   if (!row.stopped && book.limits.findLast(l => l.order === row.order)?.version === row.version) row.result = result
   return true
