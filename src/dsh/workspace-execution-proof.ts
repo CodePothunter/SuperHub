@@ -15,7 +15,24 @@ const topic:Record<Action,RegExp>={
   test:/(?:测试|用例)(?!用例|计划|方案|报告|数据|说明|步骤|脚本)|\btests?(?:ed|ing)?\b/i,
   build:/(?:构建|编译)(?!配置|脚本|步骤|命令|说明)|\b(?:builds?|built|compil(?:e|ed|ation))\b/i,
 }
-const nonAssertion=/(?:假如|如果|假设|建议|尚未|无法|不能|未能|未通过|未安装|未测试|未构建|未编译|还没|没有|不通过|不成功|失败|未验证|待验证|计划|是否|能否|尚待|请先|尚不|待确认|\b(?:not|never|cannot|failed|failure|unverified|pending|whether|if)\b)|(?:吗|么|[?？])[。.!！]?$/i
+const clauseBreak=/[，,；;]|但是?|然而|而且|并且|且|却|同时|\b(?:but|however|and|whereas)\b/iu
+const qualified=/(?:假如|如果|假设|建议|无法确认|不能确认|计划|是否|能否|请先|尚待|待确认|\b(?:unverified|pending|whether|if)\b)|(?:吗|么|[?？])[。.!！]?$/i
+const deniedBefore=/(?:不|未|还没|没有|无法|不能|尚未|未能|别|待|\b(?:not|never|cannot|failed to))(?:成功|正常|完成|进行|执行|正确|顺利|开始|实际|通过|被|\s)*$/i
+const deniedAfter=/^\s*(?:(?:已|仍|还|结果|确认|验证|[：:]|\s)*(?:失败|未通过|尚未|不通过|不成功|未能|未成功|未完成|没有成功|无法|未验证|待验证|待确认)|(?:of\s+)?(?:did\s+|has\s+|was\s+|is\s+)?(?:not|failed|failure|unsuccessful)\b)/i
+
+// Negation qualifies an action, not every action in the same sentence.
+// Test the operand on either side, so "installed but not started" and a
+// failure about a different file cannot invalidate the installation claim.
+function asserted(clause:string,kind:Action) {
+  if (qualified.test(clause)) return false
+  const action=topic[kind]
+  for (const match of clause.matchAll(new RegExp(action.source,'ig'))) {
+    const before=clause.slice(Math.max(0,match.index-160),match.index)
+    const after=clause.slice(match.index+match[0].length,match.index+160)
+    if (!deniedBefore.test(before) && !deniedAfter.test(after)) return true
+  }
+  return false
+}
 
 /** Stable, explicit inputs only. Tool names or success-like text can create
  * an obligation but never discharge it. Unscoped advice and progress updates
@@ -26,14 +43,18 @@ function obligations(requested:readonly string[],materials:readonly string[]) {
     if (!Object.values(topic).some(expression=>expression.test(material))) continue
     for (const span of evidenceSpans(material)) {
       if (span.inactive || span.qualifies) continue
-      const local=executionNames([...span.section,span.text].join(' '))
-      // A qualification or question in a subsequent clause must not
-      // erase an affirmative claim in the preceding one.
-      for (const clause of span.text.split(/[，,；;]/)) {
-        if (nonAssertion.test(clause.trim())) continue
+      let subject=executionNames(span.section.join(' '))
+      if (subject.length>32) return new Set(subject)
+      for (const raw of span.text.split(clauseBreak)) {
+        const local=executionNames(raw)
+        if (local.length>32) return new Set(local)
+        if (local.length) subject=local
+        // Keep file IDs as operands only. For example, the "test" in
+        // "test.js" does not assert that a test has been run.
+        const clause=local.reduce((text,name)=>text.replaceAll(name,' '),raw).trim()
         for (const kind of Object.keys(topic) as Action[]) {
-          if (!topic[kind].test(clause)) continue
-          const targets=local.filter(name=>inputType(name)===kind)
+          if (!asserted(clause,kind)) continue
+          const targets=subject.filter(name=>inputType(name)===kind)
           // Naming A locally cannot discharge an owner requirement for B.
           // A file-specific claim must have evidence for its own input too.
           for (const name of [...targets,...requested.filter(name=>inputType(name)===kind)]) required.add(name)

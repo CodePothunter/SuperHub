@@ -146,3 +146,21 @@ describe('执行约定与结果核验分离',()=>{
     expect(harness().check([],text).issues.size).toBe(0)
   })
 })
+
+describe('动作和否定只影响各自的对象',()=>{
+  it.each(['B.tgz 安装成功但尚未上线。','B.tgz 安装成功且没有任何问题。','B.tgz 已经成功安装且未能启动。','B.tgz 尚未上线但已成功安装。',
+    'B.tgz 安装没有问题。','B.tgz 安装成功尚未启用。','B.tgz was installed but not deployed.'])('相邻动作失败不能免除已执行动作的回执 %s',text=>{
+    const {check,capture,line}=harness()
+    expect(check([],text).issues.size).toBe(1)
+    expect(check([line(capture())],text).issues.size).toBe(0)
+  })
+  it.each(['，','。','；','但','而且','且'])('其他尚未执行的文件无需提供成功回执 %s',separator=>{
+    const {check,capture,line}=harness()
+    const verified=line(capture('tsc --build tsconfig.json'))
+    expect(check([verified],'tsconfig.json 构建成功'+separator+'A.json 尚未构建。','请构建 tsconfig.json').issues.size).toBe(0)
+  })
+  it.each(['B.tgz 没有安装成功。','B.tgz 安装未能完成。','B.tgz 没有安装，而且尚未上线。','B.tgz 安装不成功。','B.tgz 安装尚未成功。',
+    'B.tgz is not installed.','B.tgz installation did not succeed.'])('明确未完成保留原意 %s',text=>{
+    expect(harness().check([],text).issues.size).toBe(0)
+  })
+})
