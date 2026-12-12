@@ -62,3 +62,25 @@ describe('仅进度或完成声明不能替代交付内容', () => {
     expect(progressOnly(text)).toBe(false)
   })
 })
+
+describe('混合指令按分句核对，不把否定和问题当成删除授权', () => {
+  it.each([
+    '只读检查，不要修改项目，必须提交报告.md。', '不要配图，必须提交报告.md', '无需配图', '取消配图',
+    '撤销必须配图的要求', '删除报告.md，其余要求不变', '请去掉截图', '不再需要附件',
+    '当前进度如何？请精简后重交。', '先汇报进度，必须配图。', '必须提交报告.md，另外说一下现在的进展。',
+    'Do not edit the project. Please attach report.md.', 'Any updates? Please include a diagram.',
+  ])('识别独立明确的交付调整 (%s)', text => {
+    expect(revisionIntent(text)).toMatchObject({request:true,progress:false,ambiguous:false})
+  })
+  it.each([
+    '不需要重新提交', '不要取消配图要求', '如果取消文件，取消配图要求', '取消配图了吗？', '不取消配图要求',
+    '请问，取消配图了吗？', '能否取消配图要求？', '不要删除报告.md', '不要修改项目，先告诉我进展。',
+    '假设进度延误，删除报告.md。', 'If the draft is ready, drop the chart requirement.',
+  ])('没有明确授权时保持当前版本和约定 (%s)', text => {
+    expect(revisionIntent(text)).toMatchObject({request:false,progress:true,ambiguous:false})
+  })
+  it.each(['还在处理中，稍后提交终稿。','正在撰写，预计下午交稿。','已接单，稍后交稿。'])(
+    '含有预计提交时间的状态并非成稿 (%s)', text => {
+      expect(progressOnly(text)).toBe(true)
+    })
+})

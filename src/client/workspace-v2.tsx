@@ -785,7 +785,13 @@ function OrderInfo({ job, view, base, open, openLiaisonSource, popup, changed, d
   const directory = gated ? view.directories?.[job.id] : undefined
   return <div className="v2-order-details">
     <section aria-label="工单约定"><h3>工单约定</h3>
-      <dl className="v2-card v2-ledger">{[['负责人', job.owner], ['承诺结果', job.promise], ['状态', delegationState(job)],
+      <dl className="v2-card v2-ledger">{[['负责人', job.owner], ['承诺结果', job.promise],
+        ...(job.agreement ? [['交付材料', '约定第 ' + job.agreement.version + ' 版 · ' + ([
+          job.agreement.minFiles && '至少 ' + job.agreement.minFiles + ' 份文件',
+          job.agreement.names.length && job.agreement.names.join('、'),
+          job.agreement.images && '至少 ' + job.agreement.images + ' 张配图',
+        ].filter(Boolean).join('，') || '未指定必交文件或配图')]] : []),
+        ['状态', delegationState(job)],
         ...(job.status === 'closed' ? [['关闭原因', job.reason]] : job.status === 'done' ? [['完成时间', (job.completedAt ? readableTime(job.completedAt) : '')
           + (job.completedBy === 'owner-words' ? ' · 按你在对话中的话收单' : job.completedBy === 'owner' ? ' · 你已确认收单' : '')]]
           : job.nextCheckAt && !job.sessionDeletedAt ? [['下次跟进',readableTime(job.nextCheckAt) + ' · 按周期安排']] : []),

@@ -19,6 +19,7 @@ import { groupLeadId, liaisonSpeakerId } from './workspace-speaker-id.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { OrderFollowupState, StoredCommitment } from './workspace-followup.ts'
 import { checkedOrderBrief, interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
+import {actionable, agreementView, excludedFiles, snapshot, type Agreement, type AgreementOrigin, type Reading} from './workspace-agreement.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { weeklyResult, type StoredResult } from './workspace-notices.ts'
 import { checkProjectDirectory, suggestDirectories, type DirectoryRules } from './project-directory.ts'
@@ -45,7 +46,7 @@ interface Turn {
   /** A restart cut this turn off (it was `pending`); kept until the owner has been reminded (`clearInterrupted`). */
   interrupted?: string
 }
-interface QueuedFollow { kind: 'follow'; ownerWords?: true; hash: string; state: 'queued' | 'stopped' }
+interface QueuedFollow { kind: 'follow'; ownerWords?: true; hash: string; state: 'queued' | 'stopped'; query?:true }
 /**
  * Owner words sent while a turn of the session ran (`parent`). `steering` while the running turn may still take them;
  * `steered` when it did (no budget used); `queued` as the next turn (a start row, then a `turn` receipt with budget);
@@ -61,7 +62,7 @@ interface Interjected {
 }
 interface FollowupReceipt { kind: 'followup'; hash: string; reportId?: string }
 /** Owner words said in a roster group (one ledger line, found again by its request id), or held words handed to it. */
-interface GroupSaid { kind: 'group-say'; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
+interface GroupSaid { kind: 'group-say'; query?: true; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
 type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupReceipt | GroupSaid | {kind: 'notice-read'; hash: string}
   | {kind: 'trace-edit'; hash: string; traceId: string; sessionId: string}
 /**
@@ -272,7 +273,9 @@ function recordInterjection(board: Board, mutation: Mutation, session: V2Session
     const d = findDelegation(board, session.workspaceId, workOrderId)
     if (d.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
     if (orderEnded(d) || d.paused) return workspaceError(409, stoppedReason(d))
+    const access = d.accessHistory?.length
     narrowAccess(board, d, text)
+    if (access !== d.accessHistory?.length) saveAgreement(board,d,'access',mutation.id)
     generation = d.generation
   }
   const receipt: Interjected = {kind: 'interject', hash: mutation.hash, sessionId: session.id, ...(parent && {parent}), workOrderId: workOrderId ?? null,
@@ -357,19 +360,57 @@ function advance(board: Board, order: V2Delegation) {
     return false
   })
 }
-/** Commit the new generation with the request receipt and the recoverable dispatch. */
-function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string) {
+function agreementTrace(board:Board, order:V2Delegation) {
+  return board.dialogueTraces?.[order.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+}
+
+/** Legacy orders retain the original instruction even when a coordinator shortened the brief. */
+function initialAgreement(board:Board, order:V2Delegation, requestId:string) {
+  const original = board.originals?.[order.id]
+  const text = original?.complete ? original.text : ''
+  return snapshot(order,agreementTrace(board,order),'initial',requestId,[...new Set([text, order.promise])].filter(Boolean).join('\n'))
+}
+function agreementOf(board:Board, order:V2Delegation) {
+  const trace = agreementTrace(board,order)
+  const history = board.agreements?.[order.id]
+  return history?.findLast(row => row.traceId === trace) ?? history?.at(-1) ?? initialAgreement(board,order,order.id)
+}
+function saveAgreement(board:Board, order:V2Delegation, source:AgreementOrigin, id:string, text='', reading?:Reading) {
+  const history = (board.agreements ??= {})[order.id] ??= []
+  if (!history.length) history.push(initialAgreement(board,order,source === 'initial' ? id : order.id))
+  if (source === 'initial') return
+  const next = snapshot(order,agreementTrace(board,order),source,id,text,agreementOf(board,order),reading?.proposal)
+  next.version = history.length + 1
+  history.push(next)
+}
+
+function agreementToken(board:Board, order:V2Delegation) {
+  return workspaceFingerprint([order.workspaceId,order.sessionId,order.id,order.generation,agreementTrace(board,order),
+    board.agreements?.[order.id]?.at(-1),order.accessHistory?.length,order.permissionChangedAt,order.staffId,order.owner,order.boundary])
+}
+function assertReading(board:Board, order:V2Delegation, reading?:Reading) {
+  if (reading && reading.token !== agreementToken(board,order)) workspaceError(409,'工单约定、授权或对话分支已改变，请刷新后重试')
+}
+function isQuery(text:string, reading?:Reading) {
   const intent = revisionIntent(text)
-  if (entry === 'group' && !intent.request || entry === 'follow' && intent.progress) return false
+  return !requestsReadOnly(text) && (intent.progress || !intent.request && reading?.proposal?.intent === 'query')
+}
+
+/** Commit the new generation with the request receipt and the recoverable dispatch. */
+function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string, reading?:Reading) {
+  const intent = revisionIntent(text)
+  if ((text && isQuery(text,reading)) || (entry === 'group' && !actionable(text,reading?.proposal))) return false
   const trace = board.dialogueTraces?.[order.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
   const prior = latestFinal(Object.values(board.resultNotices ?? {}), order.id, order.sessionId, trace)
   const current = prior && finalGeneration(prior) === order.generation
   if (entry === 'result' && (!current || prior.id !== expected)) return workspaceError(409, '成果已更新或正在修订，请打开当前交付版本')
-  if (entry === 'group' && !current) return false
   if (!order.remainingTurns) return workspaceError(409, BUDGET_USED)
   advance(board, order)
+  saveAgreement(board,order,entry,requestId,text,reading)
   if (prior) {
-    ;(board.revisions ??= {})[order.id] = {generation:order.generation, previous:prior.id, requestId, inherit:intent.inherit}
+    const agreement = agreementOf(board,order)
+    const exclude = excludedFiles(agreement,text)
+    ;(board.revisions ??= {})[order.id] = {generation:order.generation, previous:prior.id, requestId, inherit:intent.inherit,exclude}
     order.reason = '正在修订交付成果'
   }
   delete order.autoFollowUps
@@ -484,13 +525,14 @@ export interface Board {
   sessions: V2Session[]
   decisions: V2Decision[]
   followups?: Record<string, OrderFollowupState>
+  agreements?: Record<string,Agreement[]>
   originals?: Record<string,V2OrderOriginal>
   /** Immutable creation receipts for owner-entered forms. A model can later rewrite the public promise. */
   ownerForms?: Record<string,string>
   projectInstructions?: Record<string,{revision:string; text:string}>
   resultNotices?: Record<string, StoredResult>
   /** The version the owner chose to revise. Only the current turn can inherit from its predecessor. */
-  revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean}>
+  revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean; exclude?:string[]}>
   resultNoticesBackfilled?: boolean
   /** Roster groups: the last ledger line whose results were published (lines after it are checked next). */
   groupResultsChecked?: Record<string, number>
@@ -667,6 +709,7 @@ function retireLegacyOrders(board: Board, scope: string, activeSessionIds: Reado
   for (const id of orderIds) {
     for (const report of board.followups?.[id]?.reports ?? []) reports.add(report.id)
     delete board.followups?.[id]
+    delete board.agreements?.[id]
     delete board.originals?.[id]
     delete board.ownerForms?.[id]
   }
@@ -1069,7 +1112,7 @@ export class WorkspaceV2Store {
 
   /** Publish both the new cursor and the pending revision before admitting its first turn. */
   startDialogueEdit(session: V2Session, mutation: Mutation, parentId: string, anchorId: string, edit: WorkspaceDialogueEdit,
-    cutoff?: {beforeSeq: number; frozenThrough: number}) {
+    cutoff?: {beforeSeq: number; frozenThrough: number; discarded?:ReadonlySet<string>}) {
     this.assertActiveTrace(session, parentId)
     if (this.receipt(mutation)) return workspaceError(409, '这条请求已用于另一项操作，请重新确认')
     return this.commit(board => {
@@ -1086,7 +1129,29 @@ export class WorkspaceV2Store {
       const parent = state.traces.find(trace => trace.id === parentId)!
       if (cutoff) parent.frozenThrough = cutoff.frozenThrough
       state.traces.push({id: edit.traceId, parentId, anchorId, beforeSeq: cutoff?.beforeSeq, edit})
+      // Preserve conditions before the edited message. Later instructions belong only to the old branch.
+      const bases = new Map<string,Agreement>()
+      for (const id of current.delegationIds) {
+        const history = board.agreements?.[id]
+        const base = history?.findLast(row => row.source === 'initial' ||
+          row.traceId === parentId && !cutoff?.discarded?.has(row.requestId) && row.source !== 'access')
+        if (base) bases.set(id,base)
+      }
       state.active = edit.traceId
+      for (const [id,base] of bases) {
+        const order = board.delegations.find(row => row.id === id && !row.deletedAt)
+        if (!order) continue
+        const history = board.agreements![id]!
+        const targeted = id === edit.workOrderId
+        if (targeted) narrowAccess(board,order,edit.text)
+        const next = snapshot(order,edit.traceId,targeted ? 'edit' : 'access',mutation.id,targeted ? edit.text : '',base)
+        history.push({...next,version:history.length + 1})
+      }
+      if (edit.workOrderId && !bases.has(edit.workOrderId)) {
+        const order = findDelegation(board,session.workspaceId,edit.workOrderId)
+        narrowAccess(board,order,edit.text)
+        saveAgreement(board,order,'edit',mutation.id,edit.text)
+      }
       board.receipts[mutation.key] = {kind: 'trace-edit', hash: mutation.hash, traceId: edit.traceId, sessionId: session.id}
 
       // Keep the old dialogue and business outcomes. Queued words and unfinished reviews belong to the old trace.
@@ -1198,6 +1263,36 @@ export class WorkspaceV2Store {
     }
   }
 
+  agreement(order:V2Delegation) {
+    this.current()
+    return structuredClone(agreementOf(this.board,order))
+  }
+
+  agreementContext(order:V2Delegation) {
+    this.current()
+    const trace = agreementTrace(this.board,order)
+    const prior = latestFinal(Object.values(this.board.resultNotices ?? {}),order.id,order.sessionId,trace)
+    return {token:agreementToken(this.board,order), published:!!prior && finalGeneration(prior) === order.generation}
+  }
+
+  /** Interpret once before first dispatch. A late response cannot revise another generation. */
+  interpretInitial(order:V2Delegation, reading:Reading) {
+    const current = this.delegation(order.workspaceId,order.id)
+    assertReading(this.board,current,reading)
+    if (current.generation !== 1 || this.agreement(current).interpreted || orderEnded(current) || current.paused) return
+    this.commit(board => {
+      const live = findDelegation(board,order.workspaceId,order.id)
+      const previous = agreementOf(board,live)
+      const history = (board.agreements ??= {})[order.id] ??= [previous]
+      const text = this.ownerReportWords(live)
+      const refined = snapshot(live,agreementTrace(board,live),'initial',previous.requestId,
+        [text,live.promise].join('\n'),undefined,reading.proposal)
+      // No work has run yet. Finalize this same initial version once, with additive model evidence only.
+      history[history.length-1] = {...previous,interpreted:true,criteria:refined.criteria,change:{
+        added:refined.criteria.names,removed:[],files:refined.criteria.minFiles,images:refined.criteria.images}}
+    })
+  }
+
   ownerReportWords(order: V2Delegation) {
     this.current()
     const original = this.board.originals?.[order.id]
@@ -1208,6 +1303,12 @@ export class WorkspaceV2Store {
       return form.result.delegation.promise
     }
     return ''
+  }
+
+  groupQuery(requestId:string) {
+    this.current()
+    const row = this.board.receipts['req-' + requestId]
+    return row?.kind === 'group-say' && row.query === true
   }
 
   ownerSupplement(ref: string) {
@@ -1442,7 +1543,7 @@ export class WorkspaceV2Store {
     const revision = this.board.revisions?.[order.id]
     if (!revision?.inherit || revision.generation !== order.generation) return
     const row = this.board.resultNotices?.[revision.previous]
-    if (row && row.orderId === order.id && row.sessionId === order.sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId) return row
+    if (row && row.orderId === order.id && row.sessionId === order.sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId) return {...row,exclude:revision.exclude ?? []}
   }
   resultNotice(id: string): StoredResult {
     this.current()
@@ -1541,7 +1642,7 @@ export class WorkspaceV2Store {
 
   /** Persist the next action before dispatch. Replayed receipts stay visible only within their original generation. */
   recordEngagement(job: EngagementJob, decision: EngagementDecision, question?: {seq: number; at: string},
-    intake?: {source: number; text: string; title: string; promise: string; reporting: EngagementReporting}, answer?: OwnerAction, revised?: {reporting?: EngagementReporting; promise?: string}, ownerReply?:string) {
+    intake?: {initial?:Reading['proposal']; source: number; text: string; title: string; promise: string; reporting: EngagementReporting}, answer?: OwnerAction, revised?: {reporting?: EngagementReporting; promise?: string}, ownerReply?:string) {
     return this.commit(board => {
       const row = board.engagementJobs?.[job.id]
       if (!row || row.done || !this.activeEngagement(row)) return
@@ -1559,6 +1660,9 @@ export class WorkspaceV2Store {
           ;(board.originals ??= {})[id] = {text: intake.text, complete: true}
           session.delegationIds.push(id)
           board.delegations.push(order)
+          saveAgreement(board,order,'initial',job.id)
+          if (intake.initial) board.agreements![order.id]![0] = snapshot(order,agreementTrace(board,order),'initial',job.id,
+            [intake.text,order.promise].join('\n'),undefined,intake.initial)
         }
         row.orderId = id
         row.intakeSeq = intake.source
@@ -1604,6 +1708,8 @@ export class WorkspaceV2Store {
             if (action.orderId === order.id && !action.resolved && action.generation !== order.generation) action.resolved = true
           }
         }
+        if (answer && ownerReply && !revisionIntent(ownerReply).progress) saveAgreement(board,order,'answer',job.id,ownerReply)
+        else if (promise && row.generation !== job.generation || agreementOf(board,order).accessVersion !== (order.accessHistory?.length ?? 0)) saveAgreement(board,order,'access',job.id)
         if (decision.kind === 'ask') order.reason = '等待主人回应'
         if (decision.kind === 'wait') order.reason = decision.reason ?? decision.text ?? '等待后续材料'
         if (decision.kind === 'continue') order.reason = '接口人已安排下一步'
@@ -1644,7 +1750,7 @@ export class WorkspaceV2Store {
         ;(board.resultNotices ??= {})[result.id] = result
         deliveries.push(result)
       }
-      if (row.orderId && (blocked || result?.kind === 'report')) {
+      if (row.orderId && (blocked || result?.kind === 'report' && deliveries.includes(result))) {
         findDelegation(board, row.workspaceId, row.orderId).reason = blocked ?? '交付材料已核对，待主人收单'
       }
       if (waitUntil && (row.attempts ?? 0) < 2) {
@@ -2052,7 +2158,9 @@ export class WorkspaceV2Store {
     const identity = this.projectBinding(order)
     const projectAccess = identity && {project:identity.project, token:identity.token, active:!!this.projectWrite(order, now, identity),
       ...identity.purpose !== order.promise && {instruction:identity.purpose}}
-    return {...shown, ...projectAccess && {projectAccess}, ...(next && {nextCheckAt: next}), ...(this.hasSchedule(order) && {hasSchedule: true as const}),
+    const agreement = order.reporting && !sessionDeletedAt && this.board.agreements?.[order.id]?.length
+      ? agreementView(agreementOf(this.board,order)) : undefined
+    return {...shown, ...agreement && {agreement}, ...projectAccess && {projectAccess}, ...(next && {nextCheckAt: next}), ...(this.hasSchedule(order) && {hasSchedule: true as const}),
       ...(sessionDeletedAt && {sessionDeletedAt}), ...(deletedHistorySessions.length && {deletedHistorySessions})}
   }
   /** Remember which liaison conversation opened an order, so the owner's next words there ("先别改") can refer to it. */
@@ -2147,6 +2255,7 @@ export class WorkspaceV2Store {
       for (const order of board.delegations) {
         if (order.workspaceId !== workspaceId || order.directory || order.deletedAt || orderEnded(order)) continue
         setAccess(order, 'read-only', 'directory', to, at)
+        saveAgreement(board,order,'access',mutation.id)
       }
       ;(board.directoryChanges ??= []).push({workspaceId, at, ...(from && {from}), ...(to && {to})})
       return { workspace }
@@ -2269,6 +2378,7 @@ export class WorkspaceV2Store {
       for (const order of board.delegations) {
         if (!matches(order, order.id) || order !== row && order.deletedAt) continue
         advance(board, order)
+        delete board.agreements?.[order.id]
         if (order.acceptance?.awaitingOwner) delete order.acceptance.awaitingOwner
         if (target === 'session' && !orderEnded(order)) {
           order.status = 'waiting'
@@ -2493,6 +2603,7 @@ export class WorkspaceV2Store {
         ;(board.followups ??= {})[delegation.id] = {commitments:[waiting],reports:[]}
         session.delegationIds.push(delegation.id)
         board.delegations.push(delegation)
+        saveAgreement(board,delegation,'initial',mutation.id)
         return {delegation}
       }
       if (isRosterGroup(session)) {
@@ -2506,6 +2617,7 @@ export class WorkspaceV2Store {
         }
         session.delegationIds.push(delegation.id)
         board.delegations.push(delegation)
+        saveAgreement(board,delegation,'initial',mutation.id)
         ;(board.ownerForms ??= {})[delegation.id] = mutation.key
         // 主人在页面上亲手填的简介不涉及私事（④：群里重新起草时可以按它办）。
         ;(board.orderMemory ??= {})[delegation.id] = []
@@ -2523,6 +2635,7 @@ export class WorkspaceV2Store {
       }
       session.delegationIds.push(delegation.id)
       board.delegations.push(delegation)
+      saveAgreement(board,delegation,'initial',mutation.id)
       return { delegation }
     })
   }
@@ -2592,6 +2705,7 @@ export class WorkspaceV2Store {
       originals[delegation.id] = {text,complete:true}
       session.delegationIds.push(delegation.id)
       board.delegations.push(delegation)
+      saveAgreement(board,delegation,'initial',mutation.id)
       const starts = board.starts ??= []
       starts.push({workspaceId: workspace.id, sessionId: session.id, delegationId: delegation.id,
         generation: delegation.generation, ...(staff && {staffToken:staff.token}), requestId: 'start-' + mutation.id, text})
@@ -2641,6 +2755,7 @@ export class WorkspaceV2Store {
     })}
     session.delegationIds.push(delegation.id)
     board.delegations.push(delegation)
+    saveAgreement(board,delegation,'initial',mutation.id)
     const said = handoff ?? assignHandoff(delegation.title, delegation.promise)
     ;(board.liaisonTurns ??= {})['start-' + mutation.id] = {handoff: said}
     const quoted = source && authorization && source.requestId !== authorization.requestId
@@ -2700,7 +2815,7 @@ export class WorkspaceV2Store {
    * new follow-up. Replays return the saved state.
    */
   groupFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, handoffInput?: string, inputAttachments?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[],
-    memoryNote?: GroupStart['memoryNote'], revision?: {from:string; mutation:Mutation}, ownerWords?: true): 'queued' | 'sent' {
+    memoryNote?: GroupStart['memoryNote'], revision?: {from:string; mutation:Mutation}, ownerWords?: true, reading?:Reading): 'queued' | 'sent' | 'query' {
     this.current()
     const handoff = handoffOf(handoffInput)
     const job = this.delegation(workspaceId, workOrderId)
@@ -2708,11 +2823,20 @@ export class WorkspaceV2Store {
     const requestId = 'follow-' + workspaceFingerprint(sourceId)
     const mutation = revision?.mutation ?? assignmentTurn(workspaceId, session.id, requestId, text, workOrderId, inputAttachments)
     const saved = this.receipt(mutation)
-    if (saved?.kind === 'follow') return (this.board.groupStarts ?? []).some(row => row.requestId === requestId) ? 'queued' : 'sent'
+    if (saved?.kind === 'follow') return saved.query ? 'query' : (this.board.groupStarts ?? []).some(row => row.requestId === requestId) ? 'queued' : 'sent'
     writable(this.board, workspaceId)
     if (typeof text !== 'string' || !text.trim() || text.length > 64_000) return workspaceError(400,'请填写有效的发言，最多 64000 字')
     if (session.closed) return workspaceError(409,'这场会话已关闭，重新打开原会话即可继续补充')
     if (job.paused || orderEnded(job)) return workspaceError(409, job.status === 'done' ? '这张工单已完成，重新打开后才能补充' : '这张工单已暂停或关闭，请查看工单')
+    assertReading(this.board,job,reading)
+    const external = !ownerWords && sourceId.startsWith('received-')
+    if (!external && isQuery(text,reading)) {
+      if (revision) return workspaceError(409,'请填写具体修改要求，查询进度不会发起修订')
+      return this.commit(board => {
+        board.receipts[mutation.key] = {kind:'follow', hash:mutation.hash, state:'stopped', query:true, ownerWords}
+        return 'query' as const
+      })
+    }
     if (!job.remainingTurns) return workspaceError(409, BUDGET_USED)
     return this.commit(board => {
       ownerFirst(board, session.id, job.id, true)
@@ -2720,10 +2844,10 @@ export class WorkspaceV2Store {
       const said = handoff ?? followHandoff(job.title)
       ;(board.liaisonTurns ??= {})[requestId] = {handoff: said}
       const order = findDelegation(board, workspaceId, job.id)
-      narrowAccess(board, order, text)
+      narrowAccess(board, order, external ? '' : text)
       delete order.autoFollowUps
       if (reporting) order.reporting = reporting
-      if (order.reporting) beginRevision(board, order, requestId, text, revision ? 'result' : 'follow', revision?.from)
+      if (order.reporting) beginRevision(board, order, requestId, external ? '' : text, revision ? 'result' : 'follow', revision?.from,reading)
       else if (revision) return workspaceError(409, '此工单不支持修订交付')
       if (memoryRefs?.length) (board.orderMemory ??= {})[job.id] = mergeMemoryRefs(board.orderMemory?.[job.id], memoryRefs)
       ;(board.groupStarts ??= []).push({kind: 'follow', requestId, workspaceId, sessionId: session.id, orderId: job.id, generation: order.reporting ? order.generation : undefined, handoff: said, original: text,
@@ -2738,7 +2862,7 @@ export class WorkspaceV2Store {
    * Owner words in a roster group (`mutation` is the owner's request): recorded before the line is written, so a retry
    * finds the same line instead of saying it twice. Checked like a turn: the session is open, the order can take words.
    */
-  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply, owner?: {text:string; refs?:ChatInputAttachment[]; allowRevision?:boolean}) {
+  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply, owner?: {text:string; refs?:ChatInputAttachment[]; allowRevision?:boolean; reading?:Reading}) {
     const traceId = this.assertActiveTrace(session, session.traceId)
     if (workOrderId) this.delegation(session.workspaceId, workOrderId)
     const saved = this.receipt(mutation)
@@ -2755,14 +2879,18 @@ export class WorkspaceV2Store {
         const order = findDelegation(board, session.workspaceId, workOrderId)
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
+        assertReading(board,order,owner?.reading)
+        const accessVersion = order.accessHistory?.length
+        // Even a status question can be steered into an executing member. Never let model classification preserve a stale project grant.
         if (owner) narrowAccess(board, order, owner.text)
-        if (owner && owner.allowRevision !== false && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
+        if (owner && owner.allowRevision !== false && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group',undefined,owner.reading)) {
           revision = order.generation
           ;(board.groupStarts ??= []).push({kind:'revision', requestId:mutation.id, workspaceId:session.workspaceId,
             sessionId:session.id, orderId:order.id, generation:revision, handoff:owner.text, inputAttachments:owner.refs, replySource})
-        }
+        } else if (accessVersion !== order.accessHistory?.length) saveAgreement(board,order,'access',mutation.id)
       }
-      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, revision, ...replySource && {replySource}}
+      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, revision,
+        ...owner && isQuery(owner.text,owner.reading) && {query:true as const}, ...replySource && {replySource}}
       return revision
     })
   }
@@ -2946,6 +3074,8 @@ export class WorkspaceV2Store {
       if (delegation.acceptance?.awaitingOwner) delete delegation.acceptance.awaitingOwner
       if (action === 'narrow') delete delegation.autoFollowUps
       advance(board, delegation)
+      if (action === 'reopen') saveAgreement(board,delegation,'access',mutation.id)
+      if (action === 'narrow') saveAgreement(board,delegation,'scope',mutation.id,delegation.boundary)
       return { delegation }
     })
   }
@@ -2970,6 +3100,7 @@ export class WorkspaceV2Store {
       }
       if (from === to && !identity && !previous?.projectTrust) return { delegation }
       const access = setAccess(delegation, to, 'owner', project, at.toISOString())
+      saveAgreement(board,delegation,'access',mutation.id)
       if (identity) access.projectTrust = {binding:identity.binding, purpose:identity.purpose,
         expiresAt:new Date(at.getTime() + 30 * 86400000).toISOString()}
       return { delegation, change: {at: at.toISOString(), from, to, ...((identity || previous?.projectTrust) && {projectWrite:!!identity})} }
@@ -3071,6 +3202,7 @@ export class WorkspaceV2Store {
       // A supplement changes the terms: the liaison may follow up once more.
       const order = findDelegation(board, workspaceId, job.id)
       narrowAccess(board, order, text)
+      saveAgreement(board,order,'follow',mutation.id,text)
       delete order.autoFollowUps
       return 'queued' as const
     })

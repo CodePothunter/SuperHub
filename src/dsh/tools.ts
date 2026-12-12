@@ -1128,6 +1128,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           refuseArchived(store.workspace(order.workspaceId))
           const result = await deps.follow(source.requestId,source.text,order.workspaceId,order.id,handoffArg(args.handoff),origin?.inputAttachments,reporting,handoffMemory.get(execution),true)
           const message = {
+            query:'这是进度查询，未派发新任务。请读取原工单状态和已有成果后回复主人。',
             queued:'接口人已接收补充，原会话会按接收顺序处理。', pending:'原会话正在处理这条补充。',
             sent:'这条补充已送达原会话。', unknown:'已接收这条补充，原会话是否收到仍待核对。',
             stopped:'工单授权已变更，排队中的这条补充已停止。', unsent:'这条补充已记录，执行器未能接收，请到原工单查看原因。'

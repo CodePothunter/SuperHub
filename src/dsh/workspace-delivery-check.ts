@@ -45,13 +45,21 @@ function fileList(text: string) {
 const output = /(?:另存为|保存为|导出|输出|交付[件物]?|提交|需要(?=\s*(?:至少)?[一二两三四五六七八九十1-9])|生成|附上|写入|提供|交回|创建|整理成|写成|撰写|编写|制作|写(?=一|带)|给我|命名为|名为|文件名[为：:]|\b(?:write|create|deliver|submit|provide|produce|generate|export|attach|save as)\b)(?!的)\s*/gi
 const fileDescription = /^(?:(?:不同|可阅读|可下载|独立|单独|完整|验收|报告|成果|交付|文本|Markdown|HTML|md|\.md|separate|readable|text)的?\s*)*(?:文件|附件|文档|files?\b|attachments?\b|documents?\b)/i
 const mediaAction = /(?:附上|带上|请带|必须带|包含|包括|提供(?!的)|加入|提交|交付|配上|补上|附带|放上|嵌入|插入|贴上|加上|要有|必须有|必须|务必|需要|请|需|附|\b(?:include|attach|provide|embed|add|insert)\b)\s*/gi
-const optional = /可选|非必需|不是必须|例如|比如|如果|可以不|必要时|有条件|视情况|建议|最好|\b(?:optional(?:ly)?|if possible|if needed|for example|may|could)\b/i
-const negative = /无需|无须|不必|不用|不要|不要求|不需|不强制|不再|取消|移除|删除|去掉|免去|省去|\b(?:no|not|don't|drop|omit|remove)\b/i
+// A bare 补 or 加 can also modify UI features (图标、图片缓存). Only treat it as an
+// image request when followed by a quantity with an image classifier or the object alone.
+const addImage = /(?:补充|补入|补齐|补|加)\s*(?=(?:(?:至少|最少|不少于)?\s*[一二两三四五六七八九十0-9]{1,3}\s*[张幅]|(?:截图|配图|插图|图片|图)$))/g
+const quotedText = /“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/g
+const optional = /可选|非必需|不是必须|例如|比如|举例|e\.g\.|如果|可以不|必要时|有条件|视情况|^(?:我)?(?:建议|最好)|\b(?:optional(?:ly)?|if possible|if needed|for example|may|could)\b/i
+const negative = /无需|无须|不必|不用|不要|不要求|不需|不强制|不再|请勿|取消|撤销|撤回|移除|删除|去掉|免去|省去|\b(?:no|not|don't|drop|omit|remove|revoke|withdraw|cancel)\b/i
 const input = /阅读|参考|查看|核对|检查|分析|根据|输入|示例|我提供|已有|上传的|\b(?:read|review|analyze|inspect|input|example|provided)\b/i
+
+function ownerInput(prefix: string) {
+  return /^(?:这次|现在|接下来)?(?:我(?:们)?|本人)(?:会|将|来|已经?|准备|可以|自己)?\s*$/.test(prefix)
+}
 
 function imageCount(text: string) {
   const {n, rest} = count(text)
-  return /^(?:张|幅|个)?\s*(?:(?:实测|本地|页面|界面|必要|清晰|实际|操作|不同|local|distinct)的?\s*)*(?:屏幕截图|截图|截屏|配图|插图|图片|图(?!表|书|片)|screenshots?\b|images?\b|illustrations?\b)/i.test(rest) ? n : 0
+  return /^(?:张|幅|个)?\s*(?:(?:实测|本地|页面|界面|必要|清晰|实际|操作|不同|local|distinct)的?\s*)*(?:屏幕截图|截图|截屏|配图|插图|图片|图(?!表|书|片|标|层|示|形|像)|screenshots?\b|images?\b|illustrations?\b)/i.test(rest) ? n : 0
 }
 
 /** Conservative offline lower bound. Repeated promises and supplements reinforce the same minimum. */
@@ -60,23 +68,30 @@ function parseTerms(words: string) {
   let file = false, minFiles = 0, images = 0
   // Carry only a file list over a comma or a bulleted newline. A fresh instruction,
   // optional item or input reference ends it, even if that clause also ends in ".md".
-  const lists = words.replace(/([：:])\s*\n\s*(?:[-*]|\d+[.)、])?\s*/g, '$1')
+  const lists = words.replace(/^[ \t]*>.*$/gm, '')
+    .replace(quotedText, quote => /[，,。；;！!]/.test(quote) ? '…' : quote)
+    .replace(/([：:])\s*\n\s*(?:[-*]|\d+[.)、])?\s*/g, '$1')
     .replace(/\n\s*(?:[-*]|\d+[.)、])\s*/g, '，')
-    .replace(/[（(](?:例如|比如|e\.g\.)[^）)\n]*[）)]/gi, '')
+    .replace(/[（(][^）)\n]*[）)]/g, note => optional.test(note) ? '' : note)
   let continuation = false
-  for (const part of lists.split(/[。；;\n]|\.(?=\s)|但是?|\bbut\b|(?<=[，,])/i)) {
+  for (const part of lists.split(/[。；;！!\n]|\.(?=\s)|但是?|\bbut\b|并(?=改为|改成|必须|务必)|(?<=[，,])/i)) {
+    // The old obligation is a reference in a replacement, not another output to add.
     const clause = part.replace(/[，,]$/, '').trim()
+      .replace(/^(?:请)?(?:把|将).{1,160}?(?:改为|改成|换成|替换为|替换成)\s*/, '')
     const continued = continuation
     continuation = false
-    if (optional.test(clause) || negative.test(clause)) continue
-    const isInput = input.test(clause)
+    // Ignore quoted instructions while retaining offsets into the actual text for quoted names.
+    const instruction = clause.replace(quotedText, quoted => '…'.repeat(quoted.length))
+    if (optional.test(instruction) || negative.test(instruction)) continue
+    if (/[?？]$/.test(instruction) && !/能否|可否|能不能|可不可以|可以请你|\b(?:can|would) you\b/i.test(instruction)) continue
+    const isInput = input.test(instruction)
     const comma = /[，,]$/.test(part)
     // A standalone “带图报告” is also a deliverable, unlike “阅读带图报告”.
     if (!isInput && /^带(?:有)?(?:图|截图|图片)的?.{0,6}报告/.test(clause)) {
       minFiles = Math.max(minFiles, 1)
       images = Math.max(images, 1)
     }
-    const actions = [...clause.matchAll(output)]
+    const actions = [...instruction.matchAll(output)]
     if (continued && !isInput && !actions.length) {
       const list = fileList(clause.replace(/^(?:分别为|分别是|and\b)\s*/i, ''))
       for (const name of list.names) names.add(name)
@@ -84,6 +99,7 @@ function parseTerms(words: string) {
     }
     for (const action of actions) {
       const verb = action[0].trim()
+      if (ownerInput(clause.slice(0, action.index))) continue
       if (isInput && /名为|文件名|提供/.test(verb) && input.test(clause.slice(0, action.index))) continue
       const target = clause.slice(action.index + action[0].length).replace(/^(?:以下|如下|下列|the following\b|the\b)?\s*[:：]?\s*/i, '')
       const {n, rest} = count(target)
@@ -104,7 +120,8 @@ function parseTerms(words: string) {
         if (needed) minFiles = Math.max(minFiles, n)
       }
     }
-    for (const action of clause.matchAll(mediaAction)) {
+    for (const action of [...instruction.matchAll(mediaAction), ...instruction.matchAll(addImage)]) {
+      if (ownerInput(clause.slice(0, action.index))) continue
       if (isInput && /包含|包括|提供|附带/.test(action[0])) continue
       images = Math.max(images, imageCount(clause.slice(action.index + action[0].length)))
     }

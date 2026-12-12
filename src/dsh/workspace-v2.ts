@@ -15,7 +15,9 @@ import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEng
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
 import { reportMode, requestedReview } from './workspace-native-report.ts'
-import {finalGeneration, latestFinal} from './workspace-revision.ts'
+import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
+import type {AgreementReader} from './workspace-agreement-model.ts'
+import {finalGeneration, latestFinal, progressOnly, revisionIntent} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
@@ -25,7 +27,8 @@ import { appendCommandLog, readCommandLog } from './workspace-command-log.ts'
 import { ORIGINAL_LABEL } from './workspace-v2-dialogue.ts'
 import { existsSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import {requestsReadOnly} from '../core/workspace-access.ts'
 import { slotKey, zonedInstant } from '../core/clock.ts'
 import { closureCandidate, completionCandidate, judgeCommand, type CommandJudge } from './workspace-order-command.ts'
 import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceReviewer } from './workspace-acceptance.ts'
@@ -78,6 +81,7 @@ interface Options {
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
   review?: AcceptanceReviewer
   coordinate?: EngagementCoordinator
+  agreementReader?: AgreementReader
   reportChecks?: import('./workspace-native-report.ts').WorkspaceReportChecks
   /**
    * A staff member's model and reasoning effort checked against the DSH catalog (as for global role cards): a field
@@ -202,7 +206,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -220,6 +224,19 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
     result => learnResult(result))
   const reviews = new AbortController()
+
+  async function readAgreement(order:V2Delegation, text:string, phase?:'initial'|'revision'):Promise<Reading|undefined> {
+    if (!agreementReader || phase !== 'initial' && requestsReadOnly(text) || !text.trim() || text.length > 64_000 || orderEnded(order) || order.paused) return
+    const {token,published} = store.agreementContext(order)
+    const proposal = await agreementReader({text, generation:order.generation, phase:phase ?? (published ? 'published' : 'active')},
+      reviews.signal).catch(() => undefined)
+    current()
+    if (phase !== 'initial' && proposal && (proposal.intent === 'clarify' && revisionIntent(text).ambiguous ||
+      unsupportedRemoval(store.agreement(order).criteria,text,proposal))) {
+      return workspaceError(409,'请说明是查询进展还是修改交付要求，并指出需要变更的内容。')
+    }
+    return {token,proposal}
+  }
   const reviewing = new Set<string>()
   function submitLearning(signal: Parameters<ExperienceLearning['settle']>[0], deferred: boolean) {
     if (!learning) return
@@ -583,9 +600,11 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const engine = await groupEngine(session)
     store.assertActiveTrace(session, expected)
     const replay = !!store.receipt(mutation)
+    const reading = agreementReader && coordinate && workOrderId && !replay && !answerTo &&
+      !store.awaitingOwnerAnswer(session.id,workOrderId) ? await readAgreement(store.delegation(session.workspaceId,workOrderId),text) : undefined
     sweepOwnerLines(session, engine.ledger.all())
     const revision = store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId, replySource,
-      {text, refs, allowRevision:!!coordinate && !answerTo})
+      {text, refs, reading, allowRevision:!!coordinate && !answerTo && !store.awaitingOwnerAnswer(session.id,workOrderId)})
     grantGroupFiles(session, workOrderId, refs)
     // The owner's words come first: a review in flight does not follow up, a waiting decision is answered.
     if (!replay) store.ownerSpoke(session.id, workOrderId)
@@ -1129,7 +1148,14 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const engine = await groupEngine(session)
     store.session(start.workspaceId, start.sessionId)
     if (engine.traceId !== store.assertActiveTrace(session) || !store.pendingGroupStarts(session.id).some(row => row.requestId === start.requestId)) return
-    const order = store.delegation(start.workspaceId, start.orderId)
+    let order = store.delegation(start.workspaceId, start.orderId)
+    if (agreementReader && coordinate && order.reporting && order.generation === 1 && !start.memoryRefs?.length &&
+      (start.kind === 'order' || start.kind === 'assign') && !store.agreement(order).interpreted) {
+      const reading = await readAgreement(order,store.ownerReportWords(order),'initial')
+      if (engine.traceId !== store.assertActiveTrace(session) || !store.pendingGroupStarts(session.id).some(row => row.requestId === start.requestId)) return
+      order = store.delegation(start.workspaceId, start.orderId)
+      if (reading && reading.token === store.agreementContext(order).token) store.interpretInitial(order,reading)
+    }
     const coordinated = !!coordinate && !!order.reporting
     if ((coordinated || !engine.ledger.byRef(start.requestId)) && !orderEnded(order) && !order.paused &&
       (start.generation === undefined || start.generation === order.generation)) {
@@ -1244,11 +1270,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
   }
 
   function deliveryWords(order: V2Delegation) {
-    if (order.hasOriginal && order.generation === 1) {
-      try { return store.orderOriginal(order.workspaceId, order.id).text + '\n' + order.promise }
-      catch { /* older orders may only carry the promise */ }
-    }
-    return order.promise
+    return store.agreement(order).criteria
   }
 
   // Only the owner's actual words on this order can authorize an independent
@@ -1288,13 +1310,18 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const inheritedRows = new Map<number, GroupLine>()
     if (prior) for (const file of prior.attachments) {
       const source = artifactLine(visible, prior, file.id)
-      if (!source || paths.has(source.path)) continue
+      if (!source || paths.has(source.path) || prior.exclude.includes(basename(source.path))) continue
       paths.add(source.path)
       inherited.add(file.id)
       inheritedRows.set(source.line.seq, source.line)
     }
     const selected = new Set([...currentFiles.values(), ...inherited])
     const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), [...refs, ...inheritedRows.values()], selected, deliveryChecks(order))
+    const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
+    if (decision.kind === 'deliver' && decision.final !== false && !checked.issues.length &&
+      !checked.files.some(file => !inherited.has(file.id)) && (progressOnly(decision.text ?? '') || !contributors.some(row => !progressOnly(row.text)))) {
+      checked.issues.push('本轮只有进度或完成声明，请提交实际成果正文或可核查的新文件。')
+    }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
     return {refs, inheritedRows:[...inheritedRows.values()], ...checked}
   }
@@ -1376,7 +1403,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
         const signal = AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)])
         decision = await coordinate!({turn: job.turn, ...ownerQuestionCheck && {ownerQuestionCheck}, source: sourceLine,
           messages: [...earlier.map(row => engagementMessage(session, row, evidence, false)), ...recent.map(row => engagementMessage(session, row, evidence))],
-          ...(order && {order: {id: order.id, title: order.title, promise: order.promise, original: original || order.promise, reporting: order.reporting,
+          ...(order && {order: {id: order.id, title: order.title, promise: order.promise, agreement:agreementView(store.agreement(order)), original: original || order.promise, reporting: order.reporting,
             generation: order.generation, remainingTurns: order.remainingTurns}}),
           pending, activeMembers, ...(order && {deliveredCheckpoints: store.engagementCheckpoints(order.id, order.generation, job.traceId)}),
           members: engine.members().map(({id,name}) => ({id,name})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}, signal)
@@ -1405,6 +1432,8 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const selected = new Set(engine.members().map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       delete decision.nativeReview
+      if (order && decision.kind === 'deliver' && decision.final !== false &&
+        store.engagementCheckpoints(order.id,order.generation,job.traceId).includes('final')) decision = {kind:'none'}
       if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && pending.every(row => row.id === answered?.id)) {
         const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision)
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
@@ -1476,6 +1505,9 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const intake = !job.orderId && ownerSource && job.turn === 'liaison' && decision.kind === 'continue' &&
         decision.title && decision.promise ? {source: ownerSource.seq, text: ownerSource.text, title: (ownerBrief?.title ?? decision.title).slice(0, 500),
           promise: (ownerBrief?.promise ?? decision.promise).slice(0, 8000), reporting: decision.reporting ?? 'final' as const} : undefined
+      const initial = intake && agreementReader ?
+        await agreementReader({text:intake.text, generation:1, phase:'initial'},reviews.signal).catch(() => undefined) : undefined
+      if (intake && (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq())) return
       if (decision.kind === 'continue' && !order && !intake && !answer) decision = {kind: 'none'}
       if (decision.kind === 'continue' && order && decision.text &&
         store.repeatedEngagement(order.id, order.generation, decision, line.text, seq => engine.ledger.get(seq)?.text, job.traceId)) {
@@ -1514,8 +1546,8 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const sameMessage = line.speakerId === LIAISON_MEMBER_ID && decision.text && line.text.includes(decision.text)
       const question = decision.kind === 'ask' && decision.text && !existingQuestion ? sameMessage ? line :
         engine.note({speaker: 'liaison', text: decision.text, workOrderId: job.orderId, ref: job.id + '-question', experienceRefs, memoryRefs}) : undefined
-      const revised = order && ownerSource && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
-      const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake, answer, revised,
+      const revised = order && ownerSource?.requestId && !store.groupQuery(ownerSource.requestId) && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
+      const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake && {...intake,initial}, answer, revised,
         job.turn === 'owner' && line.speakerId === OWNER_ID && line.kind === 'message' ? line.text : undefined)
       if (!recorded) return
       if (recorded.generation !== job.generation && job.orderId) engine.stopOrder(job.orderId, '主人更新了交办范围，按新约定继续。')
@@ -1523,7 +1555,8 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     }
     if (disposed || !store.engagementActive(job.id)) return
     const decision = routed.decision!
-    if (!engine.canUseLiaisonExperience(decision.experienceRefs ?? [], triggerSeq, routed.orderId)) {
+    if (!engine.canUseLiaisonExperience(decision.experienceRefs ?? [], triggerSeq, routed.orderId) ||
+      !memoryReadable(decision.memoryRefs, liaisonReader(session.workspaceId))) {
       store.closeEngagement(job.id)
       return
     }
@@ -2442,7 +2475,9 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       }
       // Catch up original deliveries before the active view changes. Existing file versions are kept independently.
       publishGroup(session, engine.ledger.all())
-      store.startDialogueEdit(session, mutation, expected, anchorId, edit, {beforeSeq: line.seq, frozenThrough: engine.ledger.lastSeq})
+      const discarded = new Set(engine.ledger.all().filter(row => row.seq >= line.seq).flatMap(row =>
+        [row.requestId, row.ref, row.engagement?.callId].filter((id):id is string => !!id)))
+      store.startDialogueEdit(session, mutation, expected, anchorId, edit, {beforeSeq: line.seq, frozenThrough: engine.ledger.lastSeq,discarded})
       groups?.retire(session.id)
     } else {
       if (!edit.text.trim()) return workspaceError(400, '修改后的发言不能为空')
@@ -2604,8 +2639,9 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const order = store.delegation(workspaceId, orderId)
     const active = store.traceState({workspaceId, id:order.sessionId}).active
     const latest = latestFinal(store.resultNotices(), orderId, order.sessionId, active)
+    if (latest && order.reporting && finalGeneration(latest) !== order.generation) return []
     return outputs.toReversed().flatMap(({traceId, messageId, sessionId, sessionDeletedAt, attachment}) => {
-      if (latest && (traceId !== active || !latest.attachments.some(file => file.id === attachment.id && file.version === attachment.version))) return []
+      if (traceId !== active || latest && !latest.attachments.some(file => file.id === attachment.id && file.version === attachment.version)) return []
       const {version, ...ref} = attachment
       return traceId && version ? [{traceId, messageId, sessionId, attachment: {...ref, version}, ...sessionDeletedAt && {sessionDeletedAt}}] : []
     }).slice(0, 12)
@@ -2803,9 +2839,11 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
         if (!coordinate || !groups || typeof body.text !== 'string' || !body.text.trim()) return workspaceError(400, '请填写修改要求')
         const mutation = mutationKey(seg, body)
         const before = store.delegation(row.workspaceId, row.orderId)
+        const reading = agreementReader && !store.receipt(mutation) ? await readAgreement(before,body.text,'revision') : undefined
+        const generation = store.delegation(row.workspaceId,row.orderId).generation
         const state = store.groupFollow('result:' + mutation.id, body.text, row.workspaceId, row.orderId, '请按主人最新要求修改并重新交付。',
-          undefined, undefined, undefined, undefined, {from:id, mutation})
-        if (before.generation !== store.delegation(row.workspaceId, row.orderId).generation) {
+          undefined, undefined, undefined, undefined, {from:id, mutation},true,reading)
+        if (generation !== store.delegation(row.workspaceId, row.orderId).generation) {
           groups.loaded(row.sessionId)?.stopOrder(row.orderId, '主人要求修订交付成果，按新要求继续。')
         }
         void postGroupStarts(row.sessionId)
@@ -3183,8 +3221,11 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     if (plan.handoff) handoff = undefined
     if (roster(session)) {
       const nextReporting = reporting ?? (coordinate && !delegation.reporting ? 'each' : undefined)
-      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note, undefined, ownerWords)
-      if (store.delegation(workspaceId, workOrderId).generation !== delegation.generation) groups?.loaded(session.id)?.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
+      const reading = coordinate && agreementReader && ownerWords && !store.ownerSupplement('follow-' + workspaceFingerprint(sourceId)) ?
+        await readAgreement(delegation,text) : undefined
+      const generation = store.delegation(workspaceId,workOrderId).generation
+      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note, undefined, ownerWords, reading)
+      if (store.delegation(workspaceId, workOrderId).generation !== generation) groups?.loaded(session.id)?.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
       void postGroupStarts(session.id)
       return {workspace:store.workspace(workspaceId), delegation, session, state, ...plan.note && {memoryRedraft: {receiver: plan.note.receiver}}}
     }

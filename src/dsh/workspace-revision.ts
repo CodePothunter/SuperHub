@@ -8,9 +8,9 @@ function statusClause(clause: string) {
   if (!words || /^(?:好的?|明白|收到|了解|请稍(?:等|候|后)|请查收|(?:详?见|请看)附件)(?:了|一下)?$/.test(words)) return true
   const zh = words.replace(/^(?:我(?:们)?|这边|目前|现在|当前|报告|稿件|文档|任务|工作|修订稿|文件|附件)/, '')
     .replace(/^(?:已经?|按要求|现已|还在|正在|仍在|还|仍|正|在|继续|刚刚?|开始|将会?|会|预计|打算|尚未|还没(?:有)?)+/, '')
-    .replace(/^(?:稍后|晚点|很快|一会儿?|马上|尽快|明天|今天|今晚|待会儿?|随后|弄好后|完成后|改好后|整理好后|重新|再|会)+/, '')
+    .replace(/^(?:稍后|晚点|很快|一会儿?|马上|尽快|明天|今天|今晚|早上|上午|中午|下午|傍晚|晚上|待会儿?|随后|弄好后|完成后|改好后|整理好后|重新|再|会)+/, '')
     .replace(/(?:并(?:重新)?(?:提交|交付|重交))?了?呢?$/, '')
-  if (/^(?:处理|整理|准备|制作|编写|写|撰写|修改|修订|重写|改|做|完成|提交|交付|交稿|重交|发给你|发出|发送|返工|生成)(?:了?(?:报告|文档|稿件|文件|附件|任务|工作))?(?:中|过|完毕|好了?|完成|完)?$/.test(zh)
+  if (/^(?:接单|处理|整理|准备|制作|编写|写|撰写|修改|修订|重写|改|做|完成|提交|交付|交稿|重交|发给你|发出|发送|返工|生成)(?:了?(?:报告|文档|稿件|终稿|初稿|定稿|文件|附件|任务|工作))?(?:中|过|完毕|好了?|完成|完)?$/.test(zh)
     || /^(?:完成(?:修订|修改|重写|整理)|(?:修改|修订|重交|重写)已经?完成|好了?)$/.test(zh)) return true
 
   const en = words.toLowerCase().replace(/’/g,"'")
@@ -26,7 +26,18 @@ export function progressOnly(text: string): boolean {
   return plain.split(/[，,。；;！!\n]|\.(?=\s|$)/).every(statusClause)
 }
 
-const negative = /(?:不用|不必|不要|别再|先别|别改|别重|无需|不需要|不想|不打算|不是让|请勿|勿再|暂缓|暂不|停止|如果|假如|假设|只是举例|\b(?:if|unless|never|not|don['’]t|no need|stop|avoid|without|shouldn['’]t)\b)/i
+// A condition may govern later clauses. Ordinary prohibitions apply locally:
+// “不要修改项目，必须提交报告.md” is a read-only job with a required file.
+const hypothetical = /如果|假如|假设|倘若|只是举例|例如|比如|\b(?:if|unless|suppose)\b/i
+const negative = /不用|不必|不要|别再|先别|别改|别重|无需|不需要|不想|不打算|不是让|请勿|勿再|暂缓|暂不|停止|(?:不|别)(?:取消|撤销|移除|删除|去掉)|\b(?:never|not|don['’]t|no need|stop|avoid|without|shouldn['’]t)\b/i
+const removing = /取消|撤销|去掉|删除|移除|撤回|\b(?:remove|drop|revoke|withdraw|cancel|omit)\b/i
+
+export function cancellationTarget(words: string) {
+  const prefix = /^(?:请|这次|本次|现在|改为|改成|以后|这版|把|将|\s)*(?:取消|撤销|移除|删除|去掉|撤回|不用|不需(?:要)?|不必|无需|不再(?:需要|要求)?|不要(?:再)?|免去|省去|drop\b|omit\b|remove\b|no longer need\b)\s*/i.exec(words)
+  if (!prefix || removing.test(words.slice(prefix[0].length))) return
+  const target = words.slice(prefix[0].length).replace(/^(?:必须|提交|交付|提供|保留|附上|附带|包含|要求|生成|所有|全部|原有)+/,'').trim()
+  return /^(配图|图片|截图|插图|图像|附件|文件|images?|screenshots?|files?|attachments?|[^\s/:：<>]{1,240}\.(?:md|txt|html?))(?:了|要求|限制|即可|这项要求|的要求)?$/i.exec(target)?.[1]
+}
 const status = /进度|进展|怎么样|怎样了|到哪|好了没|好了[吗么]|了吗|了没|还要多久|什么时候|何时|多久|是否需要|有没有|怎么|如何|什么变化|\b(?:status|progress|eta|update me|any updates?|how|when|where|why|what|whether|did you|have you|are you|is it|is the|do we need|should we)\b/i
 const polite = /(?:能否|能不能|可不可以|是否可以|可否|可以帮我|可以请你|方便帮我|麻烦你|请帮我)|\b(?:can|could|would|will) you\b/i
 const question = /[?？]|[吗呢](?:\s|$)|是否|能不能|可不可以|能否|有没有|有无|需不需要|要不要|还用/
@@ -60,13 +71,27 @@ export function revisionIntent(text: string) {
   const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
     .replace(/^\s*>.*$|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
   const inherit = inheritance.test(words)
-  const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(words) && progressOnly(words)
-  const blocked = !words || negative.test(words) || status.test(words) || statement
-  const clauses = words.split(/[，,。；;！!\n]/)
-  const action = clauses.some(revisionClause)
-  const inquiry = question.test(words) && !(action && polite.test(words))
-  const progress = blocked || inquiry
-  const request = !progress && action
+  const clauses = words.split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
+  const conditional = hypothetical.test(words)
+  let blocked = !clauses.length || conditional
+  const request = !conditional && clauses.some(clause => {
+    const inquiry = question.test(clause) && (!polite.test(clause) || removing.test(clause))
+    const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(clause) && progressOnly(clause)
+    const subject = clause.replace(/(?:进度|进展)(?=报告|表|简报|说明|统计|图|\.)/g,'…')
+    if (status.test(subject) || inquiry || statement) {
+      blocked = true
+      return false
+    }
+    if (cancellationTarget(clause)) return true
+    if (negative.test(clause)) {
+      blocked = true
+      return false
+    }
+    const action = revisionClause(clause)
+    if (!action && question.test(clause)) blocked = true
+    return action
+  })
+  const progress = !request && blocked
   return {request,progress,inherit,ambiguous:!request && !progress}
 }
 
