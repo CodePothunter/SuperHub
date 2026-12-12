@@ -1,3 +1,4 @@
+import {approvalReminder} from '../core/reminder-policy.ts'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { CommandApprovalDetail, CommandApprovalStatus } from '../core/model.ts'
@@ -63,13 +64,9 @@ export function approvalEnding(status: 'expired' | 'rejected', command: string, 
     : `命令审批被主人拒绝：${commandSummary(command)}（${minuteOf(requestedAt)} 申请）`
 }
 
-/** Reminder for the liaison chat and push. `until` is the owner's local expiry time (HH:MM). */
-export function approvalNotice(row: PendingCommand, until?: string): { key: string; text: string } {
-  return {
-    key: `approval:${row.ticket}:${row.id}`,
-    text: `命令待审批：${row.staff}在「${row.title}」（${row.ticket}）申请运行 ${commandSummary(row.command, 120)}。`
-      + `${until ? `${until} 前` : ''}未处理会过期，工单将转为受阻，可重试。`,
-  }
+export function approvalNotice(row: Pick<PendingCommand,'id'|'ticket'|'workspace'|'expiresAt'>): { key: string; text: string } {
+  const key = (row.workspace ? 'workspace-approval:' : 'approval:') + row.ticket + ':' + row.id
+  return {key, text:approvalReminder(key,row.expiresAt)!}
 }
 
 export interface CommandApprovalOptions {

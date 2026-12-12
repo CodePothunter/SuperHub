@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { createHash } from 'node:crypto'
 import { dirname } from 'node:path'
 import type { ConnectorScheduleResult, ScheduleContent } from '../core/schedules.ts'
-import { reminderWindow, type ReminderClock } from '../core/reminder-policy.ts'
+import { approvalReminder, reminderWindow, type ReminderClock } from '../core/reminder-policy.ts'
 import { SchedulePrivateFiles } from './schedule-private.ts'
 
 export interface PushState {
@@ -30,6 +30,7 @@ export interface Notice extends PushState {
   recipient?: string
   expiresAt?: string
   orderGeneration?: number
+  orderAuthority?: string
   readAt?: string | null
   key: string
   at: string
@@ -104,14 +105,14 @@ function countPush(file:string,delivery:Delivery) {
   renameSync(file+'.tmp',file)
 }
 
-type Pending=Pick<Notice,'key'|'text'|'at'|'attempts'|'expiresAt'|'order'|'orderGeneration'>
+type Pending=Pick<Notice,'key'|'text'|'at'|'attempts'|'expiresAt'|'order'|'orderGeneration'|'orderAuthority'>
 function summary(batch:readonly Pending[]) {
   const lines=new Map<string,{text:string;count:number}>()
   for (const row of batch) {
     // Collapse only equal progress on one order. Decisions, versions,
     // recipients and the original event receipts stay independent.
     const id=row.order && row.key.startsWith('workspace-stalled:')
-      ? JSON.stringify([row.order.workspaceId,row.order.orderId,row.orderGeneration,row.text]) : row.key
+      ? JSON.stringify([row.order.workspaceId,row.order.orderId,row.orderGeneration,row.orderAuthority,row.text]) : row.key
     const line=lines.get(id)
     if (line) line.count++
     else lines.set(id,{text:row.text,count:1})
@@ -141,9 +142,15 @@ export class Outbox {
       return
     }
     this.privateFiles.retain(this.notices.map(row => row.connectorRef))
-    if (this.notices.some(row => row.schedule?.content === 'connector' && !row.connectorRef)) {
-      this.save(this.notices.map(row => this.publicNotice(row)))
-    }
+    // Previous installations kept approval payloads in the queue. Remove
+    // them before projecting history or dispatching; a changed body must not
+    // be replayed as a new delivery of a potentially acknowledged batch.
+    const safe = this.notices.map(row=>{
+      const sanitized=this.publicNotice(row)
+      if (row.push==='pending' && sanitized.text!==row.text && approvalReminder(row.key)) sanitized.push='local'
+      return sanitized
+    })
+    if (safe.some((row,i)=>row!==this.notices[i])) this.save(safe)
   }
 
   /** Runtime can also keep an open decision after its reading receipt arrives. */
@@ -160,6 +167,8 @@ export class Outbox {
   }
 
   private publicNotice(row: Notice): Notice {
+    const reminder=approvalReminder(row.key,row.expiresAt)
+    if (reminder) return reminder===row.text ? row : {...row,text:reminder}
     const s = row.schedule
     if (s?.content !== 'connector' || row.connectorRef) return row
     const connectorRef = this.privateFiles.put(row.key, {text:row.text,schedule:s})
@@ -185,7 +194,7 @@ export class Outbox {
 
   /** 放进发件箱；同一个 key 说过就不再说。正文默认最长 600 字，定时安排的汇总可放宽（maxLength）。 */
   enqueue(key: string, text: string, now: Date, ticketId?: string,
-    options: Pick<Notice, 'kind' | 'assignmentId' | 'delivery' | 'order' | 'schedule' | 'expiresAt' | 'orderGeneration'> & { localOnly?: boolean; maxLength?: number } = {}): boolean {
+    options: Pick<Notice, 'kind' | 'assignmentId' | 'delivery' | 'order' | 'schedule' | 'expiresAt' | 'orderGeneration' | 'orderAuthority'> & { localOnly?: boolean; maxLength?: number } = {}): boolean {
     if (this.has(key)) return false
     const { localOnly, maxLength = 600, ...details } = options
     this.save([...this.notices,this.publicNotice({ key, at: now.toISOString(), readAt: null, text: text.trim().slice(0, maxLength),

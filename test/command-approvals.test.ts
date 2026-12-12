@@ -61,9 +61,10 @@ describe('command approval window', () => {
   it('the reminder enters the outbox once with the ticket and assignment', () => {
     const outbox = new Outbox(join(mkdtempSync(join(tmpdir(), 'chief-approval-')), 'outbox.json'))
     const row: PendingCommand = { ...view, id: 'audit-1', expiresAt: '2026-11-19T09:43:11.000Z' }
-    const notice = approvalNotice(row, '17:43')
+    const notice = approvalNotice(row)
     expect(notice.key).toBe('approval:T-0018:audit-1')
-    expect(notice.text).toBe('命令待审批：工程师在「分组探路」（T-0018）申请运行 arkcli query --project demo。17:43 前未处理会过期，工单将转为受阻，可重试。')
+    expect(notice.text).toBe('命令待审批。2026-11-19 09:43 UTC 前未批准将失效，命令不会执行。请在电脑上的 DSH 核对操作。')
+    expect(notice.text).not.toContain(row.command)
     expect(outbox.enqueue(notice.key, notice.text, new Date(), row.ticket, { assignmentId: 'a-1' })).toBe(true)
     expect(outbox.enqueue(notice.key, notice.text, new Date(), row.ticket, { assignmentId: 'a-1' })).toBe(false)
     // A decision request is pushed like the other owner decisions; it is not a local-only result card.

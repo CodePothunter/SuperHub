@@ -42,3 +42,13 @@ export function reminderWindow({now,timeZone,policy}:ReminderClock, history:read
     ready:(first:string)=>!elapsed || +now-Date.parse(first)>=elapsed,
   }
 }
+
+/** Approval details are for the live owner card only. Persist and retry a
+ * deterministic reminder built entirely from the request type and expiry. */
+export function approvalReminder(key:string,expiresAt?:string) {
+  if (!/^(?:workspace-)?approval:/.test(key)) return
+  const instant = Date.parse(expiresAt ?? '')
+  const until = Number.isFinite(instant) ? new Date(instant).toISOString().slice(0,16).replace('T',' ')+' UTC 前' : ''
+  return '命令待审批。'+until+'未批准将失效，命令不会执行。'+
+    (key.startsWith('workspace-') ? '请在 SuperHub 首页核对操作。' : '请在电脑上的 DSH 核对操作。')
+}

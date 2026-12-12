@@ -21,7 +21,7 @@ import { FileStore } from '../core/store.ts'
 import { latestAssignment } from '../core/stage.ts'
 import type { Assignment, Ticket } from '../core/model.ts'
 import { captureUiSource, UI_SOURCE_PROOF_FILENAME } from '../../scripts/ui-source-proof.mjs'
-import { approvalNotice, commandApprovals, commandSummary } from './approvals.ts'
+import { approvalNotice, commandApprovals } from './approvals.ts'
 import { CodingGate, llmReviewer } from './coding-gate.ts'
 import { BrainRepo } from './brain.ts'
 import { createProfileImportService } from './assistant-import.ts'
@@ -90,7 +90,7 @@ import { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId } from './workspace-group-ledger.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
 import { acquireLock } from './lock.ts'
-import { connectorNoticeAccess, inactiveReminder, LiaisonNotices, retainOwnerNotice } from './liaison-notices.ts'
+import { connectorNoticeAccess, currentOrderReminder, inactiveReminder, LiaisonNotices, orderReminderBinding, retainOwnerNotice } from './liaison-notices.ts'
 import { defaultReminders } from '../core/reminder-policy.ts'
 import { makeNotifier, Outbox, type Notice } from './outbox.ts'
 import { dreamNotice, ScheduleRunner, scheduleProducer, scheduleRoutes, ScheduleStore, silentSchedule } from './schedules.ts'
@@ -995,11 +995,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     function ownerNoticeState(notice: Notice) {
       if (connectorAccess(notice) !== 'visible') return
       if (notice.order && (orderRemoved(notice) || !workspaceStore.reference(notice.order.workspaceId, 'order', notice.order.orderId))) return
-      if (notice.order && notice.orderGeneration!==undefined) {
-        const {workspaceId,orderId}=notice.order
+      if (/^workspace-(?:stalled|acceptance):/.test(notice.key)) {
         try {
-          const current=workspaceStore.delegation(workspaceId,orderId)
-          if (current.generation!==notice.orderGeneration) return {done:true,status:'工单已更新'}
+          if (!currentOrderReminder(workspaceStore,notice)) return {done:true,status:'工单或授权已更新'}
         } catch { return {done:true,status:'工单已不可用'} }
       }
       const ticket = notice.ticketId ? store.ticket(notice.ticketId) : undefined
@@ -1049,7 +1047,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         return workspaceStore.ownerAction(key.slice('workspace-question:'.length)) ? {} : {status:'已处理',done:true}
       }
       if (key.startsWith('workspace-approval:')) {
-        const status = workspaceApproval(key.split(':')[2] ?? '')
+        const status = workspaceApproval(key.split(':').at(-1) ?? '')
         return status === 'pending' ? {} : { status: status ? WORKSPACE_APPROVAL_LABEL[status] ?? '已处理' : '已结束', done: true }
       }
       if (key.startsWith('workspace-acceptance:') && order) {
@@ -1227,16 +1225,13 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       timeoutMinutes: opts.approvalTimeoutMinutes,
       // Ask the owner where they already look: the liaison reminders and the optional push channel.
       onRequest: row => {
-        if (row.workspace) {
-          // A coding session of a workspace: decided on its SuperHub work order, not on a native ticket.
-          const until = row.expiresAt ? slotKey(new Date(row.expiresAt), timeZone).slice(11) + ' 前' : ''
-          outbox.enqueue(`workspace-approval:${row.ticket}:${row.id}`, `命令待批准：${row.staff}在「${row.title}」申请运行 ${commandSummary(row.command, 120)}（${row.reason}）。`
-            + `${until}未处理会过期，命令不会执行。请在 SuperHub 打开这张工单批准或拒绝。`, new Date(), undefined,
-            {expiresAt:row.expiresAt,...row.workspace.orderId && {order:{workspaceId:row.workspace.workspaceId,orderId:row.workspace.orderId}}})
-          return
-        }
-        const { key, text } = approvalNotice(row, row.expiresAt ? slotKey(new Date(row.expiresAt), timeZone).slice(11) : undefined)
-        outbox.enqueue(key, text, new Date(), row.ticket, {expiresAt:row.expiresAt,...row.assignmentId && {assignmentId:row.assignmentId}})
+        const {key,text}=approvalNotice(row)
+        const orderId=row.workspace?.orderId
+        outbox.enqueue(key,text,new Date(),row.workspace ? undefined : row.ticket,{
+          expiresAt:row.expiresAt,
+          ...row.workspace && orderId && {order:{workspaceId:row.workspace.workspaceId,orderId}},
+          ...!row.workspace && row.assignmentId && {assignmentId:row.assignmentId},
+        })
       },
       audit: (binding, id, status, detail) => {
         void engine.recordCommandApproval(binding, id, status, detail).catch(error => ctx.logger.warn('工单 %s 的命令审批记录写入失败：%s', binding.ticketId, String(error)))
@@ -1453,8 +1448,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       judge: llmCommandJudge(() => ctx.get('llm'), backgroundModel('quick')),
       retireReminders: () => { outbox.retire(orderRemoved) },
       remind: (key, text, order, options) => { outbox.enqueue(key, text, new Date(), undefined, {
-        ...order && {order,...!key.startsWith('workspace-wait:') && {
-          orderGeneration:workspaceStore.delegation(order.workspaceId,order.orderId).generation}},
+        ...order && {order,.../^workspace-(?:stalled|acceptance):/.test(key) && orderReminderBinding(workspaceStore,order)},
         ...options?.localOnly && {localOnly:true},
       }) } })
     needsWait = (key,ws,id)=>v2Routes.followup.waitNeeded(key,ws,id)
@@ -1621,8 +1615,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           action.orderId ? {order:{workspaceId:action.workspaceId,orderId:action.orderId}} : {})
       }
       for (const c of state.you) {
-        const detail = (c.latest?.question ?? c.latest?.summary ?? c.scope).split('\n')[0]!.slice(0, 120)
         const ticket = store.ticket(c.id), last = ticket && latestAssignment(ticket)
+        // A native command failure report can quote the rejected command.
+        const detail = c.stage==='you/blocked' && last?.commandApprovals?.length
+          ? '请打开原工单查看审批结果并决定下一步。'
+          : (c.latest?.question ?? c.latest?.summary ?? c.scope).split('\n')[0]!.slice(0, 120)
         const delivery = c.stage === 'you/review' && ticket ? resultDelivery(root, ticket) : undefined
         outbox.enqueue(`need:${c.id}:${c.stage}:${c.rounds}`, `${stageLabel(c.stage)}：${c.title}（${c.id}）。${detail}`, now, c.id,
           { ...last ? { assignmentId: last.id } : {}, ...delivery ? { delivery } : {} })

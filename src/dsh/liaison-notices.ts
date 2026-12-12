@@ -1,9 +1,28 @@
 import { unreadNotice } from '../core/liaison-unread.ts'
 import type { ChatView } from './chat.ts'
-import { openDecisionKey, type Notice, type Outbox } from './outbox.ts'
+import { workspaceFingerprint } from './superhub-goals.ts'
+import type { WorkspaceV2Store } from './workspace-v2-store.ts'
+import { openDecisionKey, type Notice, type NoticeOrder, type Outbox } from './outbox.ts'
 
 type OwnerNotice = ChatView['notices'][number]
 type State = Pick<OwnerNotice, 'done' | 'status'>
+
+type ReminderSource = Pick<WorkspaceV2Store,'delegation'|'assertActiveTrace'|'session'>
+
+/** Access revocations and branch edits do not necessarily advance the order generation. */
+export function orderReminderBinding(store:ReminderSource,order:NoticeOrder) {
+  const job=store.delegation(order.workspaceId,order.orderId)
+  const session=store.session(order.workspaceId,job.sessionId)
+  const traceId=store.assertActiveTrace(session)
+  return {orderGeneration:job.generation,orderAuthority:workspaceFingerprint([order.workspaceId,job.id,session.id,traceId,
+    job.accessHistory?.length ?? 0,job.permission,!!job.paused,!!session.closed])}
+}
+
+export function currentOrderReminder(store:ReminderSource,notice:Notice) {
+  if (!notice.order) return false
+  const current=orderReminderBinding(store,notice.order)
+  return current.orderGeneration===notice.orderGeneration && current.orderAuthority===notice.orderAuthority
+}
 
 // Reading a request does not settle it. Only an active decision or an
 // unread notice may outlive the normal 400-row history boundary.

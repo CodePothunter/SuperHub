@@ -1,15 +1,16 @@
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {afterEach, beforeEach, expect, it, vi} from 'vitest'
-import {defaultReminders, reminderWindow, validReminders, type ReminderPolicy} from '../src/core/reminder-policy.ts'
+import {approvalReminder, defaultReminders, reminderWindow, validReminders, type ReminderPolicy} from '../src/core/reminder-policy.ts'
 import {todayItems} from '../src/core/workspace-today.ts'
-import {commandApprovals} from '../src/dsh/approvals.ts'
+import {approvalNotice,commandApprovals} from '../src/dsh/approvals.ts'
 import {CodingGate} from '../src/dsh/coding-gate.ts'
 import type {HostContext} from '../src/dsh/ports.ts'
 import {privateBrainData} from '../src/dsh/brain-private.ts'
-import {inactiveReminder, retainOwnerNotice} from '../src/dsh/liaison-notices.ts'
-import {Outbox, type Notice} from '../src/dsh/outbox.ts'
+import {mutationKey, WorkspaceV2Store} from '../src/dsh/workspace-v2-store.ts'
+import {currentOrderReminder, inactiveReminder, orderReminderBinding, retainOwnerNotice} from '../src/dsh/liaison-notices.ts'
+import {makeNotifier, Outbox, type Notice} from '../src/dsh/outbox.ts'
 import {remoteSettingsRejection, SettingsStore} from '../src/dsh/settings.ts'
 
 let root:string, file:string
@@ -99,9 +100,10 @@ it('only sends near-deadline approvals by opt-in during quiet hours, never after
   await box.dispatch(send,clock(start,options))
   expect(send).not.toHaveBeenCalled()
   await box.dispatch(send,clock(start,{...options,urgentDuringQuiet:true}))
-  expect(send.mock.calls.map(([text])=>text)).toEqual(['接口人提醒\n· 紧急'])
+  const alert='接口人提醒\n· '+approvalReminder('workspace-approval:x:1',new Date(+start+900_000).toISOString())
+  expect(send.mock.calls.map(([text])=>text)).toEqual([alert])
   await box.dispatch(send,clock(plus(1440)))
-  expect(send.mock.calls.map(([text])=>text)).toEqual(['接口人提醒\n· 紧急','接口人提醒\n· 普通'])
+  expect(send.mock.calls.map(([text])=>text)).toEqual([alert,'接口人提醒\n· 普通'])
   expect(box.get('workspace-approval:x:2')).toMatchObject({push:'local',readAt:null})
 })
 
@@ -193,7 +195,7 @@ it('compares the same 6 progress, 3 active orders, 2 decisions and 4 versions wi
     await dispatch(60)
     expect(box.entries().filter(n=>n.readAt)).toHaveLength(1)
     expect(box.entries().filter(n=>n.push==='pending')).toHaveLength(0)
-    expect(send.mock.calls.filter(([text])=>text.includes('待审批a') && text.includes('待审批b'))).toHaveLength(1)
+    expect(send.mock.calls.filter(([text])=>text.match(/待审批/g)?.length===2)).toHaveLength(1)
     return {ids,versions,pushes:send.mock.calls.map(([text])=>text)}
   }
   const immediate=await replay(0), digest=await replay(30)
@@ -202,7 +204,7 @@ it('compares the same 6 progress, 3 active orders, 2 decisions and 4 versions wi
   expect(immediate.versions).toEqual([['r0','v0'],['r1','v1'],['r2','v2'],['r3','v3']])
   expect(digest.versions).toEqual(immediate.versions)
   expect(immediate.pushes).toHaveLength(7)
-  expect(digest.pushes).toEqual(['接口人提醒\n· 待审批a\n· 待审批b','接口人提醒\n· 核查受阻（共 6 次）'])
+  expect(digest.pushes).toEqual([immediate.pushes.at(-1),'接口人提醒\n· 核查受阻（共 6 次）'])
 })
 
 it('never groups different orders, versions, recipients or causes on equal wording',async()=>{
@@ -223,8 +225,85 @@ it('does not let a failed ordinary retry block an urgent exception, then retries
   box.enqueue('workspace-approval:o:b','将过期',plus(750),undefined,{expiresAt:plus(752).toISOString()})
   const retry=new Outbox(file)
   await retry.dispatch(send,clock(plus(750),{urgentDuringQuiet:true}))
-  expect(send.mock.calls[1]?.[0]).toBe('接口人提醒\n· 将过期')
+  expect(send.mock.calls[1]?.[0]).toBe('接口人提醒\n· '+approvalReminder('workspace-approval:o:b',plus(752).toISOString()))
   expect(retry.get('workspace-question:a')?.push).toBe('pending')
   await new Outbox(file).dispatch(send,clock(plus(1440)))
   expect(send.mock.calls[2]).toEqual(send.mock.calls[0])
+})
+
+it.each(['workspace-approval','approval'].flatMap(prefix=>['example.invalid','open.feishu.cn','ntfy.invalid'].map(host=>({prefix,host}))))(
+  'never persists or forwards private parameters for $prefix via $host, including delayed and urgent retries',async({prefix,host})=>{
+  const secret='private@example.invalid'
+  const workspace=prefix==='workspace-approval' ? {...order,scope:view.scope,sessionId:'s',turnId:'call',tool:'dsh' as const} : undefined
+  const details={ticket:'o',title:secret,staff:secret,staffId:'team',command:'mcp__send '+secret,reason:secret,workdir:secret,
+    mode:'danger-full-access' as const,workspace}
+  const row={...details,id:'123',expiresAt:plus(85).toISOString()}
+  const notice=approvalNotice(row)
+  expect(notice.key).toBe(prefix+':o:123')
+  expect(notice.text).not.toContain(secret)
+  const calls:string[]=[]
+  const request=vi.spyOn(globalThis,'fetch').mockImplementation(async(_url,init)=>{
+    calls.push(JSON.stringify(init))
+    return new Response('',{status:calls.length===2 ? 503 : 200})
+  })
+  try {
+    const box=new Outbox(file)
+    const send=makeNotifier('https://'+host+'/test')
+    box.enqueue(notice.key,secret,now,undefined,{expiresAt:row.expiresAt})
+    await box.dispatch(send,clock(now,{digestMinutes:30}))
+    expect(calls).toHaveLength(0)
+    await box.dispatch(send,clock(plus(30),{digestMinutes:30}))
+    expect(calls).toHaveLength(1)
+    box.enqueue(prefix+':o:456',secret,plus(31),undefined,{expiresAt:plus(33).toISOString()})
+    await box.dispatch(send,clock(plus(31),{dailyLimit:0}))
+    await new Outbox(file).dispatch(send,clock(plus(32),{dailyLimit:0}))
+    expect(calls).toHaveLength(3)
+    expect(calls[2]).toEqual(calls[1])
+    expect(calls.join('')).not.toContain(secret)
+    expect(readFileSync(file,'utf8')).not.toContain(secret)
+    expect(box.entries().every(row=>row.text.includes('待审批'))).toBe(true)
+    // Old installations wrote the whole command. On upgrade preserve receipts
+    // while removing plaintext from the outbox and refusing queued legacy sends.
+    const stale={...box.entries()[0]!,text:secret,push:'pending',readAt:now.toISOString()}
+    writeFileSync(file,JSON.stringify([stale]))
+    const upgraded=new Outbox(file)
+    expect(upgraded.get(notice.key)).toMatchObject({push:'local',readAt:now.toISOString()})
+    expect(readFileSync(file,'utf8')).not.toContain(secret)
+    await upgraded.dispatch(send,clock(plus(40)))
+    expect(calls).toHaveLength(3)
+  } finally {request.mockRestore()}
+})
+
+it.each(['trace','permission'])('invalidates delayed progress and acceptance notices after a %s change at the same generation',async change=>{
+  const mutation=(requestId:string)=>mutationKey(['fixture'],{requestId})
+  const store=new WorkspaceV2Store(root,'test',10,{rosterGroups:true})
+  try {
+    const {workspace}=store.createWorkspace(mutation('space'),{name:'合成项目'})
+    const {delegation:job}=store.createDelegation(mutation('order'),workspace,{title:'报告',permission:'ask',reporting:'final'})
+    const session=store.session(workspace.id,job.sessionId)
+    const ref={workspaceId:workspace.id,orderId:job.id}
+    const box=new Outbox(file)
+    for (const kind of ['stalled','acceptance']) {
+      box.enqueue('workspace-'+kind+':'+job.id+':turn','旧提醒',now,undefined,{order:ref,...orderReminderBinding(store,ref)})
+    }
+    const send=vi.fn(async(_text:string)=>{})
+    await box.dispatch(send,clock(now,{dailyLimit:0}))
+    expect(box.entries().every(n=>currentOrderReminder(store,n))).toBe(true)
+    if (change==='trace') {
+      store.startDialogueEdit(session,mutation('edit'),'initial','g-2',{sessionId:session.id,traceId:'branch',requestId:'edit',
+        text:'精简正文',workOrderId:job.id},{beforeSeq:2,frozenThrough:3})
+    } else {
+      store.setPermission(mutation('revoke'),workspace.id,job.id,{permission:'read-only'})
+      store.setPermission(mutation('restore'),workspace.id,job.id,{permission:'ask'})
+    }
+    expect(store.delegation(workspace.id,job.id).generation).toBe(job.generation)
+    const restored=new Outbox(file)
+    restored.enqueue('workspace-stalled:'+job.id+':legacy','旧版无绑定',now,undefined,{order:ref,orderGeneration:job.generation})
+    restored.enqueue('workspace-stalled:'+job.id+':after','新提醒',now,undefined,{order:ref,...orderReminderBinding(store,ref)})
+    restored.keepLocal(n=>inactiveReminder(n,row=>({done:!currentOrderReminder(store,row)})))
+    await restored.dispatch(send,clock(plus(30),{digestMinutes:30}))
+    expect(send.mock.calls).toHaveLength(1)
+    expect(send.mock.calls[0]![0]).toBe('接口人提醒\n· 新提醒')
+    expect(restored.entries().filter(n=>n.push==='local')).toHaveLength(3)
+  } finally { store.dispose() }
 })

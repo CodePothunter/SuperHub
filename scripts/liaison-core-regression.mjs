@@ -665,8 +665,8 @@ try {
     if (denied) {
       await check('命令审批', '申请时即提醒主人（接口人提醒）', async () => {
         const notice = await until(async () => (await host.api('/chat')).notices.find(row => row.key === `approval:${writeTicket}:${denied.id}`), '审批提醒', 10_000)
-        assert.match(notice.text, /^命令待审批：工程师在「调大构建脚本超时」/)
-        assert.match(notice.text, /curl -sS https:\/\/ark\.example\.invalid/)
+        assert.match(notice.text, /^命令待审批。.* UTC 前未批准将失效/)
+        assert.doesNotMatch(notice.text, /curl|ark\.example\.invalid/)
       })
       await check('命令审批', '作战台状态把命令计入等你决定', async () => {
         const row = (await host.api('/state')).commands?.find(item => item.id === denied.id)

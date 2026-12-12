@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2CodingPermission } from '../src/core/workspace-v2.ts'
-import { commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
+import { approvalNotice, commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
 import { APPROVAL_COMMAND_LIMIT, CodingGate, GATE_DEADLINE_ENV, GATE_SOCKET_ENV, GATE_TOKEN_ENV, hookArguments, HOOK_SLACK_MS, llmReviewer, parseReview,
   TOOL_SLACK_SECONDS, type CodingGateOptions, type GateRequest, type Reviewer, type ReviewVerdict } from '../src/dsh/coding-gate.ts'
 import type { HostContext, Llm } from '../src/dsh/ports.ts'
@@ -82,8 +82,10 @@ describe('命令把关：档位 × 风险', () => {
     const first = t.ask('',input)
     await vi.waitFor(() => expect(t.asked).toHaveLength(1))
     expect(t.asked[0]!.command).toBe(input.tool_name+' '+JSON.stringify(input.tool_input))
+    expect(approvalNotice(t.asked[0]!).text).not.toMatch(/mock-only|合成内容|mcp__synthetic__post/)
     t.gate.answer(t.asked[0]!.id,true,{workspaceId:'w1',orderId:'d1'})
     await expect(first).resolves.toMatchObject({decision:'allow'})
+    expect(JSON.stringify(t.lines)).not.toMatch(/mock-only|合成内容/)
     const second = t.ask('',input)
     await vi.waitFor(() => expect(t.asked).toHaveLength(2))
     t.state.tier = 'read-only'
