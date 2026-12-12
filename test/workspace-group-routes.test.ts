@@ -1331,6 +1331,45 @@ describe('验收：工单批次落地后接口人按约定核对', () => {
     expect(done.data.order.status).toBe('done')
   })
 
+  it.each(['收窄范围', '切换分支'])('旧验收在%s后不能结束工单或停止周期安排', async change => {
+    const f = fixture({review: [{verdict:'pass', message:'初版通过。', gaps:[]}]})
+    const {ws, job} = await dispatched(f)
+    const id = job.delegation.id
+    const url = '/' + ws.id + '/orders/' + id + '/action'
+    f.store().saveFollowup(ws.id, id, 1, mutationKey(['schedule'], {requestId:f.id()}), state => {
+      state.schedule = {enabled:true, weekday:1, time:'09:00', enabledAt:new Date().toISOString(), revision:'first'}
+    })
+    f.codex.answer('engineer', '初版交回')
+    const note = await vi.waitFor(async () => {
+      const message = (await f.view(job.session)).data.messages.at(-1)!
+      expect(message.actions?.[0]).toMatchObject({kind:'complete', stopSchedule:true})
+      return message
+    })
+    if (change === '收窄范围') {
+      const narrowed = await f.call(url, {requestId:f.id(), action:'narrow', expectedGeneration:1, boundary:'只用匿名数据，重新核对全部数据'})
+      expect(narrowed).toMatchObject({status:200, data:{order:{generation:2}}})
+    } else {
+      const anchor = await f.say(job.session, '@工程师 开始第二版', {workOrderId:id})
+      const edit = await f.call('/' + ws.id + '/sessions/' + job.session.id + '/messages/' + anchor.data.messageId + '/edit',
+        {requestId:f.id(), expectedTraceId:'initial', text:'@工程师 重新核对'})
+      expect(edit.status).toBe(200)
+      expect(f.order(ws, id).generation).toBe(1)
+    }
+    f.restart()
+    // Recovery settles the interrupted member from the edited conversation before the stale click.
+    await vi.waitFor(() => expect(f.order(ws, id).status).toBe('waiting'))
+    const before = f.order(ws, id)
+    for (const extra of [{}, {expectedGeneration:before.generation}, {expectedGeneration:1}]) {
+      const stale = await f.call(url, {requestId:f.id(), action:'complete', from:note.id, stopSchedule:true, ...extra})
+      expect(stale).toMatchObject({status:409, data:{error:expect.stringContaining('请查看当前成果')}})
+      expect(f.order(ws, id)).toEqual(before)
+      expect(f.store().followupState(ws.id, id).schedule?.enabled).toBe(true)
+    }
+    const historical = (await f.view(job.session)).data.messages.find(message => message.id === note.id)
+    expect(historical?.text).toBe(note.text)
+    expect(historical?.actions).toBeUndefined()
+  })
+
   it('缺口：先 @ 原来的人追问一次；再不足转主人决定并提醒', async () => {
     const f = fixture({ review: [{ verdict: 'gap', message: '只列了名字。', gaps: ['每个端点的模型'] }, { verdict: 'gap', message: '还是没有模型。', gaps: ['每个端点的模型'] }] })
     const { ws, job } = await dispatched(f)

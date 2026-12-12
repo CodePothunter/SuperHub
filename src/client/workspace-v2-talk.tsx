@@ -92,8 +92,8 @@ const doneNote = { complete: '已收单', cancel: '已关闭工单', reopen: '�
  * The choices on a liaison message: complete the order, undo a completion, or hand held words to the executor. A taken
  * choice stays as a note; a choice the order's current state does not allow is shown disabled.
  */
-export function MessageChoices({ message, order, base, path, done }: {
-  message: V2Message; order?: V2Delegation; base: string; path: string; done: () => Promise<void>
+export function MessageChoices({ message, order, base, path, done, openDelegation }: {
+  message: V2Message; order?: V2Delegation; base: string; path: string; done: () => Promise<void>; openDelegation?: (id: string) => void
 }) {
   const write = useV2Write()
   const archived = useArchived()
@@ -107,11 +107,13 @@ export function MessageChoices({ message, order, base, path, done }: {
         if (!order) return
         const receipt = action.kind === 'forward'
           ? await write.post(path + '/messages/' + segment(action.messageId ?? '') + '/forward', {})
-          : await write.post(base + '/orders/' + segment(order.id) + '/action', {action: action.kind, from: message.id, ...(action.stopSchedule && {stopSchedule: true})})
+          : await write.post(base + '/orders/' + segment(order.id) + '/action', {action: action.kind, from: message.id,
+            ...(action.kind === 'complete' && {expectedGeneration: order.generation}), ...(action.stopSchedule && {stopSchedule: true})})
         if (receipt) await done()
       }}>{action.label}</button>)}
     {!actions.some(action => allowed(action.kind)) && <small className="v2-quiet">{archived ? '工作区已归档' : order?.status === 'done' ? '工单已完成' : order && orderEnded(order) ? '工单已关闭' : '当前状态下不可用'}</small>}
     <Issue text={write.error}/>
+    {write.error && order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(order.id)}>查看当前成果</button>}
   </div>
 }
 
@@ -400,7 +402,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
               {m.delivery && <small className="v2-delivery-note" data-delivery={m.delivery}>{deliveryNote[m.delivery]}</small>}
               {group && <GroupDeliveries deliveries={m.deliveries} members={group.members}/>}
               {m.held && <small className="v2-delivery-note v2-held-note" data-held={m.held}>{heldNote[m.held]}</small>}
-              {m.actions?.length && !readOnlySource ? <MessageChoices message={m} order={jobs.find(row => row.id === orderId)} base={base} path={path}
+              {m.actions?.length && !readOnlySource ? <MessageChoices openDelegation={openDelegation} message={m} order={jobs.find(row => row.id === orderId)} base={base} path={path}
                 done={async () => { await Promise.all([transcript.refresh(), changed()]) }}/> : null}
               {actionsByMessage.get(m.id)?.map(item => <OwnerActionReply key={item.id} item={item} showQuestion={m.text.trim() !== item.question}
                 changed={async () => { await Promise.all([ownerActions.refresh(), transcript.refresh(), changed()]) }}/>)}
@@ -411,7 +413,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
         {[...elsewhere].map(([id, {message, actions}]) => <div key={id} className="v2-pending-item" data-pending-for={id}>
           {message && <p className="v2-pending-source"><strong>{message.author}</strong> · {message.text.replace(/\s+/g, ' ').slice(0, 120)}</p>}
           <button type="button" className="v2-link" disabled={!!paged.jumping} onClick={() => locate(id)}>定位到原话</button>
-          {message?.actions?.length ? <MessageChoices message={message} order={jobs.find(row => row.id === messageWorkOrder(session, message))} base={base} path={path}
+          {message?.actions?.length ? <MessageChoices openDelegation={openDelegation} message={message} order={jobs.find(row => row.id === messageWorkOrder(session, message))} base={base} path={path}
             done={async () => { await Promise.all([transcript.refresh(), changed()]) }}/> : null}
           {actions.map(item => <OwnerActionReply key={item.id} item={item} showQuestion
             changed={async () => { await Promise.all([ownerActions.refresh(), transcript.refresh(), changed()]) }}/>)}

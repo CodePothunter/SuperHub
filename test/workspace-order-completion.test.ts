@@ -395,6 +395,38 @@ describe('owner words about the order itself', () => {
 })
 
 describe('completing from the order and from the liaison\'s acceptance', () => {
+  it('旧验收在同代新稿送审时失效，新验收跨端只能收单一次且可重放回执', async () => {
+    const gate = Promise.withResolvers<void>()
+    const review = vi.fn<AcceptanceReviewer>(async () => {
+      if (review.mock.calls.length === 2) await gate.promise
+      return {verdict:'pass', message:'通过。', gaps:[]}
+    })
+    const f = fixture({review})
+    const job = await f.order()
+    await f.say(job, 'first', '请作答八题')
+    await vi.waitFor(async () => expect(liaison(await f.transcript(job))).toHaveLength(1))
+    const old = liaison(await f.transcript(job))[0]!
+    await f.say(job, 'second', '请按题号排列再交')
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(2))
+    try {
+      expect(f.current(job).generation).toBe(job.generation)
+      expect((await f.act(job, 'obsolete', {action:'complete', from:old.id})).status).toBe(409)
+    } finally { gate.resolve() }
+    await vi.waitFor(async () => expect(liaison(await f.transcript(job))).toHaveLength(2))
+    const [previous, current] = liaison(await f.transcript(job))
+    expect(previous!.actions).toBeUndefined()
+    expect(current!.actions?.[0]?.kind).toBe('complete')
+    expect((await f.act(job, 'old-after-pass', {action:'complete', from:old.id})).status).toBe(409)
+    const ids = ['desktop', 'phone']
+    const submit = (id:string) => f.act(job, id, {action:'complete', from:current!.id})
+    const responses = await Promise.all(ids.map(submit))
+    expect(responses.map(response => response.status).sort()).toEqual([200,409])
+    const winner = responses.findIndex(response => response.status === 200)
+    f.restart()
+    expect(await submit(ids[winner]!)).toEqual(responses[winner])
+    expect(liaison(await f.transcript(job))[1]!.actions?.[0]?.done?.at).toBeTruthy()
+  })
+
   it('offers to complete under a passing acceptance verdict, and the order page can complete and reopen', async () => {
     const review = vi.fn<AcceptanceReviewer>(async () => ({verdict: 'pass', message: '八题都已作答。', gaps: []}))
     const f = fixture({review})
