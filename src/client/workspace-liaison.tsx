@@ -112,9 +112,9 @@ function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Li
   </>
 }
 
-function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, editMessage, replyMessage, locate, highlighted, quoteUnavailable, jumping,
+function LiaisonTurn({ message, result, notice, onRead, id, scope, sessionId, material, editMessage, replyMessage, locate, highlighted, quoteUnavailable, jumping,
   sending, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
-  id?: string; scope: string; sessionId?: string; message: LiaisonSpeech; result?: DiscussionResult; notice?: ChatNotice; editMessage?: () => void; editor?: ReactNode
+  id?: string; scope: string; sessionId?: string; message: LiaisonSpeech; result?: DiscussionResult; notice?: ChatNotice; onRead: () => void; editMessage?: () => void; editor?: ReactNode
   material?: MaterialSource; replyMessage?: () => void; locate: (source: MessageReplySource) => void; highlighted?: boolean; quoteUnavailable?: boolean; jumping?: boolean; sending?: boolean
 }) {
   const mine = message.role === 'you'
@@ -131,7 +131,7 @@ function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, 
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
-        {notice && <NoticeRead scope={scope} notice={notice}/>}
+        {notice && <NoticeRead scope={scope} notice={notice} onRead={onRead}/>}
         <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
         <WorkspaceReceiptDocuments receipts={message.workspaces}/>
         {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
@@ -183,6 +183,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
   const loaded = chat.confirmedMessages
   const inRange = (at: number) => (!chat.hasOlder || !loaded.length || at >= loaded[0]!.time) && (!chat.hasNewer || !loaded.length || at <= loaded.at(-1)!.time)
   const results = (chat.discussionResults ?? []).filter(result => inRange(Date.parse(result.at)))
+  const oldestUnread = chat.notices.find(notice => notice.oldestUnread && liaisonNotice(notice))
   const notices = chat.notices.filter(notice => liaisonNotice(notice) && inRange(Date.parse(notice.at)))
   const confirmed = new Set(loaded.map(speechId))
   const feed: { id: string | undefined; message: LiaisonSpeech; editableId?: string; materialId?: string;
@@ -308,6 +309,10 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
 
   return <V2Dialog title="接口人" meta={workspace?.name} close={close} size="wide" presentation={presentation}>
     <style>{style + chatAvatarStyle + SCHEDULE_STYLE + historyEdgeStyle}</style><div className="v2-liaison">
+      {oldestUnread && !historical && <div className="v2-liaison-actions">
+        <button type="button" className="v2-link" disabled={jumping}
+          onClick={() => void locate({kind:'schedule', id:oldestUnread.key})}>定位最早未读提醒</button>
+      </div>}
       {pending && !historical && <div className="v2-liaison-actions">{pending}</div>}
       {historical && <div className="v2-source-status">编辑前的对话 {currentTrace && <button type="button" className="v2-link" onClick={currentTrace}>返回当前对话</button>}</div>}
       <div className="v2-liaison-history" ref={history} onScroll={event => {
@@ -318,7 +323,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
         {feed.length > 0 && <ol className="v2-turns" aria-label="接口人对话">
           {feed.map(({ id, message, editableId, materialId, result, notice, original }) => {
             const editing = activeEdit?.rowId === id ? activeEdit : undefined
-            return <LiaisonTurn key={id ?? 'liaison-live'} id={id} scope={scope} sessionId={chatSessionId} message={message} result={result} notice={notice}
+            return <LiaisonTurn key={id ?? 'liaison-live'} id={id} scope={scope} sessionId={chatSessionId} message={message} result={result} notice={notice} onRead={chat.refresh}
               locate={source => void locate(source)} jumping={jumping} sending={sending}
               highlighted={!!focusedQuote && focusedQuote.destination === replyDestination && focusedQuote.id === id}
               quoteUnavailable={message.replySource && missingQuote?.destination === replyDestination && missingQuote?.key === sourceKey(message.replySource.source)}

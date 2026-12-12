@@ -10,6 +10,7 @@ import { chatFromEvents, LiaisonChat, type ChatView } from '../src/dsh/chat.ts'
 import { runtimeRoutes, serveApi, type Via } from '../src/dsh/http.ts'
 import { LIAISON_SEEN_FILE, LiaisonSeen } from '../src/dsh/liaison-seen.ts'
 import { Outbox } from '../src/dsh/outbox.ts'
+import { LiaisonNotices } from '../src/dsh/liaison-notices.ts'
 import type { SessionEventLike } from '../src/dsh/ports.ts'
 
 const roots: string[] = []
@@ -179,5 +180,90 @@ describe('GET /chat/unread and POST /chat/seen', () => {
     expect((await f.call('/chat/seen?scope=brain', { at: iso(500) }, { owner: false })).status).toBe(403)
     expect((await f.call('/chat/seen?scope=brain', { at: iso(500) }, { headers: {} })).status).toBe(403)
     expect((await f.call('/chat/seen?scope=brain', { at: 'soon' })).status).toBe(400)
+  })
+})
+
+describe('发件箱留存与阅读回执', () => {
+  it('裁剪已处理记录时保留已推送未读、本地未读和已读待推送，重启后仍可读', async () => {
+    const file = join(temp(), 'ops', 'outbox.json')
+    const box = new Outbox(file)
+    box.enqueue('pushed', '已推送', new Date(1))
+    await box.dispatch(async () => {}, false)
+    box.enqueue('local', '本地', new Date(2), undefined, {localOnly:true})
+    box.enqueue('pending', '已读，待推送', new Date(3))
+    box.enqueue('done', '已处理', new Date(4), undefined, {localOnly:true})
+    box.markRead(new Set(['pending', 'done']), iso(5))
+    for (let i = 0; i < 400; i++) box.enqueue('later-' + i, '新通知', new Date(i + 10), undefined, {localOnly:true})
+    const reopened = new Outbox(file)
+    expect(reopened.get('pushed')).toMatchObject({push:'pushed', readAt:null})
+    expect(reopened.get('local')).toMatchObject({push:'local', readAt:null})
+    expect(reopened.get('pending')).toMatchObject({push:'pending', readAt:iso(5)})
+    expect(reopened.get('done')).toBeUndefined()
+    expect(reopened.enqueue('pushed', '重复', new Date(500))).toBe(false)
+    reopened.markRead(new Set(['pushed']), iso(501))
+    expect(new Outbox(file).get('local')?.readAt).toBeNull()
+  })
+})
+
+describe('接口人提醒的未读与展示窗口', () => {
+  function fixture(box: Outbox, rooms: ChatView['notices'] = [], hidden = new Set<string>()) {
+    const project = vi.fn((row: ReturnType<Outbox['recent']>[number], state: {done?:boolean}) => ({...box.forOwner(row), ...state}))
+    const source = new LiaisonNotices(box, () => rooms, () => 10_000,
+      row => hidden.has(row.key) ? undefined : {done:row.key === 'resolved'}, project)
+    const chat = new LiaisonChat({} as never, 'hq', async () => ({id:'hq',status:'idle',session:{snapshotEvents:() => []}}) as never, source)
+    return {source, chat, project}
+  }
+
+  it.each([0, 30, 31, 400, 401])('%i 条提醒时按完整可见集合计数，最早未读可定位且重启后可清除', async count => {
+    const file = join(temp(), 'ops', 'outbox.json')
+    const box = new Outbox(file)
+    const keys = Array.from({length:count}, (_, i) => 'schedule:a:' + i)
+    keys.forEach((key, i) => box.enqueue(key, '提醒 ' + i, new Date(i + 1), undefined, {localOnly:true}))
+    const {chat, project} = fixture(box)
+    expect((await chat.unread(10_000)).unread).toBe(count)
+    expect(project).not.toHaveBeenCalled()
+    box.markRead(new Set(keys.slice(1)), iso(2000))
+    expect((await chat.unread(10_000)).unread).toBe(count ? 1 : 0)
+    const page = await chat.view()
+    expect(page.notices).toHaveLength(Math.min(30, count) + Number(count > 30))
+    expect(page.notices.find(row => row.oldestUnread)?.key).toBe(keys[0])
+    expect(project).toHaveBeenCalledTimes(page.notices.length)
+    if (!count) return
+    const reopened = new Outbox(file)
+    const desktop = fixture(reopened).chat
+    expect(await desktop.unread(10_000)).toEqual({unread:1, latestAt:iso(1)})
+    const jump = await desktop.view({limit:30}, undefined, {kind:'schedule', id:keys[0]!})
+    expect(jump.notices.filter(row => row.key === keys[0])).toMatchObject([{text:'提醒 0'}])
+    reopened.markRead(new Set([keys[0]!]), iso(3000))
+    expect(await desktop.unread(10_000)).toEqual({unread:0})
+    expect((await fixture(new Outbox(file)).chat.view()).notices.some(row => row.oldestUnread)).toBe(false)
+  })
+
+  it('推送重试、工单、讨论待答、已撤权和不可见记录使用相同的去重和可见性规则', async () => {
+    const box = new Outbox(join(temp(), 'ops', 'outbox.json'))
+    box.enqueue('notice', '待推送', new Date(30))
+    await box.dispatch(async () => { throw Error('网络错误') }, false)
+    await box.dispatch(async () => {}, false)
+    expect(box.enqueue('notice', '误重试', new Date(31))).toBe(false)
+    box.enqueue('ticket', '旧工单', new Date(5), 't')
+    box.enqueue('resolved', '已经处理', new Date(6))
+    box.enqueue('private', '受限内容', new Date(7))
+    box.enqueue('room-a', '重复的旧提醒', new Date(8))
+    const rooms = [
+      {key:'room-a', at:iso(20), text:'已读待回答', readAt:iso(25), done:false},
+      {key:'room-b', at:iso(40), text:'已回答', readAt:null, done:true},
+      {key:'room-c', at:iso(50), text:'仍需决定', readAt:null, done:false},
+    ]
+    const hidden = new Set(['private'])
+    const {chat, source} = fixture(box, rooms, hidden)
+    expect(await chat.unread(10_000)).toEqual({unread:2, latestAt:iso(50)})
+    expect(source.get('private')).toBeUndefined()
+    expect((await chat.view()).notices.map(row => row.text)).not.toContain('受限内容')
+    hidden.add('notice')
+    expect((await chat.view()).notices.find(row => row.oldestUnread)?.key).toBe('room-c')
+    expect((await chat.unread(10_000)).unread).toBe(1)
+    rooms[2]!.readAt = iso(55)
+    expect(await chat.unread(10_000)).toEqual({unread:0})
+    expect(rooms[2]!.done).toBe(false)
   })
 })

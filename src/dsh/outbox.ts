@@ -104,9 +104,13 @@ export class Outbox {
     }
   }
 
+  /** Runtime can also keep an open decision after its reading receipt arrives. */
+  private keepOpen: (notice: Notice) => boolean = notice => !notice.readAt
+  retainOpen(check: (notice: Notice) => boolean) { this.keepOpen = check }
+
   private save(rows = this.notices): void {
     if (this.damaged) throw Error('发件箱损坏，请恢复备份后重启')
-    const retained = rows.filter((n, i) => i >= rows.length - KEEP || n.push === 'pending')
+    const retained = rows.filter((n, i) => i >= rows.length - KEEP || n.push === 'pending' || this.keepOpen(n))
     writeFileSync(`${this.file}.tmp`, `${JSON.stringify(retained, null, 1)}\n`)
     renameSync(`${this.file}.tmp`, this.file)
     this.notices = retained
@@ -144,6 +148,9 @@ export class Outbox {
       push: localOnly ? 'local' : 'pending', attempts: 0, ...ticketId ? { ticketId } : {}, ...details })])
     return true
   }
+
+  /** In-memory public metadata only. Private connector bodies are loaded separately via forOwner. */
+  entries(): readonly Notice[] { return this.notices }
 
   recent(limit: number): Notice[] { return this.notices.slice(-limit) }
 
