@@ -1,3 +1,4 @@
+import type {OrderResultNotice} from '../core/workspace-notices.ts'
 import type { V2Acceptance, V2Attachment, V2AttachmentRef, V2CommandRecord, V2Decision, V2Delegation, V2ExecutionView, V2Message, V2PendingApproval, V2PermissionChange, V2RunRecord, V2Session, V2SessionView, V2Workspace, V2WorkspaceView, WorkOrderOutput, WorkspaceOutput } from '../core/workspace-v2.ts'
 import type { MentionSegment } from '../core/mentions.ts'
 import { isChatInputAttachment } from '../core/chat-attachments.ts'
@@ -268,10 +269,24 @@ function outputSource(row: unknown): row is WorkOrderOutput {
     && optionalText(row.traceId) && optionalText(row.orderId) && optionalText(row.at) && optionalText(row.sessionDeletedAt)
 }
 
-export function isOrderOutputs(value: unknown, resource: string): value is Scoped & {workspaceId: string; delegationId: string; outputs: WorkOrderOutput[]} {
+export function isResultNotice(value: unknown): value is OrderResultNotice {
+  if (!value || typeof value !== 'object') return false
+  const row = value as Partial<OrderResultNotice>
+  return typeof row.id === 'string' && typeof row.orderId === 'string' && typeof row.workspaceId === 'string' &&
+    typeof row.sessionId === 'string' && typeof row.title === 'string' && typeof row.workspaceName === 'string' &&
+    typeof row.orderTitle === 'string' && typeof row.at === 'string' && typeof row.version === 'string' && typeof row.read === 'boolean' &&
+    ['report','partial','weekly'].includes(row.kind ?? '') && Array.isArray(row.attachments) && (row.orderDone === undefined || row.orderDone === true) &&
+    (row.delivery === undefined || Number.isSafeInteger(row.delivery) && row.delivery > 0) &&
+    (row.canRevise === undefined || row.canRevise === true) &&
+    [row.previous, row.supersededBy, row.traceId, row.orderDeletedAt, row.sessionDeletedAt].every(value => value === undefined || typeof value === 'string') &&
+    row.attachments.every(ref => !!ref && typeof ref.id === 'string' && typeof ref.label === 'string' && typeof ref.version === 'string')
+}
+
+export function isOrderOutputs(value: unknown, resource: string): value is Scoped & {workspaceId: string; delegationId: string; outputs: WorkOrderOutput[]; latest?: OrderResultNotice} {
   return record(value) && typeof value.scope === 'string' && typeof value.workspaceId === 'string' && typeof value.delegationId === 'string'
     && sameOrderPath(resource, value.workspaceId, value.delegationId, '/outputs') && Array.isArray(value.outputs)
     && value.outputs.every(outputSource)
+    && (value.latest === undefined || isResultNotice(value.latest) && value.latest.workspaceId === value.workspaceId && value.latest.orderId === value.delegationId)
 }
 
 /** `GET …/:w/outputs`: the workspace's delivered files, each with the orders (tags) and speakers that delivered it. */

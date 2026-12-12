@@ -46,6 +46,17 @@ describe('工单成果', () => {
     expect(html).toContain('周五简报')
     expect(html).not.toMatch(/另一场的文件|报名|试填/)
   })
+  it('opens the current delivery for revision and keeps older outputs in history', () => {
+    const latest = {id:'current', delivery:2, orderId:'d', sessionId:'s', workspaceId:'w', at, title:'报告', workspaceName:'本周',
+      orderTitle:'简报', kind:'report', version:'v2', read:false, attachments:[], canRevise:true}
+    mockReads({'/v2/workspaces/w/orders/d/outputs':{scope:'brain',workspaceId:'w',delegationId:'d',latest,
+      outputs:[{sessionId:'s',messageId:'reply',attachment:{id:'doc',label:'周五简报'}}]}})
+    const html = renderToStaticMarkup(createElement(OrderOutputs,{job:order,base:'/v2/workspaces/w',sessions:[session]}))
+    expect(html).toContain('查看第 2 版')
+    expect(html).toContain('继续修改')
+    expect(html).toContain('全部文件记录')
+    expect(html).not.toContain('<details open')
+  })
   it('lets a shared conversation write to its selected work order while a sibling is paused', () => {
     const sibling = {...order,id:'other',title:'周报校对',paused:true}
     const view: V2WorkspaceView = {scope:'brain',workspace:{id:'w',name:'本周',goal:'',owner:'接口人',createdAt:at},

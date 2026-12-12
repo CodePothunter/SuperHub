@@ -13,6 +13,7 @@ import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-member
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
+import {latestFinal} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
@@ -552,11 +553,19 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     store.assertActiveTrace(session, expected)
     const replay = !!store.receipt(mutation)
     sweepOwnerLines(session, engine.ledger.all())
-    store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId, replySource)
+    const revision = store.recordGroupSay(mutation, {...session, traceId: expected}, workOrderId, replySource,
+      coordinate && !answerTo ? {text, refs} : undefined)
     grantGroupFiles(session, workOrderId, refs)
     // The owner's words come first: a review in flight does not follow up, a waiting decision is answered.
     if (!replay) store.ownerSpoke(session.id, workOrderId)
     engine.refreshMembers()
+    if (revision && workOrderId) {
+      const pending = store.pendingGroupStarts(session.id).find(row => row.requestId === mutation.id)
+      if (pending) await postGroupStart(pending)
+      const line = engine.ledger.byRequest(mutation.id)
+      if (!line) return workspaceError(409, '本次修订已失效，请刷新工单')
+      return {session:store.session(session.workspaceId, session.id), messageId:lineId(line.seq), deliveries:engine.deliveryOf(line.seq) ?? []}
+    }
     if (coordinate && (answerTo || store.awaitingOwnerAnswer(session.id, workOrderId))) {
       const latest = engine.ledger.byRequest(mutation.id)
       if (latest) { registerOwnerLine(session, latest); return {session: store.session(session.workspaceId, session.id), messageId: lineId(latest.seq), deliveries: []} }
@@ -1085,7 +1094,12 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       // ④：交办已不带私事重拟：先给主人留说明（不写私事，带同一来源标记，按“工单 + 这次交办”去重）。
       if (start.memoryNote) engine.memoryNote({artifactId: orderArtifact(order.id) + ':' + start.requestId, artifact: start.kind === 'follow' ? '工单补充' : '工单',
         receiver: {id: 'order', name: start.memoryNote.receiver}, refs: start.memoryNote.refs, outcome: 'redraft', workOrderId: order.id})
-      if (coordinated) {
+      if (start.kind === 'revision') {
+        if (!engine.ledger.byRequest(start.requestId)) engine.stopOrder(order.id, '主人要求修订交付成果，按新要求继续。')
+        const line = engine.revision(start.handoff, start.requestId, order.id, start.inputAttachments, start.replySource)
+        registerOwnerLine(session, line)
+        learnOwnerWords(session, line)
+      } else if (coordinated) {
         const members = named && start.staffId ? [start.staffId] : [LIAISON_MEMBER_ID]
         const text = (named ? '@' + named + ' ' : '') + start.handoff
         engine.dispatchEngagement(start.requestId, members, text, order.id, {original: start.original, inputAttachments: start.inputAttachments, memoryRefs: start.memoryRefs})
@@ -1186,14 +1200,30 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
     const candidates = visible.filter(item => item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
       item.speakerId !== OWNER_ID && item.speakerId !== HOST_ID &&
-      (item.engagement?.generation === undefined || item.engagement.generation === order.generation))
+      (item.traceId ?? INITIAL_WORKSPACE_TRACE) === (engine.traceId ?? INITIAL_WORKSPACE_TRACE) &&
+      (item.engagement?.generation === order.generation || item.engagement?.generation === undefined && order.generation === 1))
     // Older coordinators omit citations. Keep other members' contributions, but not a failed attempt replaced by a resubmission.
     const latest = new Map(candidates.filter(row => row.attachments?.length || row.deliveryIssues?.length).map(row => [row.speakerId, row.seq]))
     const refs = candidates.filter(row => cited.size ? cited.has(row.seq) :
       row.attachments?.length || row.deliveryIssues?.length ? latest.get(row.speakerId) === row.seq : !!row.engagement)
-    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), refs)
+    // An explicit carry-over may use only readable files actually attached to the preceding final.
+    // Select by physical source path, never by the member's display label or by file hash alone.
+    const prior = store.revisionBase(order, engine.traceId ?? INITIAL_WORKSPACE_TRACE)
+    const inherited = new Set<string>()
+    const currentFiles = new Map(refs.flatMap(row => (row.attachments ?? []).map((file, index) => [file.path, lineId(row.seq) + '-' + index] as const)))
+    const paths = new Set(currentFiles.keys())
+    const inheritedRows = new Map<number, GroupLine>()
+    if (prior) for (const file of prior.attachments) {
+      const source = artifactLine(visible, prior, file.id)
+      if (!source || paths.has(source.path)) continue
+      paths.add(source.path)
+      inherited.add(file.id)
+      inheritedRows.set(source.line.seq, source.line)
+    }
+    const selected = new Set([...currentFiles.values(), ...inherited])
+    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), [...refs, ...inheritedRows.values()], selected)
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
-    return {refs, ...checked}
+    return {refs, inheritedRows:[...inheritedRows.values()], ...checked}
   }
 
   /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
@@ -1416,7 +1446,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (publication) {
       const traceId = engine.traceId ?? INITIAL_WORKSPACE_TRACE
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
-      const {refs, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+      const {refs, inheritedRows, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision)
       // A durable decision may be replayed after a restart or after access to the evidence was revoked.
       if (final && issues.length) {
         const reason = '交付待补齐：' + issues.slice(0, 8).join('；')
@@ -1424,10 +1454,10 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         store.closeEngagement(job.id, undefined, undefined, undefined, reason)
         return
       }
-      const index = refs.slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
+      const index = [...refs, ...inheritedRows].slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
       const summary = final && files.length && !review ? report + '\n〔仅核对文件，未独立审查内容〕' : report
       const text = index.length ? summary + '\n\n**核对记录**\n' + index.join('\n') : summary
-      const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...refs.map(item => item.memoryRefs))
+      const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...[...refs,...inheritedRows].map(item => item.memoryRefs))
       const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs, memoryRefs: deliveredRefs})
       const attachments = files.map(({id, label, version}) => ({id, label, version}))
       result = {id, workspaceId: session.workspaceId, sessionId: session.id, traceId, orderId: order.id, messageId: lineId(delivered.seq),
@@ -2444,7 +2474,12 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
 
   /** Only host-published, version-addressable outputs are carried into a private liaison reply. */
   async function liaisonOrderDocuments(workspaceId: string, orderId: string): Promise<V2DocumentReceipt[]> {
-    return (await orderOutputs(workspaceId, orderId)).toReversed().flatMap(({traceId, messageId, sessionId, sessionDeletedAt, attachment}) => {
+    const outputs = await orderOutputs(workspaceId, orderId)
+    const order = store.delegation(workspaceId, orderId)
+    const active = store.traceState({workspaceId, id:order.sessionId}).active
+    const latest = latestFinal(store.resultNotices(), orderId, order.sessionId, active)
+    return outputs.toReversed().flatMap(({traceId, messageId, sessionId, sessionDeletedAt, attachment}) => {
+      if (latest && (traceId !== active || !latest.attachments.some(file => file.id === attachment.id && file.version === attachment.version))) return []
       const {version, ...ref} = attachment
       return traceId && version ? [{traceId, messageId, sessionId, attachment: {...ref, version}, ...sessionDeletedAt && {sessionDeletedAt}}] : []
     }).slice(0, 12)
@@ -2632,6 +2667,19 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const [, , id, command, fileId] = seg
       if (!id && method === 'GET') return ok(notices.list(Number(url.searchParams.get('offset') ?? 0)))
       if (id && seg.length === 3 && method === 'GET') return ok(notices.detail(id))
+      if (id && command === 'revise' && seg.length === 4 && method === 'POST') {
+        const row = store.resultNotice(id)
+        if (!coordinate || !groups || typeof body.text !== 'string' || !body.text.trim()) return workspaceError(400, '请填写修改要求')
+        const mutation = mutationKey(seg, body)
+        const before = store.delegation(row.workspaceId, row.orderId)
+        const state = store.groupFollow('result:' + mutation.id, body.text, row.workspaceId, row.orderId, '请按主人最新要求修改并重新交付。',
+          undefined, undefined, undefined, undefined, {from:id, mutation})
+        if (before.generation !== store.delegation(row.workspaceId, row.orderId).generation) {
+          groups.loaded(row.sessionId)?.stopOrder(row.orderId, '主人要求修订交付成果，按新要求继续。')
+        }
+        void postGroupStarts(row.sessionId)
+        return ok({notice:notices.detail(row.id).notice, state})
+      }
       if (id && command === 'read' && seg.length === 4 && method === 'POST') return ok({notice:notices.read(id,body)})
       if (id && command === 'attachments' && fileId && seg.length === 5 && method === 'GET') return viewDocument({attachment:notices.attachment(id,fileId)})
       return workspaceError(404,'找不到这项交付提醒操作')
@@ -2857,7 +2905,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         return ok({workspaceId,orderId:childId,original:store.orderOriginal(workspaceId,childId)})
       }
       if (child === 'delegations' && childId && action === 'outputs' && seg.length === 6) {
-        return ok({workspaceId,delegationId:childId,outputs:await orderOutputs(workspaceId, childId)})
+        const outputs = await orderOutputs(workspaceId, childId)
+        const order = store.delegation(workspaceId, childId)
+        const trace = store.traceState({workspaceId,id:order.sessionId}).active
+        const latest = latestFinal(store.resultNotices(), childId, order.sessionId, trace)
+        return ok({workspaceId,delegationId:childId,outputs,...latest && {latest:notices.detail(latest.id).notice}})
       }
       if (child === 'delegations' && childId && action === 'outputs' && attachmentId && seg.length === 7) {
         const base = store.outputSources(workspaceId, childId)[0]

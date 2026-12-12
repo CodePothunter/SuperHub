@@ -43,7 +43,7 @@ export function deliveryPreview(content: string, limit: number) {
 }
 
 /** Never substitute the working copy or the link label for the version the member actually submitted. */
-export function checkDelivery(root: string, dir: string, terms: string, lines: readonly GroupLine[]) {
+export function checkDelivery(root: string, dir: string, terms: string, lines: readonly GroupLine[], include?: ReadonlySet<string>) {
   const issues = new Set<string>()
   const files: (V2Attachment & {version: string})[] = []
   const names = new Set<string>()
@@ -51,6 +51,8 @@ export function checkDelivery(root: string, dir: string, terms: string, lines: r
   for (const line of lines) {
     for (const issue of line.deliveryIssues ?? []) issues.add(issue)
     for (const [index, file] of (line.attachments ?? []).entries()) {
+      const id = 'g-' + line.seq + '-' + index
+      if (include && !include.has(id)) continue
       const version = file.version
       const saved = version && readKeptGroupFile(dir, version)
       if (!version || !saved || !saved.content.trim()) {
@@ -62,7 +64,7 @@ export function checkDelivery(root: string, dir: string, terms: string, lines: r
         continue
       }
       names.add(basename(file.path))
-      files.push({id:'g-' + line.seq + '-' + index, label:file.name, version, ...saved})
+      files.push({id, label:file.name, version, ...saved})
     }
   }
   for (const name of required.names) if (!names.has(name)) issues.add('缺少约定文件「' + name + '」，请提交可读文件并链接。')

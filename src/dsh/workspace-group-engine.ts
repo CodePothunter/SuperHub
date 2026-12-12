@@ -521,9 +521,9 @@ export class GroupEngine {
   }
 
   /** Store the edited words before committing the queued calls. Reopening either write can be retried independently. */
-  revision(text: string, requestId: string, workOrderId?: string, inputAttachments?: ChatInputAttachment[]) {
+  revision(text: string, requestId: string, workOrderId?: string, inputAttachments?: ChatInputAttachment[], replySource?: MessageReply) {
     if (this.retired || this.options.canStart?.() === false) throw new Error('对话版本已更新，请刷新')
-    const line = this.ledger.byRequest(requestId) ?? this.schedule.recordOwner({text, requestId, workOrderId, inputAttachments})
+    const line = this.ledger.byRequest(requestId) ?? this.schedule.recordOwner({text, requestId, workOrderId, inputAttachments, replySource})
     this.forwardEngagementOwner('edit-' + requestId, line)
     return line
   }
