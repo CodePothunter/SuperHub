@@ -33,10 +33,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.24.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.24/SuperHub-0.8.24.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.24)
+从发布页下载 [SuperHub-0.8.25.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.25/SuperHub-0.8.25.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.25)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.24.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.25.tgz
 dsh web
 ```
 
@@ -141,7 +141,7 @@ npm pack
 | 补上本期实测 8.0% | 没有指定小数位时，8.0% 与 8% 等价。第 2 版交回后由你收单。 |
 | 原文写「验收通过。仅限测试环境。」汇报却只留首句 | 在这个例子中，系统会退回补齐适用条件。不能据此判断生产环境也通过了验收。 |
 
-**修改附件时，直接写文件名。** 也可以在可单独修改的附件旁选「只补这一项」。如果还要求保留两位小数、补一句建议，系统会分别检查。工单的「交付材料」显示当前约定版本、必交文件和配图数量。正式成果单独计版。
+**只有一份必交报告时，可以直接说“请把报告里的本期超时率改为 8%”。** 有多份报告时，请指明文件名。 也可以在可单独修改的附件旁选「只补这一项」。如果还要求保留两位小数、补一句建议，系统会分别检查。工单的「交付材料」显示当前约定版本、必交文件和配图数量。正式成果单独计版。
 
 <details>
 <summary>为什么有时收到的是成员原句？会一直等核验吗？</summary>
@@ -152,7 +152,7 @@ DSH 可以建议改写，SuperHub 会对照本轮材料、当前约定和上一�
 
 </details>
 
-**0.8.24 的已知限制**　补交时只改换行或追加无关内容，模型若遗漏先前指出的限制，系统仍可能误用已撤回的结论或历史数据。重要决定请对照原始材料，尤其留意适用范围和日期。
+**补交保留已核实的限制。** 同一成员只改换行或追加无关文字时，SuperHub 会按原句和所属章节找回撤回记录、适用条件与历史归属。原文大幅改写或来源改变时，请对照原件核实关键结论。
 
 [试试四个交付场景](https://codepothunter.github.io/SuperHub/#delivery-demo) · [交付流程图](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review) · [验收规则](docs/workspace-delivery-agreement.md) · [修复进度](https://github.com/CodePothunter/SuperHub/issues/80)
 
