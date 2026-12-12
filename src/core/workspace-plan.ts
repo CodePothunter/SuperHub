@@ -1,6 +1,6 @@
 import type { V2Executor } from './workspace-v2.ts'
 
-/** The plan is a simulation. In particular, "one call per step" is not an executor guarantee. */
+/** The preview is a simulation. In particular, "one call per step" is not an executor guarantee. */
 export const planModes = { economy: '节约', balanced: '均衡', quality: '高质量', deep: '深度研究' }
 export type PlanMode = keyof typeof planModes
 export const resources = ['turns', 'calls', 'tools', 'millis', 'micros'] as const
@@ -22,6 +22,9 @@ export interface PlanMember {
   history?: { total: number; passed: number }
 }
 export interface PlanContext {
+  run?: PlanRunView
+  enabled?: boolean
+  native?: boolean
   order: string
   input: string
   turns: number
@@ -145,16 +148,16 @@ export function previewPlan(ctx: PlanContext, proposal: PlanDraft, options: Plan
     const candidates = ctx.members.filter(m => m.available && m.capabilities.includes(step.capability) &&
       (!step.write || m.capabilities.includes('项目写入')) &&
       (step.kind !== 'performance' || m.capabilities.includes('项目测试')) &&
-      !reviewers.has(m.id) && (!independent || !executors.has(m.id)))
+      !reviewers.has(m.id) && (!independent || m.executor==='dsh' && !executors.has(m.id)))
     // Keep enough independent readers available. An extra investigation should queue behind
     // a researcher instead of inadvertently using the last independent reviewer.
     const remaining = requiredReviews - reviewers.size
-    const fresh = ctx.members.filter(m => m.available && m.capabilities.includes('分析') && !executors.has(m.id) && !reviewers.has(m.id))
+    const fresh = ctx.members.filter(m => m.available && m.executor==='dsh' && m.capabilities.includes('分析') && !executors.has(m.id) && !reviewers.has(m.id))
     const hold = !independent && remaining > 0 && fresh.length <= remaining
     const score = (m: PlanMember) => {
       const n = scheduled.get(m.id) ?? 0
       const rate = m.history?.total ? m.history.passed / m.history.total : 0.5
-      return (hold && fresh.includes(m) ? -100 : 0) + (step.preferred === m.id ? 10 : 0) + rate + (options.mode === 'economy' ? Number(n>0)*2 : -n*2)
+      return (hold && fresh.includes(m) && !step.preferred ? -100 : 0) + (step.preferred === m.id ? 10 : 0) + rate + (options.mode === 'economy' ? Number(n>0)*2 : -n*2)
     }
     const member = candidates.sort((a,b) => score(b)-score(a))[0]
     const history = member?.history
@@ -198,4 +201,55 @@ export function replayDraft(input: string, proposal: unknown, directions: unknow
       directions.some(label => !draft.steps.some(s => s.kind === 'work' && s.label === label)) ||
       performance && !draft.steps.some(s => s.kind === 'performance')) throw new Error('请检查必做方向、重复项和条件加测步骤')
   return draft
+}
+
+/** Suggestions may choose from the roster and add dependencies. They cannot change
+ * authorized work, write targets or stopping conditions, nor feed one review to another. */
+export function validatePlanSuggestion(base: PlanDraft, candidate: unknown, members: string[]): PlanDraft {
+  const draft = readPlan(candidate,base.input)
+  const expected = new Map(base.steps.map(step => [step.id,step]))
+  if (draft.steps.length !== expected.size || draft.steps.some(step => {
+    const required = expected.get(step.id)
+    return !required || required.kind !== step.kind || required.label !== step.label ||
+      required.capability !== step.capability || required.material !== step.material ||
+      required.write !== step.write || required.stop !== step.stop ||
+      required.needs.some(id => !step.needs.includes(id)) ||
+      step.kind !== 'summary' && step.needs.some(id => expected.get(id)?.kind === 'review') ||
+      step.preferred !== undefined && !members.includes(step.preferred)
+  })) throw Error('请保留已确认的必做方向、授权范围、依赖、核查与汇总，并从当前名册选择成员。')
+  return draft
+}
+
+/** Owner projection. No runner credentials, paths, raw event data or conversation IDs. */
+export interface PlanRunView {
+  performanceFile?: string
+  version: number
+  input: string
+  status: 'running'|'waiting'|'completed'|'stopped'
+  reason: string
+  options: PlanOptions
+  directions: string[]
+  draft: PlanDraft
+  performance: boolean
+  hard: PlanAmounts
+  used: PlanAmounts
+  reserved: PlanAmounts
+  unknown: Resource[]
+  result?: string
+  steps: {
+    id: string
+    label: string
+    kind: PlanStep['kind']
+    state: 'pending'|'running'|'done'|'gap'|'stopped'|'skipped'|'unknown'
+    member?: string
+    reason?: string
+    attempt: number
+    startedAt?: number
+    endedAt?: number
+  }[]
+}
+
+/** Only the single project-root test named by the owner is eligible. */
+export function performanceFileName(value:unknown): value is string {
+  return typeof value === 'string' && value.length <= 200 && /^[\p{L}\d_][\p{L}\d_.-]*\.[cm]?js$/u.test(value)
 }

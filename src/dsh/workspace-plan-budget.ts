@@ -9,6 +9,8 @@ export interface PlanLimit {
   reason: string
 }
 export interface PlanAttempt {
+  performance?: true
+  performanceFile?: string
   order: string
   version: number
   step: string
@@ -20,6 +22,9 @@ export interface PlanAttempt {
   reserve: PlanAmounts
 }
 export interface PlanReceipt extends PlanAttempt {
+  done?: { seq?:number; error?:string; at:number }
+  live?:boolean
+  startedAt?:number
   key: string
   state: 'reserved' | 'dispatched' | 'unknown' | 'settled' | 'void'
   callId?: string
@@ -30,9 +35,20 @@ export interface PlanReceipt extends PlanAttempt {
   result?: string
 }
 export interface PlanBudget {
+  runs?: import('./workspace-plan-run.ts').PlanRun[]
+  requests?: {id:string; hash:string; order:string; proposal?:import('../core/workspace-plan.ts').PlanDraft; planning?:string;
+    /** Validated inputs for verifying a native receipt across a crash. Never store the private prompt. */
+    planningDraft?:import('../core/workspace-plan.ts').PlanDraft}[]
   limits: PlanLimit[]
   receipts: PlanReceipt[]
 }
+
+/** Planning precedes the first PlanRun, so it must participate in startup on its own. */
+export function pendingProposals(book?:PlanBudget) {
+  return book?.requests?.filter(req => req.planning && !req.proposal && book.receipts.some(r =>
+    r.key===req.planning && r.order===req.order && r.kind==='planning' && r.state!=='void' && !r.done?.error)) ?? []
+}
+
 export type PlanCheck = {
   member: string; input: string; available: boolean; authorized: boolean
   guarantees: readonly Resource[]
@@ -133,6 +149,6 @@ export function planResult(book: PlanBudget, order: string, step: string, input:
 export type PlanEvent =
   | { type: 'revise'; limit: PlanLimit }
   | { type: 'reserve'; row: PlanAttempt; current: PlanCheck }
-  | { type: 'dispatch'; key: string; current: PlanCheck; triggerSeq: number }
+  | { type: 'dispatch'; key: string; current: PlanCheck; triggerSeq: number; note?:string }
   | { type: 'unknown' | 'stop'; key: string }
   | { type: 'settle'; key: string; actual: PlanAmounts; actions: number; result?: string }

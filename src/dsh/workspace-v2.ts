@@ -16,6 +16,7 @@ import type { V2Attachment, V2DocumentReceipt } from '../core/workspace-v2.ts'
 import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
 import { json, type Route } from './http.ts'
 import { previewPlan, replayDraft, type PlanOptions } from '../core/workspace-plan.ts'
+import { WorkspacePlanDispatch, type PlanOperation } from './workspace-plan-dispatch.ts'
 import { orderPlanContext } from './workspace-plan.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
@@ -103,6 +104,7 @@ interface Options {
   coordinate?: EngagementCoordinator
   wording?: WordingReviewer
   agreementReader?: AgreementReader
+  planNative?: import('./workspace-plan-dispatch.ts').PlanNativePort
   reportChecks?: Pick<import('./workspace-native-report.ts').WorkspaceReportChecks,'collect'>
   /**
    * A staff member's model and reasoning effort checked against the DSH catalog (as for global role cards): a field
@@ -227,7 +229,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ syncPractices, wording, agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ planNative, syncPractices, wording, agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -368,6 +370,9 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
   /** Owner words being read by the liaison, by request: a retry of the same words waits for the same reading. */
   const judging = new Map<string, Promise<Awaited<ReturnType<typeof judgeCommand>>>>()
   const shown = (order: V2Delegation) => store.present(order, timeZone, now?.())
+  const plans=groups && new WorkspacePlanDispatch({groups,store,native:planNative,signal:reviews.signal,show:shown,
+    requiredReviews:(order,engine)=>reviewPreference(reportWords(order,engine)) ? 2 : 0,
+    publish:publishPlan})
   /** One reminder per order and turn; a failing outbox never blocks the order's own record. */
   function tell(kind: 'done' | 'stalled', order: Pick<V2Delegation, 'id' | 'workspaceId'>, turnId: string, text: string) {
     try { remind?.('workspace-' + kind + ':' + order.id + ':' + turnId, text, {workspaceId: order.workspaceId, orderId: order.id}, kind === 'done' ? {localOnly: true} : undefined) }
@@ -860,7 +865,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
    * (its `StaffContext` token), and a call on an order uses one turn of the order's budget (refused when it is used up,
    * or the order is finished, cancelled or paused).
    */
-  function admitCall(session: V2Session, call: {member: {id: string; name: string; token?: string}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
+  function admitCall(session: V2Session, call: {planKey?:string; member: {id: string; name: string; token?: string}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
     if (disposed) return '工作区运行环境已切换'
     const deleted = store.deletedReason(session.workspaceId, session.id, call.workOrderId)
     if (deleted) return deleted
@@ -871,7 +876,11 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       try { context = staff.context(session.workspaceId, call.member.id) } catch { return call.member.name + ' 已不在本工作区' }
       try { staff.assertCurrent({...context, token: call.member.token ?? context.token}) } catch { return call.member.name + ' 可见的资料刚刚变了，这一次没有叫它，请再叫一次' }
     }
-    if (call.workOrderId) return store.chargeGroupCall(session.workspaceId, session.id, call.workOrderId,call.requestId,call.callId)
+    if (call.workOrderId) {
+      if (!call.planKey && plans?.owns(groups?.loaded(session.id),call.workOrderId) &&
+          !store.isWaitHandoff(call.workOrderId,call.requestId)) return '本单由已确认的分工计划派发，请在工单中调整。'
+      return store.chargeGroupCall(session.workspaceId, session.id, call.workOrderId,call.requestId,call.callId,call.planKey)
+    }
   }
   /** What a group's scheduler did: hold the liaison's order batches for review; tell the owner about calls that stopped short. */
   function groupEffects(session: V2Session, effects: readonly GroupEffect[], engine: GroupEngine) {
@@ -904,6 +913,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
   /** Orders whose members all handed back are waiting again (shown on the order). */
   function groupChanged(session: V2Session, engine: GroupEngine) {
     if (disposed || store.deletedReason(session.workspaceId, session.id)) return
+    plans?.changed(session,engine)
     try { store.settleGroupOrders(session.workspaceId, session.id, engine.busyOrders()) } catch { /* shown again after the next change */ }
     try { publishGroup(session, engine.ledger.all()) } catch { /* published on the next change or collect */ }
     if (coordinate && !session.closed) {
@@ -928,7 +938,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     const outcomes = lines.flatMap(line => {
       const delivery = formal.get(lineId(line.seq))
       const isDelivery = !!delivery && delivery.workspaceId === workspaceId && delivery.sessionId === sessionId && delivery.orderId === line.workOrderId
-      if (line.deliveryIssues?.length || delivery?.incomplete || delivery?.supersededBy || line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
+      if (line.planKey || line.deliveryIssues?.length || delivery?.incomplete || delivery?.supersededBy || line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
         || line.seq <= from && !isDelivery || [LIAISON_MEMBER_ID, OWNER_ID, HOST_ID].includes(line.speakerId)) return []
       const id = memberCompletionEvidenceId(sessionId, line, isDelivery)
       return id ? [{line, id, callId: line.memberCallId}] : []
@@ -1016,7 +1026,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     let oldVersions: Map<string, string> | undefined
     let base: string | undefined
     try { base = realpathSync(groups!.workDir(session)) } catch { base = undefined }
-    const rows: GroupResultLine[] = lines.flatMap(line => line.seq > from && (since === undefined || Date.parse(line.at) >= since)
+    const rows: GroupResultLine[] = lines.flatMap(line => !line.planKey && line.seq > from && (since === undefined || Date.parse(line.at) >= since)
       && (line.kind === 'message' || line.kind === 'progress') && line.ref === undefined && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID
       && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId,
         deliveryIssues: line.attachments?.length || /^(?:#{1,3}\s+)?工单回报/.test(line.text.trim()) || line.text.includes('```chief-report')
@@ -1242,6 +1252,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         return order.reporting && !orderEnded(order) && !order.paused ? {generation: order.generation} : undefined
       } catch { return undefined }
     }}),
+    canRunPlan: (session,engine,id,key,member)=>plans?.allowed(session,engine,id,key,member) ?? false,
     admit: (session, call) => admitCall(session, call),
     pickedUp: (...args)=>store.acceptHandoff(...args),
     onEffects: (session, effects, engine) => groupEffects(session, effects, engine),
@@ -1331,7 +1342,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     if (last <= from) return
     const active = store.traceState(session).active
     const jobs = lines.flatMap((line): EngagementJob[] => {
-      if (line.seq <= from || (!line.engagement && !line.ownerQuestionCheck) || (line.traceId ?? INITIAL_WORKSPACE_TRACE) !== active) return []
+      if (line.planKey || line.seq <= from || (!line.engagement && !line.ownerQuestionCheck) || (line.traceId ?? INITIAL_WORKSPACE_TRACE) !== active) return []
       const source = line.engagement
       return [{id: 'handoff-' + workspaceFingerprint([session.id,line.seq]).slice(0, 40), workspaceId: session.workspaceId,
         sessionId: session.id, traceId: active, seq: line.seq, orderId: line.workOrderId, generation: source?.generation,
@@ -1459,16 +1470,17 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     }
   }
 
-  function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision, settled:number) {
+  function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision, settled:number, planSources?:Set<number>) {
     const partial = decision.kind === 'continue' || decision.final === false
     const report = decision.kind === 'continue' ? decision.report : decision.text
     const draft = {...decision,text:report}
     const cited = new Set(decision.evidenceSeqs)
     const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
-    const candidates = visible.filter(item => item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
+    const candidates = visible.filter(item => (planSources ? planSources.has(item.seq) && item.planKey : !item.planKey) &&
+      item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
       item.speakerId !== OWNER_ID && item.speakerId !== HOST_ID &&
       (item.traceId ?? INITIAL_WORKSPACE_TRACE) === (engine.traceId ?? INITIAL_WORKSPACE_TRACE) &&
-      (item.engagement?.generation === order.generation || item.engagement?.generation === undefined && order.generation === 1))
+      (planSources || item.engagement?.generation === order.generation || item.engagement?.generation === undefined && order.generation === 1))
     // Older coordinators omit citations. Keep other members' contributions, but not a failed attempt replaced by a resubmission.
     const latest = new Map(candidates.filter(row => row.attachments?.length || row.deliveryIssues?.length).map(row => [row.speakerId, row.seq]))
     const refs = candidates.filter(row => cited.size ? cited.has(row.seq) : partial ? row.seq === settled :
@@ -1610,6 +1622,66 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       ...(activeLinks?.length ? [activeLinks] : []),
       refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
     return {refs, execution, statementSources, inheritedRows:[...inheritedRows.values()], presentation, binding, constraints, ...checked}
+  }
+
+  /** The summary is a proposal, never its own supporting evidence. Reuse the
+   * publication check against just the current, authorized research receipts. */
+  function publishPlan({engine,session,run}:PlanOperation,sources:GroupLine[],summary:GroupLine,
+    claim:import('./workspace-plan-budget.ts').PlanReceipt,partial:boolean) {
+    const order=store.delegation(session.workspaceId,run.order)
+    const traceId=engine.traceId ?? INITIAL_WORKSPACE_TRACE
+    const pending='计划依据或工单范围发生变化，请重新确认。'
+    if (!claim.callId || !groups || summary.planKey!==claim.key || summary.memoryRefs?.length ||
+        summary.experienceRefs?.length || run.generation!==order.generation ||
+        !engine.projectLiaisonHistory([summary],run.trigger,order.id).length) return {issue:pending}
+    const sourceIds=sources.map(row=>row.seq)
+    const settled=sources.at(-1)!.seq
+    const check=(text:string)=>{
+      const decision:EngagementDecision={kind:'deliver',text,final:!partial,evidenceSeqs:sourceIds}
+      return deliveryEvidence(session,engine,order,run.trigger,decision,settled,new Set(sourceIds))
+    }
+    const plain=(line:GroupLine)=>line.text.trim().replace(/^(?:工单回报|阶段回报)\s*\n/,'')
+    let report=partial ? sources.map(plain).join('\n') : plain(summary)
+    let proof=check(report)
+    // A valid quote from one contributor cannot stand for all directions.
+    // The host may restore original text but must verify the replacement too.
+    const covered=()=>run.steps.filter(row=>row.kind==='work' && row.state==='done').every(row=>
+      sources.some(s=>s.planKey===row.key && proof.statementSources.some(w=>w.seq===s.seq)))
+    if ((proof.presentation.length || !covered()) && !proof.issues.length) {
+      report=sources.map(plain).join('\n')
+      proof=check(report)
+    }
+    const issue=proof.issues[0] ?? proof.presentation[0]
+    if (issue || !report) return {issue:issue || '没有可核对的研究结果。'}
+    if (!covered()) return {issue:'汇总仍缺少可核对的研究方向。'}
+    const checkpoint=partial ? 'plan-'+run.version : 'final'
+    if (partial) {
+      const missing=run.steps.filter(s=>['gap','stopped','unknown'].includes(s.state))
+      report+='\n\n尚未完成的工作包括'+missing.map(s=>s.label+'（'+s.reason+'）').join('、')+'。'
+    }
+    const reviews=run.steps.filter(row=>row.kind==='review' && row.state==='done')
+    if (reviews.some(r=>!r.member || run.steps.some(s=>s!==r && s.member===r.member && s.state==='done'))) {
+      return {issue:'独立核查与执行者存在重合，请重新分工。'}
+    }
+    if (!partial && (reviews.length<run.options.reviews || reviewScope(order,engine,proof.refs,proof.files).required &&
+      (reviews.length<2 || proof.files.length))) return {issue:'尚缺约定要求的独立核查或文件核查依据。'}
+    const id=workspaceFingerprint([scope,session.id,order.id,order.generation,checkpoint,...traceId===INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
+    const index=[...sources.map(line=>'- 群消息 #'+line.seq+' · '+line.author),...proof.execution.records,...sourceRecord(proof.statementSources)]
+    if (reviews.length) index.push('- 已完成 '+reviews.length+' 次独立核查。')
+    const text=report+'\n\n**核对记录**\n'+index.join('\n')
+    const prior=engine.ledger.byRef('delivery-'+id)
+    if (prior && prior.text!==text) return {issue:pending}
+    const attachments=proof.files.map(({id,label,version})=>({id,label,version}))
+    const delivered=engine.note({speaker:'liaison',ref:'delivery-'+id,workOrderId:order.id,text})
+    const result:StoredResult={id,workspaceId:session.workspaceId,sessionId:session.id,traceId,orderId:order.id,
+      messageId:lineId(delivered.seq),title:partial?'阶段回报':'工单回报',at:delivered.at,read:false,kind:partial?'partial':'report',
+      requestId:'checkpoint:'+order.generation+':'+checkpoint,version:workspaceFingerprint([text,attachments]),text,attachments}
+    const saved=partial ? store.publishPlanPartial(result,claim.key,claim.callId,run.generation)
+      : store.publishPlanResult(result,claim.key,claim.callId,run.generation)
+    if (!saved) return {issue:pending}
+    // No speculative learning calls on a budgeted dispatch. Adoption is observed separately.
+    if (!partial) learnResult(result,true)
+    return {id}
   }
 
   /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
@@ -3332,9 +3404,24 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       // A preview must never boot an executor, initialize a dialogue or consume a turn.
       const order = shown(store.delegation(workspaceId,childId))
       const session = store.traceBinding(store.session(workspaceId,order.sessionId))
-      const plan = orderPlanContext(order,session,store.view(workspaceId),roster(session) ? groups : undefined)
+      const plan = roster(session) && plans ? plans.view(session,order) :
+        orderPlanContext(order,session,store.view(workspaceId),undefined,false,store.planDependency(order))
       if (method === 'GET') return ok({plan})
-      if (method !== 'POST' || body.action !== 'preview') return workspaceError(400,'只支持计划预览')
+      if (method !== 'POST') return workspaceError(400,'请选择计划操作')
+      if (body.action!=='preview') {
+        if (!plans || !plan.enabled) return workspaceError(409,'仅支持当前工作区的群工单。')
+        const mutation=mutationKey(seg,body)
+        if (!['start','stop','resume','revise','propose'].includes(body.action as string)) return workspaceError(400,'请选择有效的分工操作')
+        store.writable(workspaceId)
+        const engine=await groupEngine(session)
+        try {
+          const proposal=await plans.command(session,engine,childId,mutation,body)
+          return ok({plan:plans.view(session,shown(store.delegation(workspaceId,childId))),...proposal && {proposal}})
+        } catch (error) {
+          if (error && typeof error==='object' && 'status' in error) throw error
+          return workspaceError(400,error instanceof Error && !('code' in error) ? error.message : '分工暂时无法执行，请核对后重试。')
+        }
+      }
       try {
         const draft = replayDraft(plan.input,body.proposal,body.directions,body.performance)
         const preview = previewPlan(plan,draft,body.options as PlanOptions)
@@ -3735,6 +3822,10 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     // yet in their group are posted.
     if (groups) void groups.boot().then(async () => {
       if (disposed) return
+      for (const session of store.rosterSessions()) {
+        const engine=groups.loaded(session.id)
+        if (engine?.started) plans?.changed(session,engine)
+      }
       await Promise.all([
         postGroupStarts(),
         ...store.pendingLiaisonDialogues().filter(row => !archived(row.workspaceId) && !store.deletedReason(row.workspaceId, row.sessionId))

@@ -7,6 +7,7 @@ import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import { memoryFileMarks } from '../src/dsh/memory-file-marks.ts'
 import { GroupEngine, GROUP_ADMIN_NOTE, GROUP_DELIVERY, linkedGroupFiles, memberIdentity, memberPrompt, type GroupEngineOptions } from '../src/dsh/workspace-group-engine.ts'
 import { groupRoster, GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from '../src/dsh/workspace-group-members.ts'
+import {planKey} from '../src/dsh/workspace-plan-budget.ts'
 import { GROUP_LIMITS, type GroupEffect } from '../src/dsh/workspace-group-scheduler.ts'
 import { MEMORY_BINDING, type MemoryRef, type MemoryTurnContext } from '../src/core/personal-memory.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
@@ -61,7 +62,7 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'>; dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'>; dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
@@ -1165,7 +1166,6 @@ it.each(['delivered','revoked','failed'])('group handoff acknowledges only the d
 })
 
 it('预留后重启可以恢复，派发后重启不重复外发，同一个持久回执只落一次', async () => {
-  const {planKey} = await import('../src/dsh/workspace-plan-budget.ts')
   const initial = setup()
   await initial.engine.start()
   const line = initial.engine.note({speaker:'liaison',workOrderId:'order',text:'评估现有公开材料'})
@@ -1189,4 +1189,202 @@ it('预留后重启可以恢复，派发后重启不重复外发，同一个持�
   expect(reboot.engine.replayPlan(event)).toBe('dispatched')
   await flush()
   expect(reboot.dsh.count('res')).toBe(0)
+})
+
+describe('工单分工的真实成员回合', () => {
+  async function plan(options: Parameters<typeof setup>[0] = {}) {
+    const t = setup(options)
+    await t.engine.start()
+    const line = t.engine.note({speaker:'liaison',workOrderId:'order',text:'只核对公开资料',ref:'handoff-placeholder'})
+    const limit = {version:1,order:'order',slots:2,hard:{turns:2},reason:'两次独立研究'}
+    t.engine.replayPlan({type:'revise',limit})
+    const prepare = (member='res') => {
+      const row = {order:'order',version:1,step:member,member,attempt:1,input:'v1',kind:'work' as const,reserve:{turns:1}}
+      const current = {member,input:'v1',authorized:true,available:true,guarantees:['turns'] as const}
+      expect(t.engine.replayPlan({type:'reserve',row,current})).toBe('reserved')
+      return {type:'dispatch' as const,key:planKey(row),triggerSeq:line.seq,current,note:'单独核查技术风险'}
+    }
+    const event = prepare()
+    const path = join(t.dir,'group','scheduler.json')
+    return {...t,limit,event,path,prepare}
+  }
+
+  it('启用工单记忆时计划也不预加载私人背景，实际读取带标记文件后仍保留标记', async () => {
+    const fake = fakeMemory(new Set(['res','liaison']))
+    const dir = temp(), files = memoryFileMarks(join(dir,'marks.json'))
+    const roster = ROSTER.map(row => ({...row,memories:['私人经验']}))
+    const t = await plan({dir,roster,memory:fake.memory,memoryInOrders:()=>true,memoryFiles:files})
+    const path = join(dir,'project','quote.md')
+    mkdirSync(join(dir,'project'),{recursive:true})
+    writeFileSync(path,'报价单')
+    files.mark([path],fake.refs)
+    t.engine.ledger.say({kind:'message',speakerId:'owner',author:'我',text:'私有交办资料',workOrderId:'order',memoryRefs:fake.refs})
+    expect(t.engine.replayPlan(t.event)).toBe('dispatched')
+    const {call,sink} = t.dsh.last('res')
+    expect(fake.prepared).toHaveLength(0)
+    expect(call.memory).toBeUndefined()
+    expect(call.member.memories).toBeUndefined()
+    expect(call.identity+call.prompt+call.recap?.()).not.toMatch(/私人经验|私有交办资料/)
+    sink.tool(call.callId,{name:'read',team:false,args:JSON.stringify({path})})
+    sink.finished(call.callId,{text:'已读取报价单。',toolCalls:1,status:'completed'})
+    expect(t.engine.ledger.all().at(-1)?.memoryRefs).toEqual(fake.refs)
+    expect(fake.stamped.at(-1)?.refs).toEqual(fake.refs)
+  })
+
+  it('按尝试认领，不复用到件或参与旧协调，成员中的 @ 不再派人，正式材料有唯一账本引用', async () => {
+    const admits: unknown[] = []
+    const t = await plan({handoff:{admit:call=>{admits.push(call);return undefined},engage:()=>({generation:1})}})
+    expect(t.engine.replayPlan(t.event)).toBe('dispatched')
+    const {call,sink} = t.dsh.last('res')
+    expect(admits).toMatchObject([{planKey:t.event.key,callId:call.callId,workOrderId:'order',requestId:undefined}])
+    expect(call.prompt).toContain(t.event.note)
+    sink.stepped(call.callId,'@谋士 麻烦帮忙')
+    sink.tool(call.callId,{name:'read',team:false})
+    sink.finished(call.callId,{text:'技术结论：@谋士 成本为 30 元。',toolCalls:1,status:'completed',
+      planUsage:{tools:1,calls:4,actions:1}})
+    sink.finished(call.callId,{text:'迟到结果',toolCalls:4,status:'completed'})
+    const last = t.engine.ledger.all().at(-1)!
+    expect(last).toMatchObject({memberCompleted:true,memberCallId:call.callId,planKey:t.event.key,mentions:[]})
+    expect(last.engagement).toBeUndefined()
+    expect(t.dsh.calls).toHaveLength(1)
+    expect(t.engine.ledger.all()).toHaveLength(2)
+    expect(t.engine.planBook().receipts[0]).toMatchObject({
+      state:'settled',result:String(last.seq),actual:{turns:1,tools:1,calls:4},actions:1,done:{seq:last.seq}})
+    expect(t.engine.replayPlan(t.event)).toBe('settled')
+  })
+
+  it.each(['收到，我现在开始排查。','还在处理中，稍后交稿。'])('成员承诺「%s」不隐式续推也不算交付，计划预留和工单回合仍然可对账', async text => {
+    const t = await plan()
+    t.engine.replayPlan(t.event)
+    const {call,sink} = t.dsh.last('res')
+    sink.finished(call.callId,{text,toolCalls:0,status:'completed'})
+    expect(t.dsh.continued).toHaveLength(0)
+    expect(t.engine.planBook().receipts[0]).toMatchObject({state:'settled',done:{error:expect.any(String)},actual:{turns:1}})
+    expect(t.engine.planBook().receipts[0]?.result).toBeUndefined()
+  })
+
+  it.each([false,true])('派发落盘后断电，只重启尚未认领的原调用（已认领 %s）', async claimed => {
+    const t = await plan()
+    t.engine.replayPlan(t.event)
+    const prior = t.dsh.last('res').call
+    t.engine.dispose()
+    const reopened = setup({dir:t.dir,handoff:{planClaimed:()=>claimed}})
+    await reopened.engine.start()
+    expect(reopened.dsh.calls.map(c=>c.callId)).toEqual(claimed ? [] : [prior.callId])
+    expect(reopened.engine.replayPlan(t.event)).toBe(claimed ? 'unknown' : 'dispatched')
+    expect(reopened.engine.planBook().receipts[0]?.callId).toBe(prior.callId)
+    expect(reopened.dsh.calls).toHaveLength(claimed ? 0 : 1)
+  })
+
+  it('账本已追加但结算没落盘时重启只补结算，不能重复派发', async () => {
+    const t = await plan()
+    t.engine.replayPlan(t.event)
+    const before = readFileSync(t.path)
+    const {call,sink} = t.dsh.last('res')
+    sink.finished(call.callId,{text:'可用结论：延迟 32ms。',status:'completed',toolCalls:1,planUsage:{tools:1,calls:2,actions:1}})
+    t.engine.dispose()
+    writeFileSync(t.path,before)
+    const recovered = setup({dir:t.dir,handoff:{planClaimed:()=>true}})
+    await recovered.engine.start()
+    expect(recovered.engine.planBook().receipts[0]).toMatchObject({state:'settled',done:{seq:2},actual:{calls:2},actions:1})
+    expect(recovered.engine.replayPlan(t.event)).toBe('settled')
+    expect(recovered.dsh.calls).toHaveLength(0)
+    expect(recovered.dsh.reattached).toHaveLength(0)
+  })
+
+  it.each(['单独停止','超时','改版'])('%s 后迟到的结果仅计用量，其他分支不受单支停止影响', async action => {
+    let now = 500
+    const t = await plan({now:()=>now})
+    t.engine.replayPlan(t.event)
+    const first = t.dsh.last('res')
+    first.sink.tool(first.call.callId,{team:false,name:'read'})
+    if (action==='改版') t.engine.replayPlan({type:'revise',limit:{...t.limit,version:2}})
+    if (action==='超时') {
+      now += GROUP_LIMITS.workGraceMs
+      t.engine.tick()
+      now += GROUP_LIMITS.replyTimeoutMs
+      t.engine.tick()
+    }
+    if (action==='单独停止') {
+      t.engine.replayPlan(t.prepare('adv'))
+      t.engine.replayPlan({type:'stop',key:t.event.key})
+      const other = t.dsh.last('adv')
+      other.sink.finished(other.call.callId,{text:'第二支依据仍有效',status:'completed',toolCalls:0})
+      expect(t.engine.planBook().receipts[1]?.result).toBeDefined()
+    }
+    expect(t.dsh.cancelled).toEqual([first.call.callId])
+    expect(t.engine.planBook().receipts[0]).toMatchObject({state:'unknown',stopped:true})
+    first.sink.finished(first.call.callId,{text:'过期回报',status:'completed',toolCalls:2,planUsage:{calls:3,tools:2,actions:1}})
+    expect(t.engine.planBook().receipts[0]).toMatchObject({state:'settled',stopped:true,actions:1,actual:{calls:3,tools:2}})
+    expect(t.engine.planBook().receipts[0]?.result).toBeUndefined()
+    expect(t.lines().join('')).not.toContain('过期回报')
+  })
+
+  it('分工运行时排队的普通请求在局部停止后可以继续，计划结果不进入新对话', async () => {
+    const t = await plan()
+    t.engine.replayPlan(t.event)
+    const {call,sink}=t.dsh.last('res')
+    t.engine.ownerSay('@研究员 查询天气',{workOrderId:'other'})
+    expect(t.dsh.calls).toHaveLength(1)
+    t.engine.replayPlan({type:'stop',key:t.event.key})
+    expect(t.dsh.calls).toHaveLength(2)
+    expect(t.dsh.last('res').call.planKey).toBeUndefined()
+    expect(t.dsh.last('res').call.prompt).not.toContain(t.event.note)
+    sink.finished(call.callId,{text:'迟到结论。',status:'completed',toolCalls:1})
+    expect(t.lines().join('')).not.toContain('迟到结论。')
+  })
+
+  it.each(['停止','重启时撤权'])('%s 后未收到执行器确认，恢复只做消耗核账和取消，绝不重新启动或采纳迟到输出', async action => {
+    const t = await plan()
+    t.engine.replayPlan(t.event)
+    const {callId} = t.dsh.last('res').call
+    t.engine.sessions.setLive(callId,{memberId:'res',session:'native-res',request:'issued',push:1})
+    if (action==='停止') t.engine.replayPlan({type:'stop',key:t.event.key})
+    t.engine.dispose()
+    const dsh = new FakeRunner()
+    dsh.alive.add(callId)
+    const restored = setup({dir:t.dir,dsh,handoff:{canRunPlan:()=>action==='停止'}})
+    await restored.engine.start()
+    expect(dsh.reattached[0]?.group.canStart?.()).toBe(false)
+    expect(dsh.calls).toHaveLength(0)
+    expect(dsh.cancelled).toEqual([callId])
+    expect(restored.engine.planBook().receipts[0]?.state).toBe('unknown')
+    dsh.sinks.get(callId)!.finished(callId,{text:'迟到的结果',status:'completed',toolCalls:1,planUsage:{tools:1,calls:2,actions:1}})
+    const receipt=restored.engine.planBook().receipts[0]
+    expect(receipt).toMatchObject({state:'settled',stopped:true,actual:{calls:2,tools:1},actions:1})
+    expect(receipt?.result).toBeUndefined()
+    expect(restored.engine.sessions.live(callId)).toBeUndefined()
+    expect(restored.engine.ledger.all()).toHaveLength(1)
+  })
+
+  it('拒绝未认领的操作，已在跑时撤权也不接纳该结果', async () => {
+    let allowed = false
+    const t = await plan({handoff:{canRunPlan:()=>allowed}})
+    t.engine.replayPlan(t.event)
+    await flush()
+    expect(t.engine.planBook().receipts[0]?.state).toBe('void')
+    expect(t.dsh.calls).toHaveLength(0)
+    allowed=true
+    t.engine.replayPlan(t.prepare('adv'))
+    const {call,sink} = t.dsh.last('adv')
+    allowed=false
+    expect(call.group.canStart?.()).toBe(false)
+    sink.finished(call.callId,{text:'已撤权的回报',toolCalls:1,status:'completed'})
+    expect(t.engine.planBook().receipts[1]).toMatchObject({state:'settled',done:{error:expect.any(String)}})
+    expect(t.engine.ledger.all()).toHaveLength(1)
+  })
+
+  it('预留和派发同属单写快照，写入失败无启动效果，空操作不触发重复推进', async () => {
+    let changes=0
+    const t = await plan({handoff:{onChange:()=>{changes++}}})
+    const before = changes
+    const book = t.engine.editPlan(value=>value)
+    book.receipts.length = 0
+    expect(t.engine.planBook().receipts).toHaveLength(1)
+    expect(changes).toBe(before)
+    mkdirSync(t.path+'.tmp')
+    expect(()=>t.engine.replayPlan(t.event)).toThrow()
+    expect(t.engine.planBook().receipts[0]?.state).toBe('reserved')
+    expect(t.dsh.calls).toHaveLength(0)
+  })
 })

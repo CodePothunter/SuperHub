@@ -105,6 +105,8 @@ export interface MemberInputs {
 export const memberInputs = (input: MemberInputs): ChatInputAttachment[] => [...input.inputAttachments ?? [], ...input.readAttachments ?? []]
 
 export interface MemberCall extends MemberInputs {
+  planKey?: string
+  performanceFile?: string
   callId: string
   group: GroupContext
   member: GroupRosterMember
@@ -138,7 +140,7 @@ export interface MemberWords extends MemberInputs { id: string; text: string
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
 
-export interface MemberFinish { nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
+export interface MemberFinish { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {
@@ -290,7 +292,10 @@ export const seenMemories = (binding: Pick<MemberSessionBinding, 'memories'> | u
   [...new Set([...fresh ? [] : binding?.memories ?? [], ...memoryMarks(member.memories)])]
 /** 正在跑的一回合投递了什么：DSH 会话里那条请求的 id，第几次推送，以及已经转给调度器的最后一个会话事件序号。 */
 export interface LiveInputSteer { request: string; id: string; refs: ChatInputAttachment[] }
-export interface LiveCallBinding { memberId: string; session: string; request: string; push: number; eventSeq?: number; at: string; inputAttachments?: ChatInputAttachment[]; inputSteers?: LiveInputSteer[]; experience?: ExperienceRef[]
+export interface LiveCallBinding {
+  /** Persist the one authorized invocation before starting a performance test. */
+  performanceStarted?: true
+  memberId: string; session: string; request: string; push: number; eventSeq?: number; at: string; inputAttachments?: ChatInputAttachment[]; inputSteers?: LiveInputSteer[]; experience?: ExperienceRef[]
   /** 这一回合放进请求的个人记忆版本和回合号：重启续上后照样给它的发言盖章。 */
   memory?: MemoryRef[]; memoryTurn?: string }
 interface MembersFile { version: 1; members: Record<string, MemberSessionBinding>; live: Record<string, LiveCallBinding>; orders?: Record<string, MemberSessionBinding> }

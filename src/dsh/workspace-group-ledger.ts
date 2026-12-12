@@ -1,3 +1,4 @@
+import {confirmedRisk,type PerformanceRisk} from './workspace-plan-finding.ts'
 import {validExecution} from './workspace-native-execution.ts'
 /**
  * 一场工作区群聊的账本：群目录下只追加的 `ledger.jsonl`，一行一条，序号 `seq` 从 1 单调递增，旧行永不改写。
@@ -67,6 +68,11 @@ export interface GroupLine {
   engagement?: { callId: string; triggerSeq: number; generation?: number; answerTo?: string; memberId?: string; by?: string }
   /** Host attribution for posted member replies, including in groups without a coordinator. */
   memberCallId?: string
+  /** A plan result can only be used through its matching dispatch receipt. */
+  planKey?: string
+  planRisk?: PerformanceRisk
+  /** Terminal counters for a crash between the ledger append and the scheduler commit. */
+  planUsage?: {tools: number; calls?: number; actions?: number}
   nativeTurn?: import('./workspace-native-report.ts').NativeTurn
   /** The reply is the substantive result of a normally completed call. */
   memberCompleted?: true
@@ -138,6 +144,11 @@ function validLine(value: unknown): value is GroupLine {
     && (line.replySource === undefined || line.speakerId === 'owner' && isMessageReply(line.replySource))
     && optionalString(line.traceId)
     && optionalString(line.memberCallId)
+    && (line.planRisk === undefined || line.planKey !== undefined && typeof line.text==='string' && confirmedRisk(line.text,line.planRisk))
+    && (line.planKey === undefined && line.planUsage === undefined ||
+      typeof line.planKey === 'string' && !!line.planKey && line.memberCompleted === true && !!line.workOrderId &&
+      !!line.planUsage && typeof line.planUsage === 'object' && 'tools' in line.planUsage &&
+      Object.values(line.planUsage).every(n => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0))
     && (line.memberCompleted === undefined || line.memberCompleted === true && line.kind === 'message' && !!line.memberCallId)
     && (line.ownerQuestionCheck === undefined || line.ownerQuestionCheck === true && line.memberCompleted === true &&
       line.replyTo !== undefined && line.workOrderId === undefined && line.engagement === undefined && line.ref === undefined)
@@ -251,6 +262,9 @@ export class GroupLedger implements GroupSay {
         ...(input.speakerId === 'owner' && input.engagement.triggerSeq === minimum && {triggerSeq: seq}) } },
       ...input.nativeTurn && {nativeTurn:structuredClone(input.nativeTurn)},
       ...input.memberCallId && { memberCallId: input.memberCallId },
+      ...input.planKey && {planKey: input.planKey},
+      ...input.planRisk && {planRisk:{...input.planRisk}},
+      ...input.planUsage && {planUsage: {...input.planUsage}},
       ...input.memberCompleted && { memberCompleted: input.memberCompleted },
       ...input.ownerQuestionCheck && { ownerQuestionCheck: input.ownerQuestionCheck },
       ...input.experienceRefs && { experienceRefs: input.experienceRefs.map(ref => ({...ref})) },
