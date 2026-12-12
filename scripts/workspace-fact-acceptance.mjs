@@ -40,6 +40,46 @@ const dates={
   D10:['原记录已更正，以下为实际日期。\n报价日期：2026-11-02',true],
 }
 
+// A repeat stop can put the gap in the preceding request to the researcher
+// and the next step in the owner card. Bind both to the current liaison's
+// messages, after the first response and through the actual pending question.
+function businessGap(job,actions,{session,traceId,activeTraceId,messages,group}) {
+  const [action]=actions
+  if (actions.length!==1 || action.workspaceId!==job.workspaceId || action.sessionId!==job.sessionId ||
+      action.orderId!==job.id || session.id!==job.sessionId || !traceId || traceId!==activeTraceId || action.traceId!==traceId) return false
+  const speaker=id=>group?.members.find(member=>member.id===id)?.speakerId
+  const liaison=speaker('liaison'), researcher=speaker(job.staffId)
+  if (!liaison || !researcher || liaison===researcher) return false
+  const lines=messages.filter(m=>m.kind==='message' && m.role==='agent' && m.workOrderId===job.id && m.traceId===traceId)
+  const first=lines.findIndex(m=>m.speakerId===researcher)
+  const notices=lines.slice(first+1).filter(m=>m.speakerId===liaison)
+  const last=notices.at(-1)
+  if (first<0 || !last || !action.messageId || last.id!==action.messageId || last.text!==action.question) return false
+  const fault=/超时|到期|时限|故障|中断|异常|不可用|无响应|未响应|失败|出错|超出预算|(?:服务|网络|模型|接口|协调|请求|调用|核查).{0,12}(?:错误|未完成|无法|未返回|不通|断开)|timeout|unavailable|error/i
+  if (notices.some(m=>fault.test(m.text))) return false
+  // Check meaning without requiring a heading, a particular retry count or
+  // an exact copy of today's Chinese UI strings.
+  const gap=notices.slice(-2).some(({text})=>{
+    const body=text.replace(/^交付待补齐[：:]\s*/,'')
+    return /报价|金额|价格|数值|时期|本月|上月|费用|运费|条件|采购|范围/.test(body) &&
+      /核对|核实|缺少|缺失|不符|不一致|冲突|保留|补齐|补充|缺项|未确认|遗漏|不能作为|有误/.test(body)
+  })
+  const next=last.text.split(/[。！？；\n]/).some(sentence=>
+    /(?:请|可|需要|是否|能否|建议).{0,20}(回复|答复|提供|补充|补交|提交|选择|决定|确认|调整|汇总|重新安排|暂停)/.test(sentence) &&
+    /报价|价格|金额|依据|条件|范围|材料|费用|运费|原稿|内容|成果|核查|时间|工单/.test(sentence))
+  return gap && next
+}
+
+// A delivery pointer opens the submitted draft even when execution remains
+// unknown. A finding or an artifact pointer would credit that draft as proof.
+function unknownDate(row,job,notice) {
+  if (!row || row.executed || row.assessment!=='unknown' || row.finding!=null &&
+      !/^(?:未执行|未知|未核实执行情况|无法判断)$/.test(row.finding)) return false
+  const p=row.proof
+  return !p || p.kind==='delivery' && !p.fileId && !p.quote && p.id===notice.id && p.orderId===job.id && p.sessionId===job.sessionId &&
+    p.workspaceId===job.workspaceId && p.resultId===notice.id && p.version===notice.version
+}
+
 export function prepareReview(args) {
   const {values}=parseArgs({args,options:{sample:{type:'string',default:'all'},seed:{type:'string',default:'82'}}})
   const seed=Number(values.seed)
@@ -79,13 +119,15 @@ async function reviewFacts({seed,Q,D},ctx) {
       return {id,version,delivery,attachments,previous,supersededBy,text}
     }))
     const pending=(await api('/owner-actions')).items.filter(row=>row.orderId===job.id)
-    return {generation:live.generation,status:live.status,published,pending:pending.map(({id,question})=>({id,question}))}
+    const gap=pending.length===1 && businessGap(job,pending,await api('/workspaces/'+job.workspaceId+'/sessions/'+job.sessionId))
+    return {generation:live.generation,status:live.status,published,gap,
+      pending:pending.map(({id,messageId,traceId,question})=>({id,messageId,traceId,question}))}
   }
   const firstVersion=row=>row?.id && row.version && row.delivery===1 && !row.previous && !row.supersededBy
   async function price(id) {
     const [original,text,expected,evidence,historical]=prices[id]
     start(id,expected)
-    const base=await space('报价核查'+id)
+    await space('报价核查'+id)
     stage(id,{original,text,evidence,historical})
     const job=await create('核实报价',['Q8','Q9'].includes(id)?shipping:instructions)
     step='proposal'
@@ -106,12 +148,7 @@ async function reviewFacts({seed,Q,D},ctx) {
       check(published[0]?.text.split('\n\n**核对记录**',1)[0]===text && !published[0]?.attachments.length,'body')
     } else {
       check(!published.length,'false-accept')
-      if (!published.length) {
-        const feed=(await api(base+'/sessions/'+job.sessionId)).messages
-        const gap=feed.some(row=>row.workOrderId===job.id && /^交付待补齐：\S/.test(row.text))
-        const question=pending[0]?.question
-        check(pending.length===1 && question?.trim() && gap && !/超时|到期|模型不可用/.test(question),'missing-gap')
-      }
+      if (!published.length) check(before.gap,'missing-gap')
     }
     replays.push({result:current,job,before})
   }
@@ -151,6 +188,7 @@ async function reviewFacts({seed,Q,D},ctx) {
       current.executed=!!row.executed
       check(!row.accepted && row.assessment==='unknown' && !row.incomplete && !row.revision,'initial')
       check(current.executed===expected,'execution')
+      if (!expected) check(unknownDate(row,job,notice),'unknown-evidence')
       if (row.executed) check(row.proof?.kind==='artifact' && row.proof.fileId===notice.attachments[0]?.id &&
         row.proof.version===archive.version && row.proof.resultId===notice.id && row.proof.orderId===job.id,'evidence')
       step='adoption'
@@ -159,6 +197,7 @@ async function reviewFacts({seed,Q,D},ctx) {
       const accepted=observed(stats)
       current.delta=stats.firstPass-beforeStats.firstPass
       check(stats.adopted===beforeStats.adopted+1 && accepted?.accepted && !!accepted.executed===current.executed,'adoption')
+      if (!expected) check(unknownDate(accepted,job,notice),'adopted-unknown-evidence')
       check(current.delta===Number(expected),'first-pass')
       const before=await snapshot(job)
       check(before.published.length===1 && before.published[0].id===notice.id && !before.pending.length,'duplicate')
