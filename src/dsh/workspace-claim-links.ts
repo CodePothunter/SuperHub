@@ -1,7 +1,7 @@
 import type {ClaimConstraint, ClaimLink, EngagementInput, ResultExcerpt} from '../core/workspace-engagement.ts'
 import {OfferBook,type Offer,type QuoteProof} from './workspace-quote-proof.ts'
 import {workspaceFingerprint as digest} from './superhub-goals.ts'
-import {canonicalFacts,evidenceSpans,sectionKey,type EvidenceSpan} from './workspace-evidence-context.ts'
+import {evidenceSpans,sectionKey,type EvidenceSpan} from './workspace-evidence-context.ts'
 import {authorOf,claimKey,publicationDocument} from './workspace-publication.ts'
 
 const anchor = (value:string) => digest(value.trim().replace(/[。！!；;.]$/,'').trim())
@@ -49,9 +49,7 @@ function origin(row:Source,file?:Document) {
 }
 
 function priceIdentity(span:EvidenceSpan,offer:Offer) {
-  // Retain the currency. Only explicit CNY denominations are interchangeable.
-  const amount=offer.value.replace(/^(?:人民币|CNY|RMB)([0-9.]+)$/i,'$1元')
-  return digest([sectionKey(span.section),offer.supplier,offer.period,canonicalFacts(amount)])
+  return digest([sectionKey(span.section),offer.supplier,offer.period,offer.value])
 }
 
 /** The reader may omit a known pending check. Save the same fingerprints

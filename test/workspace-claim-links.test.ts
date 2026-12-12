@@ -258,6 +258,20 @@ describe('在原交接中提议单项报价的确认状态',()=>{
       expect(next.excluded,text).toHaveLength(text.endsWith(yes)?0:1)
     }
   })
+  it.each([
+    ['300.5元','人民币300.50元',true],['人民币300.5元','人民币300.7元',false],
+    ['CNY1,300.50','1300.5元',true],['300.50元','300.50美元',false],
+    ['人民币300万元','人民币300元',false],['人民币300.5元','300元',false],
+  ] as const)('补交金额按完整精确值与币种匹配 %s → %s',(before,after,same)=>{
+    const first=amount.replace('300元',before),last=amount.replace('300元',after)
+    const row={...source,text:first+note}
+    const links=read({seq:3,kind:'pending',claim:first,context:note},{...input,source:row},first)!.claimLinks!
+    const initial=checkClaimLinks(links,[row],[],first,'比价')
+    expect(initial.constraints).toHaveLength(1)
+    const changed={...row,seq:4,text:last}
+    const retry=reapplyClaimLinks([],initial.constraints,[changed],[],'比价')
+    expect(checkClaimLinks(retry,[changed],[],last,'比价').excluded).toHaveLength(same ? 1 : 0)
+  })
   it.each(['乙供应商报价核实中。','运费待核实。','该报价的日期尚在核实。',yes])('无关或相反的状态不能新增限制 %s',context=>{
     expect(withStatus(context)).toEqual({issues:[],excluded:[],constraints:[]})
   })

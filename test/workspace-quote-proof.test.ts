@@ -175,6 +175,21 @@ describe('先按报价归属读完整来源，再核对摘录',()=>{
     expect(revised({...repeat,text:a+'这份报价已经确认。'}).has(2)).toBe(false)
     expect(revised({...repeat,speakerId:'other'}).has(2)).toBe(false)
   })
+  it('单独补发的核实状态同样约束此人随后重复的同价消息',()=>{
+    const first={seq:1,text:a,speakerId:'reader'}
+    const note={...first,seq:2,text:'这份报价还在核实中。'}
+    const repeat={...first,seq:3}
+    const read=(row:typeof first)=>revisedSources([first,note,row],quoteScope(order))
+    for (const row of [repeat,{...repeat,text:'甲供应商本月报价为 300 元。'}]) {
+      const changed=read(row)
+      expect(changed.get(1)?.trim()).toBe('')
+      expect(changed.get(3)?.trim()).toBe('')
+    }
+    expect(read({...repeat,text:a+'甲的报价已确认。'}).has(3)).toBe(false)
+    expect(read({...repeat,speakerId:'other'}).has(3)).toBe(false)
+    expect(read({...repeat,text:b}).has(3)).toBe(false)
+    expect(read({...repeat,text:'供应商甲上月报价为 300 元。'}).has(3)).toBe(false)
+  })
   it('已撤回、过期或估算的金额不因附加确认而有效',()=>{
     for (const note of ['这份报价已撤回。','这份报价已过期。','该报价仅为估算。']) {
       expect(verify(a+note+'这份报价已确认。',a,order,{excerpt:a})).not.toEqual([])

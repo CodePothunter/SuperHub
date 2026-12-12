@@ -2097,7 +2097,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
       it.each([[false,false],[false,true],[true,false],[true,true]] as const)(
         '报价核实状态以原报告为准，重启后补交同一金额 sqlite=%s proposed=%s',async (sqlite,proposed)=>{
-        const claim='供应商甲本月报价为300元。'
+        const claim='供应商甲本月报价为300.50元。'
         const context=proposed ? '这份报价仍差采购部最后一道手续。' : '这份报价还在核实中。'
         let attempts=0
         const t=await start('请给出供应商甲的本月报价，提交报告.md。',undefined,{sqlite,coordinate:async input=>{
@@ -2109,7 +2109,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         t.put('报告.md',claim+context)
         await t.retry(report,/报价/)
         await restartDuringRetry(t)
-        t.put('报告.md','甲供应商本月报价为人民币300元。乙的报价已确认。')
+        t.put('报告.md','甲供应商本月报价为人民币300.5元。乙的报价已确认。')
         await t.retry(report,/核对|报价/)
         t.put('报告.md',claim+'甲的报价已经确认。')
         t.send(report)

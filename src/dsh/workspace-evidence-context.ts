@@ -1,4 +1,4 @@
-import {disputedOffer,OfferBook,type Offer,type QuoteScope} from './workspace-quote-proof.ts'
+import {disputedOffer,OfferBook,type QuoteScope} from './workspace-quote-proof.ts'
 import {claimLanguage, claimTarget, headingRole, isClaimHeading, isCorrectionHeading, isLimitHeading} from './workspace-claim-language.ts'
 import {historicalHeading, historicalLabel, layout, type Heading} from './workspace-evidence-structure.ts'
 
@@ -163,7 +163,6 @@ interface Submission {seq:number; speakerId:string; text:string}
  * and branch. Never link statements belonging to two different authors. */
 export function revisedSources(rows:readonly Submission[],pricing?:QuoteScope) {
   const authors=new Map<string,Discourse>()
-  const pending=new WeakSet<Offer>()
   const originals=rows.map(row=>{
     let context=authors.get(row.speakerId)
     if (!context) {
@@ -181,13 +180,9 @@ export function revisedSources(rows:readonly Submission[],pricing?:QuoteScope) {
       // A bare repetition in a later message is not a confirmation.
       // Keep the original annotation for the local publication audit.
       const status=offer && context.prices?.lastStatus.get(offer)
-      const repeated=offer && pending.has(offer) && offer.verification==='pending' && !(status && local?.has(status))
+      const repeated=offer?.verification==='pending' && status && !local?.has(status)
       return {span,count:span.limits.length,offer,terms:offer?.restrictions.size,disputed:offer && disputedOffer(offer),repeated}
     })
-    if (prices) for (const offer of prices.values()) {
-      if (offer.verification==='pending') pending.add(offer)
-      else pending.delete(offer)
-    }
     return {row,initial}
   })
   const amended=new Map<number,string>()

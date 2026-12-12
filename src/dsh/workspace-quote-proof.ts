@@ -181,7 +181,18 @@ export function quoteScope(text:string,prior?:QuoteScope,subject?:QuoteSubject):
   return active ? {period:time,charges:[...required],amount,supplier,supplierUnresolved,supplierChecked:true,freight} : cancelled ? {charges:[],cancelled} : undefined
 }
 
-const money=/(?:[¥$€£]|人民币|CNY|RMB|USD|EUR)\s*[\d一二三四五六七八九十百千]+|(?<![\d.])[\d一二三四五六七八九十百千][\d,.一二三四五六七八九十百千]{0,23}\s*(?:(?:万|亿|美|欧|港|日)?元|块钱?|人民币|CNY|RMB|USD|EUR)/i
+// Use the same exact decimal for a leading or trailing currency. Never
+// parse a prefix such as “人民币300” out of “人民币300.7元”.
+const numberPart=/(?:\d{1,3}(?:,\d{3}){1,7}|\d{1,24})(?:\.\d{1,24})?|[一二三四五六七八九十百千]{1,24}/
+const money=new RegExp('(?:[¥$€£]|人民币|CNY|RMB|USD|EUR)\\s*(?:'+numberPart.source+')(?:万|亿)?(?![\\d.]|,\\d)|'+
+  '(?<![\\d.])(?:'+numberPart.source+')\\s*(?:万|亿)?(?:[美欧港日]?元|块钱?|人民币|CNY|RMB|USD|EUR)','i')
+function amountKey(raw:string) {
+  const number=numberPart.exec(raw)![0]
+  const value=number.replace(/,/g,'').replace(/(\.\d*?[1-9])0+$/,'$1').replace(/\.0+$/,'')
+  const unit=raw.replace(number,'').replace(/\s/g,'').toUpperCase()
+  const currency=unit.replace(/[万亿]/,'').replace(/^(?:人民币|元|块钱?|RMB)$/,'CNY')
+  return JSON.stringify([currency,unit.match(/[万亿]/)?.[0],value])
+}
 // A missing document, estimate, expired offer or conflicting amount is a
 // defect in the evidence itself. A later "confirmed" cannot waive it.
 const ineligible=/不明|不清楚|不确定|需(?:另行)?审批|是否|取消|待(?:定|补|询价|审批)|未(?:定|知|报价|提供|收到|明确)|还在等|暂[无缺]|尚无|未到|未出|未报|审批中|仅供|示例|占位|预计|估算|估计|失效|过期|已过|忽略|并非|不是|不属|不详|(?:没有|还没|暂不|尚不)(?:给出|提供|收到|报价)|\b(?:unknown|example)\b/i
@@ -336,8 +347,9 @@ export class OfferBook {
       const prior=(time && block.periods.get(key(party,time))) || block.names.get(name)
       // Repeating the same price is not evidence that a pending check
       // finished. Keep its field state and restrictions until resolved.
-      const repeat=prior && prior.period===time && prior.value===amount[0] && !/更正|修正|改为|应为|替换/.test(text)
-      const item:Offer=repeat ? prior : {period:time,supplier:party,value:amount[0],uncertain,verification:'unknown',
+      const value=amountKey(amount[0])
+      const repeat=prior && prior.period===time && prior.value===value && !/更正|修正|改为|应为|替换/.test(text)
+      const item:Offer=repeat ? prior : {period:time,supplier:party,value,uncertain,verification:'unknown',
         charges:new Set(),restrictions:new Set()}
       item.uncertain ||= uncertain
       const status=verificationState(evidence)
