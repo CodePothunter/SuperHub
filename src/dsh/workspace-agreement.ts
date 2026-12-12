@@ -275,7 +275,17 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
     : source === 'access' || source === 'scope' ? {operations:undefined,criteria:before} : changes(text,before,proposal)
   // Commit each explicit value with the owner receipt. A new reading of
   // the same words after a restart may not silently change a pending target.
-  const targets = operations && requestedValues(text,groundedProposal(text,proposal)?.metrics)
+  const targets = operations && requestedValues(text,groundedProposal(text,proposal)?.metrics,criteria.names)
+  // A value explicitly bound to an existing required file also identifies
+  // the exception in “keep the other files”, even without a separate edit verb.
+  if (operations && targets) {
+    for (const {name} of targets) {
+      if (!name || !before.names.includes(name) || !criteria.names.includes(name)) continue
+      if (!operations.some(op => op.target === 'files' && op.kind === 'replace' && op.names?.includes(name))) {
+        operations.push({kind:'replace',target:'files',names:[name]})
+      }
+    }
+  }
   return {
     ...targets?.length && {targets},
     version:(prior?.version ?? 0)+1, generation:order.generation, traceId, source, requestId,

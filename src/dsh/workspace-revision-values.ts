@@ -1,9 +1,12 @@
-import {effectiveText} from './workspace-evidence-context.ts'
+import {effectiveText,evidenceSpans} from './workspace-evidence-context.ts'
 
 // Retain only a concrete replacement, never the surrounding instruction or previous value.
 export interface ValueChange {
   name?: string
   body?: true
+  /** A report was requested but the active agreement does not identify a unique one. */
+  report?: true
+  period?: 'current'
   metric: string
   // An empty target records an explicit numeric edit whose unit or form
   // needs clarification. A later concrete revision can replace it normally.
@@ -133,7 +136,8 @@ function withPrecision(clause:string) {
   return {text:text.slice(0,scale.index).trimEnd(),digits}
 }
 
-export function requestedValues(text:string, metrics?:readonly string[]): ValueChange[] {
+export const specifyReport = '请指定要修改的报告文件名。'
+export function requestedValues(text:string, metrics?:readonly string[], required:readonly string[] = []): ValueChange[] {
   const changes = extractValues(text)
   if (Array.isArray(metrics) && metrics.length) {
     const hints = new Set(metrics.filter(validMetricLabel))
@@ -143,14 +147,22 @@ export function requestedValues(text:string, metrics?:readonly string[]): ValueC
       if (!changes.has(key)) changes.set(key,change)
     }
   }
-  return [...changes.values()]
+  // Only the live agreement names candidates. Attachment labels and other
+  // files in the conversation cannot disambiguate an owner's reference.
+  const reports = required.filter(name=>/(?:报告|简报|report)[^./]*\.(?:md|txt|html?)$/i.test(name))
+  const candidates = reports.length ? reports : required.filter(name=>!/摘要|附录|目录|明细|summary|appendix/i.test(name))
+  return [...changes.values()].map(change=>{
+    if (!change.report || candidates.length !== 1) return change
+    const {report:_,...resolved} = change
+    return {...resolved,name:candidates[0]!}
+  })
 }
 
 function extractValues(text:string, hints?:ReadonlySet<string>) {
   const changes = new Map<string,ValueChange>()
   // An unnamed target may use the body. An ambiguous set must never fall back to it.
   let names: (string | undefined)[] = [undefined]
-  let body = false
+  let body = false, report = false
   let recent:ValueChange[] = []
   let pendingPrecision:number | undefined
   for (const clause of numericInstructions(text,hints)) {
@@ -171,25 +183,33 @@ function extractValues(text:string, hints?:ReadonlySet<string>) {
     let part = format.text.replace(/^(?:修改|修订|更新|改写|编辑|调整)\s*/,'')
     const documents = [...part.matchAll(new RegExp(documentName,'giu'))]
     if (documents.length) {
-      body = false
+      body = report = false
       const file = documents[0]!
       const both = documents.length === 2 && pair.exec(part)
       if (file.index !== 0 || /^(?:保留|沿用|参考|阅读)/.test(part)) names = []
       else if (both && both[1] !== both[2]) names = [both[1]!,both[2]!]
       else names = documents.length === 1 ? [file[0]] : []
       part = part.slice(both ? both[0].length : file[0].length).replace(/^\s*(?:中|里|内|:)?的?\s*(?:把|将)?\s*/,'')
+    } else if (/^(?:这份|该)?报告(?:中|里|内|的|$)/.test(part)) {
+      names = [undefined]
+      report = true
+      body = false
+      part = part.replace(/^(?:这份|该)?报告(?:中|里|内)?的?\s*(?:把|将)?\s*/,'')
     } else if (part.startsWith('正文')) {
+      report = false
       names = [undefined]
       body = true
       part = part.replace(/^正文(?:中|里|内|:)?的?\s*(?:把|将)?\s*/,'')
     }
     if (!names.length) continue
+    const period = /^本期的?\s*/.exec(part)
+    if (period) part = part.slice(period[0].length)
     if (names.length === 2) part = part.replace(/^(?:这)?(?:两|2)(?:份|个)(?:简报|报告|文件|文档|附件)(?:中|里|内)?的\s*/,'')
     // A named format can refer back to a different metric in the same
     // document. Do not apply it to whichever metric happened to come last.
     if (format.digits !== undefined) {
       for (const name of names) {
-        const existing = changes.get(JSON.stringify([name,part,body]))
+        const existing = changes.get(JSON.stringify([name,part,body,report,!!period]))
         if (existing) existing.precision = format.digits
       }
     }
@@ -203,9 +223,9 @@ function extractValues(text:string, hints?:ReadonlySet<string>) {
     if (hints && (!hints.has(metric) || !measurement.test(target))) continue
     const value = hints ? normalized(target) : targetValue(metric,target)
     for (const name of names) {
-      const change:ValueChange = {...name && {name}, ...body && {body:true}, metric, value, ...digits !== undefined && {precision:digits}}
+      const change:ValueChange = {...name && {name}, ...body && {body:true}, ...report && {report:true}, ...period && {period:'current'}, metric, value, ...digits !== undefined && {precision:digits}}
       recent.push(change)
-      changes.set(JSON.stringify([name,metric,body]), change)
+      changes.set(JSON.stringify([name,metric,body,report,!!period]), change)
     }
   }
   return changes
@@ -269,6 +289,21 @@ function observations(sentences:readonly string[], metric:string, publication = 
   return values
 }
 
+// The current period can be stated inline or inherited from the owning
+// section. A current-period heading in a sibling section confers no scope.
+function currentEvidence(content:string, metric:string) {
+  return evidenceSpans(effectiveText(plain(content,false,false,new Set([metric])),true)).filter(span => {
+    if (span.inactive || !span.text.includes(metric)) return false
+    if (span.section.some(title=>/^(?:本期|当前|现期|current period\b)/i.test(title))) return true
+    const text = span.text.normalize('NFKC').replace(/\*\*/g,'')
+    const index = text.indexOf(metric)
+    const prefix = text.slice(0,index)
+    const suffix = text.slice(index+metric.length).trimStart()
+    return /(?:本期|当前|现期)(?:的|数据|结果|实测|指标)?\s*:?\s*$/.test(prefix) ||
+      /^(?:本期|当前|现期)/.test(suffix) || sharedPeriod.test(suffix)
+  }).map(span=>span.text).join('\n')
+}
+
 function agrees(raw:string|null, change:ValueChange) {
   if (!raw) return false
   if (change.metric.endsWith('编号')) return raw === change.value
@@ -289,12 +324,13 @@ export function valueIssues(changes:readonly ValueChange[], files:readonly {name
   }
   for (const change of changes) {
     const {name,metric,value,body:explicitBody} = change
+    if (change.report) { issues.push(specifyReport); continue }
     if (!value) {
       issues.push('请明确' + metric + '的目标数值和单位，重新说明修改要求。')
       continue
     }
     const candidates = name ? files.filter(file => file.name === name) : !explicitBody && files.length ? files : [{content:body}]
-    const actual = metric ? candidates.flatMap(file => observations(evidence(file.content),metric)) : []
+    const actual = metric ? candidates.flatMap(file => observations(evidence(change.period ? currentEvidence(file.content,metric) : file.content),metric)) : []
     if ((name && candidates.length !== 1) || !actual.length || actual.some(item => !agrees(item,change))) {
       issues.push((name ? '「' + name + '」' : '正文') + '未能核实' + metric + '为 ' + value +
         (change.precision === undefined ? '' : '（保留' + change.precision + '位小数）') + '，请核对实际内容后重新提交。')
@@ -315,7 +351,7 @@ export function publicationValueIssues(changes:readonly ValueChange[], files:rea
   const single = metrics.size === 1
   for (const change of changes) {
     const {name,metric,value,body} = change
-    if (!value) continue
+    if (!value || change.report) continue
     const claims = observations(sentences,metric,true)
     const required = body || !name && !files.length
     const short = single && sentences.some(sentence => {

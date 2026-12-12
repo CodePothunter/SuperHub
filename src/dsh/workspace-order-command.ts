@@ -1,3 +1,4 @@
+import {revisionIntent} from './workspace-revision.ts'
 import type { Llm, ModelSelection } from './ports.ts'
 
 /**
@@ -41,7 +42,10 @@ export function completionCandidate(text: string): boolean {
   const words = text.trim()
   if (!words || Array.from(words).length > COMMAND_MAX_CHARS) return false
   if (FINISH_THEN.test(words)) return false
-  return closureCandidate(words) || COMPLETION_WORDS.some(word => words.includes(word)) || GRUDGING_YES.test(words) || /(?:^|[^a-z])ok(?:$|[^a-z])/i.test(words)
+  // Requesting an acceptance report describes the deliverable, not the owner's decision.
+  const decision = words.includes('验收') && revisionIntent(words).request
+    ? words.replace(/验收(?=结论|报告|记录|结果|标准|材料)/g,'') : words
+  return closureCandidate(words) || COMPLETION_WORDS.some(word => decision.includes(word)) || GRUDGING_YES.test(words) || /(?:^|[^a-z])ok(?:$|[^a-z])/i.test(words)
 }
 
 /** Strict reading of the answer: a JSON object with a known intent. */

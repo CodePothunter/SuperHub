@@ -1660,7 +1660,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   describe('当前交付要求：从主人原话到已归档版本', () => {
     // Even a coordinator that always votes to publish cannot waive an owner's requirements.
-    async function start(original:string, promise = original, options: {sqlite?:boolean; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
+    async function start(original:string, promise = original, options: {sqlite?:boolean; judge?:CommandIntent; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
       const f = fixture({...options, coordinate:options.coordinate ?? (async ({turn,order,source}) => turn === 'member' && order
         ? {kind:'deliver',final:true,text:source.text} : {kind:'none'})})
       const ws = await f.workspace()
@@ -1711,6 +1711,62 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     const report = '[报告](报告.md)'
     const summary = '[摘要](摘要.md)'
     const progress = '还在处理中，稍后交稿。'
+
+    describe('报告修订定位', () => {
+      const name = '接入复测报告.md'
+      const link = '[报告]('+name+')'
+      const history = '## 上期\n超时率为 8%。'
+      const current = history + '\n## 本期\n超时率为 8.0%。'
+      const request = '请把报告里的本期超时率从 7% 改为 8%。'
+      const agreementReader:AgreementReader = async ({text}) => ({intent:'revise',quote:text})
+
+      it.each(['group','result','follow'])('唯一报告只采纳本期，旧稿保持可读 %s',async entry => {
+        const t = await start('必须提交'+name,undefined,{agreementReader,sqlite:entry==='result'})
+        t.put(name,'本期超时率为 7%。')
+        t.send(link)
+        const prior = await t.latest(1)
+        if (entry === 'group') await t.say(request)
+        else if (entry === 'result') expect((await t.f.call('/notices/'+prior.id+'/revise',{requestId:'edit',text:request},true)).status).toBe(200)
+        else await t.follow(request)
+        await t.called(2)
+        t.put(name,history)
+        await t.retry(link,/超时率/,prior)
+        t.put(name,current)
+        t.send(link)
+        const next = await t.latest(2)
+        t.f.restart()
+        expect((await t.archived(prior)).content).toBe('本期超时率为 7%。')
+        expect((await t.archived(next)).content).toBe(current)
+        expect(t.generation()).toBe(2)
+      })
+
+      it('两份报告只询问文件名，明确后才派活',async () => {
+        const t = await start('请提交甲报告.md 和乙报告.md。',undefined,{agreementReader})
+        for (const file of ['甲报告.md','乙报告.md']) t.put(file,'本期超时率为7%。')
+        const links = '[甲](甲报告.md) [乙](乙报告.md)'
+        t.send(links)
+        await t.latest(1)
+        const answer = await t.f.say(t.session,'@研究员 '+request,{workOrderId:t.id})
+        expect(answer.status).toBe(409)
+        expect(JSON.stringify(answer.data)).toMatch(/指定.*报告/)
+        expect(t.generation()).toBe(1)
+        expect(t.f.dsh.count('researcher')).toBe(1)
+        await t.say('请把甲报告.md里的本期超时率从7%改为8%，其余附件沿用。')
+        t.put('甲报告.md',current)
+        t.send('[甲](甲报告.md)')
+        expect((await t.latest(2)).attachments).toHaveLength(2)
+      })
+
+      it('请交回验收结论是修订简报，不能由收单分类器截走',async () => {
+        const t = await start('请用文字总结两款产品的验收情况。',undefined,{judge:'ambiguous'})
+        t.send('前期验收发现两款产品都不支持自动恢复。')
+        await t.latest(1)
+        await t.say('请修改简报正文，交回这次的验收结论。')
+        t.send('验收结论：甲方案通过验收，乙方案未通过。')
+        await t.latest(2)
+        expect(t.generation()).toBe(2)
+      })
+    })
 
     it.each(['equivalent','uncertain','conflict','error'] as const)('只复核措辞一次，重启沿用已核实的正文（%s）',async verdict=>{
       const original = '经复查，超时率为 8%。'

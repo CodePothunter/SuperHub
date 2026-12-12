@@ -46,7 +46,7 @@ export function planRevision(prior:StoredResult, agreement:Agreement, text:strin
   const keep = agreement.operations?.flatMap(op => op.target === 'files' && op.kind === 'keep' ? op.names ?? [] : []) ?? []
   const values = [...pending?.values ?? []].filter(change => !change.name || !agreement.change.removed.includes(change.name) && !keep.includes(change.name))
   const targets = agreement.targets && agreement.instructionHash === workspaceFingerprint(text)
-    ? agreement.targets : requestedValues(text)
+    ? agreement.targets : requestedValues(text,undefined,agreement.criteria.names)
   for (const change of targets) {
     const matching = values.filter(item => item.metric === change.metric && (change.body ? !item.name : !change.name || item.name === change.name))
     if (matching.length === 1) values.splice(values.indexOf(matching[0]!),1,{...matching[0],...change})
@@ -56,6 +56,7 @@ export function planRevision(prior:StoredResult, agreement:Agreement, text:strin
   const effects = revisionEffects(text,carried).filter(effect => !effect.name ||
     !agreement.change.removed.includes(effect.name) && !keep.includes(effect.name))
   const exclude = new Set([...(pending?.exclude ?? []), ...excludedFiles(agreement,text)])
+  for (const target of values) if (target.name) exclude.add(target.name)
   for (const effect of effects) if (effect.name) exclude.add(effect.name)
   for (const op of agreement.operations ?? []) {
     if (op.kind === 'keep') for (const name of op.names ?? []) exclude.delete(name)
