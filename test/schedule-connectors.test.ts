@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ScheduleRunner, ScheduleStore, scheduleProducer, scheduleRow } from '../src/dsh/schedules.ts'
+import { connectorNoticeAccess } from '../src/dsh/liaison-notices.ts'
 import { Outbox } from '../src/dsh/outbox.ts'
 import { nextRun, type ConnectorScheduleResult } from '../src/core/schedules.ts'
 import { CONNECTOR_STUDIO_FOLDER, privateBrainData } from '../src/dsh/brain-private.ts'
@@ -86,7 +87,12 @@ it('拨钟实际执行，并发或宿主重启后同一时段只投递一次，�
   expect(reopened.get(saved.id)?.lastRun?.status).toBe('delivered')
   const privatePath = join(f.dir,'ops',CONNECTOR_STUDIO_FOLDER,'schedule-notices',notice.connectorRef+'.json')
   expect(existsSync(privatePath)).toBe(true)
-  outbox.retire(row => row.key === notice.key)
+  const lookup = (id: string) => reopened.get(id)
+  expect(connectorNoticeAccess(notice, grant.scope, lookup, () => grant.connection)).toBe('visible')
+  expect(connectorNoticeAccess(notice, grant.scope, lookup)).toBe('unavailable')
+  expect(connectorNoticeAccess(notice, grant.scope, lookup, () => { throw Error('重连中') })).toBe('unavailable')
+  expect(connectorNoticeAccess(notice, grant.scope, lookup, () => 'other')).toBe('revoked')
+  outbox.retire(row => connectorNoticeAccess(row, grant.scope, lookup, () => undefined) === 'revoked')
   expect(existsSync(privatePath)).toBe(false)
   after.dispose()
 })

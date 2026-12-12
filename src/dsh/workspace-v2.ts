@@ -85,6 +85,7 @@ interface Options {
    * Reminder for the owner in 「一句话交办」 (and push unless `localOnly`), once per key: an order completed, waits for the
    * owner, or stopped short. `order` lets the reminder open the work order.
    */
+  retireReminders?: () => void
   remind?: (key: string, text: string, order?: {workspaceId: string; orderId: string}, options?: {localOnly?: boolean}) => void
   /** One coding turn per project directory (default: shared by this process). */
   locks?: DirectoryLocks
@@ -198,7 +199,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -356,6 +357,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const sessionId = target === 'session' ? id : store.reference(workspaceId, 'order', id)?.sessionId
     const pending = target === 'order' && sessionId ? store.pendingStarts(sessionId).filter(row => row.workspaceId === workspaceId && row.delegationId === id) : []
     const result = store.deleteTarget(mutation, workspaceId, target, id, now?.())
+    try { retireReminders?.() } catch { /* Projection already hides them. Dispatch retries cleanup before sending. */ }
     for (const row of approvals?.pending({workspaceId, ...(target === 'session' ? {sessionId: id} : {orderId: id})}) ?? []) {
       try { approvals!.answer(row.id, false, {workspaceId, sessionId: row.sessionId, orderId: row.workOrderId}) } catch { /* a completed command has no pending reply */ }
     }

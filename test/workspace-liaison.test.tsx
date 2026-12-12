@@ -194,13 +194,14 @@ describe('一句话交办', () => {
       sessionId: 'hq', confirmedMessages: loaded, observedAt: Date.parse(at(59)), messages: loaded, live: undefined, workReplies: [], busy: false,
       error: undefined, say: vi.fn(), refresh: vi.fn(), tick: 0, ...noPaging, ...paging,
       discussionResults: [{ id: 'r-old', roomId: 'room', title: '旧讨论', text: '更早的讨论回报', at: at(5), status: 'ready' as const }],
-      notices: [{ key: 'early', at: at(3), text: '更早的提醒' }, { key: 'inside', at: at(30), text: '范围内的提醒' }],
+      notices: [{ key: 'early', at: at(3), text: '更早的提醒', oldestUnread:true, readAt:null }, { key: 'inside', at: at(30), text: '范围内的提醒' }],
     })
     const render = () => renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()}
       openRoom={vi.fn()} openWorkspace={vi.fn()} openDelegation={vi.fn()}/>)
     vi.spyOn(api, 'useChat').mockReturnValue(chat({ hasOlder: true }))
     let html = render()
     expect(html).toContain('范围内的提醒')
+    expect(html).toContain('定位最早未读提醒')
     expect(html).not.toMatch(/更早的提醒|更早的讨论回报/)
     expect(html).toContain('加载更早的消息')
     vi.mocked(api.useChat).mockReturnValue(chat({ hasOlder: true, loadingOlder: true }))

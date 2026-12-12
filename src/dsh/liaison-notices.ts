@@ -1,0 +1,74 @@
+import { unreadNotice } from '../core/liaison-unread.ts'
+import type { ChatView } from './chat.ts'
+import type { Notice, Outbox } from './outbox.ts'
+
+type OwnerNotice = ChatView['notices'][number]
+type State = Pick<OwnerNotice, 'done' | 'status'>
+
+/** One visibility and receipt policy for the badge, the history window and direct lookup. */
+export class LiaisonNotices {
+  constructor(
+    private readonly box: Outbox,
+    private readonly rooms: () => OwnerNotice[],
+    private readonly seenAt: () => number,
+    private readonly state: (row: Notice) => State | undefined,
+    private readonly project: (row: Notice, state: State) => OwnerNotice,
+  ) {}
+
+  get(key: string) {
+    const row = this.box.get(key)
+    const state = row && this.state(row)
+    return row && state && this.project(row, state)
+  }
+
+  /** Read receipts and decision status do not require opening private schedules or ticket documents. */
+  unread(seenAt: number, rooms = this.rooms()) {
+    const rows = new Map<string, {key: string; at: string; readAt: null}>()
+    const roomKeys = new Set(rooms.map(row => row.key))
+    for (const row of this.box.entries()) {
+      if (!unreadNotice(row, seenAt) || roomKeys.has(row.key)) continue
+      const state = this.state(row)
+      if (state && !state.done) rows.set(row.key, {key:row.key, at:row.at, readAt:null})
+    }
+    for (const row of rooms) {
+      if (unreadNotice(row, seenAt)) rows.set(row.key, {key:row.key, at:row.at, readAt:null})
+    }
+    return [...rows.values()]
+  }
+
+  page() {
+    const rooms = this.rooms()
+    const rows = new Map(rooms.map(row => [row.key, row]))
+    const entries = this.box.entries()
+    for (let i = entries.length - 1, count = 0; i >= 0 && count < 30; i--) {
+      const row = entries[i]!
+      if (rows.has(row.key)) continue
+      const state = this.state(row)
+      if (!state) continue
+      rows.set(row.key, this.project(row, state))
+      count++
+    }
+    let oldest: {key: string; at: string} | undefined
+    for (const row of this.unread(this.seenAt(), rooms)) {
+      if (!oldest || row.at < oldest.at) oldest = row
+    }
+    if (oldest) {
+      const notice = rows.get(oldest.key) ?? this.get(oldest.key)
+      if (notice) rows.set(oldest.key, {...notice, oldestUnread:true})
+    }
+    return [...rows.values()].sort((a,b) => a.at.localeCompare(b.at))
+  }
+}
+
+/** Losing access to a private payload hides it immediately. A transient registry failure is not a revocation. */
+export function connectorNoticeAccess(
+  row: Notice, scope: string, schedule: (id: string) => {connector?: {scope: string; connectorId: string; connection: string}} | undefined,
+  approved?: (connectorId: string) => string | undefined,
+): 'visible' | 'unavailable' | 'revoked' {
+  if (row.schedule?.content !== 'connector') return 'visible'
+  const grant = schedule(row.schedule.id)?.connector
+  if (!grant || !approved) return 'unavailable'
+  if (grant.scope !== scope) return 'revoked'
+  try { return approved(grant.connectorId) === grant.connection ? 'visible' : 'revoked' }
+  catch { return 'unavailable' }
+}

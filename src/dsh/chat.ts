@@ -15,7 +15,7 @@ import { mergeHistory } from './liaison.ts'
 import type { TicketReplyReceipt } from './room-work.ts'
 import type { NoticeDelivery } from './result-notices.ts'
 import type { NoticeOrder, NoticeSchedule } from './outbox.ts'
-import { hasPublicReply, liaisonNotice, liaisonUnread } from '../core/liaison-unread.ts'
+import { hasPublicReply, liaisonNotice, liaisonUnread, type UnreadSource } from '../core/liaison-unread.ts'
 import { chatAttachmentError, type ChatAttachments } from './chat-attachments.ts'
 import type { Agent, NativePromptPart, SessionController, SessionEventLike } from './ports.ts'
 import { liaisonRoomRequest, type DiscussionReceipt, type DiscussionResult } from './room-results.ts'
@@ -119,7 +119,7 @@ export interface ChatView {
   busy: boolean
   live?: LiveTurn
   /** 提醒；status 是这件事现在的状态（处理过的提醒会带上，页面上变暗）。 */
-  notices: { key: string; at: string; readAt?: string | null; legacySeen?: boolean; text: string; ticketId?: string; roomId?: string; status?: string; done?: boolean;
+  notices: { key: string; at: string; oldestUnread?: boolean; readAt?: string | null; legacySeen?: boolean; text: string; ticketId?: string; roomId?: string; status?: string; done?: boolean;
     kind?: 'result'; delivery?: NoticeDelivery; deliveryUnavailable?: boolean; order?: NoticeOrder; schedule?: NoticeSchedule }[]
   /** Persisted work replies projected alongside the native chat. */
   workReplies?: TicketReplyReceipt[]
@@ -448,7 +448,10 @@ export class LiaisonChat {
   private tail: Promise<unknown> = Promise.resolve()
   /** session 传一个会话 id 表示只有一段（不换段）；传 LiaisonParts 支持换段。 */
   constructor(private readonly controller: SessionController, session: string | LiaisonParts, private readonly agent: () => Promise<Agent>,
-    private readonly notices: () => ChatView['notices'] = () => [],
+    private readonly noticeSource: (() => ChatView['notices']) | {
+      page(): ChatView['notices']
+      unread(seenAt: number): UnreadSource['notices']
+    } = () => [],
     private readonly dispatchState?: (eventId: string) => Omit<ChatDispatch, 'eventId'> | undefined,
     private readonly workReplies?: () => TicketReplyReceipt[],
     private readonly orderLabel?: (workspaceId:string,orderId:string) => string | { title: string; deletedAt?: string } | undefined,
@@ -485,6 +488,8 @@ export class LiaisonChat {
       && row.requestId === message.requestId))
     return origin?.[0] ?? traceId
   }
+
+  private notices() { return typeof this.noticeSource === 'function' ? this.noticeSource() : this.noticeSource.page() }
 
   private replyNotice(id: string, notices: ChatView['notices']) {
     const notice = notices.find(row => row.key === id) ?? this.retainedNotice?.(id)
@@ -709,7 +714,8 @@ export class LiaisonChat {
     // 没有请求号的旧版讨论回执要回读成员会话才有回报，新版转交都带请求号、回报已持久，这里不再回读旧会话。
     const { history, receipts } = await this.history()
     const discussionResults = await this.discussionResults?.(receipts, { historical: false }) ?? []
-    return liaisonUnread({ messages: history.slice(-LEGACY_CHAT_LIMIT), notices: this.notices(), discussionResults }, seenAt)
+    const notices = typeof this.noticeSource === 'function' ? this.noticeSource() : this.noticeSource.unread(seenAt)
+    return liaisonUnread({ messages: history.slice(-LEGACY_CHAT_LIMIT), notices, discussionResults }, seenAt)
   }
 
   /**

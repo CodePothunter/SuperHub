@@ -86,6 +86,8 @@ import { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId } from './workspace-group-ledger.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
 import { acquireLock } from './lock.ts'
+import { connectorNoticeAccess, LiaisonNotices } from './liaison-notices.ts'
+import { unreadNotice } from '../core/liaison-unread.ts'
 import { makeNotifier, Outbox, type Notice } from './outbox.ts'
 import { dreamNotice, ScheduleRunner, scheduleProducer, scheduleRoutes, ScheduleStore, silentSchedule } from './schedules.ts'
 import { LIAISON_SEEN_FILE, LiaisonSeen } from './liaison-seen.ts'
@@ -597,6 +599,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     }
     const hq = () => openLiaison(hqSession(), !traces.binding)
     releases.push(() => { liaisonActive = false })
+    let studioStore: ConnectorStudioStore | undefined
+    const ownerNotices = new LiaisonNotices(outbox, roomNotices, () => liaisonSeen.get(), ownerNoticeState, projectNotice)
     const chat = new LiaisonChat(ctx.sessionController, parts, hq,
       ownerNotices,
       eventId => inboxDispatchState(store, eventId),
@@ -698,10 +702,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
             throw liaisonEditError(409, '第二大脑已切换，请刷新接口人对话')
           }
         },
-      }, (workspaceId, sessionId) => workspaceStore.reference(workspaceId, 'session', sessionId), key => {
-        const notice = outbox.get(key)
-        return notice && projectNotice(notice)
-      })
+      }, (workspaceId, sessionId) => workspaceStore.reference(workspaceId, 'session', sessionId), key => ownerNotices.get(key))
 
     /** Recipient authorization uses the memory references, without resetting the owner's session on refusal. */
     const liaisonMemoryTouched = (agentId: string) => {
@@ -941,39 +942,54 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         status: action.answered ? '已回答' : action.kind === 'question' ? '待回答' : '待提交工单', done: action.answered === true,
       }))
     }
-    function ownerNotices() {
-      return [...outbox.recent(30).map(projectNotice).filter(row => row !== undefined), ...roomNotices()]
-        .sort((a,b) => a.at.localeCompare(b.at))
+    function orderRemoved(notice: Notice) {
+      if (!notice.order) return false
+      const { workspaceId, orderId } = notice.order
+      const order = workspaceStore.reference(workspaceId, 'order', orderId)
+      return !!(order?.deletedAt || order?.sessionId && workspaceStore.deletedReason(workspaceId, order.sessionId, orderId))
+    }
+    function connectorAccess(notice: Notice) {
+      const studio = studioStore
+      return connectorNoticeAccess(notice, brainScope, id => schedules.get(id), studio && (id => studio.approvedConnector(id)?.mcp?.connection))
+    }
+    function retireRevoked() {
+      outbox.retire(row => connectorAccess(row) === 'revoked')
+    }
+    function ownerNoticeState(notice: Notice) {
+      if (connectorAccess(notice) !== 'visible') return
+      if (notice.order && (orderRemoved(notice) || !workspaceStore.reference(notice.order.workspaceId, 'order', notice.order.orderId))) return
+      const ticket = notice.ticketId ? store.ticket(notice.ticketId) : undefined
+      if (ticket?.superhub && ticket.superhub.brainScope !== brainScope) return
+      // A schedule's label is descriptive only. Badge polls never need its body or settings.
+      return notice.key.startsWith('schedule:') ? {} : noticeState(notice.key, notice.ticketId, notice.order)
     }
     function readNotices(keys: string[]) {
       const questions = new Map(roomNotices().map(n => [n.key, n]))
       const now = new Date().toISOString()
       const receipts = keys.flatMap(key => {
-        const stored = outbox.get(key)
-        const notice = questions.get(key) ?? (stored && projectNotice(stored))
+        const notice = questions.get(key) ?? ownerNotices.get(key)
         return notice ? [{ key, readAt: notice.readAt ?? now }] : []
       })
       const allowed = new Set(receipts.map(n => n.key))
       rooms.markRead(allowed, now)
+      for (const key of questions.keys()) allowed.delete(key)
       outbox.markRead(allowed, now)
       return receipts
     }
-    function projectNotice(stored: Notice) {
+    function projectNotice(stored: Notice, state: {status?: string; done?: boolean}) {
       const notice = outbox.forOwner(stored)
       const ticket = notice.ticketId ? store.ticket(notice.ticketId) : undefined
-      if (ticket?.superhub && ticket.superhub.brainScope !== brainScope) return undefined
       // Older decision receipts did not persist a document target. Bind them to their original round.
       const reviewRound = /^need:[^:]+:you\/review:(\d+)$/.exec(notice.key)?.[1]
       const original = ticket && (notice.assignmentId ? ticket.assignments.find(row => row.id === notice.assignmentId)
         : reviewRound ? ticket.assignments[Number(reviewRound) - 1] : undefined)
       const delivery = ticket && (notice.delivery ? noticeDelivery(root, ticket, notice)
         : original ? resultDelivery(root, ticket, original) : undefined)
-      const orderDeletedAt = notice.order && workspaceStore.reference(notice.order.workspaceId,'order',notice.order.orderId)?.deletedAt
-      const order = notice.order && { ...notice.order, ...orderDeletedAt && { orderDeletedAt } }
+      const order = notice.order
       return { key: notice.key, at: notice.at, readAt: notice.readAt ?? null, legacySeen: notice.readAt === undefined, text: notice.text, ...notice.ticketId ? { ticketId: notice.ticketId } : {},
         ...notice.kind ? { kind: notice.kind } : {}, ...delivery ? { delivery } : {}, ...order ? { order } : {},
         ...notice.delivery && !delivery ? { deliveryUnavailable: true } : {}, ...notice.schedule ? { schedule: notice.schedule } : {},
-        ...orderDeletedAt ? { status:'工单已删除' } : noticeState(notice.key, notice.ticketId, notice.order) }
+        ...notice.key.startsWith('schedule:') ? noticeState(notice.key) : state }
     }
     function noticeState(key: string, ticketId?: string, order?: Notice['order']): { status?: string; done?: boolean } {
       if (key.startsWith('schedule:')) {
@@ -1200,6 +1216,14 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     try { await gate.start() }
     catch (error) { engine.report(`SuperHub 命令把关服务未启动，编程会话的高危命令将一律拒绝：${(error as Error).message}`) }
     workspaceApproval = id => gate.status(id)
+    outbox.retire(orderRemoved)
+    outbox.retainOpen(row => {
+      if (connectorAccess(row) === 'unavailable') return !row.readAt
+      const state = ownerNoticeState(row)
+      if (!state || state.done) return false
+      // Reading a request for a decision does not settle it. Keep it until the source moves on.
+      return unreadNotice(row, liaisonSeen.get()) || /^(workspace-(approval|acceptance|stalled)|approval|need|stuck):/.test(row.key)
+    })
     releases.push(() => gate.dispose())
     if (opts.codex) {
       try {
@@ -1252,7 +1276,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       }),
     }
     const mcpConnectors = connectorMcp(ctx)
-    let studioStore: ConnectorStudioStore | undefined
+    const stopNoticeCleanup = schedules.onChange(id => {
+      if (!schedules.get(id)) outbox.retire(row => row.schedule?.content === 'connector' && row.schedule.id === id)
+    })
+    releases.push(() => { stopNoticeCleanup() })
     let connectorSession: ConnectorNative | undefined
     let studioRoutes: Route | undefined
     let liaisonConnectors: LiaisonConnectors | undefined
@@ -1261,7 +1288,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (managedMcp) releaseManagedMcp = async () => {
         try { await managedMcp.dispose() } catch { /* The host may already have closed the MCP scope. */ }
       }
-      const store = new ConnectorStudioStore(root,{credentials:ctx.get('credentials'),transport:{mcp:mcpConnectors},managedMcp})
+      const store = new ConnectorStudioStore(root,{credentials:ctx.get('credentials'),transport:{mcp:mcpConnectors},managedMcp,onChange:retireRevoked})
       releases.push(() => store.close())
       await store.restoreKeys()
       const connectorDate = () => ({today:clock().today,timeZone})
@@ -1269,6 +1296,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         connectorDate,createConnectorSkills(ctx))
       store.restoreMcp()
       studioStore = store
+      retireRevoked()
       connectorSession = native
       releases.push(() => native.dispose())
       studioRoutes = connectorStudioRoutes(brainScope,store,native)
@@ -1370,6 +1398,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       review: llmAcceptanceReviewer(() => ctx.get('llm'), backgroundModel('review')),
       // It also reads the owner's short words about an order itself (可以收单) before they go to the executor.
       judge: llmCommandJudge(() => ctx.get('llm'), backgroundModel('quick')),
+      retireReminders: () => { outbox.retire(orderRemoved) },
       remind: (key, text, order, options) => { outbox.enqueue(key, text, new Date(), undefined, { ...order && { order }, ...options?.localOnly && { localOnly: true } }) } })
     releases.push(() => v2Routes.dispose())
     v2Routes.recover()
@@ -1447,8 +1476,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     /** 安静时段（22:30 到 8:00，按设置的时区）不推送，攒到早上。 */
     const quietAt = (instant: Date) => { const hhmm = slotKey(instant, timeZone).slice(11); return hhmm >= '22:30' || hhmm < '08:00' }
     const dispatchNotices = (now: Date) => {
+      // Filter revoked sources even after a failed cleanup or an interrupted deletion.
+      outbox.retire(orderRemoved)
       // A decision can be answered during quiet hours or between two attempts.
       outbox.keepLocal(n => {
+        if (connectorAccess(n) !== 'visible') return true
         if (!n.key.startsWith('need:')) return false
         const ticket = n.ticketId && store.ticket(n.ticketId)
         return !ticket || !!(ticket.superhub && ticket.superhub.brainScope !== brainScope) || noticeState(n.key, n.ticketId).done === true

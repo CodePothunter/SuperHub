@@ -23,29 +23,36 @@ export interface UnreadSource {
   discussionResults?: readonly { at: string }[]
 }
 
+/** 新提醒以逐条回执为准。旧数据沿用升级前的时间水位。 */
+export function unreadNotice(notice: UnreadSource['notices'][number], seenAt: number) {
+  if (!liaisonNotice(notice) || notice.done) return false
+  return notice.legacySeen || notice.readAt === undefined ? Date.parse(notice.at) > seenAt : notice.readAt === null
+}
+
 /**
  * 未读数 = seenAt 之后接口人落定的公开回复（进行中的一轮不算，落定后按最后一次更新的时间算）
  * + 讨论回报 + 仍待处理的提醒。
  */
 export function liaisonUnread(view: UnreadSource, seenAt: number): { unread: number; latestAt?: string } {
-  const times: number[] = []
+  let unread = 0, latest: number | undefined
+  function count(at: number) {
+    if (!Number.isFinite(at)) return
+    unread++
+    if (latest === undefined || at > latest) latest = at
+  }
   for (const message of view.messages) {
     if (message.role !== 'liaison' || !hasPublicReply(message)) continue
     const at = Math.max(message.time, message.lastTime ?? message.time)
-    if (at > seenAt) times.push(at)
+    if (at > seenAt) count(at)
   }
   for (const result of view.discussionResults ?? []) {
     const at = Date.parse(result.at)
-    if (at > seenAt) times.push(at)
+    if (at > seenAt) count(at)
   }
   for (const notice of view.notices) {
-    const at = Date.parse(notice.at)
-    // New notices require an explicit receipt. Older records keep the pre-upgrade watermark.
-    const unread = notice.legacySeen || notice.readAt === undefined ? at > seenAt : notice.readAt === null
-    if (liaisonNotice(notice) && !notice.done && unread) times.push(at)
+    if (unreadNotice(notice, seenAt)) count(Date.parse(notice.at))
   }
-  const latest = times.length ? Math.max(...times) : undefined
-  return { unread: times.length, ...latest !== undefined && { latestAt: new Date(latest).toISOString() } }
+  return { unread, ...latest !== undefined && { latestAt: new Date(latest).toISOString() } }
 }
 
 /** 徽标上的数字：超过 99 显示 99+，0 不显示。 */
