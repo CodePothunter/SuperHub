@@ -84,6 +84,9 @@ export class NativePersonalMemory {
     if (!pending || pending.dropped) return ''
     const {prepared} = pending
     if (turnId !== undefined && prepared.turnId !== turnId) return ''
+    if (key === 'liaison' && (prepared.outcome === 'unavailable' || prepared.outcome === 'blocked')) {
+      return '〔SuperHub 记忆提示〕本轮没有可核实的记忆依据。若回答依赖私人事实，请明确说明缺少依据，只询问需要确认的那一点，不要猜测。'
+    }
     if (prepared.outcome === 'ask' && prepared.clarify) { pending.included = true; return `〔SuperHub 记忆提示〕${prepared.clarify}` }
     if (prepared.outcome !== 'used' || !prepared.refs.length) return ''
     try { this.port.assertCurrent(prepared) }

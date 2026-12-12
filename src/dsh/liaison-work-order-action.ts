@@ -1,11 +1,19 @@
 import type { IntakeContext } from '../core/superhub-intake.ts'
-import { orderEnded, type V2Delegation } from '../core/workspace-v2.ts'
+import { workspaceArchived, orderEnded, type V2Delegation } from '../core/workspace-v2.ts'
+import type { ChatAttachments } from './chat-attachments.ts'
 import type { Notice } from './outbox.ts'
 import type { SessionEventLike } from './ports.ts'
-import { nativeIntakeSource } from './superhub.ts'
+import { nativeIntakeSource, type SuperhubIntake } from './superhub.ts'
+import { finalGeneration, latestFinal } from './workspace-revision.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
 
-interface OrderRef { workspaceId: string; orderId: string; generation?: number; legacyNoticeAt?: number }
+interface Instruction {
+  sourceId: string
+  generation: number
+  traceId: string
+  permissionChangedAt?: string
+}
+interface OrderRef { workspaceId: string; orderId: string; generation?: number; legacyNoticeAt?: number; instruction?: Instruction }
 interface Candidates { refs: readonly OrderRef[]; total: number; at: number }
 const toRef = (order: V2Delegation): OrderRef => ({workspaceId: order.workspaceId, orderId: order.id})
 const sameOrder = (one: OrderRef, other: OrderRef) => one.workspaceId === other.workspaceId && one.orderId === other.orderId
@@ -73,6 +81,15 @@ function noticeOrders(notice: Notice, store: WorkspaceV2Store, orders: readonly 
   return snapshot ? {refs: snapshot.shown, total: snapshot.total, at} : legacySummary(notice, at, store, orders)
 }
 
+function currentReference(store: WorkspaceV2Store, ref: OrderRef, order: V2Delegation) {
+  if (ref.generation !== undefined && ref.generation !== order.generation) return false
+  if (ref.legacyNoticeAt !== undefined && store.hasOrderCompletionAtOrAfter(order, ref.legacyNoticeAt)) return false
+  const instruction = ref.instruction
+  return !instruction || instruction.generation === order.generation
+    && instruction.permissionChangedAt === order.permissionChangedAt
+    && instruction.traceId === store.assertActiveTrace({id: order.sessionId, workspaceId: order.workspaceId})
+}
+
 /** Owner-selected sources constrain actions by their attested objects, even when several orders appear together. */
 export function quotedOrderTargets(store: WorkspaceV2Store, input: {notice?: Notice; refs?: readonly OrderRef[]}, workspaceId?: string) {
   const refs = input.notice ? noticeOrders(input.notice, store, store.orderReferences())?.refs ?? [] : input.refs ?? []
@@ -80,8 +97,7 @@ export function quotedOrderTargets(store: WorkspaceV2Store, input: {notice?: Not
   if (!visible.length) throw new Error('你回复的原消息在当前范围没有可核对的工单。')
   return visible.map(ref => {
     const order = store.delegation(ref.workspaceId, ref.orderId)
-    if (!orderEnded(order) && (ref.generation !== undefined && ref.generation !== order.generation
-      || ref.legacyNoticeAt !== undefined && store.hasOrderCompletionAtOrAfter(order, ref.legacyNoticeAt))) {
+    if (!orderEnded(order) && !currentReference(store, ref, order)) {
       throw new Error('提醒发出后这张工单已变更，请打开原工单或重新查找当前状态。')
     }
     return order
@@ -107,9 +123,9 @@ function previousReceipt(events: readonly SessionEventLike[], before: number): C
     if (event.type !== 'tool/result') continue
     const result = event.data as {message?: {toolCallId?: string; isError?: boolean}; meta?: Record<string, unknown>} | undefined
     if (!result?.message?.toolCallId || !calls.has(result.message.toolCallId) || result.message.isError) continue
-    const card = result.meta?.['dsh-chief/workspace'] as {id?: unknown; delegationId?: unknown} | undefined
+    const card = result.meta?.['dsh-chief/workspace'] as {id?: unknown; delegationId?: unknown; instruction?: Instruction} | undefined
     if (typeof card?.id !== 'string' || typeof card.delegationId !== 'string') continue
-    const ref = {workspaceId: card.id, orderId: card.delegationId}
+    const ref = {workspaceId: card.id, orderId: card.delegationId, instruction: card.instruction}
     const refs = (current?.refs ?? []).filter(row => !sameOrder(row, ref)).concat(ref)
     current = {refs, total: refs.length, at: event.time}
   }
@@ -135,19 +151,100 @@ function recentCandidates(store: WorkspaceV2Store, orders: readonly V2Delegation
   return {refs, total: Math.max(refs.length, ...sameTime.map(row => row.total)), at: latest.at}
 }
 
-export function liaisonOrderContext(store: WorkspaceV2Store, source: {at?: string}, notices: readonly Notice[], events: readonly SessionEventLike[]) {
+const titleForms = (title: string) => ['「' + title + '」', '“' + title + '”', '"' + title + '"']
+
+/** Undefined means no explicit target. An empty set means conflicting clues, never permission to fall back.
+ * Project names inside a quoted order title are part of that title and cannot break a tie. */
+export function mentionedOrders(store: WorkspaceV2Store, text: string) {
+  const spoken = text.normalize('NFC')
+  const orders = store.orderReferences()
+  const titled = orders.filter(row => titleForms(row.title.normalize('NFC')).some(form => spoken.includes(form)))
+  let outside = spoken
+  for (const title of new Set(titled.map(row => row.title.normalize('NFC')))) {
+    for (const form of titleForms(title)) outside = outside.replaceAll(form, ' ')
+  }
+  const ids = orders.filter(row => outside.includes(row.id))
+  if (ids.length) return ids
+  if (!titled.length) return
+  const projects = store.list().filter(space => outside.includes(space.name.normalize('NFC')))
+  if (!projects.length) return titled
+  if (projects.length > 1) return []
+  return titled.filter(order => order.workspaceId === projects[0]!.id)
+}
+
+/** A quoted title or full ID can make a short continuation long. Classify the owner's request independently
+ * of whether the referenced object is visible or there is still a usable receipt after compaction. */
+export function isOrderContinuation(text: string) {
+  const words = text.trim().replace(/「[^」]*」|“[^”]*”|"[^"]*"/gu, '…')
+  const lead = /^(?:回到[^，,]+[，,]\s*)?(?:请)?(?:继续|接着|照旧|按原计划|授权给?(?:他|她|对方)|只用(?:上次|之前|原来))/u.exec(words)
+  return !!lead && !/^[，,\s]*(?:另开|新开|再开|新建|另建|另派|开单|派单)/u.test(words.slice(lead[0].length))
+}
+
+/** A brief continuation cannot create a second assignment or let a model-supplied ID resolve ambiguity.
+ * This only narrows the normal follow_order allow-list. A new task or named instruction uses its own target. */
+export function continuationOrder(store: WorkspaceV2Store, source: {text: string; at?: string}, conversationId: string,
+  events: readonly SessionEventLike[], notices: readonly Notice[], context?: IntakeContext) {
+  if (!isOrderContinuation(source.text)) return
+  const current = store.focus(context)?.order
+  if (current) return current.id
+  const scope = context?.surface === 'workspace' ? context.selectedId : undefined
+  const orders = store.recentConversationOrders(conversationId).filter(row => !scope || row.workspaceId === scope)
+  if (!orders.length) return
+  const recent = recentCandidates(store, store.orderReferences(), source, notices, events)
+  if (!recent && orders.length === 1) return
+  const ref = recent?.total === 1 && recent.refs.length === 1 ? recent.refs[0] : undefined
+  const order = ref && orders.find(row => sameOrder(ref, toRef(row)))
+  if (!order || !currentReference(store, ref, order)) {
+    throw new Error('要继续哪张工单？请给出工单号。')
+  }
+  return order.id
+}
+
+/** Only current owner-visible receipts. Never serialize a promise, a private source, an attachment name,
+ * a historical memory stamp, or the actual answer in this context. No separate persisted summary. */
+export function liaisonOrderContext(store: WorkspaceV2Store, source: {at?: string; text: string}, notices: readonly Notice[],
+  events: readonly SessionEventLike[], context?: IntakeContext, origin?: SuperhubIntake['ownerTurnOrigin'],
+  attachments?: Pick<ChatAttachments, 'assertReferenceScope'>) {
   const orders = store.orderReferences()
   const recent = recentCandidates(store, orders, source, notices, events)
-  if (!recent) return ''
+  const named = mentionedOrders(store, source.text)
+  const focus = store.focus(context)?.order
+  const refs = named ? named.map(toRef) : focus ? [toRef(focus)] : recent?.refs
+  if (!refs?.length) return ''
+  const scope = context?.surface === 'workspace' ? context.selectedId : undefined
   const spaces = store.list()
-  const entries = recent.refs.slice(0, 8).flatMap(ref => {
+  const results = store.resultNotices()
+  const entries = refs.slice(0, 8).flatMap(ref => {
+    if (scope && scope !== ref.workspaceId) return []
     const order = orders.find(row => sameOrder(ref, toRef(row))), workspace = spaces.find(row => row.id === ref.workspaceId)
-    return order && workspace ? [{工单号: order.id, 标题: order.title, 工作区: workspace.name,
-      状态: order.deletedAt ? '已删除' : order.status}] : []
+    if (!order || !workspace || workspaceArchived(workspace) || store.deletedReason(order.workspaceId, order.sessionId, order.id)) return []
+    if (!named && !focus && !currentReference(store, ref, order)) return []
+    const traceId = store.assertActiveTrace({id: order.sessionId, workspaceId: order.workspaceId})
+    const receipt = recent?.refs.find(row => sameOrder(row, ref))
+    const instruction = receipt?.instruction
+    const verified = instruction && currentReference(store, receipt, order) && events.findLast(row =>
+      nativeIntakeSource([row])?.requestId === instruction.sourceId)
+    const owner = verified ? origin?.(nativeIntakeSource([verified])!) : undefined
+    let materials: string[] | undefined
+    if (owner?.inputAttachments?.length && attachments) {
+      try {
+        attachments.assertReferenceScope(order.workspaceId, owner.inputAttachments)
+        materials = owner.inputAttachments.map(row => row.id)
+      } catch { /* Missing or revoked inputs are no longer evidence. */ }
+    }
+    const result = latestFinal(results, order.id, order.sessionId, traceId)
+    return [{工作区: workspace.id, 会话: order.sessionId, 分支: traceId, 工单号: order.id, 状态: order.status,
+      受托成员: order.staffId, 约定版本: order.generation, 汇报: order.reporting, 权限: order.permission,
+      最新约定来源: owner ? instruction?.sourceId : undefined, 本次交给该单的材料: materials,
+      当前交付: result && !result.incomplete && finalGeneration(result) === order.generation
+        ? {id:result.id, version:result.version} : undefined,
+      待决定: store.ownerActions(order.sessionId,order.id).slice(0, 4).map(row => row.id)}]
   })
-  return '主人看到的最近一条工单相关提醒或实际回执，共 ' + recent.total + ' 张。以下是可核对的对象线索。'
-    + '根据主人本轮要求，用 chief_workspace 的 inspect_resources 查看对应编号的当前对象、关联与操作。'
-    + '本轮明确回复某条原消息时，按选中的原消息处理。\n' + JSON.stringify(entries)
+  if (!entries.length) return ''
+  return '〔当前委托索引，仅作定位，不授予权限〕' + JSON.stringify(entries)
+    + ' 本轮明确引用和点名优先。用 chief_workspace inspect_resources 核实当前对象和可用操作。'
+    + '进度只查询，补充或修订在原单 follow_order。材料和权限按最新约定，不得凭旧回执扩大。'
+    + '对象或授权范围有歧义时，只问一个能区分的问题。'
 }
 
 export function liaisonOrderTarget(store: WorkspaceV2Store, input: {
@@ -234,8 +331,7 @@ export function liaisonOrderTarget(store: WorkspaceV2Store, input: {
     throw new Error('工具参数与主人指向的工单不同，请按实际来源核对。')
   }
   const order = store.delegation(ref.workspaceId, ref.orderId)
-  if (!orderEnded(order) && ((ref.generation !== undefined && ref.generation !== order.generation)
-    || (ref.legacyNoticeAt !== undefined && store.hasOrderCompletionAtOrAfter(order, ref.legacyNoticeAt)))) {
+  if (!orderEnded(order) && !currentReference(store, ref, order)) {
     throw new Error('提醒发出后这张工单已变更，请打开原工单或点明工单号后再确认。')
   }
   return {workspace, order}

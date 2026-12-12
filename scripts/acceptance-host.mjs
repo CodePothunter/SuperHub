@@ -127,18 +127,18 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
     return value
   }
   const api = (route, body, options) => request('/chief/api' + route, body, options)
-  async function start() {
+  async function start(timeout = startupTimeout ?? 90_000) {
     log = ''
     child = spawn('dsh', ['web', '--no-open', '--port', String(port)], { cwd: work, env: providerEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { log += data })
     const token = await until(() => {
       if (child.exitCode !== null) throw Error(`隔离 DSH 启动失败（${child.exitCode}）`)
       return [...log.matchAll(/[?&]token=([A-Za-z0-9_-]+)/g)].at(-1)?.[1]
-    }, '隔离宿主登录地址', startupTimeout ?? 90_000)
+    }, '隔离宿主登录地址', timeout)
     const response = await fetch(base + '/?token=' + token, { redirect: 'manual' })
     cookie = response.headers.getSetCookie().map(row => row.split(';')[0]).join('; ')
     assert.ok(cookie)
-    await until(() => api('/state').catch(() => undefined), '候选包启动', startupTimeout)
+    await until(() => api('/state').catch(() => undefined), '候选包启动', timeout)
   }
   async function stop(crash = false) {
     if (!child || child.exitCode !== null || child.signalCode !== null) return

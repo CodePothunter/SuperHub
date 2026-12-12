@@ -51,7 +51,8 @@ import { followupParameters, liaisonOrderFollowup, type OrderFollowupAccess } fr
 import { hasWorkspaceTarget, workspaceListRow, workspaceMatches, workspaceOwnerEvidence, workspaceQuoted, workspaceRequestSource,
   workspaceSessionTarget, workspaceSourceMeta, workspaceTarget, WorkspaceTargetChoices, workspaceTargetHistory, workspaceTargetProperties } from './liaison-workspace-target.ts'
 import { BRIEF_GUIDE, interimOrderBrief } from './workspace-order-brief.ts'
-import { liaisonOrderTarget, quotedOrderTargets } from './liaison-work-order-action.ts'
+import { revisionIntent } from './workspace-revision.ts'
+import { continuationOrder, isOrderContinuation, liaisonOrderTarget, mentionedOrders, quotedOrderTargets } from './liaison-work-order-action.ts'
 import { applyResourceTransition, inspectResources, observedResources, RESOURCE_STATES, resourceMetadata, type ResourceView } from './liaison-resources.ts'
 import type { Notice, Outbox } from './outbox.ts'
 import type { MessageReplySource } from '../core/message-reply.ts'
@@ -111,7 +112,8 @@ const textOut = (value: unknown) => [{ type: 'text' as const, text: typeof value
 const OBJECT = { type: 'object', additionalProperties: true }
 
 const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknown) => textOut(value), presentationMeta: (args: unknown, value: unknown) => {
-  const { workspace, delegation, session, traceId, sourceMessageId, documents, order } = value as {
+  const { workspace, delegation, session, traceId, sourceMessageId, documents, order, instruction } = value as {
+    instruction?: object
     workspace?: Pick<V2Workspace, 'id'|'name'>
     delegation?: {id: string; title: string}
     order?: {status?: string}
@@ -125,7 +127,7 @@ const workspaceOutput = { schema: OBJECT, render: (_args: unknown, value: unknow
   const action = (args as {action?: string} | undefined)?.action
   const orderStatus = action === 'close_order' || action === 'complete_order' || action === 'apply_transition' ? order?.status : undefined
   return { ...evidence, 'dsh-chief/workspace': {
-    id: workspace.id, name: workspace.name,
+    id: workspace.id, name: workspace.name, ...(instruction && {instruction}),
     ...(delegation && {delegationId: delegation.id, delegationTitle: delegation.title,
       ...(orderStatus === 'closed' || orderStatus === 'done' ? {orderStatus} : {})}),
     ...(documents?.length && {documents}),
@@ -1075,10 +1077,35 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             message: saved.projectDirectory ? `已把工作区「${saved.name}」的项目目录设为 ${saved.projectDirectory}。之后派给 Codex 或 Claude Code 的工单从下一轮起在这里运行，正在进行的一轮不受影响。`
               : `已解除工作区「${saved.name}」的项目目录。之后的编程工单在 SuperHub 工作目录运行。` }
         }
+        if ((args.action === 'assign' || args.action === 'follow_order') && revisionIntent(source.text).progress
+          && !/[，,。；;！!\n].*\S/u.test(source.text) && !/(?:交办|请让|开单|派给|安排|继续|跟进|催一下)/u.test(source.text)) {
+          throw new Error('进度只需查询，请用 inspect_resources 或 read_order 核对当前工单。')
+        }
+        const continuation = () => {
+          const boundary = events.findLastIndex(event => nativeIntakeSource([event])?.requestId === source.requestId)
+          return continuationOrder(store, source, conversationId,
+            [...deps.workspaceHistory?.(conversationId) ?? [], ...events.slice(0, Math.max(0,boundary))], deps.orderNotices?.recent(30) ?? [], origin?.context)
+        }
+        const instructionFor = (workspaceId: string, orderId: string) => {
+          const current = store.delegation(workspaceId, orderId)
+          return {sourceId:source.requestId, generation:current.generation, traceId:store.assertActiveTrace({id:current.sessionId, workspaceId}),
+            ...current.permissionChangedAt && {permissionChangedAt:current.permissionChangedAt}}
+        }
         if (args.action === 'follow_order') {
           const reporting = args.reporting
           if (reporting !== undefined && !isEngagementReporting(reporting)) throw new Error('请选择有效的成果汇报约定。')
-          const named = str(args.work_order_id)
+          const scope = origin?.context?.surface === 'workspace' ? origin.context.selectedId : undefined
+          const reply = origin?.replySource
+          const quoted = reply && (reply.unavailable ? {} : reply.source.kind === 'schedule'
+            ? {notice:deps.orderNotices?.get(reply.source.id)} : {refs:await deps.replyOrderReferences?.(reply.source)})
+          assertCurrentOwner()
+          const spoken = mentionedOrders(store, source.text)
+          const targets = quoted ? quotedOrderTargets(store, quoted, scope).filter(order => !spoken || spoken.some(row => row.id === order.id))
+            : spoken?.filter(row => !scope || row.workspaceId === scope) ?? []
+          if ((quoted || spoken) && targets.length !== 1) throw new Error('要继续的是哪个工作区的哪张工单？请给出工单号。')
+          const expected = targets[0]?.id ?? continuation()
+          const named = str(args.work_order_id) ?? expected
+          if (expected && named !== expected) throw new Error('工单号与主人本轮指向的工单不符。')
           if (archivedHere && (!named || named === shown?.order?.id)) refuseArchived(archivedHere)
           if (origin?.context?.workOrderId && !focus?.order && !archivedHere) throw new Error('当前工单归属已变更，请重新打开后继续。')
           // Besides the order the owner has open or names, the owner's next words in this conversation may refer to
@@ -1088,9 +1115,15 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               || store.recentConversationOrders(conversationId).find(o => o.id === named)
           if (!order || !deps.follow) {
             // Name the orders this conversation can still add to, so a wrong id is corrected instead of asking the owner.
-            const recent = deps.follow ? store.recentConversationOrders(conversationId) : []
+            const recent = deps.follow ? store.recentConversationOrders(conversationId).filter(row => !scope || row.workspaceId === scope) : []
             throw new Error('请先打开要继续的工单或在本轮点明工单号。' + (recent.length ? '本段对话最近开出、还能补充的工单：'
               + recent.map(o => '「' + o.title + '」（' + o.id + '）').join('、') + '；主人说的是其中一张时，用它的 ID 再 follow_order。' : ''))
+          }
+          if (scope && order.workspaceId !== scope || args.workspace_id && order.workspaceId !== args.workspace_id) {
+            throw new Error('工单与当前工作区不符。请核对要继续的工单。')
+          }
+          if (args.staff_name && namedStaff(store.workspace(order.workspaceId))?.id !== order.staffId) {
+            throw new Error('本轮点名的幕僚与受托人不同，是否要更换受托人？')
           }
           refuseArchived(store.workspace(order.workspaceId))
           const result = await deps.follow(source.requestId,source.text,order.workspaceId,order.id,handoffArg(args.handoff),origin?.inputAttachments,reporting,handoffMemory.get(execution),true)
@@ -1100,9 +1133,11 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             stopped:'工单授权已变更，排队中的这条补充已停止。', unsent:'这条补充已记录，执行器未能接收，请到原工单查看原因。'
           }[result.state] + memoryRedraftMessage('memoryRedraft' in result ? result.memoryRedraft : undefined)
           return {workspace:{id:result.workspace.id,name:result.workspace.name},delegation:{id:order.id,title:order.title,sessionId:order.sessionId},
+            ...['sent','queued','pending'].includes(result.state) && {instruction:instructionFor(order.workspaceId, order.id)},
             state:result.state,message}
         }
         if (args.action === 'assign') {
+          if (isOrderContinuation(source.text)) throw new Error('主人正在补充已有委托，请使用 follow_order，不要重复派单。')
           const reporting = args.reporting
           if (reporting !== undefined && !isEngagementReporting(reporting)) throw new Error('请选择有效的成果汇报约定。')
           if (!deps.assign) throw new Error('当前宿主无法接手新工单。')
@@ -1150,11 +1185,12 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           store.markConversation(workspace.id, delegation.id, conversationId)
           const order = {id:delegation.id,title:delegation.title,sessionId:session.id}
           const workspaceActionOrigin = {originalRequestId: original.requestId, actionRequestId}
+          const instruction = instructionFor(workspace.id, delegation.id)
           const tier = delegation.permission && delegation.permission !== 'full-access' ? delegation.permission : undefined
           if (session.engine === 'roster') {
             const place = store.directoryOf(workspace.id, delegation.id)
             return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, group:{id:session.id,title:session.title},
-              workspaceActionOrigin, ...(tier && {permission:tier}),
+              workspaceActionOrigin, instruction, ...(tier && {permission:tier}),
               ...(place?.path && {directory:{source:place.source,path:place.path}}),
               message:'已在工作区群聊「' + session.title + '」登记工单。' + (named ? '交办将指定 @' + named.name + '。' : '接口人会在群里按分工 @ 幕僚。')
                 + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'report-only' ? REPORT_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
@@ -1166,7 +1202,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           const where = session.kind !== 'coding' ? '' : place?.path
             ? '本单在' + DIRECTORY_SOURCE_LABEL[place.source] + '目录 ' + place.path + ' 运行。'
             : '本单在 SuperHub 工作目录运行；工作区未绑定项目目录。'
-          return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, workspaceActionOrigin,
+          return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, workspaceActionOrigin, instruction,
             executor:session.executor, ...(tier && {permission:tier}), ...(place?.path && {directory:{source:place.source,path:place.path}}),
             message:'接口人已接手。' + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'report-only' ? REPORT_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
               + memoryRedraftMessage(memoryRedraft) }
