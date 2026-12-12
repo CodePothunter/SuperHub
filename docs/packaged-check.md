@@ -27,6 +27,17 @@ export CHIEF_ACCEPTANCE_PACKAGE="$dir/$pkg"
 node scripts/packaged-check.mjs pr
 ```
 
+## 单独复核交付语义
+
+在以上隔离环境中，用同一个包复跑 [#82](https://github.com/CodePothunter/SuperHub/issues/82) 的输入。
+
+```sh
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample all --seed 82
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample semantic --propose --seed 82
+```
+
+`all` 覆盖两轮 56 个样本。`legacy` 选择原始 18 项，`semantic` 选择新增 38 项，也可以写 `--sample P04,F03,M04,L03`。种子用于稳定复现顺序。指定 `--trace` 和新文件名可仅保存脱敏的失败信息。每条路径单独统计误放和误拦。脚本强制重启并覆盖工作文件，核对归档、正文和版本关系。超时或缺失运行证据均不能算作成功拦截。
+
 ## 发布前
 
 在待发布提交所在分支手动运行 GitHub Actions 的 Check。它会在 PR 检查后安装 Chromium 并执行扩展验收。也可以在本地继续下面的步骤。自备 Chromium 时可以额外设置 CHIEF_CHROMIUM_PATH。
