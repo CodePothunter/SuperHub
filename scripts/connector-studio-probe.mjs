@@ -217,6 +217,18 @@ export function apply(ctx) {
       if (process.env.CHIEF_STUDIO_LIVE_LIAISON === '1') return next()
       const notes = JSON.stringify(job.pages)
       const space = job.workspaces.find(x=>x.name==='潮汐档案组')?.id
+      if (workflow.arrivals) {
+        // Propose every quoted arrival, even when the service contradicts it.
+        // The host decides which handoffs the full authorized source supports.
+        if (!job.pages.length) {
+          const date = workflow.arrivals.dates[job.pending?.length ? 1 : 0]
+          return stream(text(JSON.stringify({read:{start_date:date,end_date:date}})))
+        }
+        const actions = workflow.arrivals.actions.filter(row=>notes.includes(row.entryId) && notes.includes(row.quote))
+          .map(row=>({...row,page:1,workspaceId:space}))
+        trace('arrival-plan',{count:actions.length,pending:job.pending?.length})
+        return stream(text(JSON.stringify({actions})))
+      }
       const actions = notes.includes(workflow.discussion)
         ? [{kind:'session',page:1,quote:workflow.discussion,workspaceId:space,title:'比较索引方式',brief:'讨论两种索引方法。'}]
         : notes.includes(workflow.order) ? [{kind:'profile',page:1,quote:workflow.fact},
