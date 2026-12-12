@@ -2,7 +2,7 @@ import {comparisonAccess} from './workspace-comparison.ts'
 import {reviewPreference} from './workspace-review-policy.ts'
 import {ReviewStopped} from './workspace-verification.ts'
 import {timedTask} from './workspace-deadline.ts'
-import {checkObservation, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
+import {observationEvidence, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
 import {sourceRecord,type ClaimSource} from './workspace-publication-sources.ts'
 import {executionProof} from './workspace-execution-proof.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
@@ -489,19 +489,29 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           report.proof = {kind:'delivery',workspaceId,sessionId,traceId,orderId,messageId,id,resultId:id,version}
           // Never credit a later member turn with causing work already published.
           if (!task.delivered || task.scope!=='applicable' || !task.deliveredAt || !(Date.parse(task.deliveredAt)<Date.parse(result.at))) continue
-          report.finding = checkObservation(memory.text,effectiveText(reportBody(result.text),true))
-          if (!report.finding) for (const attachment of result.attachments.slice(0,8)) {
-            const file = fileFromResult(result,attachment.id)
-            const evidence = artifactEvidence(result,attachment,memory.staffId,file)
-            if (!file || !evidence || !verifyLearningOriginal(evidence,{staffId:memory.staffId})) continue
-            const finding = checkObservation(memory.text,effectiveText(file.content,true))
-            if (!finding) continue
-            report.finding = finding
-            const {quote:_quote,...pointer} = evidence
-            report.proof = pointer
-            break
+          // A positive body cannot short-circuit contradictory archives. A
+          // reference must point to the same version supplying the valid field.
+          const proofs:ExperienceEvidence[]=[report.proof]
+          function* documents() {
+            yield reportBody(result.text)
+            for (const attachment of result.attachments) {
+              const file = fileFromResult(result,attachment.id)
+              const evidence = artifactEvidence(result,attachment,memory.staffId,file)
+              if (!file || !evidence || !verifyLearningOriginal(evidence,{staffId:memory.staffId})) {
+                yield undefined
+                continue
+              }
+              const {quote:_quote,...pointer} = evidence
+              proofs.push(pointer)
+              yield file.content
+            }
           }
-          if (report.finding && !report.incomplete) report.executed = true
+          const found = observationEvidence(memory.text,documents(),text=>effectiveText(text,true))
+          if (found) {
+            report.finding = found.finding
+            report.proof = proofs[found.source]
+            if (!report.incomplete) report.executed = true
+          }
         } catch { /* Keep the task and owner feedback, never infer execution from a missing original. */ }
       }
       rows.push({...task,reports})

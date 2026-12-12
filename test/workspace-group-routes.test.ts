@@ -3292,6 +3292,60 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     if (timing==='迟到送达') expect(measured.tasks[0]?.reports[0]?.finding).toBeUndefined()
   })
 
+  it.each([false,true])('观察纠正：同稿正文与附件交叉核对，保留逐稿评价及收单 sqlite=%s', async sqlite=>{
+    const f = fixture({sqlite,coordinate:async ({source})=>({kind:'deliver',final:true,text:source.text})})
+    const ws=await f.workspace()
+    const path='/'+ws.id+'/staff?experience=shared'
+    const save=(action:string,extra:Record<string,unknown>)=>f.call<StaffView>(path,{requestId:f.id(),audience:'shared',action,...extra})
+    const memory=(await save('learn',{text:'以后本项目的报价单都附上报价日期'})).data.sharedExperiences![0]!
+    const rule={memoryId:memory.id,version:memory.version}
+    expect((await save('observe',rule)).status).toBe(200)
+    const current=async()=>(await f.call<StaffView>(path)).data.sharedExperiences![0]!.observation!
+    const cases=[
+      ['本月供应商报价','报价日期：2026-11-01 （仅为占位，实际日期待补）',false],
+      ['报价日期：2026-11-01','报价日期：2026-11-02',false],
+      ['报价日期：2026-11-01','报价日期：待确认',false],
+      ['报价日期：2026-11-01','报价日期：2026年11月1日（已确认）',true],
+      ['本月供应商报价','报价日期：2026-11-01 （供应商已确认）',true],
+      ['报价日期：2026-11-01','报价日期：2026-11-03',false],
+    ] as const
+    let firstPass=0
+    for (const [index,[body,archive,executed]] of cases.entries()) {
+      const job=f.route().assign(f.id(),'让研究员整理报价单',undefined,ws.id,undefined,{title:'本月报价单',promise:'一份报价单'},'researcher')
+      const orderId=job.delegation.id
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(index+1))
+      const {call}=f.dsh.last('researcher')
+      f.staff().recordExperienceDelivery(call.experience!,{orderId,sessionId:job.session.id,turnId:call.callId,executorId:'researcher'})
+      const dir=f.host().workDir(job.session)
+      const appendix=index===cases.length-1 ? Array.from({length:8},(_,i)=>{
+        writeFileSync(join(dir,'说明'+i+'.md'),'交付说明'+i)
+        return '[说明'+i+'](说明'+i+'.md)'
+      }) : []
+      writeFileSync(join(dir,'报价单.md'),archive)
+      f.dsh.answer('researcher',[body,...appendix,'[报价单](报价单.md)'].join('\n'),false)
+      await vi.waitFor(async()=>expect((await notices(f)).data.items).toHaveLength(index+1))
+      // Only the archived publication counts. Later changes on disk cannot supply or invalidate the date.
+      writeFileSync(join(dir,'报价单.md'),executed ? '报价日期：待确认' : '报价日期：2026-11-01')
+      const report=(await current()).tasks.find(task=>task.orderId===orderId)!.reports[0]!
+      expect(!!report.executed).toBe(executed)
+      if (!executed) expect(report.finding).toBeUndefined()
+      if (executed && body==='本月供应商报价') expect(report.proof?.kind).toBe('artifact')
+      expect((await f.call('/'+ws.id+'/orders/'+orderId+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+      if (executed) firstPass++
+      expect((await current()).firstPass).toBe(firstPass)
+    }
+    f.restart()
+    const observed=await current()
+    expect(observed).toMatchObject({delivered:6,executed:2,indeterminate:4,firstPass:2,adopted:6})
+    expect(JSON.stringify(observed)).not.toContain('2026-11-01')
+    const task=observed.tasks[0]!, report=task.reports[0]!
+    const feedback={...rule,orderId:task.orderId,sessionId:task.sessionId,traceId:task.traceId,resultId:report.id,
+      resultVersion:report.version,assessment:'executed'}
+    expect((await save('assess',feedback)).status).toBe(200)
+    f.restart()
+    expect(await current()).toMatchObject({executed:3,indeterminate:3,firstPass:3,adopted:6})
+  })
+
   it.each([false,true])('观察纠正：首版漏报价日期，补齐后收单，重启仍关联各自的交付版本 sqlite=%s', async sqlite=>{
     const f = fixture({sqlite,coordinate:async ({source})=>({kind:'deliver', final:true,text:'成果：' + source.text})})
     const ws = await f.workspace()
