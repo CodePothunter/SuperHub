@@ -15,12 +15,12 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
-import { externalTool, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { nativeTurn, reportMode } from './workspace-native-report.ts'
-import { realpathSync } from 'node:fs'
+import { externalTool, PROJECT_SCOPE, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { lstatSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
-import { isAbsolute } from 'node:path'
+import { dirname, isAbsolute, resolve, sep } from 'node:path'
 import { classifyToolCall } from '../core/coding-risk.ts'
 import { chatAttachmentError, type ChatAttachments } from './chat-attachments.ts'
 import type { CodingGate, GateLease } from './coding-gate.ts'
@@ -126,12 +126,36 @@ export class DshMemberRunner implements MemberRunner {
   private readonly attached = new WeakSet<Agent>()
   private readonly releases: (() => void)[] = []
   private disposed = false
+  private fileGuards = false
+  private readonly edits = new WeakMap<symbol, {lease:GateLease; name:string; path:string}>()
 
   constructor(private readonly ctx: HostContext, private readonly options: DshMemberRunnerOptions) {
     this.prefix = memberSessionPrefix(options.scope)
     const add = (off: unknown) => { if (typeof off === 'function') this.releases.push(off as () => void) }
     add(ctx.on?.('session/event', (session, event) => this.onEvent(session.id, event)))
-    add(ctx.on?.('tools/pre-execute', (call, next) => this.preExecute(call, next)))
+    const pre = ctx.on?.('tools/pre-execute', (call, next) => this.preExecute(call, next))
+    add(pre)
+    // The host resolves file paths after tool approval. Validate its final target and the grant again.
+    const intents = (['fs/write-intent','fs/edit-intent','fs/delete-intent'] as const).map(event => {
+      const off = ctx.on?.(event, (target, actor, next) => {
+        const id = actor?.agent?.id
+        if (id?.startsWith(this.prefix)) {
+          const tool = event === 'fs/write-intent' ? 'write' : event === 'fs/edit-intent' ? 'edit' : 'delete'
+          const tracker = this.bySession.get(id)
+          const grant = actor?.token && this.edits.get(actor.token)
+          if (grant || (tracker ? this.restricted(tracker) : this.scoped.has(id))) {
+            if (!grant || grant.lease !== tracker?.lease || tool !== grant.name || actor?.name !== tool ||
+                target.targetKey !== grant.path || target.displayPath !== grant.path ||
+                this.readDenied(id, tracker, tool, {file_path:grant.path})) throw Error(READ_ONLY_SCOPE)
+            this.edits.delete(actor.token!)
+          }
+        }
+        return next()
+      }, {prepend:true})
+      add(off)
+      return off
+    })
+    this.fileGuards = typeof pre === 'function' && intents.every(off => typeof off === 'function')
     add(ctx.on?.('approval/request', async (request, next) => request.agent?.id?.startsWith(this.prefix) ? 'rejected' : next(), { prepend: true }))
     add(ctx.on?.('agent/created', ({ agent }) => { if (this.identities.has(agent.id)) this.attach(agent) }))
     add(ctx.tools?.guard?.(execution => {
@@ -140,7 +164,7 @@ export class DshMemberRunner implements MemberRunner {
       if (touchesMemoryStore(execution.arguments)) return MEMORY_STORE_REFUSAL
       if (touchesHostRecords(execution.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return HOST_RECORDS_REFUSAL
       const tracker = this.bySession.get(id)
-      if (this.readDenied(id, tracker, execution.name)) return READ_ONLY_SCOPE
+      if (this.readDenied(id, tracker, execution.name, execution.arguments)) return READ_ONLY_SCOPE
       if (tracker) {
         try { this.assertExperience(tracker) }
         catch { return '群成员的经验授权已变化，操作未执行。' }
@@ -222,7 +246,7 @@ export class DshMemberRunner implements MemberRunner {
       try { tracker.call.memory!.port.assertCurrent(prepared); memoryText = prepared.text }
       catch { this.options.logger?.warn('群成员 %s 的个人记忆已失效，本轮不带记忆', tracker.call.member.name) }
     }
-    const body = [this.restricted(tracker) ? READ_ONLY_SCOPE : '', mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
+    const body = [this.canEditProject(tracker) ? PROJECT_SCOPE : this.restricted(tracker) ? READ_ONLY_SCOPE : '', mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
     const content: NativePromptPart[] = [{type: 'text', text: body}]
     const refs = memberInputs(materials)
     if (refs.length) {
@@ -505,8 +529,32 @@ export class DshMemberRunner implements MemberRunner {
     return tracker.lease?.readOnly ?? (!!tracker.call.workOrderId && !tracker.lease)
   }
 
-  private readDenied(id: string, tracker: Tracker | undefined, tool: string) {
-    return (tracker ? this.restricted(tracker) : this.scoped.has(id)) && !['read','glob','grep','chief_read_attachment'].includes(tool)
+  /** File edits require both the live grant and the native workspace sandbox. */
+  private canEditProject(tracker: Tracker) {
+    if (!this.fileGuards || !this.ctx.get('fs')?.resolve || !tracker.lease?.projectWrite) return false
+    try {
+      const session = (this.ctx.agents.get(tracker.sessionId) as Agent | undefined)?.session
+      if (!session) return false
+      const policy = this.ctx.get('sandboxPolicy')?.resolve({session})
+      return policy?.mode === 'workspace-write' && policy.workspaceRoot === tracker.call.group.workDir &&
+        this.ctx.get('workingDirectory')?.get(session) === tracker.call.group.workDir
+    } catch { return false }
+  }
+
+  private readDenied(id: string, tracker: Tracker | undefined, tool: string, input: unknown) {
+    if (!(tracker ? this.restricted(tracker) : this.scoped.has(id))) return false
+    if (['read','glob','grep','chief_read_attachment'].includes(tool)) return false
+    if (!tracker || !['edit','write'].includes(tool) || !this.canEditProject(tracker)) return true
+    // Do not rely on normalising ".." through links, or grant edits to a hard link outside the project.
+    const args = obj(input), path = args.path ?? args.file_path
+    if (typeof path !== 'string' || !path || path.startsWith('~') || path.split(/[\\/]/).includes('..') ||
+        (args.path !== undefined && args.file_path !== undefined && args.path !== args.file_path)) return true
+    const root = tracker.call.group.workDir, file = resolve(root,path)
+    try {
+      if (!file.startsWith(root + sep) || realpathSync(dirname(file)) !== dirname(file)) return true
+      const stat = lstatSync(file,{throwIfNoEntry:false})
+      return stat !== undefined && (!stat.isFile() || stat.nlink !== 1)
+    } catch { return true }
   }
 
   /** Every push and recovery uses the order's current scope before any tool can be run. */
@@ -520,7 +568,7 @@ export class DshMemberRunner implements MemberRunner {
     }
     const policy = this.ctx.get('sandboxPolicy')
     const session = agent.session
-    const mode = this.restricted(tracker) ? 'read-only' : 'danger-full-access'
+    const mode = this.fileGuards && tracker.lease?.projectWrite ? 'workspace-write' : this.restricted(tracker) ? 'read-only' : 'danger-full-access'
     if (policy && session?.append && policy.resolve({ session }).mode !== mode) session.append('sandbox/mode', { mode })
   }
 
@@ -721,7 +769,23 @@ export class DshMemberRunner implements MemberRunner {
     if (touchesMemoryStore(call.arguments)) return { kind: 'deny', reason: MEMORY_STORE_REFUSAL }
     if (touchesHostRecords(call.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return { kind: 'deny', reason: HOST_RECORDS_REFUSAL }
     const tracker = this.bySession.get(id!)
-    if (this.readDenied(id!, tracker, call.name)) return {kind:'deny', reason:READ_ONLY_SCOPE}
+    if (this.readDenied(id!, tracker, call.name, call.arguments)) return {kind:'deny', reason:READ_ONLY_SCOPE}
+    if (tracker && this.restricted(tracker) && (call.name === 'write' || call.name === 'edit')) {
+      const lease = tracker.lease, input = obj(call.arguments), path = input.file_path
+      const deny = {kind:'deny' as const,reason:READ_ONLY_SCOPE}
+      if (!lease || !call.token || typeof path !== 'string' || input.sandbox_permissions !== undefined) return deny
+      const cwd = tracker.call.group.workDir
+      try {
+        const target = await this.ctx.get('fs')?.resolve(path, {cwd,signal:call.signal})
+        if (!target || target.displayPath !== resolve(cwd,path) || target.targetKey !== target.displayPath ||
+            this.bySession.get(id!) !== tracker || tracker.lease !== lease || !this.canEditProject(tracker) ||
+            this.readDenied(id!, tracker, call.name, input)) return deny
+        this.edits.set(call.token, {lease, name:call.name, path:target.targetKey})
+      } catch { return deny }
+      const result = await next()
+      if (result.kind !== 'allow') this.edits.delete(call.token)
+      return result
+    }
     if (!(GATED_TOOLS as readonly string[]).includes(call.name) && !externalTool(call.name)) return next()
     const args = obj(call.arguments)
     const lease = tracker?.lease

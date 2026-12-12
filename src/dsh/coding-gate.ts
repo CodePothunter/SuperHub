@@ -64,7 +64,7 @@ export interface GateObserver { approval?(waiting: boolean): void }
 /** What the hook sends: the tool's PreToolUse input plus the turn token. */
 export interface GateRequest { token?: unknown; tool_name?: unknown; tool_input?: unknown; cwd?: unknown; session_id?: unknown; tool_use_id?: unknown }
 export interface GateAnswer { decision: 'allow' | 'deny'; reason: string }
-export interface GateOrder { project?: string; revision?: number; permission?: V2CodingPermission; title: string; promise: string; original?: string }
+export interface GateOrder { project?: string; projectWrite?: string; revision?: number; permission?: V2CodingPermission; title: string; promise: string; original?: string }
 export interface ReviewInput { title: string; promise: string; original: string; command: string; cwd: string; tool: GateTool; risk: string }
 export interface ReviewVerdict { decision: 'allow' | 'deny'; reason: string }
 export type Reviewer = (input: ReviewInput, signal: AbortSignal) => Promise<ReviewVerdict>
@@ -93,6 +93,8 @@ export interface CodingGateOptions {
 export interface GateLease {
   /** Restrictions are monotonic within a launch, even if the owner expands the order for the next turn. */
   readonly readOnly?: boolean
+  /** Only DSH can add structured file edits, never shell commands, to a read-only lease. */
+  readonly projectWrite?: boolean
   env: Record<string, string>
   /** Tool arguments that install the hook. */
   args: string[]
@@ -241,19 +243,29 @@ export class CodingGate {
     if (turn.tool !== 'dsh' && (!isAbsolute(this.options.hookScript) || !existsSync(this.options.hookScript))) throw new Error('SuperHub 命令把关钩子缺失，未启动编程工具。')
     const token = randomBytes(24).toString('base64url')
     const entry: OpenTurn = {restricted:false, turn, record: write, controller: new AbortController(), asked: [], asks: 0, ...(observer && {observer})}
-    const restricted = () => {
+    let projectWrite: string | undefined
+    const restricted = (opening = false) => {
       if (!turn.orderId) return false
       try {
         const order = this.options.order(turn.workspaceId, turn.orderId)
+        if (turn.tool === 'dsh' && order.permission === 'read-only' && order.project === turn.cwd &&
+            (opening || projectWrite === order.projectWrite)) projectWrite = order.projectWrite
+        else projectWrite = undefined
         return entry.restricted ||= restrictedTools(order.permission) || (!!order.project && order.project !== turn.cwd)
       }
-      catch { return entry.restricted = true }
+      catch { projectWrite = undefined; return entry.restricted = true }
     }
-    restricted()
+    restricted(true)
+    const {executionRefusal} = this.options
     this.turns.set(token, entry)
     const command = shellQuote(this.options.node ?? process.execPath) + ' ' + shellQuote(this.options.hookScript)
     return {
       get readOnly() { return restricted() },
+      get projectWrite() {
+        if (!projectWrite || entry.controller.signal.aborted) return false
+        restricted()
+        try { return !!projectWrite && !executionRefusal?.(turn) } catch { return false }
+      },
       env: turn.tool === 'dsh' ? {} : {[GATE_SOCKET_ENV]: this.socketPath, [GATE_TOKEN_ENV]: token, [GATE_DEADLINE_ENV]: String(this.approvalMs + HOOK_SLACK_MS), ...turn.orderId && {SUPERHUB_GATE_REQUIRE_ORDER:'1'}},
       args: turn.tool === 'dsh' ? [] : hookArguments(turn.tool, command, Math.ceil(this.approvalMs / 1000) + TOOL_SLACK_SECONDS),
       asked: reported => takeAsked(entry.asked, reported),

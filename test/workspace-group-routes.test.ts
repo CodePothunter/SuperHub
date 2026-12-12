@@ -675,6 +675,27 @@ describe('工作交接', () => {
     expect((await f.view(session)).data.messages.map(row => row.text)).not.toContain(question + '（再次）')
   })
 
+  it('群里未选工单的主人答复后绑定时，协调员转述不能覆盖原文只读要求', async () => {
+    const f = fixture({coordinate:async ({turn,source,pending}) => {
+      if (turn === 'liaison' && source.text === '先核对') return {kind:'continue',text:'请核对',memberIds:['engineer']}
+      if (turn === 'member' && source.text === '需要确认') return {kind:'ask',text:'是否修改？'}
+      if (turn === 'owner' && pending.length) return {kind:'continue',text:'继续修改',memberIds:['engineer'],resolved:[pending[0]!.id]}
+      return {kind:'none'}
+    }})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign(f.id(),'处理说明',undefined,ws.id,session.id,
+      {title:'处理说明',promise:'修改项目说明'},undefined,'full-access')
+    await waitFor(() => expect(f.dsh.count('liaison')).toBe(1))
+    f.dsh.answer('liaison','先核对',false)
+    await waitFor(() => expect(f.codex.count('engineer')).toBe(1))
+    f.codex.answer('engineer','需要确认',false)
+    await waitFor(() => expect(f.store().ownerActions(session.id)).toHaveLength(1))
+    expect(f.order(ws,delegation.id).permission).toBe('full-access')
+    expect((await f.say(session,'不要改了，仅评审')).status).toBe(200)
+    await waitFor(() => expect(f.order(ws,delegation.id).permission).toBe('read-only'))
+    expect(f.order(ws,delegation.id).accessHistory?.at(-1)?.source).toBe('instruction')
+  })
+
   it('并行工作中的一个分支等待主人时，另一分支继续并保留其交付证据', async () => {
     const question = '设计需要你选定采用哪个版本。'
     const f = fixture({turnLimit: 20, coordinate: async input => {
@@ -2471,6 +2492,71 @@ describe('额度、暂停、叫停、档位与审批', () => {
     expect((await f.call<{ stopped: boolean }>(path, { requestId: f.id() })).data.stopped).toBe(false)
   })
 
+  it('项目信任限本单本用途，过期、切换和同名目录替换不得沿用', async () => {
+    let clock = Date.parse('2026-01-01T00:00:00Z')
+    const f = fixture({now:() => new Date(clock)}), ws = await f.workspace()
+    const parent = mkdtempSync(join(tmpdir(),'synthetic-access-'))
+    cleanup.push(() => rmSync(parent,{recursive:true,force:true}))
+    const project = join(parent,'project')
+    mkdirSync(project)
+    expect((await f.call('/'+ws.id+'/directory',{requestId:f.id(),directory:project})).status).toBe(200)
+    const assign = () => f.route().assign(f.id(),'更新项目说明',undefined,ws.id,undefined,
+      {title:'文档',promise:'更新项目说明'},'researcher').delegation.id
+    const id = assign()
+    const original = {requestId:f.id(),messageId:f.id(),text:'了解项目现状'}
+    const relayed = f.route().assign(original.requestId,original.text,undefined,ws.id,undefined,
+      {title:'模型提议修改',promise:'完全访问'},'researcher','full-access',undefined,undefined,undefined,undefined,
+      {source:original,original,conversationId:'synthetic',orderMode:'explicit'})
+    expect(relayed.delegation.permission).toBe('read-only')
+    const view = () => f.store().present(f.order(ws,id),'UTC',new Date(clock))
+    const policy = () => f.store().projectWrite(f.order(ws,id),new Date(clock))
+    const choose = (token?:string) => f.call('/'+ws.id+'/orders/'+id+'/permission',
+      {requestId:f.id(),permission:'read-only',projectTrust:token})
+    expect(view().permission).toBe('read-only')
+    expect((await choose('unverified')).status).toBe(409)
+    const stale = view().projectAccess!.token
+    const follow = f.id()
+    f.store().groupFollow(follow,'改成整理说明',ws.id,id)
+    expect((await choose(stale)).status).toBe(409)
+    const updated = view().projectAccess!.token
+    f.store().groupFollow(follow,'改成整理说明',ws.id,id)
+    expect(view().projectAccess!.token).toBe(updated)
+    const session = f.store().session(ws.id,f.order(ws,id).sessionId)
+    const mutation = {id:f.id(),key:'synthetic-confirmation',hash:'synthetic'}
+    const speak = () => f.store().recordGroupSay(mutation,session,id,undefined,{text:'请整理目录',allowRevision:false})
+    speak()
+    expect((await choose(updated)).status).toBe(409)
+    const token = view().projectAccess!.token
+    speak()
+    expect(view().projectAccess).toMatchObject({token,instruction:'请整理目录'})
+    expect((await choose(token)).status).toBe(200)
+    f.restart()
+    expect(policy()).toBeTruthy()
+    expect(view().projectAccess?.active).toBe(true)
+    expect(f.store().projectWrite(f.order(ws,assign()),new Date(clock))).toBeUndefined()
+    expect(f.store().projectWrite({...f.order(ws,id),promise:'发布包'},new Date(clock))).toBeUndefined()
+    expect((await choose(token)).status).toBe(409)
+    clock += 30 * 86400000
+    expect(policy()).toBeUndefined()
+    expect(view().projectAccess?.active).toBe(false)
+    expect((await choose(view().projectAccess!.token)).status).toBe(200)
+    expect(policy()).toBeTruthy()
+    const prior = view().projectAccess!.token
+    renameSync(project,project+'-old')
+    mkdirSync(project)
+    expect(policy()).toBeUndefined()
+    expect((await choose(prior)).status).toBe(409)
+    expect((await choose(view().projectAccess!.token)).status).toBe(200)
+    expect(policy()).toBeTruthy()
+    expect((await choose()).status).toBe(200)
+    expect(policy()).toBeUndefined()
+    expect(f.order(ws,id).accessHistory?.at(-2)?.revokedAt).toBeTruthy()
+    expect((await choose(view().projectAccess!.token)).status).toBe(200)
+    f.store().groupFollow(f.id(),'改为准备上线发布',ws.id,id)
+    expect(policy()).toBeUndefined()
+    expect(f.order(ws,id).accessHistory?.at(-1)?.source).toBe('purpose')
+  })
+
   it('执行范围：换项目撤回旧单授权，单独信任只绑定指定项目和工单', async () => {
     const f = fixture(), ws = await f.workspace()
     const parent = mkdtempSync(join(tmpdir(),'chief-project-'))
@@ -2485,6 +2571,10 @@ describe('额度、暂停、叫停、档位与审批', () => {
     const assign = (name:string) => f.route().assign(f.id(),name,undefined,ws.id,undefined,
       {title:name,promise:'修改项目'},'engineer','ask').delegation.id
     const a = assign('实现功能'), b = assign('修复现有问题')
+    expect(f.order(ws,b).permission).toBe('read-only')
+    const direct = await f.call<{order:V2Delegation}>('/'+ws.id+'/orders',{requestId:f.id(),title:'主人直接选择',permission:'ask'})
+    expect(direct.data.order.permission).toBe('ask')
+    expect((await f.call('/'+ws.id+'/orders/'+b+'/permission',{requestId:f.id(),permission:'ask'})).status).toBe(200)
     const trust = () => f.call('/'+ws.id+'/orders/'+a+'/permission',{requestId:f.id(),permission:'full-access'})
     expect((await trust()).status).toBe(200)
     f.restart()

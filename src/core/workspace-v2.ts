@@ -116,6 +116,8 @@ export interface V2Delegation {
   permissionChangedAt?: string
   /** Access is specific to this order and project. A later decision supersedes the prior one. */
   accessHistory?: V2OrderAccess[]
+  /** View-only confirmation for the current project, order and purpose. */
+  projectAccess?: {project: string; token: string; active: boolean; instruction?:string}
   lastReportPath?: string
   reportWriteFailed?: true
   /** Follow-ups the liaison sent on its own after an acceptance review (at most one until the owner changes the terms). */
@@ -334,6 +336,8 @@ export interface V2OrderAccess {
   project?: string
   at: string
   revokedAt?: string
+  /** Extra DSH file capability over the read-only baseline. Old hosts remain read-only. */
+  projectTrust?: {binding: string; purpose: string; expiresAt: string}
 }
 export type V2CodingPermission = 'read-only' | 'report-only' | 'ask' | 'approve-for-me' | 'full-access'
 export const CODING_PERMISSIONS: readonly V2CodingPermission[] = ['ask', 'approve-for-me', 'full-access', 'read-only', 'report-only']
@@ -389,7 +393,7 @@ export interface V2RunRecord {
   process: V2TurnProcess
 }
 /** The owner changed the tier of a work order; takes effect from the next command. */
-export interface V2PermissionChange { at: string; from: V2CodingPermission; to: V2CodingPermission }
+export interface V2PermissionChange { at: string; from: V2CodingPermission; to: V2CodingPermission; projectWrite?: boolean }
 /** A high-risk command waiting for the owner, shown as an approval card. */
 export interface V2PendingApproval {
   id: string

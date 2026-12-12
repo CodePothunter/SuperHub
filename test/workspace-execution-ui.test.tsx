@@ -112,6 +112,24 @@ describe('命令档位与审批', () => {
     expect(renderToStaticMarkup(<OrderPermission base="/v2/workspaces/space" job={{...job, status:'closed'}} changed={async () => {}}/>).match(/disabled=""/g)).toHaveLength(5)
   })
 
+  it('展示原有策略、项目用途和实际可写的执行器，切回只读即撤销项目编辑', async () => {
+    const posts = writer(), changed = async () => {}
+    const props = {base:'/v2/workspaces/space',job,changed}
+    expect(renderToStaticMarkup(<OrderPermission {...props}/>)).toContain('沿用旧设置')
+    const projectAccess = {project:'/synthetic',token:'preview',active:false}
+    const preview = {...job,projectAccess}
+    const buttons = (order:V2Delegation) => elements(OrderPermission({...props,job:order})).filter(el => el.type === 'button')
+    await (buttons(preview).at(-1)!.props.onClick as () => Promise<void>)()
+    expect(posts[0]?.[1]).toEqual({permission:'read-only',projectTrust:'preview'})
+    const trusted: V2Delegation = {...preview, permission:'read-only',projectAccess:{...projectAccess,active:true},
+      accessHistory:[{permission:'read-only',source:'owner',project:'/synthetic',at,
+        projectTrust:{purpose:job.promise,binding:'verified',expiresAt:'2026-12-20T08:00:00Z'}}]}
+    const html = renderToStaticMarkup(<OrderPermission {...props} job={trusted}/>)
+    for (const text of ['项目信任有效至','已信任本单项目','DSH 可在项目沙箱','Codex 和 Claude Code 仅做只读分析']) expect(html).toContain(text)
+    await (buttons(trusted)[3]!.props.onClick as () => Promise<void>)()
+    expect(posts[1]?.[1]).toEqual({permission:'read-only'})
+  })
+
   it('shows the full command, absolute directory, reason and expiry, and posts the owner\'s decision to the order', async () => {
     const posts = writer()
     let decided = 0

@@ -50,7 +50,7 @@ export interface CommandLine {
   memberId?: string
   memberName?: string
 }
-export interface PermissionLine { kind: 'permission'; id: string; workOrderId: string; at: string; from: V2CodingPermission; to: V2CodingPermission; by: 'owner' }
+export interface PermissionLine { kind: 'permission'; id: string; workOrderId: string; at: string; from: V2CodingPermission; to: V2CodingPermission; projectWrite?: boolean; by: 'owner' }
 export type CommandLogLine = GateLine | CommandLine | PermissionLine
 
 export const EXECUTION_LIMIT = 200
@@ -134,7 +134,7 @@ export function readCommandLog(path: string, workOrderId: string | null, running
   const permissions: V2PermissionChange[] = []
   const open: {gate: GateLine; record: V2CommandRecord}[] = []
   for (const line of lines) {
-    if (line.kind === 'permission') { permissions.push({at: line.at, from: line.from, to: line.to}); continue }
+    if (line.kind === 'permission') { permissions.push({at: line.at, from: line.from, to: line.to, ...line.projectWrite !== undefined && {projectWrite:line.projectWrite}}); continue }
     if (line.kind === 'gate') {
       const record: V2CommandRecord = {id: line.id, turnId: line.turnId, workOrderId: line.workOrderId, at: line.at, tool: line.tool, command: line.command, cwd: line.cwd,
         ...gateFields(line), ...memberFields(line)}

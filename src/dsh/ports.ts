@@ -301,7 +301,7 @@ export interface HostContext {
   get(name: 'fs'): { resolve(path: string, options: {cwd: string; signal?: AbortSignal}): Promise<NativeFileTarget> } | undefined
   get(name: 'profileContext'): { installAnchor: string } | undefined
   /** dsh-sandbox-policy：按会话解析文件沙箱模式（会话覆盖 > 部署默认）。 */
-  get(name: 'sandboxPolicy'): { resolve(request?: { session?: NonNullable<Agent['session']> }): { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } } | undefined
+  get(name: 'sandboxPolicy'): { resolve(request?: { session?: NonNullable<Agent['session']> }): { mode: 'read-only' | 'workspace-write' | 'danger-full-access'; workspaceRoot?:string } } | undefined
   get(name: 'subprocess'): Subprocess | undefined
   get(name: 'llm'): Llm | undefined
   /** dsh-agent-default-model：profile 的默认模型（接口人不再指定模型时回到它）。 */

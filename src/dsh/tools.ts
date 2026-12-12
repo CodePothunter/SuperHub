@@ -740,7 +740,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         offset: { type: 'integer', minimum:0, description:'list_orders 或 list_sessions 继续读取时使用上一次返回的 nextOffset。' },
         executor: { type: 'string', enum: ['dsh', 'codex', 'claude-code'], description: '已废弃，不用填：工单在工作区群聊里办，由接口人在群里按分工 @ 幕僚，填了也会被忽略。' },
         handoff: { type: 'string', maxLength: HANDOFF_LIMIT, description: '可选的接口人转交说明，用自己的话讲清工作、问题或注意事项。不要照抄主人原话，宿主会自动附上可核对的引用。' },
-        permission: { type: 'string', enum: ['read-only', 'ask', 'approve-for-me', 'full-access'], description: 'assign 可选，这张工单的命令档位：群里成员（Codex、Claude Code 或 DSH 幕僚）为它执行高危命令时怎么把关。只读评审填 read-only。只在主人本轮明确要求“先问我”时填 ask（删除、推送、安装等高危命令逐条请主人批准），明确要求“替我把关”或“代为批准”时填 approve-for-me（由自动审查按工单目标代为决定）；省略即完全访问。' },
+        permission: { type: 'string', enum: ['read-only', 'ask', 'approve-for-me', 'full-access'], description: 'assign 可选，这张工单的命令档位：群里成员（Codex、Claude Code 或 DSH 幕僚）为它执行高危命令时怎么把关。只读评审填 read-only。只在主人本轮明确要求“先问我”时填 ask（删除、推送、安装等高危命令逐条请主人批准），明确要求“替我把关”或“代为批准”时填 approve-for-me（由自动审查按工单目标代为决定）；未绑定项目时省略即完全访问。通过接口人交办到已绑定的项目时先只读，修改项目须主人在工单中明确授权。' },
         goal: { type: 'string', maxLength: 4000, description: 'create 或 update_workspace 使用主人给出的目标。update_workspace 留空字符串时须有 clear_goal_quote。' },
       } },
       output: workspaceOutput,

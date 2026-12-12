@@ -1234,6 +1234,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         let original: string | undefined
         try { original = order.hasOriginal ? workspaceStore.orderOriginal(workspaceId, orderId).text : undefined } catch { original = undefined }
         return { permission: order.permission, project: workspaceStore.directoryOf(workspaceId,orderId)?.path,
+          projectWrite: order.accessHistory?.at(-1)?.projectTrust && workspaceStore.projectWrite(order),
           revision: order.accessHistory?.length, title: order.title, promise: order.promise, ...original ? { original } : {} }
       },
       review: llmReviewer(() => ctx.get('llm'), backgroundModel('review')) })

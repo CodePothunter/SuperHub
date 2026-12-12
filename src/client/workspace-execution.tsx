@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { READ_ONLY_SCOPE, REPORT_SCOPE } from '../core/workspace-access.ts'
+import { PROJECT_SCOPE, READ_ONLY_SCOPE, REPORT_SCOPE } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS, codingPermission, orderEnded, type V2CodingPermission, type V2CommandDecision, type V2CommandRecord, type V2Delegation, type V2PendingApproval,
   type V2PermissionChange, type V2RunRecord, type V2Session } from '../core/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
@@ -54,21 +54,33 @@ export function OrderPermission({ base, job, changed, archived = false }: { base
   const write = useV2Write()
   const current = codingPermission(job)
   const access = job.accessHistory?.at(-1)
+  const project = job.projectAccess
+  const trusted = project?.active === true
   const origin = access && {owner:'主人选择',order:'工单创建',instruction:'本轮要求',directory:'项目已换绑',purpose:'结果约定已变化'}[access.source]
   const closed = orderEnded(job) || archived
-  async function choose(permission: V2CodingPermission) {
-    if (permission === current || closed) return
-    await write.post(base + '/orders/' + segment(job.id) + '/permission', { permission })
+  async function choose(permission: V2CodingPermission, projectTrust?: string) {
+    if (closed || (permission === current && !projectTrust && !access?.projectTrust)) return
+    await write.post(base + '/orders/' + segment(job.id) + '/permission', {permission, ...projectTrust && {projectTrust}})
     await changed()
   }
   return <section className="v2-tier" aria-label="命令档位">
     <div className="v2-tier-head"><h2>命令档位</h2><small>下一条命令起生效，解除只读需新一轮</small></div>
     <div className="v2-tier-options" role="group" aria-label="选择命令档位">
       {CODING_PERMISSIONS.map(tier => <button key={tier} type="button" className="v2-tier-option"
-        aria-pressed={tier === current} disabled={closed || write.busy} onClick={() => void choose(tier)}>{TIER_LABEL[tier]}</button>)}
+        aria-pressed={!trusted && tier === current} disabled={closed || write.busy} onClick={() => void choose(tier)}>{TIER_LABEL[tier]}</button>)}
     </div>
-    <p className="v2-exec-note">{TIER_NOTE[current]}{job.permissionChangedAt && ' 上次调整：' + readableTime(job.permissionChangedAt) + '。'}</p>
-    <p className="v2-exec-note">{access ? origin + ' · 仅本单有效，至撤回或工单结束' : '沿用原有档位，可在此重新选择'}{access?.project && <code>{access.project}</code>}</p>
+    <p className="v2-exec-note">{trusted ? PROJECT_SCOPE : TIER_NOTE[current]}{job.permissionChangedAt && ' 上次调整：' + readableTime(job.permissionChangedAt) + '。'}</p>
+    <p className="v2-exec-note">{access ? origin + ' · 仅本单有效' : '沿用旧设置「' + TIER_LABEL[current] + '」，升级未调整。可改选只读或仅写报告。'}
+      {access?.project && <code>{access.project}</code>}</p>
+    {access?.projectTrust && <p className="v2-exec-note">{trusted ? '项目信任有效至 ' : '项目信任已失效或暂停，原有效期至 '}
+      {readableTime(access.projectTrust.expiresAt)}。{trusted && '选「只读」即可撤回。'}</p>}
+    {project && !closed && <div>
+      <p className="v2-exec-note">项目 <code>{project.project}</code> · 用途 {job.promise} · 范围 {job.boundary}</p>
+      {project.instruction !== undefined && <p className="v2-exec-note">本次确认的最新补充要求 {project.instruction || '仅附件，请核对原会话'}</p>}
+      {!trusted && <p className="v2-exec-note">{PROJECT_SCOPE}</p>}
+      <button type="button" className="v2-tier-option" aria-pressed={trusted} disabled={write.busy || trusted || job.paused}
+        onClick={() => void choose('read-only',project.token)}>{trusted ? '已信任本单项目' : '确认此用途并信任项目 30 天'}</button>
+    </div>}
     {current === 'report-only' && job.lastReportPath && <p className="v2-exec-note">最近保存的报告 <code>{job.lastReportPath}</code></p>}
     {current === 'report-only' && job.reportWriteFailed && <p role="alert">另存报告失败，正文仍在工单回报中。</p>}
     <Issue text={write.error}/>
@@ -111,7 +123,7 @@ export function OrderExecution({ base, job, session, cards = true }: { base: str
   const approvals = usePendingApprovals(cards && !orderEnded(job))
   const pending = cards ? approvals.data?.approvals.filter(row => row.workspaceId === job.workspaceId && row.workOrderId === job.id) ?? [] : []
   return <ExecutionRecord path={base + '/orders/' + segment(job.id)} matches={data => data.delegationId === job.id}
-    session={session} tier={codingPermission(job)} active={job.status === 'active' && !job.paused}
+    session={session} tier={codingPermission(job)} projectWrite={job.projectAccess?.active} active={job.status === 'active' && !job.paused}
     pending={pending} refreshPending={approvals.refresh}/>
 }
 
@@ -149,8 +161,8 @@ export function byMember<T extends { kind: string; row: object }>(entries: reado
 /** A path as one shell word (quoted only when needed). */
 const shellWord = (text: string) => /^[\w./@%+=:,-]+$/.test(text) ? text : "'" + text.replace(/'/g, "'\\''") + "'"
 
-function ExecutionRecord({ path, matches, session, tier, active, discussion, pending, refreshPending, members }: {
-  path: string; matches: (data: {delegationId?: string; sessionId?: string}) => boolean; session: V2Session; tier: V2CodingPermission
+function ExecutionRecord({ path, matches, session, tier, projectWrite, active, discussion, pending, refreshPending, members }: {
+  path: string; matches: (data: {delegationId?: string; sessionId?: string}) => boolean; session: V2Session; tier: V2CodingPermission; projectWrite?: boolean
   active: boolean; discussion?: boolean; pending: V2PendingApproval[]; refreshPending: () => Promise<void>; members?: readonly RecordMember[]
 }) {
   const [opened, setOpened] = useState(false)
@@ -182,7 +194,7 @@ function ExecutionRecord({ path, matches, session, tier, active, discussion, pen
       <Issue text={query.error} retry={query.refresh}/>
       {opened && !data && !query.error && <p role="status" className="v2-quiet">正在读取执行记录…</p>}
       {data && <>
-        <p className="v2-exec-note">{TIER_LABEL[tier]}：{name} 以你的本机配置运行。{TIER_NOTE[tier]}</p>
+        <p className="v2-exec-note">{projectWrite ? PROJECT_SCOPE : <>{TIER_LABEL[tier]}：{name} 以你的本机配置运行。{TIER_NOTE[tier]}</>}</p>
         {model && <p className="v2-exec-note">最近一轮的实际模型：<code>{model}</code></p>}
         {resume && <p className="v2-exec-note">原生会话可在终端打开：<code>{resume}</code></p>}
         {!entries.length ? <p className="v2-quiet">{members ? '还没有执行记录。成员在群里（不为某张工单）运行命令后会按成员列在这里。' : '还没有执行记录。编程工具运行命令后会出现在这里。'}</p>
@@ -226,7 +238,7 @@ function RunRow({ row }: { row: V2RunRecord }) {
 function TierRow({ row }: { row: V2PermissionChange }) {
   return <li className="v2-exec-row" data-state="tier">
     <div className="v2-exec-meta"><time dateTime={row.at}>{readableTime(row.at)}</time><span>你</span>
-      <strong className="v2-exec-exit">命令档位：{TIER_LABEL[row.from]} → {TIER_LABEL[row.to]}</strong></div>
+      <strong className="v2-exec-exit">{row.projectWrite ? '已为本单确认项目信任' : row.projectWrite === false ? '撤回项目信任，改为' + TIER_LABEL[row.to] : <>命令档位：{TIER_LABEL[row.from]} → {TIER_LABEL[row.to]}</>}</strong></div>
   </li>
 }
 
