@@ -83,3 +83,17 @@ describe('成员署名绑定取材消息',()=>{
     expect(checkByline(claim,1,rows)).toEqual([])
   })
 })
+
+describe('结论可追溯到本轮实际材料',()=>{
+  it('当前可见消息与归档附件提供可替代的原始依据，归档标注不含原文',()=>{
+    const proof:{seq:number;file?:number;statement:number}[]=[]
+    const text='实测超时率为8%。'
+    const inspect=(proposed:string)=>publicationIssues({kind:'deliver',text:proposed},text,text,[report],[],
+      {title:'任务',authors:['甲','乙'],sources:[{seq:2,text,author:'甲'},{seq:5,text:'交付报告',author:'乙'}],
+       settled:2,fileSeqs:[5],proof})
+    expect(inspect('实测超时率为9%。')).not.toEqual([])
+    expect(proof).toEqual([])
+    expect(inspect(text)).toEqual([])
+    expect(proof).toEqual([{seq:2,statement:1},{seq:5,file:1,statement:1}])
+  })
+})

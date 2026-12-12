@@ -19,6 +19,7 @@ export interface NativeTurn {
   turn: number
   end: number
   presented: {seq: number; callId: string; pathHash: string}[]
+  executions?: import('./workspace-native-execution.ts').ExecutionProof[]
   changes?: number
 }
 

@@ -3,6 +3,8 @@ import {reviewPreference} from './workspace-review-policy.ts'
 import {ReviewStopped} from './workspace-verification.ts'
 import {timedTask} from './workspace-deadline.ts'
 import {checkObservation, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
+import {sourceRecord,type ClaimSource} from './workspace-publication-sources.ts'
+import {executionProof} from './workspace-execution-proof.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {byDeadline,compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
@@ -1488,6 +1490,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     }
     const selected = new Set([...currentFiles.values(), ...inherited])
     const proofRows = [...refs, ...inheritedRows.values()]
+    const statementSources:ClaimSource[]=[]
     const presentation: string[] = []
     let activeLinks: Readonly<EngagementDecision['claimLinks']> = decision.claimLinks
     let constraints:EngagementDecision['claimConstraints']
@@ -1557,10 +1560,14 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         presentation.push(...publicationIssues(draft,body,member,submitted,
           !revision && !decision.resultEvidence ? contributors.map(row=>row.text) : [],
           {title:order.title,authors:contributors.map(row=>row.author),sources:contributors,settled,
-            fileSeqs:origins.map(origin=>origin.line.seq)}))
+            proof:statementSources,fileSeqs:origins.map(origin=>origin.line.seq)}))
       }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
+    const execution=executionProof({order:order.id,trace:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
+      generation:order.generation,cwd:()=>groups!.workDir(session)},candidates,
+      store.ownerReportWords(order),[report ?? '',...checked.files.map(file=>file.content)])
+    checked.issues.push(...execution.issues)
     // Commit the exact proposed text, the selected statements and their source versions.
     // Never let review annotations become evidence for a claim in that proposal.
     // A plain answer to an open question may create a receipt without
@@ -1569,9 +1576,10 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       criteria,permission,boundaryHash,accessVersion,owner,staffId,
       revision && {...revision,requestId:undefined},settled,partial ? [decision.kind,decision.checkpoint,report] : report,decision.resultEvidence,
+      ...(execution.inputs.length ? [execution.inputs] : []),
       ...(activeLinks?.length ? [activeLinks] : []),
       refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
-    return {refs, inheritedRows:[...inheritedRows.values()], presentation, binding, constraints, ...checked}
+    return {refs, execution, statementSources, inheritedRows:[...inheritedRows.values()], presentation, binding, constraints, ...checked}
   }
 
   /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
@@ -1919,7 +1927,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     if (publication) {
       const traceId = engine.traceId ?? INITIAL_WORKSPACE_TRACE
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
-      const {refs, inheritedRows, files, issues, presentation, binding} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
+      const {refs, execution, statementSources, inheritedRows, files, issues, presentation, binding} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
       const reviewed = final && decision.publication?.equivalent
       if (!reviewed || !comparableWording({original:refs.find(row=>row.seq===job.seq)?.text.trim() ?? '',proposed:report})) {
         issues.push(...presentation)
@@ -1941,6 +1949,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       const rows = [...refs, ...inheritedRows]
       const index = [...rows.filter(item=>citations.has(item.seq)), ...rows.filter(item=>!citations.has(item.seq)).slice(-30)]
         .map(item => '- 群消息 #' + item.seq + ' · ' + item.author + (citations.has(item.seq) ? (final ? '（终稿引文）' : '（阶段引文）') : ''))
+      index.push(...execution.records)
+      if (files.length || refs.length>1) index.push(...sourceRecord(statementSources))
       if (final && decision.publication?.record) index.push(decision.publication.record)
       if (final && files.length && !review) index.unshift(fileOnlyNote)
       const text = index.length ? report + '\n\n**核对记录**\n' + index.join('\n') : report

@@ -1,3 +1,4 @@
+import {validExecution} from './workspace-native-execution.ts'
 /**
  * 一场工作区群聊的账本：群目录下只追加的 `ledger.jsonl`，一行一条，序号 `seq` 从 1 单调递增，旧行永不改写。
  * 唯一写入口是 `say()`；界面、成员提示、验收都从这里读（任务 design §1，参照 DS-Bot `host/ledger.js` 与
@@ -108,6 +109,8 @@ function validEngagement(value: unknown): boolean {
 function validTurn(turn: NonNullable<GroupLine['nativeTurn']>) {
   return typeof turn.sessionId === 'string' && /^chief-v2-member-[a-f0-9-]+$/.test(turn.sessionId) &&
     Number.isSafeInteger(turn.turn) && turn.turn >= 0 && Number.isSafeInteger(turn.end) && turn.end > 0 &&
+    (turn.executions===undefined || Array.isArray(turn.executions) && turn.executions.length<=32 &&
+      turn.executions.every(row=>validExecution(row,turn.end))) &&
     optionalSeq(turn.changes) && Array.isArray(turn.presented) && turn.presented.length <= 64 &&
     turn.presented.every(row => row && Number.isSafeInteger(row.seq) && row.seq < turn.end &&
       typeof row.callId === 'string' && /^[a-f0-9]{64}$/.test(row.pathHash))

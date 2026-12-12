@@ -15,6 +15,7 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
+import {observeExecution,bindExecutions,type Executions} from './workspace-native-execution.ts'
 import { nativeTurn, reportMode } from './workspace-native-report.ts'
 import { externalTool, PROJECT_SCOPE, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { lstatSync, realpathSync } from 'node:fs'
@@ -96,6 +97,7 @@ interface Tracker {
   cancelled: boolean
   lease?: GateLease
   eventSeq: number
+  observed?: Executions
   /** 送进这一轮、还没被会话认领的主人的话。 */
   steers: { request: string; resolve: (outcome: MemberSteer) => void }[]
 }
@@ -133,6 +135,20 @@ export class DshMemberRunner implements MemberRunner {
     this.prefix = memberSessionPrefix(options.scope)
     const add = (off: unknown) => { if (typeof off === 'function') this.releases.push(off as () => void) }
     add(ctx.on?.('session/event', (session, event) => this.onEvent(session.id, event)))
+    add(ctx.on?.('tools/execute',async (call,next)=>{
+      const id=call.agent?.id
+      const tracker=id && this.bySession.get(id)
+      if (!tracker || tracker.cancelled || tracker.lastTurnStart===undefined || !tracker.call.workOrderId ||
+          call.name!=='bash' || (tracker.observed?.length ?? 0)>=32 ||
+          this.readDenied(id!,tracker,call.name,call.arguments)) return next()
+      const finish=observeExecution(call,tracker.call.group.workDir,tracker.lastTurnStart)
+      const result=await next()
+      if (finish && this.bySession.get(id!)===tracker && !tracker.cancelled && (tracker.observed?.length ?? 0)<32) {
+        const proof=finish(result)
+        if (proof) (tracker.observed ??= []).push(proof)
+      }
+      return result
+    }))
     const pre = ctx.on?.('tools/pre-execute', (call, next) => this.preExecute(call, next))
     add(pre)
     // The host resolves file paths after tool approval. Validate its final target and the grant again.
@@ -735,11 +751,19 @@ export class DshMemberRunner implements MemberRunner {
     this.ended.set(tracker.key, tracker)
     if (this.ended.size > 64) this.ended.delete(this.ended.keys().next().value!)
     let execution
-    if (status === 'completed' && call.workOrderId && tracker.claimed !== undefined && reportMode(call.group.workspaceId)) {
+    const recordTurn=reportMode(call.group.workspaceId)
+    if (status === 'completed' && call.workOrderId && tracker.claimed !== undefined && (recordTurn || tracker.observed?.length)) {
       const agent = this.ctx.agents.get(tracker.sessionId) as Agent | undefined
       let events: readonly SessionEventLike[] = []
       try { events = agent?.session?.snapshotEvents() ?? [] } catch { /* A released session has no declaration evidence. */ }
-      execution = nativeTurn(tracker.sessionId, call.group.workDir, tracker.claimed, tracker.eventSeq, events)
+      if (recordTurn) execution = nativeTurn(tracker.sessionId, call.group.workDir, tracker.claimed, tracker.eventSeq, events)
+      if (tracker.observed) {
+        const verified=bindExecutions(tracker.observed,events,tracker.claimed,tracker.eventSeq)
+        if (verified.length) {
+          execution ??= {sessionId:tracker.sessionId,turn:tracker.claimed,end:tracker.eventSeq,presented:[]}
+          execution.executions=verified
+        }
+      }
     }
     tracker.sink.finished(call.callId, { text, status, toolCalls: tracker.toolCalls, ...detail && { detail }, ...execution && {nativeTurn:execution} })
   }
