@@ -1,3 +1,4 @@
+import {quoteScope,type QuoteScope} from './workspace-quote-proof.ts'
 import {executionTargets} from './workspace-execution-targets.ts'
 import type {ComparisonClock} from '../core/workspace-comparison.ts'
 import {planComparison} from './workspace-comparison.ts'
@@ -21,6 +22,7 @@ export type RevisionOperation = {
 }
 export interface Agreement {
   executionInputs?:string[]
+  pricing?:QuoteScope
   /** Concrete targets only. The model points to nouns, never numbers or permissions. */
   targets?: ValueChange[]
   operations?:RevisionOperation[]
@@ -314,9 +316,11 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
       }
     }
   }
-  const executionInputs=executionTargets(prior?.executionInputs ?? [],
-    source==='scope' || source==='access' ? '' : text)
+  const instructions=source==='scope' || source==='access' ? '' : text
+  const executionInputs=executionTargets(prior?.executionInputs ?? [],instructions)
+  const pricing=quoteScope(instructions,prior?.pricing)
   return {
+    ...pricing && {pricing},
     ...(executionInputs.length || prior?.executionInputs ? {executionInputs} : {}),
     ...targets?.length && {targets},
     version, generation:order.generation, traceId, source, requestId,

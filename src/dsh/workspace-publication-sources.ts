@@ -1,8 +1,9 @@
+import type {Offer} from './workspace-quote-proof.ts'
 import {ProofGraph,type Fact} from './workspace-proof-graph.ts'
 
 /** A source number refers to a currently readable message. File ordinals
  * address the pinned attachment list, never the mutable working directory. */
-interface Witness {seq?:number;file?:number;author?:string;limits:readonly string[]}
+interface Witness {offer?:Offer;seq?:number;file?:number;author?:string;limits:readonly string[]}
 export interface ClaimSource {statement:number;seq:number;file?:number}
 
 /** Only index claims actually requested for publication. Indexing a whole

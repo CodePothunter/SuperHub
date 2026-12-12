@@ -137,3 +137,6 @@ export function claimTarget<T>(target:Target|undefined, previous:T|undefined, to
   const candidates = ['验收','测试','检查','核查'].map(kind=>topics.get(target+kind)).filter(item=>item!==undefined)
   return candidates.length === 1 ? candidates[0] : undefined
 }
+
+// Keep statement selection and later contextual qualification in agreement.
+export const unconfirmed = /有待|待(?:进一步)?(?:查证|复核|核对|确认|验证|核验|核查)|(?:未|需|要|等|正)(?:经|再|进一步|最终|继续|重新|再次|在)*(?:确认|核实|核验|查证|复核|验证)|推测|猜测|未经证实|\b(?:unverified|unconfirmed|tentative|pending (?:verification|confirmation|review)|not (?:verified|confirmed))\b/i

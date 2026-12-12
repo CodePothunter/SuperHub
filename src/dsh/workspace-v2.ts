@@ -34,6 +34,7 @@ import {resultEvidence} from './workspace-result-evidence.ts'
 import {reducedFiles, revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
 import {publicationValueIssues} from './workspace-revision-values.ts'
 import {effectIssues} from './workspace-revision-effect.ts'
+import {QuoteProof} from './workspace-quote-proof.ts'
 import {fileOnlyNote, publicationIssues, receiptOnly, reportBody} from './workspace-publication.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
@@ -1501,6 +1502,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     const selected = new Set([...currentFiles.values(), ...inherited])
     const proofRows = [...refs, ...inheritedRows.values()]
     const statementSources:ClaimSource[]=[]
+    const agreement=store.agreement(order)
+    const pricing=agreement.pricing?.cancelled ? undefined : agreement.pricing
     const presentation: string[] = []
     let activeLinks: Readonly<EngagementDecision['claimLinks']> = decision.claimLinks
     let constraints:EngagementDecision['claimConstraints']
@@ -1509,7 +1512,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     const checked = checkDelivery(store.root,dir,partial ? '' : deliveryWords(order),proofRows,selected,partial ? [] : deliveryChecks(order),
       comparisonHistory(dir,order,engine.traceId??INITIAL_WORKSPACE_TRACE,visible))
     if (report && !checked.issues.length) {
-      const amendments = revisedSources(candidates)
+      const amendments = revisedSources(candidates,pricing)
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
         .map(row=>amendments.has(row.seq) ? {...row,text:amendments.get(row.seq)!} : row)
       const body = resultEvidence(draft,contributors,settled,prior?.text,revision?.shorten)
@@ -1567,14 +1570,17 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         checked.issues.push('缺少本轮实际成果，请提交可核对的新正文、结论或修订文件，不能只报进度或重链旧稿。')
       }
       if (!checked.issues.length) {
+        const audit=pricing && new QuoteProof(pricing,partial,links?.excluded)
         presentation.push(...publicationIssues(draft,body,member,submitted,
           !revision && !decision.resultEvidence ? contributors.map(row=>row.text) : [],
           {title:order.title,authors:contributors.map(row=>row.author),sources:contributors,settled,
-            proof:statementSources,fileSeqs:origins.map(origin=>origin.line.seq)}))
+            proof:statementSources,pricing:audit,fileSeqs:origins.map(origin=>origin.line.seq)}))
+        // Wording review cannot override missing or out-of-period evidence.
+        if (audit) checked.issues.push(...audit.issues())
       }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
-    const {criteria,permission,boundaryHash,accessVersion,owner,staffId,executionInputs}=store.agreement(order)
+    const {criteria,permission,boundaryHash,accessVersion,owner,staffId,executionInputs}=agreement
     const execution=executionProof({order:order.id,trace:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       generation:order.generation,cwd:()=>groups!.workDir(session)},candidates,
       executionInputs ?? store.ownerReportWords(order),[report ?? '',...checked.files.map(file=>file.content)])
@@ -1586,6 +1592,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       criteria,permission,boundaryHash,accessVersion,owner,staffId,
       revision && {...revision,requestId:undefined},settled,partial ? [decision.kind,decision.checkpoint,report] : report,decision.resultEvidence,
+      ...(pricing ? [pricing] : []),
       ...(executionInputs?.length ? [executionInputs] : []),
       ...(execution.inputs.length ? [execution.inputs] : []),
       ...(activeLinks?.length ? [activeLinks] : []),

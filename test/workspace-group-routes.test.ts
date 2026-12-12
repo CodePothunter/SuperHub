@@ -2066,6 +2066,40 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         await t.wait(()=>expect(t.f.dsh.reattached).toContain(callId))
       }
 
+      it.each([false,true])('报价的有效月份和费用要求跨重启，修复后仅发布一次 sqlite=%s',async sqlite=>{
+        const text='本月供应商报价为300元。'
+        const t=await start('请提供本月供应商报价和运费说明。','给个价格',{sqlite})
+        await t.retry('供应商报价为300元。这是上月报价。',/报价/)
+        await restartDuringRetry(t)
+        await t.retry(text,/运费/)
+        t.send(text+'运费另计。')
+        const result=await t.latest(1)
+        t.f.restart()
+        expect((await t.latest(1)).id).toBe(result.id)
+        expect(t.f.store().resultNotice(result.id).text).toContain(text+'运费另计。')
+        expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
+      })
+
+      it.each(['historical','withdrawn'])('不能用 DSH 已标记为 %s 的归档报价满足本月要求',async kind=>{
+        const claim='本月供应商报价为300元。'
+        const context='此条来自第一批，仅作对照。'
+        let attempts=0
+        const t=await start('请给出本月供应商报价，提交报告.md。',undefined,{coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',text:report,final:true,...attempts===1 && {
+            claimLinks:[{seq:input.source.seq,kind,claim,context,file:'报告'}]}}),input)!
+        }})
+        t.put('报告.md',claim+context)
+        await t.retry(report,/报价/)
+        await restartDuringRetry(t)
+        t.put('报告.md',claim+'\n'+context)
+        await t.retry(report,/报价/)
+        t.put('报告.md','本月供应商报价为350元。')
+        t.send(report)
+        expect((await t.archived(await t.latest(1))).content).toContain('350元')
+      })
+
       it.each([false,true])('相邻补交省略历史关系，原文件仍不能证明本期，补入本期实测才可交付 sqlite=%s',async sqlite=>{
         const claim='超时率为8%。'
         const context='首批试车'
