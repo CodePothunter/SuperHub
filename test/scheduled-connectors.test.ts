@@ -586,3 +586,16 @@ it('同一授权范围内也不能将一份到件任意转给另一工作区或�
   expect(d.follow.mock.calls[0]![1]).not.toContain('私人安排')
   expect(d.records()[0]?.commitments[0]?.resolvedAt).toBeUndefined()
 })
+
+it('到件回执不会授权定时委托修改已经绑定的项目', async () => {
+  const d = await daily(true)
+  const directory = mkdtempSync(join(tmpdir(),'connector-project-'))
+  cleanups.push(() => rmSync(directory,{recursive:true,force:true}))
+  d.board().setDirectory(mutationKey(['directory'],{requestId:'bind-project'}),d.workspaceId,{directory})
+  await d.run(4,d.wait)
+  expect(d.records()[0]!.order.permission).toBe('read-only')
+  d.restart()
+  await d.run(7,d.arrived)
+  expect(d.board().pendingGroupStarts()).toHaveLength(1)
+  expect(d.records()[0]!.order.permission).toBe('read-only')
+})

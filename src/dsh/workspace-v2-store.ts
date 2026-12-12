@@ -2432,7 +2432,10 @@ export class WorkspaceV2Store {
       // A verified connector condition must be durable in the same commit as its
       // destination. No start (including a roster handoff) exists before arrival.
       if (waiting) {
-        const delegation = makeDelegation(workspace,session.id,body,this.turnLimit)
+        // An arrival authorizes resuming the order, never editing a bound project.
+        const current = board.workspaces.find(row => row.id === workspace.id)!
+        const project = session.directory ?? current.projectDirectory
+        const delegation = makeDelegation(current,session.id,{...body,permission:project ? 'read-only' : 'ask'},this.turnLimit,session.directory)
         delegation.status = 'waiting'
         delegation.reason = '等待约定资料，收到后继续。'
         ;(board.followups ??= {})[delegation.id] = {commitments:[waiting],reports:[]}
