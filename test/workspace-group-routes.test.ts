@@ -1946,13 +1946,72 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       expect(t.f.review).not.toHaveBeenCalled()
     })
 
+    it.each([false,true])('成果页补交的双审要求随约定保留，重启后不能改为单审 sqlite=%s',async sqlite=>{
+      const t=await start('请提交一份简报正文。',undefined,{sqlite})
+      t.send('第一版已整理 A 和 B。')
+      const first=await t.latest(1)
+      const revise=await t.f.call('/notices/'+first.id+'/revise',{requestId:'append',text:'追加 C，请另两位成员独立核实。'},true)
+      expect(revise.status).toBe(200)
+      await t.called(2)
+      t.put('报告.md','增加了 C。')
+      t.send('增加了 C。\n'+report)
+      await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/双审/))
+      t.f.restart()
+      expect((await t.latest(1)).id).toBe(first.id)
+      expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/双审/)
+    })
+
+    it.each(['empty','hang','throw'] as const)('宿主独立限制外部报告核查，不完整回执不能放行 %s',async mode=>{
+      let signal:AbortSignal|undefined
+      const f=fixture({review:[{verdict:'pass',message:'充分',gaps:[]}],coordinate:async ({source})=>({kind:'deliver',text:source.text}),
+        reportChecks:{collect:async input=>{
+          signal=input.signal
+          if (mode==='hang') return new Promise(()=>{})
+          if (mode==='throw') throw Error('PRIVATE')
+          return {record:''}
+        }}})
+      const ws=await f.workspace()
+      vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)
+      cleanup.push(()=>vi.unstubAllEnvs())
+      const promise='请提交报告.md，必须双审。'
+      const {session,delegation}=f.route().assign('guard',promise,undefined,ws.id,undefined,{title:'复核',promise},'researcher')
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+      writeFileSync(join(f.host().workDir(session),'报告.md'),'超时率为 7%。')
+      vi.useFakeTimers()
+      try {
+        f.dsh.answer('researcher',report,false)
+        await vi.advanceTimersByTimeAsync(92_000)
+        expect(signal).toBeDefined()
+        if (mode==='hang') expect(signal?.aborted).toBe(true)
+        expect(f.store().ownerActions(session.id,delegation.id)[0]?.question).toMatch(/核查/)
+      } finally { vi.useRealTimers() }
+      expect(f.review).not.toHaveBeenCalled()
+      expect((await notices(f)).data.items.filter(row=>row.kind==='report')).toHaveLength(0)
+    })
+
+    it('初次交办释义忽略取消时仍能及时下发原要求',async()=>{
+      let signal:AbortSignal|undefined
+      const f=fixture({coordinate:async()=>({kind:'none'}),agreementReader:async (_,s)=>{
+        signal=s
+        return new Promise(()=>{})
+      }})
+      const ws=await f.workspace()
+      vi.useFakeTimers()
+      try {
+        f.route().assign('intake','请整理简报。',undefined,ws.id,undefined,{title:'简报',promise:'整理简报'},'researcher')
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(signal?.aborted).toBe(true)
+        expect(f.dsh.count('researcher')).toBe(1)
+      } finally { vi.useRealTimers() }
+    })
+
     it('按风险只派核查给被改动的指标报告；普通附件只读执行记录',async()=>{
       const checks:string[][]=[]
       const approve={verdict:'pass' as const,message:'充分',gaps:[]}
       const f=fixture({review:[approve,approve],coordinate:async ({source})=>({kind:'deliver',text:source.text}),
         reportChecks:{collect:async input=>{
           checks.push(input.critical ? input.files.map(file=>file.label) : [])
-          return {record:'已收到核查回执'}
+          return {record:'已收到核查回执',verified:input.files.map(({id,version})=>({id,version,reviewers:['技术','数据']}))}
         }}})
       const ws=await f.workspace()
       vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)

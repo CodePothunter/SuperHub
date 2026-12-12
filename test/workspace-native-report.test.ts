@@ -5,7 +5,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import type {V2Delegation} from '../src/core/workspace-v2.ts'
 import type {HostContext, SubagentResult} from '../src/dsh/ports.ts'
 import type {GroupLine} from '../src/dsh/workspace-group-ledger.ts'
-import {nativeTurn, WorkspaceReportChecks, requestedReview} from '../src/dsh/workspace-native-report.ts'
+import {nativeTurn, WorkspaceReportChecks, requestedReview, verifiedReports} from '../src/dsh/workspace-native-report.ts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -64,6 +64,9 @@ describe('工单独立核查', () => {
     f.finish(2,'数据核查')
     const [first, duplicate] = await pending
     expect(first).toEqual(duplicate)
+    expect(verifiedReports(first,f.input.files)).toBe(true)
+    expect(verifiedReports(first,[{...f.input.files[0]!,version:'v2'}])).toBe(false)
+    expect(verifiedReports({...first!,verified:[{...first!.verified![0]!,reviewers:['same','same']}]},f.input.files)).toBe(false)
     expect(first?.record).toMatch(/声明 #4.*改动事件 #8.*差异摘要.*技术核查.*数据核查/s)
     expect(await f.open().collect(f.input)).toEqual(first)
     expect(f.calls).toHaveLength(3)

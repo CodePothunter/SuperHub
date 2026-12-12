@@ -22,7 +22,8 @@ import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-member
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
-import { reportMode, requestedReview } from './workspace-native-report.ts'
+import {ownerMessageId} from './workspace-v2-group.ts'
+import { reportMode, requestedReview, verifiedReports } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
 import {groundedProposal, type AgreementReader} from './workspace-agreement-model.ts'
 import {comparableWording, reviewWording, type WordingReviewer} from './workspace-wording.ts'
@@ -217,7 +218,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
   const before = own.length ? own.map(row => row.at).sort()[0]! : undefined
   const rows = notices.filter(row => row.orderId === orderId && row.requestId !== turnId && row.kind !== 'weekly' && (!before || row.at < before))
     .sort((a, b) => a.at.localeCompare(b.at))
-    .map(row => row.text.trim().slice(0, 600) + (row.attachments.length ? '\n附件：' + row.attachments.map(file => file.label).join('、') : ''))
+    .map(row => row.text.trim().slice(0, limit===Infinity ? Infinity : 600) + (row.attachments.length ? '\n附件：' + row.attachments.map(file => file.label).join('、') : ''))
   const text = rows.join('\n---\n')
   return text.length > limit ? text.slice(-limit) : text
 }
@@ -256,12 +257,14 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     }
   }
 
+  const readProposal=(input:Parameters<AgreementReader>[0],signal=reviews.signal)=>
+    timedTask(signal,8_000,deadline=>agreementReader!(input,deadline)).catch(()=>undefined)
+
   async function readAgreement(order:V2Delegation, text:string, phase?:'initial'|'revision'):Promise<Reading|undefined> {
     if (!agreementReader || phase !== 'initial' && requestsReadOnly(text) || !text.trim() || text.length > 64_000 || orderEnded(order) || order.paused) return
     const stamp={at:(now?.() ?? new Date()).toISOString(),timeZone}
     const {token,published} = store.agreementContext(order)
-    const proposal = groundedProposal(text,await agreementReader({text, generation:order.generation, phase:phase ?? (published ? 'published' : 'active')},
-      reviews.signal).catch(() => undefined))
+    const proposal = groundedProposal(text,await readProposal({text,generation:order.generation,phase:phase ?? (published ? 'published' : 'active')}))
     current()
     if (phase !== 'initial' && proposal && (proposal.intent === 'clarify' && revisionIntent(text).ambiguous ||
       unsupportedRemoval(store.agreement(order).criteria,text,proposal))) {
@@ -1392,7 +1395,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     for (const row of engine.ledger.all()) {
       if (row.workOrderId !== order.id || row.kind !== 'message') continue
       if (row.speakerId === OWNER_ID && row.requestId) words.push(row.text)
-      else if (row.speakerId === LIAISON_MEMBER_ID && row.ref && row.quote && store.ownerSupplement(row.ref)) words.push(row.quote.text)
+      else if (row.speakerId === LIAISON_MEMBER_ID && row.ref && row.quote && store.ownerSupplement(row.ref,order.id,row.quote.text)) words.push(row.quote.text)
     }
     return words.join('\n')
   }
@@ -1742,24 +1745,23 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           const mode=reportMode(order.workspaceId)
           const current = () => !disposed && mode===reportMode(order.workspaceId) && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() && reportWords(order,engine) === words &&
             engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) && memoryReadable(readRefs, liaisonReader(session.workspaceId))
-          const proof = await reportChecks?.collect({dir:groups!.paths(session).dir, traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
-            order,refs,files:reviewFiles,words,critical:required,signal:lifetime,current,verify})
+          const until=store.engagementDeadline(job.id) ?? Date.now()
+          const proof = reportChecks && await timedTask(lifetime,Math.min(90_000,until-Date.now()),signal=>
+            reportChecks.collect({dir:groups!.paths(session).dir,traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
+              ...structuredClone({order,refs,files:reviewFiles}),words,critical:required,signal,current,verify})).catch(()=>undefined)
           if (!current()) return
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
           if (proof?.blocked && proof.counterexample) issues.push(proof.blocked)
-          else if (proof?.blocked || required && !proof) decision = {kind:'ask', text:proof?.blocked ?? '独立核查未完成，请人工核对。'}
-          else try {
+          else if (proof?.blocked || required && !verifiedReports(proof,reviewFiles)) {
+            decision = {kind:'ask', text:proof?.blocked || '独立核查未完成，已保留原稿。请人工核对或重新安排。'}
+          } else try {
             if (proof) {
-              material.unshift(required ? proof.record : deliveryPreview(proof.record,2200))
+              material.unshift(proof.record)
               record = proof.record
             }
             const contents=['【待发布的终稿正文】',decision.text,'【核对依据】',...material].join('\n\n')
-            if (required && (contents.length>RESULTS_LIMIT || (original || order.promise).length>ORIGINAL_LIMIT)) {
-              throw new ReviewStopped('核查材料超出完整对照范围，不能依据截断的内容确认通过')
-            }
-            const input={title:order.title,promise:order.promise,original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
-              results:deliveryPreview(contents,RESULTS_LIMIT)}
+            const input=completeReview(order,original || order.promise,contents)
             // Sequence numbers, native receipt wording and reviewer identity
             // are transport details. They do not make a failed check fresh.
             const basis=JSON.stringify([words,required,order.promise,decision.text,
@@ -1851,7 +1853,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         decision.title && decision.promise ? {source: ownerSource.seq, at:ownerSource.at, text: ownerSource.text, title: (ownerBrief?.title ?? decision.title).slice(0, 500),
           promise: (ownerBrief?.promise ?? decision.promise).slice(0, 8000), reporting: decision.reporting ?? 'final' as const} : undefined
       const initial = intake && agreementReader ?
-        await agreementReader({text:intake.text, generation:1, phase:'initial'},reviews.signal).catch(() => undefined) : undefined
+        await readProposal({text:intake.text,generation:1,phase:'initial'},lifetime) : undefined
       if (intake && (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq())) return
       if (decision.kind === 'continue' && !order && !intake && !answer) decision = {kind: 'none'}
       if (decision.kind === 'continue' && order && decision.text &&
@@ -1998,6 +2000,14 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     if (coordinate) { runEngagement(); void recoverProgress() }
   }
 
+  // No entrypoint may use a clipped preview as positive evidence.
+  function completeReview(order:V2Delegation,original:string,results:string,later='',earlier='') {
+    if (results.length>RESULTS_LIMIT || [original,later,earlier].some(text=>text.length>ORIGINAL_LIMIT)) {
+      throw new ReviewStopped('核查材料超出完整对照范围，不能依据截断的内容确认通过')
+    }
+    return {title:order.title,promise:order.promise,original,...later && {later},...earlier && {earlier},results}
+  }
+
   /** Files a group line links (inside the group's working directory), as the liaison reads them for its review. */
   function groupFiles(session: V2Session, lines: readonly GroupLine[]) {
     let base: string | undefined
@@ -2024,13 +2034,12 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         let original = order.promise
         try { if (order.hasOriginal) original = store.orderOriginal(order.workspaceId, order.id).text } catch { /* the promise stands in */ }
         const messages = groupMessages(session, engine)
-        const later = laterOwnerWords(messages, session, order.id, original)
-        // What members of this order handed back before this batch (newest kept): already delivered, so not a gap.
+        const later = laterOwnerWords(messages, session, order.id, original, Infinity)
+        // What members of this order handed back before this batch: already delivered, so not a gap.
         const first = Math.min(...results.map(line => line.seq))
         const history = engine.projectLiaisonHistory(engine.ledger.all().filter(line => line.seq < first && line.kind === 'message' && line.workOrderId === order.id
           && line.speakerId !== OWNER_ID && line.speakerId !== LIAISON_MEMBER_ID && line.speakerId !== HOST_ID), trigger, row.orderId)
-        const before = history.map(line => line.author + '：' + line.text.trim().slice(0, 600)).join('\n---\n')
-        const earlier = before.length > ORIGINAL_LIMIT ? before.slice(-ORIGINAL_LIMIT) : before
+        const earlier = history.map(line => line.author + '：' + line.text.trim()).join('\n---\n')
         const dir=groups!.paths(session).dir
         const verify = () => checkDelivery(store.root, dir, deliveryWords(order), results, undefined, deliveryChecks(order),
           comparisonHistory(dir,order,engine!.traceId??INITIAL_WORKSPACE_TRACE,history))
@@ -2040,8 +2049,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         if (disposed) return
         const gap = (gaps: string[]) => ({verdict:'gap' as const, message:'交付待补齐。', gaps})
         if (requestedReview(reportWords(order,engine))) throw new ReviewStopped('该批次缺少两份独立核查回执')
-        const input={title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
-          results:deliveryPreview(resultSummary(evidence,Infinity),RESULTS_LIMIT)}
+        const input=completeReview(order,original,resultSummary(evidence,Infinity),later,earlier)
         const reviewTurn=store.verification(row.turnId,reviews.signal,true)
         let verdict=issues.length ? gap(issues) : await reviewTurn('accept',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>review!(input,signal))
         if (verdict.verdict === 'pass') {
@@ -2622,15 +2630,22 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         let original = order.promise
         try { if (order.hasOriginal) original = store.orderOriginal(order.workspaceId, order.id).text } catch { /* the promise stands in */ }
         // Supplements and the owner's own words since the hand-over can change the terms; they win over the promise.
-        let later = ''
         const recent=await timedTask(reviews.signal,8_000,()=>source.read(structuredClone(session)))
-        later=laterOwnerWords(recent.messages,session,order.id,original)
-        if (requestedReview(store.ownerReportWords(order)+'\n'+later)) throw new ReviewStopped('该会话缺少两份独立核查回执')
         if (disposed) return
+        const lead=groupLeadId(scope,session.workspaceId,session.id)
+        const relays=new Map(store.nativeOwnerSupplements(session,order.id).map(turn=>[ownerMessageId(lead,turn.id),turn]))
+        const trusted=recent.messages.filter(message=>{
+          if (message.role==='user') return message.speakerId===OWNER_ID && !message.relayed
+          const turn=relays.get(message.id)
+          return turn && message.speakerId===liaisonSpeakerId(lead) && message.quote &&
+            assignmentTurn(session.workspaceId,session.id,turn.id,message.quote.text,order.id).hash===turn.hash
+        })
+        const instructions=laterOwnerWords(trusted,session,order.id,'',Infinity)
+        if (requestedReview(store.ownerReportWords(order)+'\n'+instructions)) throw new ReviewStopped('该会话缺少两份独立核查回执')
+        const later=laterOwnerWords(trusted,session,order.id,original,Infinity)
         let earlier = ''
-        try { earlier = earlierResults(store.resultNotices().filter(item => memoryReadable(item.memoryRefs, liaisonReader(order.workspaceId))), order.id, row.turnId) } catch { /* reviewed on this turn alone */ }
-        const input={title:order.title,promise:order.promise,original:original.slice(0, ORIGINAL_LIMIT),...(later && {later}),...(earlier && {earlier}),
-          results:resultSummary(evidence)}
+        try { earlier = earlierResults(store.resultNotices().filter(item => memoryReadable(item.memoryRefs, liaisonReader(order.workspaceId))), order.id, row.turnId, Infinity) } catch { /* reviewed on this turn alone */ }
+        const input=completeReview(order,original,resultSummary(evidence,Infinity),later,earlier)
         const reviewTurn=store.verification(row.turnId,reviews.signal,true)
         const verdict=await reviewTurn('accept',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>review!(input,signal))
         outcome = {kind: 'verdict', ...verdict}
@@ -3648,7 +3663,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       return {workspace:store.workspace(workspaceId), delegation, session, state, ...plan.note && {memoryRedraft: {receiver: plan.note.receiver}}}
     }
     if (refs?.length) return workspaceError(409, '请在工作区群聊补充这些材料')
-    const state = store.queueFollow(sourceId,text,workspaceId,workOrderId,delegation.staffId ? activeMember(workspaceId,delegation.staffId).token : undefined,handoff)
+    const state = store.queueFollow(sourceId,text,workspaceId,workOrderId,delegation.staffId ? activeMember(workspaceId,delegation.staffId).token : undefined,handoff,ownerWords)
     if (state === 'queued' && !flights.has(session.id)) {
       const next = store.pendingStarts(session.id)[0]
       if (next) startWork(next)

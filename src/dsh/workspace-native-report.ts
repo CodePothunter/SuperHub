@@ -60,7 +60,20 @@ interface ReportInput {
   critical?: boolean
 }
 
-interface ReportReceipt { record:string; blocked?:string; counterexample?:true }
+interface VerifiedFile { id:string; version:string; reviewers:string[] }
+interface ReportReceipt { record:string; blocked?:string; counterexample?:true; verified?:VerifiedFile[] }
+
+/** A printable record alone can also mean a single review or missing evidence. */
+export function verifiedReports(proof:ReportReceipt|undefined,files:ReportInput['files']) {
+  const entries=proof?.verified
+  return !!proof && !proof.blocked && !proof.counterexample && typeof proof.record==='string' && !!proof.record.trim() &&
+    Array.isArray(entries) && entries.length===files.length && !!files.length && files.every((file,index)=>{
+      const entry=entries[index]
+      return entry?.id===file.id && entry.version===file.version && Array.isArray(entry.reviewers) &&
+        entry.reviewers.length===2 && entry.reviewers.every(id=>typeof id==='string' && !!id.trim()) &&
+        new Set(entry.reviewers).size===2
+    })
+}
 const prefix = 'chief-workspace-check-'
 const plain = (text: string) => redactSecrets(text).replace(/[\r\n]+/g, ' ').replace(/[@<>\[\]`]/g, ' ').slice(0, 500)
 type Attempt = RoomCheck & {until:number}
@@ -162,6 +175,7 @@ export class WorkspaceReportChecks {
     if (!required) return {record}
     if (batches.length!==files.length) return {record, blocked:'部分材料缺少本轮来源或涉及个人记忆和经验，请人工核查。'}
     records.push('两支分别核对文字，可能使用同一模型，存在共同误判风险。图片内容、外部执行和授权未核实。')
+    const verified:VerifiedFile[]=[]
     for (const [index,request] of batches.entries()) {
       const file=files[index]!
       let check:RoomCheck
@@ -187,11 +201,12 @@ export class WorkspaceReportChecks {
       if (!findings.every(result=>result?.verdict==='pass')) {
         return {record,blocked:'独立核查回执缺少可定位的完整依据，不能判定通过。请补充依据或人工复核。'}
       }
+      verified.push({id:file.id,version:file.version,reviewers:check.branches.map(branch=>branch.childId)})
       records.push('核查批次 '+check.id+' · '+file.id)
       findings.forEach((result,i)=>records.push((i+1)+'. '+check.branches[i]!.childId+' · 证据 '+
         result!.start+'–'+result!.end+' · 反例条件 '+plain(result!.falsifier)+' · 观察 '+plain(result!.observation)))
     }
-    return {record:records.join('\n')}
+    return {record:records.join('\n'),verified}
   }
 
   private async check(input: ReportInput, request: ReturnType<typeof checkRequest>) {

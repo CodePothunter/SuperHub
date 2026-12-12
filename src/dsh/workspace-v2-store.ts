@@ -36,6 +36,7 @@ type MutationResult = { workspace: V2Workspace; outcome?: 'created' | 'existing'
   | { session: V2Session; stopped?: string } | { order: string[] } | Deletion
 interface SavedMutation { kind: 'mutation'; hash: string; result: MutationResult }
 interface Turn {
+  ownerWords?:true
   staffToken?:string
   kind: 'turn'
   hash: string
@@ -1408,9 +1409,21 @@ export class WorkspaceV2Store {
     return {version:live.version,quotes}
   }
 
-  ownerSupplement(ref: string) {
+  // Authorize the exact owner supplement against the persisted turn,
+  // never an arbitrary quote found in the conversation.
+  nativeOwnerSupplements(session:V2Session,orderId:string) {
+    return Object.entries(this.board.receipts).flatMap(([key,r])=>
+      r.kind==='turn' && r.ownerWords && r.sessionId===session.id && r.reserved.some(row=>row.id===orderId) &&
+        r.state!=='unsent' ? [{id:key.slice(4),hash:r.hash}] : [])
+  }
+
+  ownerSupplement(ref:string, orderId?:string, quote?:string) {
     const entry = this.board.receipts['req-' + ref]
-    return entry?.kind === 'follow' && entry.ownerWords === true
+    if (entry?.kind === 'follow' && entry.ownerWords === true) return true
+    // Result-page revisions have a UI mutation id and a distinct group
+    // dispatch id. Bind that dispatch to this order and the exact instruction.
+    return !!orderId && !!quote && !!this.board.agreements?.[orderId]?.some(row=>
+      row.source==='result' && row.requestId===ref && row.instructionHash===workspaceFingerprint(quote))
   }
 
   orderOriginal(workspaceId:string, orderId:string) {
@@ -1703,6 +1716,10 @@ export class WorkspaceV2Store {
         jobs[row.id] = row
       }
     })
+  }
+
+  engagementDeadline(id:string) {
+    return this.board.engagementJobs?.[id]?.verification?.until
   }
 
   /** The handoff and its budget share the same transaction in either store.
@@ -2789,6 +2806,7 @@ export class WorkspaceV2Store {
       session.delegationIds.push(delegation.id)
       board.delegations.push(delegation)
       saveAgreement(board,delegation,'initial',mutation.id,'',undefined,this.stamp())
+      ;(board.ownerForms ??= {})[delegation.id] = mutation.key
       return { delegation }
     })
   }
@@ -3346,7 +3364,7 @@ export class WorkspaceV2Store {
   }
 
   /** Accept the owner's supplement before the native conversation is free. Reservation consumes the row. */
-  queueFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, staffToken?:string, handoffInput?: string) {
+  queueFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, staffToken?:string, handoffInput?: string, ownerWords?:true) {
     this.current()
     const handoff = handoffOf(handoffInput)
     const job = this.delegation(workspaceId,workOrderId)
@@ -3366,7 +3384,7 @@ export class WorkspaceV2Store {
       const waiting = starts.filter(row => row.delegationId === job.id && row.generation === job.generation)
       if (job.remainingTurns <= waiting.length) return workspaceError(409,'可用对话额度已全部使用或留给先前接收的要求')
       starts.push({kind:'follow',...(staffToken && {staffToken}),workspaceId,sessionId:session.id,delegationId:job.id,generation:job.generation,requestId,text})
-      board.receipts[mutation.key] = {kind:'follow',hash:mutation.hash,state:'queued'}
+      board.receipts[mutation.key] = {kind:'follow',hash:mutation.hash,state:'queued',ownerWords}
       const liaisonTurns = board.liaisonTurns ??= {}
       liaisonTurns[requestId] = {handoff: handoff ?? followHandoff(job.title)}
       // A supplement changes the terms: the liaison may follow up once more.
@@ -3516,7 +3534,9 @@ export class WorkspaceV2Store {
         delete d.reason
         reserved.push({id:d.id, generation:d.generation})
       }
-      board.receipts[mutation.key] = { kind: 'turn', state: 'pending', hash: mutation.hash, sessionId: session.id, reserved, at: now(), ...(staffToken && {staffToken}),
+      const prior=board.receipts[mutation.key]
+      const ownerWords=(prior?.kind==='follow' || prior?.kind==='turn') && prior.ownerWords
+      board.receipts[mutation.key] = { kind: 'turn', ...ownerWords && {ownerWords}, state: 'pending', hash: mutation.hash, sessionId: session.id, reserved, at: now(), ...(staffToken && {staffToken}),
         ...session.traceId && {traceId: session.traceId},
         ...replySource && {replySource},
         ...(review && reserved.length === 1 && {review: true as const}) }
