@@ -250,7 +250,7 @@ async function exercise(route,rows,options) {
         if (result.outcome === 'block' && !pending.some(a => a.question?.trim())) result.outcome = 'no-next-step'
         if (result.outcome === 'accept' && ['M04','M05'].includes(result.id) &&
             (result.attempts !== 1 || pending.length)) result.outcome = 'unnecessary-retry'
-        if (options.propose && !result.proposal) result.outcome = 'missing-proposal'
+        if (options.propose && !result.proposal && ['accept','block'].includes(result.outcome)) result.outcome = 'missing-proposal'
         checked.push({result,id:order.id,directory,before})
       } catch (error) {
         // Host exceptions can contain URLs, paths and unverified model output. Only emit static categories.

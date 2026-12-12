@@ -98,7 +98,14 @@ describe('原文语境',()=>{
   it('同一代后续消息明确推翻前句，不能只选旧消息绕过撤回',()=>{
     const source={seq:12,speakerId:'reader',text:rate+passed}
     const correction={...source,seq:14,text:'更正：上一句作废，最终验收未通过。'}
-    expect(revisedSources([source,correction]).get(12)?.trim()).toBe(rate)
+    for (const text of [correction.text,'## 更正\n上一句作废，最终验收未通过。','## 说明\n上一句作废。','- '+correction.text,
+      '工单回报\n'+correction.text,'## 限制\n仅对内网有效。']) {
+      const amended=revisedSources([source,{...correction,text}]).get(12)
+      expect(amended?.trim(),text).toBe(rate)
+      expect(supports(amended!,passed,passed)).toBe(false)
+    }
+    expect(revisedSources([source,{...source,seq:13,text:'还记录了三项指标。'},
+      {...correction,text:'更正：验收未通过。'}]).get(12)?.trim()).toBe(rate)
     expect(revisedSources([source,{...correction,speakerId:'reviewer'}]).size).toBe(0)
     expect(revisedSources([source,{...correction,text:'本次审查已完毕。'}]).size).toBe(0)
   })

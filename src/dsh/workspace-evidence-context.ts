@@ -52,19 +52,24 @@ function title(line:string) {
   if (label) return {depth:7,name:words(label[1] ?? label[2]!).replace(/:$/,'')}
 }
 
+interface Discourse {
+  previous?:EvidenceSpan
+  topics:Map<string,EvidenceSpan>
+}
+
 /** Track heading ancestry, non-factual sections, corrections and the scope of
  * a claim before choosing excerpts. A limitation is part of its conclusion,
  * even if the coordinator quotes only the preceding, literally true sentence. */
-export function evidenceSpans(value:string, display=false) {
+export function evidenceSpans(value:string, display=false, context?:Discourse) {
   const result:EvidenceSpan[] = []
   const headings:{depth:number;name:string}[] = []
-  let section:string[] = [], previous:EvidenceSpan|undefined, paragraph=0, fence=''
+  let section:string[] = [], previous=context?.previous, paragraph=0, fence=''
   // Retain visible but non-evidentiary text on the output side. Quoting a
   // claim or putting it in a code block must not make it invisible to review.
   const excluded=(start:number,text:string)=>{
     result.push({start,end:start+text.length,text,section,paragraph,limits:[],inactive:'example'})
   }
-  const topics=new Map<string,EvidenceSpan>()
+  const topics=context?.topics ?? new Map<string,EvidenceSpan>()
   let setextEnd=-1,lastTitle=-1
   for (const row of value.matchAll(/[^\n]+/g)) {
     if (row.index<setextEnd) continue
@@ -129,6 +134,8 @@ export function evidenceSpans(value:string, display=false) {
         item.inactive='disputed'
         continue
       }
+      // A transport envelope does not become the antecedent of “上一句”.
+      if (/^(?:工单回报|阶段回报|成果回报)$/.test(clean)) continue
       if (previous && limit.test(clean)) {
         previous.limits.push(item.text)
         item.qualifies=previous.text
@@ -138,6 +145,7 @@ export function evidenceSpans(value:string, display=false) {
       previous=item
     }
   }
+  if (context) context.previous=previous
   if (display && lastTitle>=0) excluded(lastTitle,value.slice(lastTitle))
   return result
 }
@@ -161,22 +169,30 @@ interface Submission {seq:number; speakerId:string; text:string}
  * earlier message. Callers supply visible messages of one order, generation
  * and branch. Never link statements belonging to two different authors. */
 export function revisedSources(rows:readonly Submission[]) {
-  const prior=new Map<string,Submission>()
-  const amended=new Map<number,string>()
-  for (const row of rows) {
-    const last=prior.get(row.speakerId)
-    const start=words(row.text).replace(/^工单回报\s+/,'')
-    if (last && (correction.test(start) || reference.test(start) && invalid.test(start) || limit.test(start))) {
-      const merged=last.text+'\n'+start
-      const invalidated=evidenceSpans(merged).filter(span=>span.start<last.text.length &&
-        (span.inactive==='withdrawn' || span.limits.some(note=>start.includes(note))))
-      if (invalidated.length) {
-        let text=last.text
-        for (const span of invalidated.reverse()) text=text.slice(0,span.start)+'\n'+text.slice(span.end)
-        amended.set(last.seq,text)
-      }
+  const authors=new Map<string,Discourse>()
+  const originals=rows.map(row=>{
+    let context=authors.get(row.speakerId)
+    if (!context) {
+      context={topics:new Map()}
+      authors.set(row.speakerId,context)
     }
-    prior.set(row.speakerId,row)
+    // Carry references, never formatting or offsets, across messages.
+    // Keep the initial state so a local correction remains in its own
+    // source and only a later message can remove an earlier selection.
+    const spans=evidenceSpans(row.text,false,context)
+    const initial=spans.filter(span=>!span.inactive).map(span=>({span,count:span.limits.length}))
+    return {row,initial}
+  })
+  const amended=new Map<number,string>()
+  for (const {row,initial} of originals) {
+    let from=0
+    const parts:string[]=[]
+    for (const {span,count} of initial) {
+      if (!span.inactive && count===span.limits.length) continue
+      parts.push(row.text.slice(from,span.start),'\n')
+      from=span.end
+    }
+    if (parts.length) amended.set(row.seq,parts.join('')+row.text.slice(from))
   }
   return amended
 }
