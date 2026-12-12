@@ -106,3 +106,21 @@ it('不同目录重名不能张冠李戴，点斜线表述不改变归属',()=>{
   expect(check([root],'dist/tsconfig.json 构建成功。').issues.size).toBe(1)
   expect(check([root],'./tsconfig.json 构建成功。').issues.size).toBe(0)
 })
+
+it('换包后重测原包，无论封面写旧包还是省略名称，都不能证明新包',async()=>{
+  const {executionTargets}=await import('../src/dsh/workspace-execution-targets.ts')
+  const old=executionTargets([],'请安装 A.tgz 并运行 verify.js')
+  expect(old).toEqual(['A.tgz','verify.js'])
+  for (const message of ['把 A.tgz 换成 B.tgz。','请改用 B.tgz 安装。']) {
+    const targets=executionTargets(old,message)
+    expect(targets).toEqual(['verify.js','B.tgz'])
+    expect(executionTargets(targets,'如果换成 A.tgz 呢？')).toEqual(targets)
+    expect(executionTargets(targets,'上次说“改成 A.tgz”。')).toEqual(targets)
+    const {capture,line,check}=harness()
+    const stale=line(capture('npm install ./A.tgz'))
+    const report='A.tgz 安装已顺利完成。'
+    expect(check([stale],report,'请安装 B.tgz').issues.size).toBe(1)
+    expect(check([stale],'安装成功。','请安装 B.tgz').issues.size).toBe(1)
+    expect(check([],'新包.tgz 安装已顺利完成。','请安装 新包.tgz').issues.size).toBe(1)
+  }
+})

@@ -1,3 +1,4 @@
+import {executionTargets} from './workspace-execution-targets.ts'
 import type {ComparisonClock} from '../core/workspace-comparison.ts'
 import {planComparison} from './workspace-comparison.ts'
 import {codingPermission, type V2Delegation} from '../core/workspace-v2.ts'
@@ -19,6 +20,7 @@ export type RevisionOperation = {
   forbidden?:true
 }
 export interface Agreement {
+  executionInputs?:string[]
   /** Concrete targets only. The model points to nouns, never numbers or permissions. */
   targets?: ValueChange[]
   operations?:RevisionOperation[]
@@ -312,7 +314,10 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
       }
     }
   }
+  const executionInputs=executionTargets(prior?.executionInputs ?? [],
+    source==='scope' || source==='access' ? '' : text)
   return {
+    ...(executionInputs.length || prior?.executionInputs ? {executionInputs} : {}),
     ...targets?.length && {targets},
     version, generation:order.generation, traceId, source, requestId,
     instructionHash:workspaceFingerprint(text), owner:order.owner, staffId:order.staffId,

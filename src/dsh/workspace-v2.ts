@@ -1564,18 +1564,19 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
+    const {criteria,permission,boundaryHash,accessVersion,owner,staffId,executionInputs}=store.agreement(order)
     const execution=executionProof({order:order.id,trace:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       generation:order.generation,cwd:()=>groups!.workDir(session)},candidates,
-      store.ownerReportWords(order),[report ?? '',...checked.files.map(file=>file.content)])
+      executionInputs ?? store.ownerReportWords(order),[report ?? '',...checked.files.map(file=>file.content)])
     checked.issues.push(...execution.issues)
     // Commit the exact proposed text, the selected statements and their source versions.
     // Never let review annotations become evidence for a claim in that proposal.
     // A plain answer to an open question may create a receipt without
     // changing any obligation. Bind the effective values, not that receipt.
-    const {criteria,permission,boundaryHash,accessVersion,owner,staffId} = store.agreement(order)
     const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       criteria,permission,boundaryHash,accessVersion,owner,staffId,
       revision && {...revision,requestId:undefined},settled,partial ? [decision.kind,decision.checkpoint,report] : report,decision.resultEvidence,
+      ...(executionInputs?.length ? [executionInputs] : []),
       ...(execution.inputs.length ? [execution.inputs] : []),
       ...(activeLinks?.length ? [activeLinks] : []),
       refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
