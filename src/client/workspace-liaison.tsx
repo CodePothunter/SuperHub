@@ -1,3 +1,4 @@
+import { NoticeRead } from './notice-read.tsx'
 import { useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { type ChatMessage, type DiscussionResult, useChat } from './api.ts'
 import type { SuperhubSurface } from '../core/workspace-product.ts'
@@ -130,6 +131,7 @@ function LiaisonTurn({ message, result, notice, id, scope, sessionId, material, 
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
+        {notice && <NoticeRead scope={scope} notice={notice}/>}
         <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
         <WorkspaceReceiptDocuments receipts={message.workspaces}/>
         {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}

@@ -134,7 +134,7 @@ describe('GET /chat/unread and POST /chat/seen', () => {
     let chatView: ChatView = { messages: [], busy: false, notices: [] }
     const chat = { view: async () => chatView, unread: async (at: number) => liaisonUnread(chatView, at) }
     const superhub = { scope: 'brain', route: async () => false, checkScope(value: unknown) { if (value !== 'brain') throw Object.assign(new Error('第二大脑已切换'), { status: 409 }) } }
-    const route = runtimeRoutes({ engine: {}, brain: {}, roster: {}, chat, superhub, liaisonSeen: seen } as never)
+    const route = runtimeRoutes({ engine: {}, brain: {}, roster: {}, chat, superhub, readNotices: (keys: string[]) => keys.map(key => ({key, readAt:iso(clock)})), liaisonSeen: seen } as never)
     async function call(path: string, body?: Record<string, unknown>, options: { via?: Via; owner?: boolean; headers?: Record<string, string> } = {}) {
       const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
         method: body ? 'POST' : 'GET', url: '/chief/api' + path, headers: options.headers ?? { 'x-chief-request': '1' },
@@ -146,6 +146,16 @@ describe('GET /chat/unread and POST /chat/seen', () => {
     }
     return { call, set: (next: ChatView) => { chatView = next }, tick: (ms: number) => { clock = ms } }
   }
+
+  it('requires the same owner, scope and request marker for explicit receipt batches', async () => {
+    const { call } = fixture()
+    const path = '/notices/read', body = { scope: 'brain', keys: ['a', 'a'] }
+    expect((await call(path, body, {owner:false})).status).toBe(403)
+    expect((await call(path, body, {headers:{}})).status).toBe(403)
+    expect((await call(path, { keys:['a'] })).status).toBe(409)
+    expect((await call(path, { ...body, keys:[1] })).status).toBe(400)
+    expect((await call(path, body)).data).toEqual({scope:'brain', receipts:[{key:'a',readAt:iso(1000)}]})
+  })
 
   it('counts after the shared seen point; marking it clears the count for every window', async () => {
     const f = fixture()

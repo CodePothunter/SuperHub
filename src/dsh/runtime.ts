@@ -35,7 +35,7 @@ import { fileAccessUnavailable, installLiaisonFiles, liaisonFileTool } from './l
 import { applySelection, backgroundSelection, canonicalSelection, liaisonSelection } from './models.ts'
 import type { BackgroundRole } from '../core/model-roles.ts'
 import { Worklines } from './worklines.ts'
-import { NativeRooms } from './rooms.ts'
+import { NativeRooms, roomActionKey } from './rooms.ts'
 import { executorOnly, staffForMember, teammateSelection, type ModelDefaults } from './staff-models.ts'
 import { roomExecution } from './room-execution.ts'
 import { recentTicketReplies } from './room-work.ts'
@@ -375,7 +375,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     /** 本地时间：now 形如 2026-11-15T09:30，today 是它的日期部分。 */
     const clock = () => { const now = slotKey(new Date(), timeZone); return { now, today: now.slice(0, 10) } }
     const roster = new Roster(root, brain, () => clock().today)
-    const outbox = new Outbox(join(root, 'ops', 'outbox.json'))
+    const outbox = new Outbox(join(root, 'ops', 'outbox.json'), message => ctx.logger.warn('%s', message))
     // 定时安排：第一次启动时迁入旧 rules.yaml 的 rules 与 ops/timers.json 的跟进（之后不再读取它们）。
     const schedules = new ScheduleStore(root, { timeZone, takeLegacyRules: save => brain.takeLegacyRules(save), warn: message => ctx.logger.warn('%s', message) })
     // 每周经验整理已改为静默：先撤下发件箱里旧的整理提醒，之后的页面投影和推送都不会再出现或补推它们。
@@ -598,11 +598,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const hq = () => openLiaison(hqSession(), !traces.binding)
     releases.push(() => { liaisonActive = false })
     const chat = new LiaisonChat(ctx.sessionController, parts, hq,
-      () => [
-        ...outbox.recent(30).map(projectNotice).filter(row => row !== undefined),
-        ...rooms.ownerActions().filter(action => !action.ticketId).map(action => ({ key: `room-action:${action.id}`, at: action.at,
-          text: `「${action.roomTitle}」${action.text}`, roomId: action.roomId, status: action.answered ? '已回答' : action.kind === 'question' ? '待回答' : '待提交工单', done: action.answered === true })),
-      ],
+      ownerNotices,
       eventId => inboxDispatchState(store, eventId),
       () => recentTicketReplies(store.tickets(), rooms.list()), (workspaceId,orderId) => workspaceStore.reference(workspaceId,'order',orderId),
       (receipts, options) => rooms.discussionResults(receipts, options),
@@ -938,6 +934,30 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     /** Coding-session approvals answered through the command gate (pending, a decision, or unknown after a restart). */
     let workspaceApproval = (_id: string): string | undefined => undefined
     const WORKSPACE_APPROVAL_LABEL: Record<string, string> = { allowed: '已允许本次', rejected: '已拒绝', expired: '已过期' }
+    function roomNotices() {
+      return rooms.ownerActions().filter(action => !action.ticketId).map(action => ({
+        key: roomActionKey(action), at: action.at, readAt: action.readAt ?? null, legacySeen: action.readAt === undefined,
+        text: `「${action.roomTitle}」${action.text}`, roomId: action.roomId,
+        status: action.answered ? '已回答' : action.kind === 'question' ? '待回答' : '待提交工单', done: action.answered === true,
+      }))
+    }
+    function ownerNotices() {
+      return [...outbox.recent(30).map(projectNotice).filter(row => row !== undefined), ...roomNotices()]
+        .sort((a,b) => a.at.localeCompare(b.at))
+    }
+    function readNotices(keys: string[]) {
+      const questions = new Map(roomNotices().map(n => [n.key, n]))
+      const now = new Date().toISOString()
+      const receipts = keys.flatMap(key => {
+        const stored = outbox.get(key)
+        const notice = questions.get(key) ?? (stored && projectNotice(stored))
+        return notice ? [{ key, readAt: notice.readAt ?? now }] : []
+      })
+      const allowed = new Set(receipts.map(n => n.key))
+      rooms.markRead(allowed, now)
+      outbox.markRead(allowed, now)
+      return receipts
+    }
     function projectNotice(stored: Notice) {
       const notice = outbox.forOwner(stored)
       const ticket = notice.ticketId ? store.ticket(notice.ticketId) : undefined
@@ -950,7 +970,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         : original ? resultDelivery(root, ticket, original) : undefined)
       const orderDeletedAt = notice.order && workspaceStore.reference(notice.order.workspaceId,'order',notice.order.orderId)?.deletedAt
       const order = notice.order && { ...notice.order, ...orderDeletedAt && { orderDeletedAt } }
-      return { key: notice.key, at: notice.at, text: notice.text, ...notice.ticketId ? { ticketId: notice.ticketId } : {},
+      return { key: notice.key, at: notice.at, readAt: notice.readAt ?? null, legacySeen: notice.readAt === undefined, text: notice.text, ...notice.ticketId ? { ticketId: notice.ticketId } : {},
         ...notice.kind ? { kind: notice.kind } : {}, ...delivery ? { delivery } : {}, ...order ? { order } : {},
         ...notice.delivery && !delivery ? { deliveryUnavailable: true } : {}, ...notice.schedule ? { schedule: notice.schedule } : {},
         ...orderDeletedAt ? { status:'工单已删除' } : noticeState(notice.key, notice.ticketId, notice.order) }
@@ -1075,8 +1095,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const offRoomCreated = ctx.on?.('agent/created', ({ agent }) => rooms.attachContext(agent))
     if (offRoomCreated) releases.push(offRoomCreated)
     const offNativeExperience = ctx.on?.('agent/pre-step', async ({agent}, next) => {
+      if (!rooms.canStep(agent)) return { kind: 'reject' }
       const selected = isLiaison(agent.id) || !!rooms.roomIdForAgent(agent)
       const decision = await next()
+      if (!rooms.canStep(agent)) return { kind: 'reject' }
       if (decision.kind === 'enter' && agent.id !== hqSession() && traces.nativeIds().has(agent.id)
         && decision.messages.some(message => message.source?.kind === 'user')) return { kind: 'reject' }
       return selected ? nativeExperience.step(agent.id, decision, !agent.ctx?.systemPrompt?.context) : decision
@@ -1086,8 +1108,19 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => rooms.dispose())
     const requestRoomExecution = roomExecution({ rooms, superhub, engine, ticket: id => store.ticket(id), outbox,
       available: executor => executors.available(executor, true) })
+    // Let DSH resolve aliases and nested names. A blocked recipient must not receive the payload at all.
+    const offRoomSend = ctx.on?.('tools/pre-execute', async (call, next) => {
+      if (call.name !== 'send_message' || !call.agent || !rooms.containsAgent(call.agent.id)) return next()
+      const target = (call.arguments as { agent?: unknown })?.agent
+      if (typeof target !== 'string' || !ctx.subagents.resolveName) return next()
+      const id = await ctx.subagents.resolveName(call.agent, target, call.signal)
+      if (rooms.isRevoked(id) || rooms.isCheck(id)) return { kind: 'deny', reason: '此会话已撤权或仅用于独立核查' }
+      return next()
+    })
+    if (offRoomSend) releases.push(offRoomSend)
     const roomGuard = ctx.tools.guard?.(execution => {
       const id = execution.agent?.id
+      if (id && (rooms.isRevoked(id) || rooms.isCheck(id))) return '该会话无权使用讨论工具'
       if (!id || !rooms.containsAgent(id)) return undefined
       const candidate = ctx.agents.get(id) as Agent | undefined
       const membership = candidate && rooms.membership(candidate)
@@ -1405,7 +1438,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
               ...previous && { previous: { source: ownerSource(previous), text: previous.text } } } } }
       } }))
     for (const agent of ctx.agents.list?.() ?? []) rooms.attachContext(agent)
-    const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
+    const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, readNotices, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
     const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
       produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'),
@@ -1413,11 +1446,21 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => scheduleRunner.dispose())
     /** 安静时段（22:30 到 8:00，按设置的时区）不推送，攒到早上。 */
     const quietAt = (instant: Date) => { const hhmm = slotKey(instant, timeZone).slice(11); return hhmm >= '22:30' || hhmm < '08:00' }
+    const dispatchNotices = (now: Date) => {
+      // A decision can be answered during quiet hours or between two attempts.
+      outbox.keepLocal(n => {
+        if (!n.key.startsWith('need:')) return false
+        const ticket = n.ticketId && store.ticket(n.ticketId)
+        return !ticket || !!(ticket.superhub && ticket.superhub.brainScope !== brainScope) || noticeState(n.key, n.ticketId).done === true
+      })
+      if (process.env.CHIEF_PAUSE_PUSH === '1') return
+      return outbox.dispatch(notifier(), quietAt(now), rooms)
+    }
     const schedulesRoute = scheduleRoutes({ scope: brainScope, timeZone, store: schedules, push: () => notifier() !== undefined,
       // 验收专用的拨钟入口：只有以 CHIEF_ACCEPTANCE_SCHEDULE_CLOCK=1 启动的隔离宿主才有（scripts/schedules-ui-regression.mjs）。
       ...process.env.CHIEF_ACCEPTANCE_SCHEDULE_CLOCK === '1' && { debugTick: async (now: Date) => {
         await scheduleRunner.tick(now)
-        const failure = await outbox.dispatch(notifier(), quietAt(now))
+        const failure = await dispatchNotices(now)
         if (failure) throw Error(failure)
       } } })
     const routes: Route = async (call, res) => {
@@ -1507,7 +1550,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       }
       // 部署结果：每次部署说一次
       if (dev) for (const d of deploys().slice(-10)) outbox.enqueue(`deploy:${d.id}`, d.ok ? `界面已更新：${d.title}。打开着的作战台会自动刷新；不满意跟接口人说"撤销"。` : `界面修改没有上线（${d.title}）：${d.detail.split('\n')[0]}`, now, d.ticket)
-      const failure = await outbox.dispatch(notifier(), quietAt(now))
+      const failure = await dispatchNotices(now)
       if (failure) ctx.logger.warn('%s', failure)
     }
 

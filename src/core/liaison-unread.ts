@@ -19,7 +19,7 @@ export const liaisonNotice = (notice: { ticketId?: string }) => !notice.ticketId
 
 export interface UnreadSource {
   messages: readonly (LiaisonSpeechLike & { role: 'you' | 'liaison'; time: number; lastTime?: number })[]
-  notices: readonly { at: string; ticketId?: string; done?: boolean }[]
+  notices: readonly { at: string; ticketId?: string; done?: boolean; readAt?: string | null; legacySeen?: boolean }[]
   discussionResults?: readonly { at: string }[]
 }
 
@@ -40,7 +40,9 @@ export function liaisonUnread(view: UnreadSource, seenAt: number): { unread: num
   }
   for (const notice of view.notices) {
     const at = Date.parse(notice.at)
-    if (liaisonNotice(notice) && !notice.done && at > seenAt) times.push(at)
+    // New notices require an explicit receipt. Older records keep the pre-upgrade watermark.
+    const unread = notice.legacySeen || notice.readAt === undefined ? at > seenAt : notice.readAt === null
+    if (liaisonNotice(notice) && !notice.done && unread) times.push(at)
   }
   const latest = times.length ? Math.max(...times) : undefined
   return { unread: times.length, ...latest !== undefined && { latestAt: new Date(latest).toISOString() } }

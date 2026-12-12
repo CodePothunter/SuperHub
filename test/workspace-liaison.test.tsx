@@ -51,8 +51,8 @@ describe('一句话交办', () => {
 
   it('lets the owner reply to confirmed speech, reminders and discussion results, and locates quotes by source ID', () => {
     const notices = [
-      {key:'reminder-A', at:new Date(2).toISOString(), text:'查订单提醒'},
-      {key:'reminder-B', at:new Date(3).toISOString(), text:'查订单提醒'},
+      {key:'reminder-A', readAt:new Date(5).toISOString(), at:new Date(2).toISOString(), text:'查订单提醒'},
+      {key:'reminder-B', readAt:null, at:new Date(3).toISOString(), text:'查订单提醒'},
     ]
     const confirmed: api.ChatMessage[] = [
       {seq:1, time:1, role:'liaison', text:'已经记录。'},
@@ -66,6 +66,8 @@ describe('一句话交办', () => {
       say:vi.fn(), refresh:vi.fn(), tick:0, ...noPaging})
     const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
     const line = (id: string) => html.match(new RegExp('data-message-id="' + id + '"[^]*?</li>'))?.[0]
+    expect(line('notice-reminder-A')).toContain('>已读</small>')
+    expect(line('notice-reminder-B')).toContain('>标为已读</button>')
     for (const id of ['liaison-1', 'you-4', 'notice-reminder-A', 'notice-reminder-B', 'result-1']) expect(line(id)).toContain('>回复</button>')
     for (const id of ['you-6', 'liaison-8']) expect(line(id)).not.toContain('>回复</button>')
     expect(line('you-4')).toMatch(/aria-label="定位原消息"[^>]*data-reply-to="reminder-A"[^>]*data-reply-kind="schedule"/)

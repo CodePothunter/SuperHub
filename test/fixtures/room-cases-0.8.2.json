@@ -1,0 +1,93 @@
+{
+  "scope": "native DSH, deterministic model responses",
+  "checks": [
+    {
+      "id": "T03",
+      "name": "两个并行分支第一份即时可见，归齐只应唤醒一次",
+      "status": "失败",
+      "error": "AssertionError [ERR_ASSERTION]: 第一份和第二份各单独入站，研究员模型调用分别增加 1 和 1\n\n2 !== 1\n"
+    },
+    {
+      "id": "T03",
+      "name": "原生共享任务循环依赖拒绝，普通上游回复可达",
+      "status": "通过",
+      "detail": {
+        "onCycle": "rejected",
+        "peerReply": "present"
+      }
+    },
+    {
+      "id": "T06",
+      "name": "已交证据未被负责人消费时强杀，冷恢复只消费一次",
+      "status": "通过",
+      "detail": {
+        "source": "chief-room-b833eab117f84b52002e04a1:85:0",
+        "crashes": 2,
+        "consumed": 1
+      }
+    },
+    {
+      "id": "T06",
+      "name": "旧批次迟到回复可回原话，但重放需要稳定的回传身份",
+      "status": "失败",
+      "error": "AssertionError [ERR_ASSERTION]: 两次发送都指向旧原话，但原生定向接口缺少调用方稳定回传标识，重放生成第二条记录\n\n2 !== 1\n"
+    },
+    {
+      "id": "T12",
+      "name": "跨讨论、私聊、直查、十次停止和来源撤权",
+      "status": "失败",
+      "error": "AssertionError [ERR_ASSERTION]: 当前没有成员或原话撤权动作。停止后，原成员仍能用旧来源标识读回原话\n\ntrue !== false\n"
+    },
+    {
+      "id": "T06",
+      "name": "接口人写完归档后、绑定切换前进程崩溃",
+      "status": "通过",
+      "detail": {
+        "first": "chief-liaison-9bdeb0c792",
+        "parts": [
+          "chief-liaison-9bdeb0c792"
+        ],
+        "repeatedCrashes": 1,
+        "cleanRestarts": 2
+      }
+    },
+    {
+      "id": "T09",
+      "name": "十条进度无提醒，讨论中的主人决策需有一条通知",
+      "status": "失败",
+      "error": "AssertionError [ERR_ASSERTION]: 讨论中待主人决定的问题留在原生讨论，接口人发件箱没有对应提醒\n\n0 !== 1\n"
+    },
+    {
+      "id": "T09",
+      "name": "正式工单通知的失败、重试去重、两端答复状态与读回执",
+      "status": "失败",
+      "error": "AssertionError [ERR_ASSERTION]: 只有投递和工单处理状态，没有客户端读取回执"
+    }
+  ],
+  "lateBatch": {
+    "quotedOldSource": "chief-room-b833eab117f84b52002e04a1:99:0",
+    "resultingIds": [
+      "chief-room-b833eab117f84b52002e04a1:115:0",
+      "chief-room-b833eab117f84b52002e04a1:130:0"
+    ]
+  },
+  "accessBoundary": {
+    "allowed": true,
+    "foreign": false,
+    "search": false,
+    "charterUnchanged": true,
+    "stopCycles": 10
+  },
+  "roomNotices": {
+    "progress": 10,
+    "unsolicited": 0,
+    "pendingDecisionCount": 0
+  },
+  "noticeFormal": {
+    "pendingAttempts": 1,
+    "pushes": 2,
+    "logicalNotice": 1,
+    "consistentAfterReply": true
+  },
+  "completed": true
+}

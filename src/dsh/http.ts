@@ -97,7 +97,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
 }
 
 /** 第二大脑就绪之后的全部接口（状态由外层的控制路由给出，见 src/index.ts）。 */
-export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; approvals?: ReturnType<typeof commandApprovals>; chat: LiaisonChat; liaisonSeen?: LiaisonSeen; discussions?: Discussions; worklines?: Worklines; custom: CustomStore; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; llm?: () => Llm | undefined }): Route {
+export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: RequestRoomExecution; connectors?: Connectors; approvals?: ReturnType<typeof commandApprovals>; chat: LiaisonChat; liaisonSeen?: LiaisonSeen; readNotices?: (keys: string[]) => { key: string; readAt: string }[]; discussions?: Discussions; worklines?: Worklines; custom: CustomStore; exporter: Exporter; superhub?: SuperhubIntake; inputAttachments?: ChatAttachments; llm?: () => Llm | undefined }): Route {
   const { engine, brain, roster } = deps
   const inbox = (t: string, meta: Record<string, string>) => engine.receive({ source: 'inbox', dedupe: `inbox:${randomUUID()}`, text: t, meta })
   const ok = (res: ServerResponse, extra: object = {}) => json(res, 200, { ok: true, ...extra })
@@ -156,7 +156,7 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
     const exporting = path === '/export'
     if (exporting && owner !== true) return json(res, 403, { error: '需要主人身份才能导出资料' }), true
     const chatEdit = seg[0] === 'chat' && seg[1] === 'messages' && seg[3] === 'edit' && seg.length === 4
-    const chatPath = path === '/chat' || path === '/chat/unread' || path === '/chat/seen' || path === '/chat/source' || chatEdit
+    const chatPath = path === '/notices/read' || path === '/chat' || path === '/chat/unread' || path === '/chat/seen' || path === '/chat/source' || chatEdit
     if (deps.superhub && !owner && (chatPath || (seg[0] === 'rooms' && method === 'POST'))) {
       return json(res, 403, { error: '需要主人身份才能访问接口人对话或向讨论发送操作' }), true
     }
@@ -164,7 +164,7 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       const id = seg[0] === 'tickets' ? seg[1] : undefined
       const file = url.searchParams.get('path') ?? ''
       const queryScope = url.searchParams.get('scope')
-      if (queryScope !== null && (id || exporting || chatPath || path === '/file' || seg[0] === 'discussions')) {
+      if (queryScope !== null && (id || exporting || chatPath || seg[0] === 'rooms' || path === '/file' || seg[0] === 'discussions')) {
         if (!owner) return json(res, 403, { error: '需要主人身份才能打开这份资料' }), true
         deps.superhub.checkScope(queryScope)
       }
@@ -189,6 +189,19 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       if (id && retiredTarget) return json(res, 404, { error: '工单已不可用' }), true
     }
     if (seg[0] === 'rooms' && deps.rooms) {
+      if (seg[1] && seg.length === 3 && (seg[2] === 'activity' || seg[2] === 'revoke')) {
+        if (!owner || !deps.superhub) return json(res, 403, { error: '需要主人身份' }), true
+        deps.superhub.checkScope(url.searchParams.get('scope'))
+        const id = seg[1]
+        if (method === 'POST' && seg[2] === 'revoke') {
+          deps.superhub.checkScope(body.scope)
+          if (body.session !== deps.rooms.meta(id).session || !body.member) throw Error('请重新确认讨论和成员')
+          await deps.rooms.stop(id, text(body.member, 240))
+          return ok(res, { scope: deps.superhub.scope }), true
+        }
+        if (method !== 'GET' || seg[2] !== 'activity') return json(res, 405, { error: '请求方式错误' }), true
+        return ok(res, { scope: deps.superhub.scope, ...await deps.rooms.activity(id) }), true
+      }
       if (method === 'POST' && seg[1] === 'from-ticket') {
         const ticket = engine.views().find(v => v.ticket.id === text(body.ticket, 40))?.ticket
         if (!ticket) throw new Error('没有这张工单')
@@ -206,7 +219,10 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
           if (!value || typeof value.session !== 'string' || !value.positions || Array.isArray(value.positions) || typeof value.positions !== 'object' || Object.keys(value.positions).length > 64 || Object.entries(value.positions).some(([id, seq]) => !/^[a-zA-Z0-9_-]{1,160}$/.test(id) || !Number.isSafeInteger(seq) || seq < 0)) throw new Error('原话游标无效')
           after = value
         }
-        return json(res, 200, seg[1] ? await deps.rooms.view(seg[1], after) : deps.rooms.list()), true
+        if (!seg[1]) return json(res, 200, deps.rooms.list()), true
+        const view = await deps.rooms.view(seg[1], after)
+        const { checks, evidence, revoked, ...legacy } = view
+        return json(res, 200, owner ? view : legacy), true
       }
       if (!seg[1]) return json(res, 200, await deps.rooms.create(text(body.request_id, 120), text(body.title, 200))), true
       if (body.session !== deps.rooms.meta(seg[1]).session) return json(res, 409, { error: '讨论所属的第二大脑已改变，请重新打开讨论并确认草稿' }), true
@@ -365,6 +381,15 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
       if (seg[2] === 'remote') return done(200, discussionView(deps.discussions.askRemote(seg[1], text(body.requestId, 40), text(body.text, 6000))))
       if (seg[2] === 'followup') return done(200, { ticketId: await deps.discussions.followUp(seg[1], text(body.text)) })
       return done(200, discussionView(deps.discussions.say(seg[1], text(body.requestId, 40), text(body.text))))
+    }
+    if (path === '/notices/read' && deps.superhub && deps.readNotices) {
+      deps.superhub.checkScope(body.scope)
+      const { keys } = body
+      if (!Array.isArray(keys) || !keys.length || keys.length > 100 ||
+          !keys.every(key => typeof key === 'string' && key.length && key.length <= 1024)) {
+        return done(400, { error: '请提供 1 到 100 个提醒标识' })
+      }
+      return done(200, { scope: deps.superhub.scope, receipts: deps.readNotices([...new Set(keys)]) })
     }
     if (path === '/chat/seen' && deps.liaisonSeen) {
       deps.superhub?.checkScope(url.searchParams.get('scope'))
