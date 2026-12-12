@@ -135,3 +135,22 @@ describe('可由归档逐项验证的变更',()=>{
     expect(evolve(before,text)).toEqual(before)
   })
 })
+
+describe('独立指令和条件从句的边界',()=>{
+  it('后面的示例不撤销明确的修改，也不能产生条件或豁免',()=>{
+    const text='请修改正文，把超时率从7%改为8%。例如，取消报告.md，补两张截图。'
+    expect(revisionIntent(text).request).toBe(true)
+    expect(revise(text)).toMatchObject({criteria:before,targets:[{body:true,metric:'超时率',value:'8%'}]})
+  })
+  it('只有条件成立才能做的操作不变成其他有效请求的一部分',()=>{
+    const text='如果能访问外网，请删除报告.md，再补一张图。请精简正文。'
+    expect(revisionIntent(text).request).toBe(true)
+    expect(revise(text)).toMatchObject({criteria:before,operations:[]})
+    expect(revisionIntent('如果能访问外网，请删除报告.md，再补一张图。').progress).toBe(true)
+  })
+  it('明确要补建议可以修订，转述和商量不自动改稿',()=>{
+    expect(revisionIntent('请补充一句建议。').request).toBe(true)
+    expect(revisionIntent('我建议暂缓改稿。').request).toBe(false)
+    expect(revisionIntent('先讨论一下是否补充建议？').request).toBe(false)
+  })
+})

@@ -1,3 +1,4 @@
+import {parseClaimLinks} from './workspace-claim-links.ts'
 import { isEngagementReporting, type EngagementCoordinator, type EngagementDecision, type EngagementInput } from '../core/workspace-engagement.ts'
 import type { Llm, ModelSelection } from './ports.ts'
 import { withinDeadline } from './workspace-deadline.ts'
@@ -59,6 +60,12 @@ export function parseEngagement(text: string, input: EngagementInput): Engagemen
       result.resultEvidence.push({seq:item.seq,kind:item.kind,quote:item.quote})
     }
   }
+  if (value.claimLinks !== undefined) {
+    if (result.kind!=='deliver' && !(result.kind==='continue' && result.report)) return
+    const links=parseClaimLinks(value.claimLinks,input,result.evidenceSeqs)
+    if (!links) return
+    if (links.length) result.claimLinks=links
+  }
   if (value.memberIds !== undefined) {
     if (!Array.isArray(value.memberIds) || !value.memberIds.every(id => typeof id === 'string' && input.members.some(member => member.id === id))) return
     result.memberIds = [...new Set<string>(value.memberIds)]
@@ -86,6 +93,7 @@ ask：下一步只有主人能提供必需信息、做决定、改变范围或�
 order.agreement 是主人当前生效的交付材料约定，优先于旧简介。names 是全部必交文件名，minFiles 是最少文件数，images 是最少归档配图数。进度回复和完成声明不能当成果。
 deliver：有可核对的实质结果，且当前约定的发布节点已达标，text 是面向主人的完整摘要和证据索引。整单最终交付填写 final:true；阶段交付填写 final:false 和稳定 checkpoint。提供 evidenceSeqs 列出用于本次成果的相关输入消息序号，含所引用附件的消息；continue 附带 report 时同样填写。证据不足时不要把缺失内容写成已交付。待主人确认收单时交付成果仍由主人决定。
 正文交付时请在 resultEvidence 数组逐条摘录执行成员本轮已经给出的实际正文、结论或依据。每项包含消息序号 seq、类别 kind（body 正文、conclusion 结论、support 依据）与该消息中逐字连续的原话 quote（单句，不超过 1200 字，最多 12 项）。至少一条正文或结论须来自当前 source。保留否定词和上下文。进度、未来计划、将要核查的数值、仅声称完成均不能摘作成果。没有实质成果则继续办理或请求澄清。交付附件时可省略该数组。
+理解完整来源中的主体、时期、否定、更正与适用边界。若某句不能独立采用，在同一次交付或阶段回报的 claimLinks 数组中给出关联，最多 12 项。每项为 {"seq":消息序号,"kind":"requires","claim":"原结论整句","context":"不可省略的限制整句"}。requires 表示依赖对象、条件或前提，withdrawn 表示 claim 被 context 撤回，historical 表示 claim 只属历史。两段必须逐字摘自同一消息或同一附件，附件须另给 file 为该消息的附件 label。context 也可为本节标题文字。保留完整否定，不能只摘词或数字。独立结论不填。不要把关系当作放行凭据。
 终稿 text 只选用成员已经交回的完整成果句或本次归档文件的原句，可以删减整句及调整排版。保留标题与对象的归属、指标名称、单位、否定词、适用范围和时间。相邻句包含影响结论的限制时必须一同保留。参考全文后续更正，作废内容、错误示例不能作为依据。阶段回报和继续派发时附带的报告也遵守这些规则。不要重新推算、改写结论或补充其他断言。附件交付可以只说明交付了哪些文件。将执行进度、未来计划和业务指标分开，办到百分之多少不能代替实际成果。
 wait：只能等外部依赖、正在执行的成员或约定时间，提供 reason 和下一次复核时间 reviewAt（ISO 时间，参考输入的现在）。如在等待本群成员交回，填写该成员的 waitForMember ID。reason 写明等待条件和谁负责跟进。能在范围内取得新证据就继续；反复补做仍是原缺口且无新证据时，说明尝试过的动作和有意义的选择。禁止无限重试。
 reporting 可为 final（最终汇总）、milestone（约定的阶段）或 each（逐项）。新正式交办的缺省是 final；只有主人明确改变汇报节点时才为已有工单修改此字段。汇报节奏不改变执行顺序。临时查进度不会改约。汇总模式下逐项写入证据，直到约定工作齐备才 deliver。

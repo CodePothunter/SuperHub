@@ -29,6 +29,22 @@ export function progressOnly(text: string): boolean {
 // A condition may govern later clauses. Ordinary prohibitions apply locally:
 // “不要修改项目，必须提交报告.md” is a read-only job with a required file.
 const hypothetical = /如果|假如|假设|倘若|只是举例|例如|比如|\b(?:if|unless|suppose)\b/i
+// A condition governs its dependent clauses, not a separate request.
+// Mask quotes before locating sentence boundaries so an example cannot
+// reopen an order or donate a second, unrequested delivery obligation.
+export function independentInstructions(text:string) {
+  if (!hypothetical.test(text)) return text
+  const outline=text.replace(/^\s*>.*$|“[^”]*”|「[^」]*」|‘[^’]*’|"[^"]*"|`[^`]*`/gm,quote=>'…'.repeat(quote.length))
+  const parts:string[]=[]
+  let last=0
+  for (const stop of outline.matchAll(/[。；;！!？?]|\.(?=\s|$)|$/g)) {
+    const end=stop.index+stop[0].length
+    if (!hypothetical.test(outline.slice(last,end))) parts.push(text.slice(last,end))
+    last=end
+  }
+  return parts.join('')
+}
+
 const negative = /不用|不必|不要|别再|先别|别改|别重|无需|不需要|不想|不打算|不是让|请勿|勿再|暂缓|暂不|停止|(?:不|别)(?:取消|撤销|移除|删除|去掉)|\b(?:never|not|don['’]t|no need|stop|avoid|without|shouldn['’]t)\b/i
 const removing = /取消|撤销|去掉|删除|移除|撤回|\b(?:remove|drop|revoke|withdraw|cancel|omit)\b/i
 
@@ -69,6 +85,7 @@ function revisionClause(clause: string) {
   if (/^(?:正文|全文|字数|篇幅|词数)?(?:控制在|限制在|限制为|最多|不超过|至少|不低于|少于|多于|不多于|不少于|[上下]限(?:是|为|改为|:)?)\s*[\d一二两三四五六七八九十百千万]+\s*(?:个)?(?:汉字|字(?!节|号|体|典|形)|词)/.test(action.normalize('NFKC'))) return true
   if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|扩写|扩充|展开|写短一点|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
   if (/^(?:改|换)(?:第?[一二三四五六七八九十0-9]+[张幅份个]?)?(?:图片?|附件|文件)/.test(action)) return true
+  if (/^(?:补充?|加上|增加|给出|提供|附上)(?:一|1)?(?:条|句|点|个)?(?:改进|处置|行动|具体)?建议(?:[。!！]|$)/.test(action)) return true
   if (/^(?:追加|补充|补上|补入|补交|补齐|补一|补个|增加|加上|添加|附上|附加|更新|提交|提供|上传|交付).{0,48}(?:图|表|附件|文件|数据|资料|报告|来源|引用|证据|材料|\.[a-z0-9]{1,8}\b)/i.test(action)) return true
   if (/^(?:撤销|取消|去掉|删除|移除|撤回).{0,32}(?:要求|条件|限制|约定)/.test(action)) return true
   if (/(?:重新|再次?)(?:提交|交付|出一版|做一版|发给|交给|整理|制作|生成|排版|画|发(?:给我)?(?:一版|一份|一次)?$)/.test(words)) return true
@@ -78,7 +95,7 @@ function revisionClause(clause: string) {
   if (/^mind (?:rewriting|revising|resubmitting|shortening|adding|replacing)\b/.test(en)) return true
   return /^(?:at most|at least)\s+\d+\s+(?:words?|characters?)\b/.test(en) ||
     /^(?:revise|rewrite|redo|rework|shorten|condense|expand|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
-    /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|screenshot|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
+    /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|screenshot|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table|suggestion|recommendation)s?\b/.test(en) ||
     /^(?:remove|drop|revoke|withdraw|cancel)\b.{0,30}\b(?:requirement|constraint|restriction)s?\b/.test(en)
 }
 
@@ -86,13 +103,12 @@ function revisionClause(clause: string) {
  * never authorize an automatic rewrite. Unclear feedback is for review. */
 export function revisionIntent(text: string) {
   // Quoted examples and source excerpts are not instructions from this turn.
-  const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
+  const words = independentInstructions(text).replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
     .replace(/^\s*>.*$|‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
   const inherit = inheritance.test(words) || /(?:保留|沿用|继承)(?:原有|已有|之前|原来|原先)?的?(?:图片|配图|截图|文件|附件|[^\s，。；]{1,240}\.(?:md|txt|html?))|\b(?:keep|retain|reuse) (?:the )?(?:existing|previous|original)\b/i.test(words)
   const clauses = normalizeLengthLimits(words).split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
-  const conditional = hypothetical.test(words)
-  let blocked = !clauses.length || conditional || /(?:上条|上一条|原文|之前|上次|原话).{0,10}(?:写的|说的|写着|提到|说过|是).*…/.test(words)
-  const request = !conditional && clauses.some(clause => {
+  let blocked = !clauses.length || hypothetical.test(text) || /(?:上条|上一条|原文|之前|上次|原话).{0,10}(?:写的|说的|写着|提到|说过|是).*…/.test(words)
+  const request = clauses.some(clause => {
     const inquiry = question.test(clause) && (!polite.test(clause) || removing.test(clause))
     const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(clause) && progressOnly(clause)
     const subject = clause.replace(/(?:进度|进展)(?=报告|表|简报|说明|统计|图|\.)/g,'…')

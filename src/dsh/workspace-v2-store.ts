@@ -1890,6 +1890,14 @@ export class WorkspaceV2Store {
     return seqs.length ? Math.max(...seqs) : undefined
   }
 
+  /** Earlier decisions only. Replaying the current decision must be idempotent. */
+  claimConstraints(orderId:string, generation:number, before:number, traceId=INITIAL_WORKSPACE_TRACE) {
+    this.current()
+    return Object.values(this.board.engagementJobs ?? {}).flatMap(row =>
+      row.orderId===orderId && row.generation===generation && row.seq<before &&
+      (row.traceId ?? INITIAL_WORKSPACE_TRACE)===traceId ? row.decision?.claimConstraints ?? [] : [])
+  }
+
   engagementCheckpoints(orderId: string, generation: number, traceId = INITIAL_WORKSPACE_TRACE) {
     this.current()
     const prefix = 'checkpoint:' + generation + ':'

@@ -1,3 +1,4 @@
+import {parseEngagement} from '../src/dsh/workspace-engagement.ts'
 /**
  * 第 4 阶段：工作区群聊接到路由与工单上（新会话都是群、接口人交办进群、主人的话立即送到在干活的成员、验收、叫停、档位、审批）。
  * 成员运行器全是替身，不起真实的 DSH 会话或 Codex。
@@ -37,7 +38,11 @@ import type { MemoryOwnerSource } from '../src/core/personal-memory.ts'
 interface SemanticCase {
   name:string; expect:boolean; words:string; first:string; reply:string; final:string; quote?:string|null; content?:string
 }
-const {semantic}: {semantic:SemanticCase[]} = await import(new URL('../scripts/workspace-semantic-acceptance.mjs',import.meta.url).href)
+const {semantic,context,select}: {
+  semantic:SemanticCase[]
+  context:SemanticCase[]
+  select:(sample:string,seed:number)=>[number,SemanticCase][]
+} = await import(new URL('../scripts/workspace-semantic-acceptance.mjs',import.meta.url).href)
 
 const scope = 'brain-g'
 const fixtureScope = scope
@@ -1732,6 +1737,128 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
     })
 
+    describe('结构化条件与来源归属',()=>{
+      async function restartDuringRetry(t:Awaited<ReturnType<typeof start>>) {
+        const {callId}=t.f.dsh.last('researcher').call
+        t.f.dsh.alive.add(callId)
+        t.f.restart()
+        await t.wait(()=>expect(t.f.dsh.reattached).toContain(callId))
+      }
+
+      it.each([false,true])('相邻补交省略历史关系，原文件仍不能证明本期，补入本期实测才可交付 sqlite=%s',async sqlite=>{
+        const claim='超时率为8%。'
+        const context='首批试车'
+        const history='## '+context+'\n'+claim
+        const text='工单回报\n[报告](报告.md)'
+        let attempts=0
+        const t=await start('请提交报告.md。',undefined,{sqlite,coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          if (input.order?.generation!==2) return {kind:'deliver',text,final:true}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',text,final:true,...attempts===1 && {
+            claimLinks:[{seq:input.source.seq,kind:'historical',claim,context,file:'报告'}],
+          }}),input)!
+        }})
+        t.put('报告.md','超时率为7%。')
+        t.send(text)
+        const prior=await t.latest(1)
+        await t.say('请修改报告.md，把超时率从7%改为8%。')
+        t.put('报告.md',history)
+        await t.retry(text,/超时率/,prior)
+        await restartDuringRetry(t)
+        await t.retry(text,/\S/,prior)
+        const corrected=history+'\n## 本期\n超时率为8.0%。'
+        t.put('报告.md',corrected)
+        t.send(text)
+        const current=await t.latest(2)
+        expect((await t.archived(current)).content).toBe(corrected)
+        expect((await t.archived(prior)).content).toBe('超时率为7%。')
+        expect(attempts).toBe(3)
+      })
+
+      it.each([false,true])('相邻补交省略撤回关系，不能重发旧结论，仍可交付独立结论 sqlite=%s',async sqlite=>{
+        const claim='南区验收通过。'
+        const context='那行结论请划掉。'
+        const other='北区已完成三项实测。'
+        const reply=claim+context+other
+        let attempts=0
+        const t=await start('提供简报正文',undefined,{sqlite,coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',final:true,text:attempts<3 ? claim : other,
+            ...attempts===1 && {claimLinks:[{seq:input.source.seq,kind:'withdrawn',claim,context}]},
+          }),input)!
+        }})
+        await t.retry(reply,/撤回/)
+        await restartDuringRetry(t)
+        await t.retry(reply,/\S/)
+        t.send(reply)
+        const current=await t.latest(1)
+        expect(t.f.store().resultNotice(current.id).text.split('**核对记录**')[0]!.trim()).toBe(other)
+        expect(attempts).toBe(3)
+      })
+
+      it.each([false,true])('新术语只定位主人原话，跨重启要求与精度不变 sqlite=%s', async sqlite=>{
+        const edit='请修改正文，把平均客单价从50元改为68元，显示两位小数。'
+        const agreementReader=vi.fn<AgreementReader>(async ({text})=>text.includes(edit) ?
+          {intent:'revise',quote:edit,metrics:['平均客单价']} : undefined)
+        const t=await start('提供简报正文',undefined,{agreementReader,sqlite})
+        t.send('平均客单价为50元。')
+        const prior=await t.latest(1)
+        await t.say(edit)
+        await t.retry('平均客单价为86.00元。',/平均客单价/,prior)
+        await t.retry('平均客单价为68元。',/保留2位小数/,prior)
+        t.send('平均客单价为68.00元。')
+        const current=await t.latest(2)
+        t.f.restart()
+        expect((await t.latest(2)).id).toBe(current.id)
+        expect(agreementReader.mock.calls.filter(([q])=>q.text.includes(edit))).toHaveLength(1)
+      })
+      it.each(['withdrawn','requires'] as const)('本轮 DSH 识别的依赖不能被截掉，已证实的其他结论仍可交付 %s',async kind=>{
+        const claim='南区验收通过。'
+        const context=kind==='withdrawn'?'那行结论请划掉。':'样本边界止于封闭试验场。'
+        const other='北区已完成三项实测。'
+        let first=true
+        const t=await start('提供简报正文',undefined,{coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          const seq=input.source.seq
+          return parseEngagement(JSON.stringify({kind:'deliver',final:true,text:first ? claim : other,
+            claimLinks:[{seq,kind,claim,context}]}),input)!
+        }})
+        await t.retry(claim+context+other,/撤回|适用条件/)
+        first=false
+        t.send(claim+context+other)
+        const result=await t.latest(1)
+        expect(t.f.store().resultNotice(result.id).text).toMatch(/^北区已完成三项实测。/)
+        t.f.restart()
+        expect((await t.latest(1)).id).toBe(result.id)
+      })
+      it('DSH 标作历史的附件数字不能证明本轮目标，撤销声明也不能抹掉冲突来放行',async()=>{
+        const claim='超时率为8%。'
+        const context='首批试车'
+        const text='工单回报\n[报告](报告.md)'
+        const t=await start('请提交报告.md。',undefined,{coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          const {source,order}=input
+          if (order?.generation!==2) return {kind:'deliver',text,final:true}
+          return parseEngagement(JSON.stringify({kind:'deliver',text,final:true,
+            claimLinks:[{seq:source.seq,kind:'historical',claim,context,file:'报告'}]}),input)!
+        }})
+        t.put('报告.md','超时率为7%。')
+        t.send(text)
+        const prior=await t.latest(1)
+        await t.say('请修改报告.md，把超时率从7%改为8%。')
+        t.put('报告.md','## '+context+'\n'+claim)
+        await t.retry(text,/超时率/,prior)
+        t.put('报告.md','## '+context+'\n'+claim+'\n## 本期\n超时率为9%。')
+        await t.retry(text,/超时率/,prior)
+        t.put('报告.md','## '+context+'\n'+claim+'\n## 本期\n超时率为 8.0%。')
+        t.send(text)
+        const latest=await t.latest(2)
+        expect((await t.archived(latest,'报告')).content).toContain('8.0%')
+      })
+    })
+
     describe('#82 接口人跟进', () => {
       it('完整重跑 38 项独立标注，含 13 项应放行与 25 项应拦截', () => {
         expect(new Set(semantic.map(row=>row.name.split(' ')[0])).size).toBe(38)
@@ -1739,7 +1866,20 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect(semantic.filter(row=>!row.expect)).toHaveLength(25)
       })
 
-      it.each(semantic.map((row,i)=>({...row,sqlite:i%2===1})))('$name，重启后重放不改变交付结果',async sample => {
+      it('新增 30 项独立对照，12 项应放行、18 项应拦截，样本筛选不改变预期', () => {
+        expect(context.filter(row=>row.expect)).toHaveLength(12)
+        expect(context.filter(row=>!row.expect)).toHaveLength(18)
+        const names = (filter:string) => select(filter,88).map(([,row])=>row.name.slice(0,3))
+        expect(new Set(names('all')).size).toBe(86)
+        expect(names('legacy')).toHaveLength(18)
+        expect(names('semantic')).toHaveLength(38)
+        expect(names('context')).toHaveLength(30)
+        expect(names('context')).toEqual(names('A,B,C,D,E'))
+        expect(names('E04,C,C02')).toHaveLength(7)
+        expect(() => select('A07',88)).toThrow()
+      })
+
+      it.each([...semantic,...context].map((row,i)=>({...row,sqlite:i%2===1})))('$name，重启后重放不改变交付结果',async sample => {
         const attempts: EngagementInput['source'][] = []
         const correction = '超时率为 8%。'
         let repairing = false

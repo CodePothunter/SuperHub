@@ -1,3 +1,4 @@
+import {claimEnvelope} from './workspace-claim-language.ts'
 import {canonicalFacts, evidenceSpans, sectionKey, type EvidenceSpan} from './workspace-evidence-context.ts'
 import type {EngagementDecision} from '../core/workspace-engagement.ts'
 import type {ProofFile} from './workspace-revision-proof.ts'
@@ -15,19 +16,40 @@ export function reportBody(text:string) {
 interface Attribution {
   title:string
   authors:readonly string[]
-  sources?:readonly {seq:number;text:string}[]
+  sources?:readonly {seq:number;text:string;author?:string;speakerId?:string}[]
+  settled?:number
+  fileSeqs?:readonly number[]
+}
+
+export function authorOf(value:string, attribution?:Attribution) {
+  const {author}=claimEnvelope(value)
+  return author && attribution?.authors.includes(author) ? author : undefined
 }
 
 function statements(value:string, attribution?:Attribution) {
   return canonicalFacts(value)
     .split(/[。!;\n]|\.(?=\s|$)/)
-    .map(part => part.trim().replace(/^#{1,6}\s+|^[-*+]\s+/,'')
-      .replace(/\*\*|[\u200b\u2060\ufeff]/g,'')
-      .replace(/^([\p{L}]{1,16})(结论|汇总)\s*:\s*/u,(full,label:string,kind:string) =>
-        (kind === '结论' ? attribution?.authors.includes(label) : attribution?.title.startsWith(label)) ? '' : full)
-      .replace(/^(?:成果|正文|结论|验收结论|核查结果|结果|摘要|简报|终稿|修订稿|精简稿|answer|result|summary)\s*:\s*/i,'')
-      .replace(/\s+/g,'').replace(/(?:为|是|:|=)(?=[+-]?\d)/g,''))
-    .filter(Boolean)
+    .map(part => {
+      const {author,summary,content,raw}=claimEnvelope(part)
+      const known=author && attribution?.authors.includes(author) || summary && attribution?.title.startsWith(summary)
+      return (known ? content : raw).replace(/\s+/g,'').replace(/(?:为|是|:|=)(?=[+-]?\d)/g,'')
+    }).filter(Boolean)
+}
+
+/** A file title repeating the filename supplies no additional subject.
+ * Mask, rather than remove, non-content so claim offsets still refer to the
+ * archive. Both the relation check and statement index use this same view. */
+export function publicationDocument(file:{name:string;content:string}) {
+  const mask=(text:string)=>text.replace(/[^\n]/g,' ')
+  const readable = /\.txt$/i.test(file.name) ? file.content : file.content
+    .replace(/<!--[\s\S]*?(?:-->|$)/g,mask)
+    .replace(/<(script|style|head|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,mask)
+  return readable.replace(/^#\s+([^\n]+)\n/,(title,name:string)=>
+    name.trim()===file.name.replace(/\.[^.]+$/,'') ? mask(title) : title)
+}
+
+export function claimKey(span:EvidenceSpan,attribution?:Attribution) {
+  return JSON.stringify([sectionKey(span.section),statements(span.text,attribution)])
 }
 
 // These conventional notices make no independent assertion about the work.
@@ -74,19 +96,35 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   if (!text || text.includes('**核对记录**') || text.includes(fileOnlyNote)) return ['请提交有效终稿正文，核对记录由宿主生成。']
   if (decision.resultEvidence?.length && !evidence) return ['终稿引用缺少本轮可核对的成果原句。']
   const output = evidenceSpans(text,true)
-  const key = (s:EvidenceSpan) => JSON.stringify([sectionKey(s.section),statements(s.text,attribution)])
+  const key = (s:EvidenceSpan) => claimKey(s,attribution)
   const claims = new Map<string,Set<string>>()
+  // Being in the roster does not make a participant the author of every
+  // statement in the batch. Only selected, live sources can supply a byline.
+  const authors = new Map<string,Set<string>>()
+  const sources = new Map(attribution?.sources?.map(row=>[row.seq,row]))
+  const identities = new Map<string,Set<string>>()
+  for (const {author,speakerId} of sources.values()) if (author && speakerId) {
+    if (!identities.has(author)) identities.set(author,new Set())
+    identities.get(author)!.add(speakerId)
+  }
   const qualifiers = new Set<string>()
   const plain = new Set<string>()
   const verified = new Set(statements(evidence ?? '',attribution))
   function include(value:string, restrict:boolean, seq?:number) {
+    const author=seq === undefined ? undefined : sources.get(seq)?.author
     for (const span of evidenceSpans(value)) {
       if (span.inactive || span.qualifies) continue
       const parts=statements(span.text,attribution)
       if (restrict && !parts.every(part=>verified.has(part))) continue
       if (restrict && decision.resultEvidence && !decision.resultEvidence.some(e=>
         (seq === undefined || e.seq===seq) && span.text.includes(e.quote.trim().replace(/[。！!；;.]$/,'')))) continue
+      const signedBy=authorOf(span.text,attribution)
+      if (signedBy && signedBy!==author) continue
       const id=key(span)
+      if (author) {
+        if (!authors.has(id)) authors.set(id,new Set())
+        authors.get(id)!.add(author)
+      }
       if (!claims.has(id)) claims.set(id,new Set())
       if (sectionKey(span.section)==='[]' && !span.limits.length) for (const part of parts) plain.add(part)
       for (const limit of span.limits) {
@@ -100,21 +138,18 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
     if (decision.resultEvidence && attribution?.sources) {
       for (const row of attribution.sources) include(row.text,true,row.seq)
     } else if (firstBatch.length) {
-      for (const row of firstBatch) include(row,false)
-    } else include(member,member.trim()!==text)
+      firstBatch.forEach((row,i)=>include(row,false,attribution?.sources?.[i]?.seq))
+    } else include(member,member.trim()!==text,attribution?.settled)
   }
-  for (const file of files) {
-    const readable = /\.txt$/i.test(file.name) ? file.content : file.content
-      .replace(/<!--[\s\S]*?(?:-->|$)/g,'')
-      .replace(/<(script|style|head|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'')
-    // A document title equal to its own filename supplies no extra
-    // subject. All named subsections remain scoped to their heading path.
-    const title=/^#\s+([^\n]+)\n/.exec(readable)
-    include(title && title[1]!.trim()===file.name.replace(/\.[^.]+$/,'') ? readable.slice(title[0].length) : readable,false)
+  for (const [i,file] of files.entries()) {
+    include(publicationDocument(file),false,attribution?.fileSeqs?.[i])
   }
   let hasClaim=false
   const unsupported=output.some(span=>{
-    const limits=claims.get(key(span))
+    const id=key(span)
+    const author=authorOf(span.text,attribution)
+    if (author && (!authors.get(id)?.has(author) || (identities.get(author)?.size ?? 0)>1)) return true
+    const limits=claims.get(id)
     const part=statements(span.text,attribution).join('')
     if (span.inactive || !part) return true
     if (span.qualifies) return !qualifiers.has(JSON.stringify([key({...span,text:span.qualifies}),key(span)]))

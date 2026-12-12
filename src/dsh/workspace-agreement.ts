@@ -1,8 +1,9 @@
 import {codingPermission, type V2Delegation} from '../core/workspace-v2.ts'
+import {requestedValues,type ValueChange} from './workspace-revision-values.ts'
 import {workspaceFingerprint} from './superhub-goals.ts'
 import {groundedProposal, type AgreementProposal} from './workspace-agreement-model.ts'
 import {extractRequirements, type DeliveryRequirements} from './workspace-delivery-check.ts'
-import {cancellationTarget,revisionIntent} from './workspace-revision.ts'
+import {cancellationTarget,independentInstructions,revisionIntent} from './workspace-revision.ts'
 
 export type AgreementOrigin = 'initial' | 'group' | 'follow' | 'result' | 'answer' | 'edit' | 'access' | 'scope'
 export type RevisionOperation = {
@@ -16,6 +17,8 @@ export type RevisionOperation = {
   forbidden?:true
 }
 export interface Agreement {
+  /** Concrete targets only. The model points to nouns, never numbers or permissions. */
+  targets?: ValueChange[]
   operations?:RevisionOperation[]
   version: number
   generation: number
@@ -175,6 +178,7 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
 function changes(text:string, previous:DeliveryRequirements, proposal?:AgreementProposal) {
   const operations:RevisionOperation[] = []
   if (revisionIntent(text).progress) return {operations,criteria:structuredClone(previous)}
+  text = independentInstructions(text)
   const minima: string[] = []
   let keepOthers = false
   for (const clause of split(text)) {
@@ -269,7 +273,11 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
   const before = prior?.criteria ?? empty()
   const {operations,criteria} = source === 'initial' ? {operations:undefined,criteria:additions(text,proposal)}
     : source === 'access' || source === 'scope' ? {operations:undefined,criteria:before} : changes(text,before,proposal)
+  // Commit each explicit value with the owner receipt. A new reading of
+  // the same words after a restart may not silently change a pending target.
+  const targets = operations && requestedValues(text,groundedProposal(text,proposal)?.metrics)
   return {
+    ...targets?.length && {targets},
     version:(prior?.version ?? 0)+1, generation:order.generation, traceId, source, requestId,
     instructionHash:workspaceFingerprint(text), owner:order.owner, staffId:order.staffId,
     permission:codingPermission(order), accessVersion:order.accessHistory?.length ?? 0,

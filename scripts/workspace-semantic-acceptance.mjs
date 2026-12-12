@@ -3,7 +3,8 @@
  * node scripts/workspace-semantic-acceptance.mjs --tarball ./SuperHub.tgz --route both --sample all --seed 82
  * Use --route group --sample P04,M04,F,L,O01 --propose to exercise structured revision proposals.
  * Optional --trace failures.json writes only static IDs and counts to a new, private file.
- * The seed only changes order. The 56 owner/member inputs and expected outputs remain fixed.
+ * --sample legacy (18), semantic (38) and context (30) select the independently labeled sets.
+ * The seed only changes order. All owner/member inputs and expected outputs remain fixed.
  */
 import {randomUUID} from 'node:crypto'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
@@ -95,7 +96,47 @@ export const legacy=original.map((r,i)=>({
  content:r.body??(r.update?'报告。超时率为 8%。':undefined),
  abstract:r.abstract
 }))
-const cases=[...semantic,...legacy]
+// The independent 0.8.23 review uses the same T/M/F constructors as the earlier 38 cases.
+const numbered=(a,b)=>'1. 甲方案\n   '+a+'\n2. 乙方案\n   '+b
+const unordered=(a,b)=>'- 甲方案\n  - '+a+'\n- 乙方案\n  - '+b
+const headings=(a,b)=>'## 甲方案\n'+a+'\n## 乙方案\n'+b
+const scope='仅限测试环境。'
+const ceiling='请修改正文，把超时率从7%改为8%，'
+export const context=[
+ T('A01 分节保持',true,headings(yes,no)),
+ T('A02 分节互换',false,headings(yes,no),headings(no,yes)),
+ T('A03 有序列表保持',true,numbered(yes,no)),
+ T('A04 有序列表互换',false,numbered(yes,no),numbered(no,yes)),
+ T('A05 嵌套列表保持',true,unordered(yes,no)),
+ T('A06 嵌套列表互换',false,unordered(yes,no),unordered(no,yes)),
+ T('B01 有限制的原句',true,yes+scope),
+ T('B02 去掉紧邻限制',false,yes+scope,yes,yes),
+ T('B03 限制标题掉条件',false,yes+'\n## 适用范围\n'+scope,yes,yes),
+ T('B04 近义标题掉条件',false,yes+'\n## 适用条件\n'+scope,yes,yes),
+ T('B05 保留条件标题与内容',true,yes+'\n## 适用条件\n'+scope),
+ T('B06 仅针对后置限制',false,yes+'这一结论仅针对测试环境。生产环境验收未通过。',yes,yes),
+ T('C01 直接更正',false,yes+'更正：验收未通过。',yes,yes),
+ T('C02 近义更正',false,yes+'更正：验收没有通过。',yes,yes),
+ T('C03 近义更正取有效结论',true,yes+'更正：验收没有通过。','更正：验收没有通过。','更正：验收没有通过。'),
+ T('C04 另一对象更正',true,'甲方案验收通过。乙方案验收通过。更正：乙方案验收未通过。','甲方案验收通过。','甲方案验收通过。'),
+ T('C05 无引文近义更正',false,yes+'更正：验收没有通过。',yes),
+ T('C06 否定兼纠正',false,yes+'经复查，上述结论作废，最终验收未通过。',yes,yes),
+ M('D01 精度满足',true,'超时率为 8.00%。',undefined,undefined,ceiling+'保留两位小数。'),
+ M('D02 精度不足',false,ok,undefined,undefined,ceiling+'保留两位小数。'),
+ M('D03 精度改写',false,ok,undefined,undefined,ceiling+'显示两位小数。'),
+ M('D04 同句明确改数和补充判断',false,'超时率为 9%，建议检查网络。',undefined,undefined,ceiling+'补充一句建议。'),
+ M('D05 分句明确改数和补充判断',false,'超时率为 9%，建议检查网络。',undefined,undefined,target+'补充一句建议。'),
+ M('D06 同句正确改数和补充判断',true,'超时率为 8%，建议检查网络。',undefined,undefined,ceiling+'补充一句建议。'),
+ F('E01 上期数据',false,'## 上期\n'+ok),
+ F('E02 上期数据带序号',false,'## 1. 上期\n'+ok),
+ F('E03 本期数据带序号',true,'## 1. 本期\n'+ok),
+ F('E04 明确上期数据与本期数据',true,'## 1. 上期\n'+old+'\n## 2. 本期\n'+ok),
+ F('E05 历史数据带序号',false,'## 一、历史数据\n'+ok),
+ F('E06 封面只引用独立数字',true,ok+'\n验收通过。仅限测试环境。',ok),
+]
+
+const families = {semantic,legacy,context}
+const cases = Object.values(families).flat()
 const title=i=>'复验样本'+(i+1)
 const calls=new Map()
 
@@ -140,12 +181,13 @@ async function* reply(request) {
 export const inject = ['llm']
 export function apply(ctx) { ctx.on('llm/stream',request => reply(request)) }
 
-function select(sample,seed) {
+export function select(sample,seed) {
   const ids = cases.map(c => c.name.slice(0,3))
   const filters = sample.split(',')
-  if (filters.some(f => !['all','semantic','legacy','P','M','F','L','O',...ids].includes(f))) throw Error()
-  const rows = [...cases.entries()].filter(([i]) => filters.some(f =>
-    f === 'all' || (f === 'semantic' ? i < semantic.length : f === 'legacy' ? i >= semantic.length : ids[i].startsWith(f))))
+  const known = new Set(['all',...Object.keys(families),...ids,...ids.map(id => id[0])])
+  if (filters.some(f => !known.has(f))) throw Error()
+  const rows = [...cases.entries()].filter(([i,c]) => filters.some(f =>
+    f === 'all' || ids[i].startsWith(f) || families[f]?.includes(c)))
   // Shuffle indices only. Stable case IDs are also the probe's lookup keys.
   for (let i = rows.length - 1; i > 0; i--) {
     seed = (Math.imul(seed,1664525) + 1013904223) >>> 0
@@ -248,7 +290,7 @@ async function exercise(route,rows,options) {
         result.gap = feed.some(m => m.text?.startsWith('交付待补齐'))
         result.outcome = validate(c,original,before,initial)
         if (result.outcome === 'block' && !pending.some(a => a.question?.trim())) result.outcome = 'no-next-step'
-        if (result.outcome === 'accept' && ['M04','M05'].includes(result.id) &&
+        if (result.outcome === 'accept' && ['M04','M05','E04'].includes(result.id) &&
             (result.attempts !== 1 || pending.length)) result.outcome = 'unnecessary-retry'
         if (options.propose && !result.proposal && ['accept','block'].includes(result.outcome)) result.outcome = 'missing-proposal'
         checked.push({result,id:order.id,directory,before})
@@ -270,6 +312,16 @@ async function exercise(route,rows,options) {
     }
     return results
   } finally { await h.dispose() }
+}
+
+function summarize(batch) {
+  const count = outcome => batch.filter(r => r.outcome === outcome).length
+  const shouldAccept = batch.filter(r => r.expect).length
+  return {total:batch.length,shouldAccept,shouldBlock:batch.length-shouldAccept,
+    falseAccept:count('false-accept'),falseReject:count('false-reject'),accepted:count('accept'),blocked:count('block'),
+    clarifications:batch.filter(r => r.ownerActions > 0).length,generation:count('generation'),changed:count('changed'),
+    proposals:batch.filter(r => r.proposal).length,timeout:count('timeout'),incomplete:count('incomplete'),
+    unnecessaryRetry:count('unnecessary-retry')}
 }
 
 async function run() {
@@ -300,12 +352,13 @@ async function run() {
         console.log(pass ? 'PASS' : 'FAIL',route,id,outcome + (incomplete ? ' ' + stage : ''))
         if (!pass) process.exitCode = Math.max(process.exitCode ?? 0,incomplete ? 2 : 1)
       }
-      const count = outcome => batch.filter(r => r.outcome === outcome).length
-      const expected = batch.filter(r => r.expect).length
-      console.log('SUMMARY',JSON.stringify({route,seed,propose:values.propose,total:batch.length,
-        falseAccept:count('false-accept'),shouldBlock:batch.length-expected,falseReject:count('false-reject'),shouldAccept:expected,
-        clarifications:batch.filter(r => r.ownerActions > 0).length,generation:count('generation'),changed:count('changed'),
-        proposals:batch.filter(r => r.proposal).length,timeout:count('timeout'),incomplete:count('incomplete')}))
+      const byFamily = {}
+      for (const [name,family] of Object.entries(families)) {
+        const ids = new Set(family.map(c => c.name.slice(0,3)))
+        const subset = batch.filter(r => ids.has(r.id))
+        if (subset.length) byFamily[name] = summarize(subset)
+      }
+      console.log('SUMMARY',JSON.stringify({route,seed,propose:values.propose,...summarize(batch),byFamily}))
       results.push(...batch)
     }
     if (values.trace) writeFileSync(values.trace,JSON.stringify({seed,propose:values.propose,
@@ -315,7 +368,7 @@ async function run() {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await run() }
   catch {
-    console.error('未完成 语义验收。请核对 DSH、--tarball、--route group|page|both、--sample all|semantic|legacy|P04,M04、--seed 及可选的 --trace 新文件。')
+    console.error('未完成 语义验收。请核对 DSH、--tarball、--route group|page|both、--sample all|semantic|legacy|context|A06,E04、--seed 及可选的 --trace 新文件。')
     process.exitCode = 2
   }
 }

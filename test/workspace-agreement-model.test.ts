@@ -215,3 +215,18 @@ describe('工单约定的意图提案', () => {
     expect(await reply(proposal)(input,signal)).toEqual(proposal)
   })
 })
+
+describe('DSH 只提议指标名，授权、目标和精度由主人原文确定',()=>{
+  const text='请修改正文，把平均客单价从50元改为68元，显示两位小数。'
+  it('保留有原文依据的名词，不接受模型提交目标值、隐私字段或重复键',async()=>{
+    const reading={intent:'revise',quote:text,metrics:['平均客单价']}
+    expect(await reply(reading)({...input,text},signal)).toEqual(reading)
+    for (const wrong of [{metrics:['折扣率']},{metrics:['平均客单价','平均客单价']},
+       {metrics:[{name:'平均客单价',target:95}]},{intent:'query'},{target:'88元'}]) {
+      expect(await reply({...reading,...wrong})({...input,text},signal)).toBeUndefined()
+    }
+    const privateText='请把手机号码改为1234。'
+    expect(groundedProposal(privateText,{intent:'revise',quote:privateText,metrics:['手机号码']})).toBeUndefined()
+    expect(await reply('{"intent":"revise","quote":"'+text+'","metrics":[],"metrics":["平均客单价"]}')({...input,text},signal)).toBeUndefined()
+  })
+})
