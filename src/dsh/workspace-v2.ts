@@ -5,7 +5,7 @@ import {timedTask} from './workspace-deadline.ts'
 import {observationEvidence, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
 import {sourceRecord,type ClaimSource} from './workspace-publication-sources.ts'
 import {executionProof} from './workspace-execution-proof.ts'
-import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
+import {checkClaimLinks,pendingPrices,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {byDeadline,compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
@@ -1515,7 +1515,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       const amendments = revisedSources(candidates,pricing)
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
         .map(row=>amendments.has(row.seq) ? {...row,text:amendments.get(row.seq)!} : row)
-      const body = resultEvidence(draft,contributors,settled,prior?.text,revision?.shorten)
+      const body = resultEvidence(draft,contributors,settled,prior?.text,revision?.shorten,false,pricing)
       const member = contributors.find(row=>row.seq === settled)?.text ?? ''
       const final = report
       const origins = checked.files.map(file=>artifactLine(proofRows,{orderId:order.id},file.id)!)
@@ -1576,7 +1576,19 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           {title:order.title,authors:contributors.map(row=>row.author),sources:contributors,settled,
             proof:statementSources,pricing:audit,fileSeqs:origins.map(origin=>origin.line.seq)}))
         // Wording review cannot override missing or out-of-period evidence.
-        if (audit) checked.issues.push(...audit.issues())
+        if (audit) {
+          checked.issues.push(...audit.issues())
+          if (audit.pending.length) {
+            const seen=new Set([...priorLinks,...constraints ?? []].map(item=>workspaceFingerprint(item)))
+            for (const item of pendingPrices(audit,contributors,documents,order.title)) {
+              const id=workspaceFingerprint(item)
+              if (seen.has(id)) continue
+              seen.add(id)
+              constraints ??= []
+              constraints.push(item)
+            }
+          }
+        }
       }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')

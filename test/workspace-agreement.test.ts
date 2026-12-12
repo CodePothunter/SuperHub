@@ -69,13 +69,12 @@ describe('owner delivery requirements', () => {
 })
 
 describe.each(['json','sqlite'])('%s work order agreements', format => {
-  function fixture(onTestFinished:(cleanup:()=>void)=>void) {
+  function fixture(onTestFinished:(cleanup:()=>void)=>void,promise='请提交报告.md，附上两张截图。摘要.html 也算一份') {
     const root = mkdtempSync(join(tmpdir(),'synthetic-agreement-'))
     const open = () => new WorkspaceV2Store(root, workspaceScope(root), 10, {rosterGroups:true})
     let store = open()
     onTestFinished(() => { store.dispose(); rmSync(root,{recursive:true,force:true}) })
     const {workspace} = store.createWorkspace(request('space'), {name:'合成工作区'})
-    const promise = '请提交报告.md，附上两张截图。摘要.html 也算一份'
     const {delegation} = store.createDelegation(request('order'),workspace,
       {title:'演练',promise,boundary:'限合成资料',reporting:'final',permission:'ask'},
       {id:'staff-a',name:'甲',token:'synthetic'})
@@ -103,7 +102,24 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
     expect(f.active().pricing).toBeUndefined()
   })
 
-  it('旧约定补回可追溯的报价条件，补充和取消均跨重启保留',({onTestFinished})=>{
+  it('首轮读出的报价对象与约定一起保存，模型不能跨代次用旧目标覆盖改口',({onTestFinished})=>{
+    const quote='请给出北辰科技的本月报价。'
+    const f=fixture(onTestFinished,quote)
+    const name='北辰科技',start=quote.indexOf(name)
+    const reading={token:f.token(),proposal:{intent:'supplement' as const,quote,subject:{name,start,end:start+name.length}}}
+    expect(f.active().pricing?.supplierUnresolved).toBe(true)
+    f.store.interpretInitial(f.current(),reading)
+    f.restart()
+    expect(f.active().pricing).toMatchObject({supplier:name,period:'本月'})
+    expect(f.active().pricing?.supplierUnresolved).toBeUndefined()
+    f.say('switch','改为供应商乙的本周报价。')
+    f.restart()
+    expect(f.active().pricing).toMatchObject({supplier:'乙',period:'本周'})
+    expect(()=>f.store.interpretInitial(f.current(),reading)).toThrow(/改变/)
+    expect(f.active().pricing?.supplier).toBe('乙')
+  })
+
+  for (const partial of [false,true]) it('旧约定补回可追溯的报价条件，补充和取消均跨重启保留 '+(partial?'0.8.27':'旧版'),({onTestFinished})=>{
     const root=mkdtempSync(join(tmpdir(),'legacy-quote-'))
     const scope=workspaceScope(root)
     const file=join(root,workspaceBoardFile(scope))
@@ -112,11 +128,12 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
     onTestFinished(()=>{store.dispose();rmSync(root,{recursive:true,force:true})})
     const {workspace}=store.createWorkspace(request('team'),{name:'合成工作区'})
     const {delegation:{id,sessionId}}=store.createDelegation(request('terms'),workspace,
-      {title:'核实报价',promise:'请写出本月供应商报价。',boundary:'限合成资料',reporting:'final',permission:'ask'},
+      {title:'核实报价',promise:'请写出供应商甲的本月报价。',boundary:'限合成资料',reporting:'final',permission:'ask'},
       {id:'staff-a',name:'甲',token:'synthetic'})
     store.dispose()
     const legacy=JSON.parse(readFileSync(file,'utf8'))
-    delete legacy.agreements[id][0].pricing
+    const saved=partial ? {period:'本期',charges:[],amount:true} : undefined
+    legacy.agreements[id][0].pricing=saved
     writeFileSync(file,JSON.stringify(legacy))
     store=open()
     const terms=()=>store.agreement(store.delegation(workspace.id,id)).pricing
@@ -125,15 +142,16 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
       store.dispose()
       store=open()
     }
-    expect(terms()).toMatchObject({period:'本月',amount:true})
-    expect(JSON.parse(readFileSync(file,'utf8')).agreements[id][0].pricing).toBeUndefined()
+    const period=partial ? '本期' : '本月'
+    expect(terms()).toMatchObject({period,supplier:'甲',amount:true})
+    expect(JSON.parse(readFileSync(file,'utf8')).agreements[id][0].pricing).toEqual(saved)
     if (format==='sqlite') {
       store.dispose()
       workspaceStorage(root,'apply',workspaceStorage(root).digest)
       store=open()
     }
     change('shipping','请补充运费说明。')
-    expect(terms()).toMatchObject({period:'本月',amount:true,charges:['运费']})
+    expect(terms()).toMatchObject({period,supplier:'甲',amount:true,charges:['运费']})
     change('switch','改为本周报价。')
     expect(terms()).toMatchObject({period:'本周',amount:true,charges:['运费']})
     const before=store.delegation(workspace.id,id).generation
@@ -148,6 +166,11 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
     expect(terms()).toMatchObject({period:'本周',amount:true,charges:[]})
     change('cancel','取消报价要求。')
     expect(terms()).toMatchObject({cancelled:true})
+    change('new','改为本月供应商报价。')
+    expect(terms()?.period).toBe('本月')
+    expect(terms()?.supplier).toBeUndefined()
+    change('other-party','改为供应商乙的本月报价。')
+    expect(terms()?.supplier).toBe('乙')
   })
 
   for (const entry of ['group','follow','legacy','edit']) it(`withdraws access on the last running turn without dispatch or replay via ${entry}`, ({onTestFinished}) => {

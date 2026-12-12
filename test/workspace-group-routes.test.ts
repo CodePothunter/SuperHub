@@ -2080,6 +2080,46 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
       })
 
+      it.each([false,true])('同一未核实报价重试不能因记住限制而重置次数 sqlite=%s',async sqlite=>{
+        const claim='本月供应商报价为 300 元。'
+        const sourceText=claim+'这份报价还在核实中。'
+        const t=await start('请给出本月供应商报价。',undefined,{sqlite,coordinate:async ({turn,source})=>
+          turn==='member' ? {kind:'deliver',text:claim,final:true,
+            resultEvidence:[{seq:source.seq,kind:'conclusion',quote:claim}]} : {kind:'none'}})
+        await t.retry(sourceText,/报价/)
+        await restartDuringRetry(t)
+        await t.retry(sourceText,/报价/)
+        t.send(sourceText)
+        await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/停止自动补交/))
+        expect(t.f.dsh.count('researcher')).toBe(3)
+        expect(await t.finals()).toHaveLength(0)
+      })
+
+      it.each([[false,false],[false,true],[true,false],[true,true]] as const)(
+        '报价核实状态以原报告为准，重启后补交同一金额 sqlite=%s proposed=%s',async (sqlite,proposed)=>{
+        const claim='供应商甲本月报价为300.50元。'
+        const context=proposed ? '这份报价仍差采购部最后一道手续。' : '这份报价还在核实中。'
+        let attempts=0
+        const t=await start('请给出供应商甲的本月报价，提交报告.md。',undefined,{sqlite,coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',text:report,final:true,...proposed && attempts===1 && {
+            claimLinks:[{seq:input.source.seq,kind:'pending',claim,context,file:'报告'}]}}),input)!
+        }})
+        t.put('报告.md',claim+context)
+        await t.retry(report,/报价/)
+        await restartDuringRetry(t)
+        t.put('报告.md','甲供应商本月报价为人民币300.5元。乙的报价已确认。')
+        await t.retry(report,/核对|报价/)
+        t.put('报告.md',claim+'甲的报价已经确认。')
+        t.send(report)
+        const result=await t.latest(1)
+        t.f.restart()
+        expect((await t.latest(1)).id).toBe(result.id)
+        expect((await t.archived(result)).content).toContain('甲的报价已经确认')
+        expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
+      })
+
       it.each(['historical','withdrawn'])('不能用 DSH 已标记为 %s 的归档报价满足本月要求',async kind=>{
         const claim='本月供应商报价为300元。'
         const context='此条来自第一批，仅作对照。'

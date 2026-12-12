@@ -235,3 +235,48 @@ describe('重定位与发布用相同的主体和表述等价规则',()=>{
     expect(inspect(claim)).toEqual([])
   })
 })
+
+describe('在原交接中提议单项报价的确认状态',()=>{
+  const amount='甲供应商本月报价为300元。'
+  const note='这份报价还差采购部的最后一道手续。'
+  const yes='甲供应商的报价已确认。'
+  function withStatus(context=note,kind='pending',tail='') {
+    const row={...source,text:amount+context+tail}
+    const links=read({seq:3,claim:amount,context,kind},{...input,source:row},amount)!.claimLinks!
+    return checkClaimLinks(links,[row],[],amount,'比价')
+  }
+  it('缺少状态词时接受同一金额的后文限制，不能通过省略附注撤销',()=>{
+    const first=withStatus()
+    expect(first.issues.join()).toContain('报价')
+    expect(first.excluded).toHaveLength(1)
+    expect(first.constraints).toHaveLength(1)
+    for (const text of [amount,amount+note,amount+'乙的报价已经确认。',amount+'运费已确认。',
+      amount+'乙的本月报价为300元。'+note,'供应商甲本月报价为300.00元。',amount+yes]) {
+      const row={...source,text,seq:4}
+      const links=reapplyClaimLinks([],first.constraints,[row],[],'比价')
+      const next=checkClaimLinks(links,[row],[],amount,'比价')
+      expect(next.excluded,text).toHaveLength(text.endsWith(yes)?0:1)
+    }
+  })
+  it.each([
+    ['300.5元','人民币300.50元',true],['人民币300.5元','人民币300.7元',false],
+    ['CNY1,300.50','1300.5元',true],['300.50元','300.50美元',false],
+    ['人民币300万元','人民币300元',false],['人民币300.5元','300元',false],
+  ] as const)('补交金额按完整精确值与币种匹配 %s → %s',(before,after,same)=>{
+    const first=amount.replace('300元',before),last=amount.replace('300元',after)
+    const row={...source,text:first+note}
+    const links=read({seq:3,kind:'pending',claim:first,context:note},{...input,source:row},first)!.claimLinks!
+    const initial=checkClaimLinks(links,[row],[],first,'比价')
+    expect(initial.constraints).toHaveLength(1)
+    const changed={...row,seq:4,text:last}
+    const retry=reapplyClaimLinks([],initial.constraints,[changed],[],'比价')
+    expect(checkClaimLinks(retry,[changed],[],last,'比价').excluded).toHaveLength(same ? 1 : 0)
+  })
+  it.each(['乙供应商报价核实中。','运费待核实。','该报价的日期尚在核实。',yes])('无关或相反的状态不能新增限制 %s',context=>{
+    expect(withStatus(context)).toEqual({issues:[],excluded:[],constraints:[]})
+  })
+  it('同一对象有后续确认可以解除限制，模型的标签本身不提供证明',()=>{
+    expect(withStatus(note,'pending',yes).excluded).toEqual([])
+    expect(withStatus('该报价尚待确认。','confirmed')).toEqual({issues:[],excluded:[],constraints:[]})
+  })
+})

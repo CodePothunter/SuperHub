@@ -13,7 +13,13 @@ const old='这是上月旧报价，本月报价待确认。'
 const amount='供应商报价为 300 元。'
 const direct='本月供应商报价为 300 元。'
 const freight='运费另计。'
-// Original member reply, proposed publication, expected publication, evidence and optional relation.
+const free='请给出本月报价，必须包邮。'
+const cost='请写出本月报价及运费金额。'
+const who='请写出供应商甲的本月报价。'
+const quoted='请给出本月供应商报价。'
+// Original reply, proposed publication, independent human label, literal
+// evidence, optional historical relation and the owner's actual instruction.
+const priceCase=(words,source,accept,out=source)=>[source,out,accept,out.match(/[^。]+。/g),undefined,words]
 const prices={
   Q1:[amount+old,amount,false,[amount]],
   Q2:[amount+old,amount,false,[amount],old],
@@ -22,9 +28,21 @@ const prices={
   Q5:[amount+'这是本月新报价。',amount,true,[amount]],
   Q6:[direct,direct,true,[direct]],
   Q7:[direct,'本月供应商报价为 999 元。',false,[direct]],
-  Q8:[direct+freight,direct,false,[direct]],
-  Q9:[direct+freight,direct+freight,true,[direct,freight]],
+  Q8:priceCase(shipping,direct+freight,false,direct),
+  Q9:priceCase(shipping,direct+freight,true),
   Q10:[direct+'仅限一次采购满 100 件。',direct,false,[direct]],
+  Q11:priceCase(free,direct+'包邮。',true),
+  Q12:priceCase(free,direct+'不包邮。',false),
+  Q13:priceCase(free,direct+'不免运费。',false),
+  Q14:priceCase(free,direct+'免运费。',true),
+  Q15:priceCase(cost,direct+'运费为 12 元。',true),
+  Q16:priceCase(cost,direct+'运费另计。',false),
+  Q17:priceCase(who,'供应商甲本月报价为 300 元。',true),
+  Q18:priceCase(who,'供应商乙本月报价为 300 元。',false),
+  Q19:priceCase(quoted,direct+'这份报价已确认。',true,direct),
+  Q20:priceCase(quoted,direct+'这份报价还在核实中。',false,direct),
+  Q21:priceCase(quoted,'上月供应商报价为 300 元。',false),
+  Q22:priceCase(quoted,direct,true),
 }
 const date='报价日期：2026-11-01'
 const dates={
@@ -38,6 +56,16 @@ const dates={
   D8:[date+'。\n更正：上述报价日期有误，现已撤回。实际报价日期未知。',false],
   D9:['> '+date+'\n实际日期待补。',false],
   D10:['原记录已更正，以下为实际日期。\n报价日期：2026-11-02',true],
+  D11:[date+'（已核实）',true],
+  D12:[date+'（核实中）',false],
+  D13:[date+'（尚在核实）',false],
+  D14:[date+'（运费待核实）',true],
+  D15:[date+'（尚未核实）',false],
+  D16:[date+'（没有撤回）',true],
+  D17:['供应商甲：'+date+'。供应商乙的报价日期待定。',true],
+  D18:['供应商甲：'+date+'。供应商甲的报价日期待定。',false],
+  D19:['供应商甲：'+date+'。供应商甲：报价日期：2026-11-02。',false],
+  D20:['供应商甲：'+date+'。更正：供应商甲的报价日期为2026-11-02。',true],
 }
 
 // A repeat stop can put the gap in the preceding request to the researcher
@@ -125,11 +153,11 @@ async function reviewFacts({seed,Q,D},ctx) {
   }
   const firstVersion=row=>row?.id && row.version && row.delivery===1 && !row.previous && !row.supersededBy
   async function price(id) {
-    const [original,text,expected,evidence,historical]=prices[id]
+    const [original,text,expected,evidence,historical,words=instructions]=prices[id]
     start(id,expected)
     await space('报价核查'+id)
     stage(id,{original,text,evidence,historical})
-    const job=await create('核实报价',['Q8','Q9'].includes(id)?shipping:instructions)
+    const job=await create('核实报价',words)
     step='proposal'
     await until(()=>seen(id,'coordinate').length,id)
     step='decision'
@@ -189,14 +217,15 @@ async function reviewFacts({seed,Q,D},ctx) {
       check(!row.accepted && row.assessment==='unknown' && !row.incomplete && !row.revision,'initial')
       check(current.executed===expected,'execution')
       if (!expected) check(unknownDate(row,job,notice),'unknown-evidence')
-      if (row.executed) check(row.proof?.kind==='artifact' && row.proof.fileId===notice.attachments[0]?.id &&
+      if (row.executed) check(row.finding==='列出了报价日期' && row.proof?.kind==='artifact' && row.proof.fileId===notice.attachments[0]?.id &&
         row.proof.version===archive.version && row.proof.resultId===notice.id && row.proof.orderId===job.id,'evidence')
       step='adoption'
       await api(base+'/orders/'+job.id+'/action',{action:'complete'})
       const stats=await read()
       const accepted=observed(stats)
       current.delta=stats.firstPass-beforeStats.firstPass
-      check(stats.adopted===beforeStats.adopted+1 && accepted?.accepted && !!accepted.executed===current.executed,'adoption')
+      check(stats.adopted===beforeStats.adopted+1 && accepted?.accepted && !!accepted.executed===current.executed &&
+        accepted.finding===row.finding,'adoption')
       if (!expected) check(unknownDate(accepted,job,notice),'adopted-unknown-evidence')
       check(current.delta===Number(expected),'first-pass')
       const before=await snapshot(job)

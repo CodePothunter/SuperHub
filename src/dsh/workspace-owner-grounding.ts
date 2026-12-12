@@ -16,7 +16,9 @@ interface Evidence {
   end:number
 }
 
-export function ownerClauses(text:string, quote:string) {
+// Preserve attribution and offsets for consumers with different rules for
+// optional references and questions (e.g. “说明是否含运费”).
+export function ownerSegments(text:string, quote=text, context:'instruction'|'pricing'='instruction') {
   const start = text.indexOf(quote), end = start + quote.length
   const masked = text.replace(quotation, part => '…'.repeat(part.length))
   const clauses:Evidence[] = []
@@ -28,15 +30,21 @@ export function ownerClauses(text:string, quote:string) {
     const separator = masked.slice(last,from)
     if (/[。；;！!]/.test(separator) || separator.includes('\n') && !/[：:]/.test(masked.charAt(last-1))) attributed = false
     last = until
-    attributed ||= reported.test(match[0])
+    // “Give a quote” uses the commercial noun. “Quote: …” still attributes
+    // the following words to someone else. Never change the offset source.
+    const attribution=context==='pricing' ? match[0].replace(/\bquote\b(?!\s*[:：…])/gi,'') : match[0]
+    attributed ||= reported.test(attribution)
     if (until <= start || attributed) continue
     const body = match[0].replace(/^\s*@\S+\s*/, address => ' '.repeat(address.length))
     const left = Math.max(0,start-from), right = Math.min(end,until)-from
     if (!/[\p{L}\p{N}]/u.test(body.slice(left,right))) continue
-    if (reference.test(body) || revisionIntent(body).progress) continue
     clauses.push({raw:text.slice(from,until),body,start:left,end:right,offset:from})
   }
   return clauses
+}
+
+export function ownerClauses(text:string, quote:string) {
+  return ownerSegments(text,quote).filter(({body})=>!reference.test(body) && !revisionIntent(body).progress)
 }
 
 function outputName({raw,body,start,end}:Evidence, name:string) {

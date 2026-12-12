@@ -1,5 +1,6 @@
-import {unconfirmed} from './workspace-claim-language.ts'
+import {verificationPending} from '../core/workspace-fact-state.ts'
 import {canonicalFacts,effectiveText} from './workspace-evidence-context.ts'
+import {priceCheckpoint,type QuoteScope} from './workspace-quote-proof.ts'
 import {reportBody} from './workspace-publication.ts'
 import type {EngagementDecision} from '../core/workspace-engagement.ts'
 import {progressOnly} from './workspace-revision.ts'
@@ -48,7 +49,7 @@ function workUpdate(clause:string) {
 /** Only independent findings can survive a mixed status update. Return those
  * exact spans so the excluded progress can't be cited as proof of a new value. */
 function findings(sentence:string): string[] {
-  if (!sentence || prospective.test(sentence) || unconfirmed.test(sentence.replace(pendingRecords,'')) || planned.test(sentence) ||
+  if (!sentence || prospective.test(sentence) || verificationPending(sentence.replace(pendingRecords,'')) || planned.test(sentence) ||
     /^(?:工单回报|成果|进度|回执|状态|附件|见附件|已附上|请查收|提交如下|已完成)[：:]?$/.test(sentence)) return []
   const clauses = sentence.split(/[，]|,(?!\d)/).map(part=>part.trim()).filter(Boolean)
   if (!clauses.length) return []
@@ -62,12 +63,13 @@ const normalize = (s:string) => canonicalFacts(s).replace(/(?:为|是|:)(?=\s*[+
 /** Evidence from the model is advisory. Check it against the authorized lines again
  * at publication, including when replaying a previously persisted decision. */
 export function resultEvidence(decision:EngagementDecision, sources:readonly Contribution[], settledSeq:number,
-  previous?:string, shorten = false,currentOnly=false): string | undefined {
+  previous?:string, shorten = false,currentOnly=false,pricing?:QuoteScope): string | undefined {
   // A checkpoint may explicitly contrast a known historical amount with
   // a still missing current value. Keep the pair intact and do not use it
   // for a final, a current amount or an excerpt of just the historical price.
   const partial=decision.final===false || decision.kind==='continue'
   const read=(sentence:string)=>{
+    if (partial && pricing && priceCheckpoint(sentence,pricing)) return [sentence]
     if (partial && /^上(?:个)?(月|周|期|季度)\s*(?:供应商)?(?:报价|价格)?\s*[为是:]?\s*\d+(?:\.\d+)?\s*元[，,]\s*本\1(?:报价|价格)?(?:待确认|尚未收到|尚未报价)$/.test(sentence)) return [sentence]
     return findings(sentence)
   }
