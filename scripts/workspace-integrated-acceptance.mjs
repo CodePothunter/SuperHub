@@ -392,6 +392,7 @@ async function run() {
       try {
         await execute()
         current.passed=true
+        console.log('PASS',name)
       } catch (error) {
         current.passed=false
         process.exitCode=1
