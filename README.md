@@ -10,6 +10,7 @@
   <a href="https://codepothunter.github.io/SuperHub/">在线演示</a> ·
   <a href="https://github.com/CodePothunter/SuperHub/releases/latest">下载最新版</a> ·
   <a href="#使用工作区">工作区</a> ·
+  <a href="#继续修改与补交">改稿与补交</a> ·
   <a href="#图文交付">图文交付</a> ·
   <a href="#保存和引用已有资料">已有资料</a> ·
   <a href="#链你所需">链你所需</a> ·
@@ -18,7 +19,9 @@
   <a href="#导入与导出">导入与导出</a>
 </p>
 
-SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的个人 AI 工作空间。从「今天」找接口人，按项目开对话、交办工单或调整工作区配置。你可以继续手头的工作，等有空再从红点打开汇报，查看结论、补充方向，或沿原会话看过程。
+SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH Web）里的个人 AI 工作空间。你在「今天」说清任务和边界，接口人把它交给项目里的成员。等汇报回来，先读结论和待确认项，再决定要看原件、继续改稿，还是收单。
+
+[看一次完整协作](https://codepothunter.github.io/SuperHub/#story-sequence) · [动手补交一份报告](https://codepothunter.github.io/SuperHub/#delivery-demo) · [看 DSH 和 SuperHub 如何分工](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review)
 
 ![SuperHub 的今天首页，显示接口人、已有资料和三个项目工作区](screenshots/superhub/today.png)
 
@@ -30,7 +33,7 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.8.24.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 [SuperHub-0.8.24.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.24/SuperHub-0.8.24.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.24)
 
 ```sh
 dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.24.tgz
@@ -97,7 +100,7 @@ npm pack
 
 接口人可以按名称、目标或负责人查找工作区。重名时，它会列出区别，等你选定。接着说「就启动吧，带工单也行」，接口人可以沿用上轮的目标和问题。若问题已经送达，回执会带你回到同一场对话。要限定交付约定和验收标准时，可以明确请它开工单。
 
-这些工作区操作可从当前源码构建体验。[在线示例](https://codepothunter.github.io/SuperHub/#liaison-demo) · [工作区路由图解](https://codepothunter.github.io/SuperHub/superhub-design.html#workspace-routing)
+[在线示例](https://codepothunter.github.io/SuperHub/#liaison-demo) · [工作区路由图解](https://codepothunter.github.io/SuperHub/superhub-design.html#workspace-routing)
 
 ### 到点提醒：定时安排
 
@@ -112,8 +115,6 @@ npm pack
 
 **每个项目，都有自己的工作现场。** 工作区可以记录当前目标和绑定项目目录。「概览」按会话列出工单，「执行」可以打开原对话、继续发言或用 `@名字` 叫一位本区成员。打开工单可查看约定、范围与成果，并在原对话里找到交办和材料。仍在推进的工单可以暂停、恢复或收窄范围。
 
-协调工单的「交付材料」显示当前约定版本、必交文件和配图数量。补充要求后可在原工单核对变化。[查看约定与验收规则](docs/workspace-delivery-agreement.md)
-
 例如，产品研发保留接入排查的记录与验证方案，客户访谈保留原话与下一轮追问。回来时从本区的会话与工单接上。工作区的「经验」页集中查看共同做法，幕僚自己的成长记录留在「幕僚」页。
 
 点工作区标题旁的「编辑工作区」，可以改名称、当前目标和头像。头像可从内置图案选，也可按名称和目标自动推荐。在「今天 → 我的工作区 → 管理」拖动项目或用「上移」「下移」调整顺序，再点「保存顺序」。首页和「切换工作区」按同一顺序展示。
@@ -123,6 +124,37 @@ npm pack
 日常配置也可以从接口人聊天发起。例如「把产品研发的目标改成每周复盘发布质量」「把刚才那个工作区改名为发布保障」。还可以绑定、更换或解除项目目录，以及查询、创建和调整本区专属幕僚。接口人会说明实际改了哪个工作区和哪些字段。归档、恢复和删除在对应页面操作。
 
 ![产品研发工单的原对话、报告附件与工单信息](screenshots/superhub/workspace.png)
+
+### 继续修改与补交
+
+从最新的交付成果点「继续修改」，写下改动，再点「交回原工单」。也可以在原群聊里点名成员，或请接口人跟进同一张单。问进度不会创建新的交付版本。
+
+比如，研究员交回的报告把本期超时率写成了 7%。你核对复测记录后，可以这样说。
+
+> 请修改接入复测报告.md，把超时率从 7% 改为 8%。
+
+[![补交演示。8% 只出现在上期数据里，保留第 1 版，等待研究员补上本期实测](screenshots/superhub/delivery.png)](https://codepothunter.github.io/SuperHub/#delivery-demo)
+
+| 研究员交回了什么 | 你会看到什么 |
+| --- | --- |
+| 只有上期的 8% | 第 1 版仍可读，团队需要补本期数据。 |
+| 补上本期实测 8.0% | 没有指定小数位时，8.0% 与 8% 等价。第 2 版交回后由你收单。 |
+| 原文写「验收通过。仅限测试环境。」汇报却只留首句 | 在这个例子中，系统会退回补齐适用条件。不能据此判断生产环境也通过了验收。 |
+
+**修改附件时，直接写文件名。** 也可以在可单独修改的附件旁选「只补这一项」。如果还要求保留两位小数、补一句建议，系统会分别检查。工单的「交付材料」显示当前约定版本、必交文件和配图数量。正式成果单独计版。
+
+<details>
+<summary>为什么有时收到的是成员原句？会一直等核验吗？</summary>
+
+DSH 可以建议改写，SuperHub 会对照本轮材料、当前约定和上一份正式成果。只有符合条件的短句才会单独核对措辞，最多等 4 秒。若没能及时确认改写等价，原句经过核对并能独立交付时，就直接用原句。这个时限只适用于措辞复核。
+
+材料仍有缺口时，团队可以在剩余轮次内补交。无法继续时，接口人会说明缺什么、需要你决定什么。普通问答不会为了这项检查增加模型调用。
+
+</details>
+
+**0.8.24 的已知限制**　补交时只改换行或追加无关内容，模型若遗漏先前指出的限制，系统仍可能误用已撤回的结论或历史数据。重要决定请对照原始材料，尤其留意适用范围和日期。
+
+[试试四个交付场景](https://codepothunter.github.io/SuperHub/#delivery-demo) · [交付流程图](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review) · [验收规则](docs/workspace-delivery-agreement.md) · [修复进度](https://github.com/CodePothunter/SuperHub/issues/80)
 
 ### 只读评审
 
@@ -229,7 +261,7 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 在资料详情点「删除资料」，确认后该条目会从资料库和引用选择器移除。原发言、工单交付和已发送的引用仍可从各自出处查看。下次批量导入时会跳过已经删除的旧版条目。
 
-[在在线演示里试用标签纠正、引用和删除](https://codepothunter.github.io/SuperHub/#library-demo)
+[在线试用标签纠正、引用和删除](https://codepothunter.github.io/SuperHub/#library-demo)
 
 ## 链你所需
 
@@ -277,13 +309,15 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 **注意力管理，让你少为跟进切换项目。** 方案交回时，你还在访谈里写提纲。「一句话交办」的红点留住未读汇报。你可以先写完这一段，再看接口人归纳的结论和待确认项。要决定是否改配置，从汇报进原工单核对依据。需要盘点几条主线时，回「今天」一起看各项目的交付。
 
-[在在线演示里走一遍这个用例](https://codepothunter.github.io/SuperHub/#story-sequence)
+[在演示里走一遍这个用例](https://codepothunter.github.io/SuperHub/#story-sequence)
 
 ## 体验在线演示
 
 用滚轮或左右方向键推进协作场景。也可以在工作区预览点击「一句话交办」，发送示例消息，从回执打开普通对话。切换「产品研发」「客户访谈」「研究周报」可查看各项目的工单、材料、共同经验与幕僚成长记录。点示例报告进入阅读页，点「返回」继续原场景。[打开 SuperHub 演示](https://codepothunter.github.io/SuperHub/)
 
-图解涵盖跨工作区对话、工单、注意力、经验、权限和链接器的密钥流向。[SuperHub 机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html) · [链接器的密钥与业务数据流向](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
+[交付演示](https://codepothunter.github.io/SuperHub/#delivery-demo)可以切换完整交付、只有历史数据、漏了适用条件、措辞复核超时四种情况。点击「模拟补交本期数据」，看看第 1 版何时被第 2 版接替。演示使用虚构材料，在浏览器本地运行，不连接你的 DSH。
+
+[机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html) · [协调工单流程](https://codepothunter.github.io/SuperHub/superhub-design.html#work-order) · [交付与补交](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review) · [链接器的密钥与业务数据流向](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 
 从源码预览时，在仓库根目录运行 `python3 -m http.server 8080 --bind 127.0.0.1 --directory site`，再打开 [本地演示](http://127.0.0.1:8080/)。
 
