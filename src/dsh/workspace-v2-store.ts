@@ -157,6 +157,8 @@ export interface LiaisonTurn { handoff?: string }
  * `posted` records that it reached the conversation, so a restart posts it once.
  */
 export interface AcceptanceRecord {
+  /** Absent on older boards, where only the initial conversation can be assumed. */
+  traceId?: string
   workspaceId: string; sessionId: string; orderId: string; generation: number; at: string
   state: 'pending' | 'done' | 'failed' | 'skipped'; cancelled?: true; note?: string; posted?: true; followUp?: string
   /** The note is a passing verdict: it offers the owner to complete the order. */
@@ -340,6 +342,32 @@ function advance(board: Board, order: V2Delegation) {
   })
 }
 /**
+ * A pass belongs to one submitted result in one version of the conversation and the order. A new submission
+ * takes precedence as soon as it enters review, even when the previous pass is still shown on the order.
+ * Use the same snapshot for projecting choices and for validating them inside act's write.
+ */
+function currentAcceptances(board: Board, workspaceId: string, sessionId: string) {
+  const trace = board.dialogueTraces?.[sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+  const current = new Map<string, AcceptanceRecord>()
+  for (const order of board.delegations) {
+    if (order.workspaceId !== workspaceId || order.sessionId !== sessionId || order.deletedAt || orderEnded(order) ||
+        order.acceptance?.verdict !== 'pass') continue
+    const row = board.acceptances?.[order.acceptance.turnId]
+    if (row?.pass && row.posted && !row.cancelled && !row.completedAt && row.state === 'done' &&
+        row.workspaceId === workspaceId && row.sessionId === sessionId && row.orderId === order.id &&
+        row.generation === order.generation && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === trace) current.set(order.id, row)
+  }
+  if (current.size) for (const other of Object.values(board.acceptances ?? {})) {
+    const row = current.get(other.orderId)
+    if (row && other !== row && other.workspaceId === workspaceId && other.sessionId === sessionId &&
+        other.generation === row.generation && (other.traceId ?? INITIAL_WORKSPACE_TRACE) === trace &&
+        (other.at > row.at || other.at === row.at && other.state === 'pending')) current.delete(other.orderId)
+  }
+  return current
+}
+const STALE_ACCEPTANCE = '要求或成果已更新，请查看当前成果后再确认。'
+
+/**
  * The liaison message a choice was taken on (`from`), checked against the order and the choice: completing from held
  * owner words or a passing acceptance verdict, or undoing a completion by the owner's words. Each is taken once.
  */
@@ -362,7 +390,8 @@ function messageOrigin(board: Board, order: V2Delegation, from: unknown, action:
   }
   const review = Object.values(board.acceptances ?? {}).find(row => row.messageId === from && row.orderId === order.id && row.workspaceId === order.workspaceId)
   if (review) {
-    if (action !== 'complete' || !review.pass || review.completedAt || order.status === 'done') return stale()
+    if (action !== 'complete' || review.completedAt) return stale()
+    if (currentAcceptances(board, order.workspaceId, order.sessionId).get(order.id) !== review) return workspaceError(409, STALE_ACCEPTANCE)
     return {kind: 'acceptance' as const, row: review}
   }
   return workspaceError(404, '这张工单的对话里没有这条消息')
@@ -1233,7 +1262,7 @@ export class WorkspaceV2Store {
         // first: they run next, so this result gets no automatic follow-up.
         const ownerWaiting = (board.starts ?? []).some(row => row.sessionId === order.sessionId && row.delegationId === order.id
           && (row.kind === 'interject' || row.kind === 'follow') && !row.requestId.startsWith(AUTO_FOLLOW_UP))
-        records[requestId] ??= {workspaceId: order.workspaceId, sessionId: order.sessionId, orderId: order.id, generation: hold.generation, at: now(), state: 'pending',
+        records[requestId] ??= {workspaceId: order.workspaceId, sessionId: order.sessionId, orderId: order.id, generation: hold.generation, traceId: receipt.traceId ?? INITIAL_WORKSPACE_TRACE, at: now(), state: 'pending',
           ...(ownerWaiting && {cancelled: true as const})}
       }
     })
@@ -1788,9 +1817,12 @@ export class WorkspaceV2Store {
       else actions[row.noteMessageId] = [row.closeChoice ? {kind: 'cancel', label: ACTION_LABEL.cancel} : completeAction(order),
         {kind: 'forward', label: ACTION_LABEL.forward, messageId: row.ownerMessageId ?? requestId}]
     }
+    const current = currentAcceptances(this.board, session.workspaceId, session.id)
     for (const row of Object.values(this.board.acceptances ?? {})) {
+      if (row.sessionId !== session.id || row.workspaceId !== session.workspaceId || !row.pass || !row.messageId ||
+          !row.completedAt && current.get(row.orderId) !== row) continue
       const order = orderOf(row)
-      if (row.sessionId !== session.id || row.workspaceId !== session.workspaceId || !row.pass || !row.messageId || !order || order.deletedAt && !row.completedAt) continue
+      if (!order) continue
       actions[row.messageId] = [{...completeAction(order), ...(row.completedAt && {done: {at: row.completedAt}})}]
     }
     return {held, actions}
@@ -2484,6 +2516,7 @@ export class WorkspaceV2Store {
       checked[sessionId] = Math.max(checked[sessionId] ?? 0, checkedTo)
       if (!review) return undefined
       const record: AcceptanceRecord = {workspaceId, sessionId, orderId: order.id, generation: order.generation, at: now(), state: 'pending',
+        traceId: board.dialogueTraces?.[sessionId]?.active ?? INITIAL_WORKSPACE_TRACE,
         group: {batchId: acceptance.batchId, done: [...acceptance.done], results: [...acceptance.results]}}
       ;(board.acceptances ??= {})[acceptance.turnId] = record
       return structuredClone(record)
@@ -2505,7 +2538,7 @@ export class WorkspaceV2Store {
       writable(board, workspaceId)
       const delegation = findDelegation(board, workspaceId, id)
       if (body.expectedGeneration !== undefined && body.expectedGeneration !== delegation.generation) {
-        return workspaceError(409, '工单已变更，请重新打开后确认')
+        return workspaceError(409, body.from !== undefined && body.action === 'complete' ? STALE_ACCEPTANCE : '工单已变更，请重新打开后确认')
       }
       const action = body.action
       if (recordEnded && orderEnded(delegation)) return {delegation}
