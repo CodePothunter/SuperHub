@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react'
+import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {todayItems, type TodayItem, type TodayView} from '../core/workspace-today.ts'
 import type {OwnerAction} from '../core/workspace-engagement.ts'
 import type {Scoped} from './superhub-api.ts'
@@ -27,7 +27,7 @@ interface Props {
   acceptances:readonly AcceptanceDecision[]
   openQuestion:(row:OwnerAction)=>void
   openOrder:(workspaceId:string, orderId:string)=>void
-  refreshApprovals:()=>Promise<void>
+  approvalDecided:(row:ApprovalListItem)=>Promise<void>
   refresh:()=>Promise<void>
   revision:number
 }
@@ -54,9 +54,10 @@ export function TodayWork(props:Props) {
   const query = useV2Read('/v2/notices?today=1' + (offset ? '&offset=' + offset : ''),validToday,4000,props.revision)
   const [history,setHistory] = useState(false)
   const [selected,setSelected] = useState<ApprovalListItem>()
-  const items = todayItems({scope:query.data?.scope ?? '', orders:query.data?.orders ?? [], items:query.data?.items ?? []},
-    props.questions,props.approvals,props.acceptances)
+  const today = useRef<HTMLDivElement>(null)
   const now = Date.now()
+  const items = todayItems({scope:query.data?.scope ?? '', orders:query.data?.orders ?? [], items:query.data?.items ?? []},
+    props.questions,props.approvals,props.acceptances,now)
   // Polls drive the remaining-time labels. At expiry, disable even if a poll is still in flight.
   const deadline = props.approvals.reduce((next,row) => {
     const time = Date.parse(row.expiresAt)
@@ -70,8 +71,14 @@ export function TodayWork(props:Props) {
   },[deadline,now])
   const active = selected && Date.parse(selected.expiresAt)>now &&
     items.some(item=>item.approvals.some(row=>sameRequest(selected,row))) ? selected : undefined
-  useEffect(()=>{ if (selected && !active) setSelected(undefined) },[selected,active])
-  return <div className="v2-pending-approvals">
+  useLayoutEffect(()=>{
+    if (!selected || active) return
+    // The opener was removed, disabled or repurposed. Never move keyboard
+    // focus to another command when a decision settles or is withdrawn.
+    today.current?.focus({preventScroll:true})
+    setSelected(undefined)
+  },[selected,active])
+  return <div className="v2-pending-approvals" role="region" aria-label="今天的事项" tabIndex={-1} ref={today}>
     <Issue text={query.error} retry={query.refresh}/>
     {Object.entries(categories).map(([category,label]) => {
       const rows = items.filter(item => item.category === category)
@@ -87,13 +94,10 @@ export function TodayWork(props:Props) {
     </div>}
     <button className="v2-link" onClick={() => setHistory(!history)} aria-expanded={history}>{history ? '收起交付记录' : '全部交付记录'}</button>
     {history && <OrderResultInbox today goToday={() => {}} revision={props.revision} showHistory/>}
-    {active && <V2Dialog title={active.orderTitle ?? active.sessionTitle} meta={active.workspaceName} close={()=>setSelected(undefined)}>
+    {active && <V2Dialog fallbackFocus={today} title={active.orderTitle ?? active.sessionTitle} meta={active.workspaceName} close={()=>setSelected(undefined)}>
       <ApprovalCard row={active} actor={active.memberName}
         path={V2_ROOT+'/'+segment(active.workspaceId)+(active.workOrderId ? '/orders/'+segment(active.workOrderId) : '/sessions/'+segment(active.sessionId))}
-        decided={async ()=>{
-          setSelected(current=>current===active ? undefined : current)
-          await props.refreshApprovals()
-        }}/>
+        decided={()=>props.approvalDecided(active)}/>
     </V2Dialog>}
   </div>
 }

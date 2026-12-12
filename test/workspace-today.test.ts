@@ -23,6 +23,14 @@ describe('今天按工单聚合', () => {
     }
   })
 
+  it('在下一次轮询前，过期或无效期限的审批不能排在有效审批之前', () => {
+    const now = Date.parse('2026-12-02T02:00:00Z')
+    const rows = [approval,{...approval,id:'expired',expiresAt:new Date(now).toISOString()},
+      {...approval,id:'old',workOrderId:'b',expiresAt:'2026-12-01'}, {...approval,id:'invalid',workOrderId:'c',expiresAt:'?'}]
+    const items = todayItems({scope:'brain',orders:[],items:[]},[],rows,[],now)
+    expect(items.map(item=>item.approvals.map(row=>row.id))).toEqual([['p','expired'],['old'],['invalid']])
+  })
+
   it('更紧急的旧分支或其他会话审批不抢占当前工单', () => {
     const items = todayItems({scope:'brain',orders:[{...place,traceId:'current',status:'active'}],items:[]},
       [question],[{...approval,id:'old',traceId:'old'}, {...approval,id:'other',sessionId:'other'},

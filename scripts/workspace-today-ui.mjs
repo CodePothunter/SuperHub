@@ -24,7 +24,7 @@ async function exercise(width,height,baseline) {
   page.on('pageerror',error => errors.push(error.message))
   const latest = {...place,id:'second',at,title:'技术博客稿',version:'b',delivery:2,read:false,kind:'report',
     attachments:[],previous:'first',messageId:'g-9',canRevise:true,preview:after}
-  let stale = false, answered = false
+  let stale = false, answered = false, denied = false
   let approvals = [approval('1',120),approval('2',2)]
   const intercept = async route => {
     const req = route.request(), url = new URL(req.url())
@@ -41,7 +41,7 @@ async function exercise(width,height,baseline) {
     switch (path) {
       case '/v2/workspaces': return send({workspaces:[{id:'design',name:'设计审查',createdAt:at,goal:'',owner:'我'}]})
       case '/v2/history': return send({total:0,available:0,items:[],counts:{room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0}})
-      case '/v2/approvals': return send({approvals})
+      case '/v2/approvals': return denied ? route.fulfill({status:403,json:{error:'已撤回访问权限'}}) : send({approvals})
       case '/v2/workspaces/design/orders/blog/approvals/2':
         approvals = approvals.filter(row=>row.id!=='2')
         return send({decided:true,order:{id:'blog',workspaceId:'design',sessionId:'draft',title:'技术博客',owner:'我',
@@ -113,6 +113,13 @@ async function exercise(width,height,baseline) {
       await choice('2').click()
       const dialog = page.getByRole('dialog',{name:'技术博客'})
       const command = dialog.getByLabel('命令全文')
+      const focused = async locator => assert.ok(await locator.evaluate(node=>node===document.activeElement))
+      const today = page.getByRole('region',{name:'今天的事项'})
+      await command.waitFor()
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({state:'detached'})
+      await focused(choice('2'))
+      await choice('2').click()
       assert.equal(await command.textContent(),'生成文件 2')
       approvals = [approval('1',3),selected]
       await order('2,1')
@@ -121,6 +128,8 @@ async function exercise(width,height,baseline) {
       const allow = width===390
       await dialog.getByRole('button',{name:allow?'批准':'拒绝',exact:true}).click()
       await order('1')
+      await dialog.waitFor({state:'detached'})
+      await focused(today)
       assert.deepEqual(posts.map(row=>row.path),['/v2/workspaces/design/orders/blog/approvals/2'])
       assert.equal(posts[0].body.allow,allow)
       assert.equal(posts[0].body.expectedTraceId,'initial')
@@ -128,17 +137,39 @@ async function exercise(width,height,baseline) {
       await choice('1').click()
       assert.equal(await command.textContent(),'生成文件 1')
       // A withdrawn request must not be replaced by an actionable new command in the open dialog.
+      await dialog.getByRole('button',{name:'批准',exact:true}).focus()
       approvals = [approval('4',2)]
       await order('4')
       await dialog.waitFor({state:'detached'})
+      await focused(today)
+      if (width===390) {
+        await choice('4').click()
+        await command.waitFor()
+        // The same id with different command text is a different review.
+        approvals = [{...approvals[0],command:'更新后的命令'}]
+        await dialog.waitFor({state:'detached',timeout:12000})
+        await focused(today)
+        await choice('4').click()
+        assert.equal(await command.textContent(),'更新后的命令')
+        denied = true
+        const blocked = page.getByRole('heading',{name:'工作区暂不可读'})
+        await blocked.waitFor({timeout:12000})
+        await focused(blocked)
+        assert.equal(await dialog.count(),0)
+        assert.equal(await page.locator('[data-approval-id]').count(),0)
+        denied = false
+      }
       assert.equal(posts.length,1)
       posts.length = 0
-      approvals = [approval('1',3),approval('2',2)]
+      approvals = [approval('0',-1),approval('1',3),approval('2',2)]
       await page.reload()
       await open.waitFor()
-      await order('2,1')
+      await order('2,1,0')
+      assert.ok(await choice('0').isDisabled())
       await inViewport('2')
       await inViewport('1')
+      approvals = approvals.filter(row=>row.id!=='0')
+      await order('2,1')
     }
     const start = performance.now()
     let steps = 0
