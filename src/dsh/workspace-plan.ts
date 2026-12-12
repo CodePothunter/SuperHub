@@ -15,7 +15,9 @@ export function orderPlanContext(order: V2Delegation, session: V2Session, view: 
     const samples = view.orders.filter(row => row.id !== order.id && !row.sessionDeletedAt &&
       row.staffId === m.id && row.reporting === order.reporting && row.deliveryKind === order.deliveryKind &&
       row.acceptance && row.acceptance.verdict !== 'failed')
-    return {...m, capabilities:['分析',...m.executor === 'dsh' ? [] : ['项目测试']],
+    // PROJECT_SCOPE is limited to sandboxed DSH file editing. A roster and an active grant
+    // attest neither the sandbox nor command execution. A preview does not probe either.
+    return {...m, capabilities:['分析'],
       ...samples.length && {history:{total:samples.length,passed:samples.filter(s => s.acceptance?.verdict === 'pass').length}}}
   })
   const latest = (group?.lines ?? groups?.lines(session,session.traceId,true))?.findLast(row => row.workOrderId === order.id && row.speakerId === 'owner')

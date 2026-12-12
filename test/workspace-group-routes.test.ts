@@ -4493,6 +4493,7 @@ describe('工单计划的只读预览', () => {
     expect(first.status).toBe(200)
     expect(first.data.plan.members.map(m => m.id).sort()).toEqual(['engineer','liaison','researcher'])
     expect(first.data.plan.turns).toBe(before.remainingTurns)
+    expect(first.data.plan.members.every(m => m.capabilities.join() === '分析')).toBe(true)
     const {draftPlan} = await import('../src/core/workspace-plan.ts')
     const options = {mode:'balanced' as const,reviews:2,slots:3,calls:5,risk:false,stable:false,stopPerformance:false}
     const directions = ['技术','产品','生态']

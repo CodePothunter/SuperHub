@@ -143,6 +143,8 @@ export function previewPlan(ctx: PlanContext, proposal: PlanDraft, options: Plan
     if (skipped) completed.set(step.id,0)
     const independent = step.kind === 'review'
     const candidates = ctx.members.filter(m => m.available && m.capabilities.includes(step.capability) &&
+      (!step.write || m.capabilities.includes('项目写入')) &&
+      (step.kind !== 'performance' || m.capabilities.includes('项目测试')) &&
       !reviewers.has(m.id) && (!independent || !executors.has(m.id)))
     // Keep enough independent readers available. An extra investigation should queue behind
     // a researcher instead of inadvertently using the last independent reviewer.
@@ -160,7 +162,9 @@ export function previewPlan(ctx: PlanContext, proposal: PlanDraft, options: Plan
       history?.total ? '同类验收通过 '+history.passed+'/'+history.total : '暂无同类验收样本'].filter(Boolean).join(' · ')
     const gap = skipped ? undefined : ctx.blocked ||
       (step.kind === 'performance' && options.stopPerformance ? '已单独停止加测' :
-       (step.kind === 'performance' || step.write || step.capability === '项目测试') && !ctx.project ? '缺少目标项目授权' :
+       (step.kind === 'performance' || step.write || step.capability === '项目测试' || step.capability === '项目写入') && !ctx.project ? '缺少目标项目授权' :
+       !member && step.write ? '未核实目标文件写入权限与沙箱' :
+       !member && (step.kind === 'performance' || step.capability === '项目测试') ? '未核实项目测试工具与执行授权' :
        !member ? independent ? '缺少独立核查人' : '没有匹配的可用成员或工具' :
        step.needs.some(id => !completed.has(id)) && step.kind !== 'summary' && !independent ? '前置工作存在缺口' : undefined)
     let wave: number | undefined

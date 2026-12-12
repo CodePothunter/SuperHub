@@ -4,7 +4,7 @@ import { GroupScheduler, type GroupSchedulerState } from '../src/dsh/workspace-g
 import { planKey, planResult, planTotals, type PlanAttempt, type PlanBudget, type PlanCheck } from '../src/dsh/workspace-plan-budget.ts'
 
 const ctx: PlanContext = {order:'order',input:'v1',turns:12,project:true,
-  members:['a','b','c','d','e'].map(id => ({id,name:id,executor:'dsh',available:true,capabilities:['分析','项目测试']}))}
+  members:['a','b','c','d','e'].map(id => ({id,name:id,executor:'dsh',available:true,capabilities:['分析','项目测试','项目写入']}))}
 const options: PlanOptions = {mode:'balanced',reviews:2,slots:3,calls:6,risk:false,stable:false,stopPerformance:false}
 const draft = (settings = options) => draftPlan(ctx.input,['技术','产品','生态'],settings,true)
 describe('只读分工预览', () => {
@@ -195,4 +195,17 @@ it.each([{turns:0},{}])('在跑回合先结束再结算，派发过的回合不�
   expect(settle(recovered,a,actual)).toBe('settled')
   expect(planTotals(book(recovered),'order').used.turns).toBe(1)
   expect(reserve(recovered,b)).toBe('exhausted')
+})
+
+it('已确认编辑用途也不能向只读执行器分配写入或假借分析执行性能测试', () => {
+  const plan = draft()
+  plan.steps[0]!.write = 'repo'
+  plan.steps.find(s => s.kind === 'performance')!.capability = '分析'
+  const members = ctx.members.map(m => ({...m,executor:'codex' as const,capabilities:['分析']}))
+  const result = previewPlan({...ctx,project:true,members},plan,{...options,risk:true})
+  expect(result.rows[0]!.wave).toBeUndefined()
+  expect(result.rows.find(s => s.step.kind === 'performance')!.wave).toBeUndefined()
+  expect(result.gaps.join()).toContain('写入权限与沙箱')
+  expect(result.gaps.join()).toContain('项目测试工具与执行授权')
+  expect(result.rows[1]!.wave).toBe(1)
 })
