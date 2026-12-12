@@ -91,7 +91,7 @@ export function composeWeeklyReport(order: V2Delegation, messages: V2Message[], 
   if (sources.length) {
     parts.push('', '## 依据', '')
     sources.forEach((source, index) => parts.push((index + 1) + '. ' + timeLabel(source.at, timeZone) + ' · ' +
-      (source.kind === 'liaison' ? '接口人对话' : '工单会话') + ' · ' + inline(source.author, 160)))
+      (source.kind === 'liaison' ? '接口人对话' : source.kind === 'connector' ? '链接器条目 ' + inline(source.messageId,160) : '工单会话') + ' · ' + inline(source.author, 160)))
   }
   return { id, week, title, markdown: parts.join('\n'), createdAt: created.toISOString(), sources }
 }

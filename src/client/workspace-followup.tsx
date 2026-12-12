@@ -58,7 +58,14 @@ export function OrderFollowup({ base, job, session, openSource, openLiaisonSourc
           <div className="v2-followup-meta"><strong>{kinds[entry.kind]}</strong>{entry.person && <span>{entry.person}</span>}
             <span className={entry.dueState === 'overdue' || entry.dueState === 'today' ? 'v2-followup-due' : undefined}>{dueLabel(entry, view.timeZone)}</span></div>
           <p className="v2-followup-quote">{entry.quote}</p>
-          <small>{entry.source.kind === 'liaison' ? '接口人对话' : session?.title ?? '所属会话'} · {entry.source.author} · <time dateTime={entry.source.at}>{readableTime(entry.source.at)}</time></small>
+          <small>{entry.source.kind === 'liaison' ? '接口人对话' : entry.source.kind === 'connector' ? '链接器' : session?.title ?? '所属会话'} · {entry.source.author} · <time dateTime={entry.source.at}>{readableTime(entry.source.at)}</time></small>
+          {entry.condition && <details>
+            <summary>约定资料 · {entry.condition.material} · {entry.condition.history.length} 条变更</summary>
+            {entry.condition.history.map((change,i) => <p key={i}>
+              {change.event === 'received' ? '已收到' : change.event === 'cancelled' ? '已取消' : '修订前'} {change.dueAt} · {change.quote}<br/>
+              <FollowupSourceLink source={change.source} openSource={openSource}/>
+            </p>)}
+          </details>}
           <div className="v2-actions">
             <FollowupSourceLink source={entry.source} openSource={openSource} openLiaisonSource={openLiaisonSource}/>
             {mutable && !entry.resolved && <button type="button" className="v2-link" disabled={write.busy}
@@ -94,6 +101,7 @@ export function OrderFollowup({ base, job, session, openSource, openLiaisonSourc
 function FollowupSourceLink({source, openSource, openLiaisonSource, label = '定位原话'}: {
   source: CommitmentSource; openSource: OpenSessionSource; openLiaisonSource?: OpenLiaisonSource; label?: string
 }) {
+  if (source.kind === 'connector') return <small>{source.author} · {source.tool} · 条目 {source.messageId} · 回执 {source.traceId}</small>
   if (source.sessionDeletedAt) return <span className="v2-quiet">来源会话已删除</span>
   if (source.kind === 'liaison') return openLiaisonSource
     ? <button type="button" className="v2-link" onClick={() => openLiaisonSource(source)}>{label}</button> : null

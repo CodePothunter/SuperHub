@@ -17,7 +17,7 @@ import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { liaisonPortrait, registerSpeakers, type SpeakerPortraits } from '../core/workspace-avatars.ts'
 import { groupLeadId, liaisonSpeakerId } from './workspace-speaker-id.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import type { OrderFollowupState } from './workspace-followup.ts'
+import type { OrderFollowupState, StoredCommitment } from './workspace-followup.ts'
 import { checkedOrderBrief, interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { weeklyResult, type StoredResult } from './workspace-notices.ts'
@@ -320,6 +320,7 @@ function finishOrder(board: Board, order: V2Delegation, at: Date, by: 'owner' | 
   if (access) access.revokedAt = at.toISOString()
   order.status = 'done'
   order.completedAt = at.toISOString()
+  resolveWaiting(board,order,order.completedAt)
   order.completedBy = by
   if (from) order.completedFrom = from
   else delete order.completedFrom
@@ -327,9 +328,15 @@ function finishOrder(board: Board, order: V2Delegation, at: Date, by: 'owner' | 
   order.reason = by === 'owner-words' ? '你已在对话中说明可以收单' : '你已确认收单'
   ownerFirst(board, order.sessionId, order.id, true)
 }
+function resolveWaiting(board: Board, order: V2Delegation, at: string) {
+  for (const row of board.followups?.[order.id]?.commitments ?? []) {
+    if (row.condition) row.resolvedAt ??= at
+  }
+}
 function closeOrder(board: Board, order: V2Delegation, reason: string) {
   const access = order.accessHistory?.at(-1)
   if (access) access.revokedAt = now()
+  resolveWaiting(board,order,now())
   order.status = 'closed'
   order.reason = reason
   delete order.paused
@@ -1285,7 +1292,7 @@ export class WorkspaceV2Store {
   }
 
   saveFollowup(workspaceId: string, orderId: string, generation: number, mutation: Mutation,
-    change: (state: OrderFollowupState, order: V2Delegation) => string | undefined, notifyWeekly = false) {
+    change: (state: OrderFollowupState, order: V2Delegation, cancel: (reason:string)=>void) => string | undefined, notifyWeekly = false) {
     const past = this.receipt(mutation)
     if (past?.kind === 'followup') return past.reportId
     return this.commit((board, deliveries) => {
@@ -1294,7 +1301,7 @@ export class WorkspaceV2Store {
       if (order.generation !== generation) return workspaceError(409, '工单指示已变更，请重新打开工单')
       const records = board.followups ??= {}
       const state = records[orderId] ??= { commitments: [], reports: [] }
-      const reportId = change(state, order)
+      const reportId = change(state, order, reason => closeOrder(board,order,reason))
       if (reportId && notifyWeekly) {
         const report = state.reports.find(row => row.id === reportId)!
         const notice = weeklyResult(this.scope, this.workspace(workspaceId), order, report)
@@ -2387,7 +2394,7 @@ export class WorkspaceV2Store {
     return this.liaisonDialogue(originalRequestId)
   }
 
-  createDelegation(mutation: Mutation, workspace: V2Workspace, body: Body, staff?: {id:string;name:string;token:string}) {
+  createDelegation(mutation: Mutation, workspace: V2Workspace, body: Body, staff?: {id:string;name:string;token:string}, waiting?: StoredCommitment) {
     return this.write(mutation, board => {
       writable(board, workspace.id)
       let session: V2Session
@@ -2401,6 +2408,17 @@ export class WorkspaceV2Store {
         session = this.rosterGroups ? rosterSession(workspace.id, title.slice(0,200), requested === undefined ? undefined : this.checkDirectory(requested))
           : newSession(workspace.id, title.slice(0,200), executorOf(body.executor))
         board.sessions.push(session)
+      }
+      // A verified connector condition must be durable in the same commit as its
+      // destination. No start (including a roster handoff) exists before arrival.
+      if (waiting) {
+        const delegation = makeDelegation(workspace,session.id,body,this.turnLimit)
+        delegation.status = 'waiting'
+        delegation.reason = '等待约定资料，收到后继续。'
+        ;(board.followups ??= {})[delegation.id] = {commitments:[waiting],reports:[]}
+        session.delegationIds.push(delegation.id)
+        board.delegations.push(delegation)
+        return {delegation}
       }
       if (isRosterGroup(session)) {
         // The members of a group share one directory: an order's own directory opens its group there.
