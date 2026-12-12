@@ -34,7 +34,8 @@ const removing = /取消|撤销|去掉|删除|移除|撤回|\b(?:remove|drop|rev
 
 export function cancellationTarget(words: string) {
   const prefix = /^(?:请|这次|本次|现在|改为|改成|以后|这版|把|将|\s)*(?:取消|撤销|移除|删除|去掉|撤回|不用|不需(?:要)?|不必|无需|不再(?:需要|要求)?|不要(?:再)?|免去|省去|drop\b|omit\b|remove\b|no longer need\b)\s*/i.exec(words)
-  if (!prefix || removing.test(words.slice(prefix[0].length))) return
+  if (!prefix || removing.test(words.slice(prefix[0].length)) ||
+    /^(?:改|修改|修订|更新|替换|重写|更换)/.test(words.slice(prefix[0].length)) && /不|无需/.test(prefix[0])) return
   const target = words.slice(prefix[0].length).replace(/^(?:必须|提交|交付|提供|保留|附上|附带|包含|要求|生成|所有|全部|原有)+/,'').trim()
   return /^(配图|图片|截图|插图|图像|附件|文件|images?|screenshots?|files?|attachments?|[^\s/:：<>]{1,240}\.(?:md|txt|html?))(?:了|要求|限制|即可|这项要求|的要求)?$/i.exec(target)?.[1]
 }
@@ -49,6 +50,9 @@ function revisionClause(clause: string) {
   // Discard a direct address, polite introduction or object before the action.
   const action = words.replace(/^(?:请问|请你|请|麻烦你?|能否|能不能|可不可以|是否可以|可否|可以|方便|帮我|给我|你|务必|必须|需要|继续|只|再|重新|再一次|再次|\s)+/, '')
     .replace(/^(?:按(?:照)?|根据|把|将|用|基于).{1,60}?(?=修订|修改|重做|重写|改成|改为|替换|换成|精简|压缩|重交|补充)/,'')
+  if (/^(?:把|将)?(?:文件|附件|截图|配图|图片|插图)(?:数量|总数)?(?:从.{1,12}?)?(?:改为|改成|调整为|设置为|设为|总共|共计|一共)/.test(action)) return true
+  if (/^(?:总共|共计|一共|合计|额外|另外|另附|补|加|删除|移除|去掉).{0,20}(?:张|份|幅)(?:截图|配图|图片|文件|附件)/.test(action)) return true
+  if (/^(?:把|将)?[^\s/\\:：<>]{1,240}\.(?:md|txt|html?)\s*(?:改为|改成|更名为|重命名为|替换为|换成)/i.test(action)) return true
   if (/^(?:修订|修改|重写|重做|精简|改写|配图)(?:稿|得|的|后|版|已经?|完成|中|好|了)/.test(action) && !/(?:再发|重交|提交|交给|交付)/.test(action)) return false
   if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
   if (/^(?:改|换)(?:第?[一二三四五六七八九十0-9]+[张幅份个]?)?(?:图片?|附件|文件)/.test(action)) return true
@@ -60,7 +64,7 @@ function revisionClause(clause: string) {
     .replace(/^(?:(?:(?:can|could|would|will) you|please|kindly|only|just|also|then)\s+)+/, '')
   if (/^mind (?:rewriting|revising|resubmitting|shortening|adding|replacing)\b/.test(en)) return true
   return /^(?:revise|rewrite|redo|rework|shorten|condense|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
-    /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
+    /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|screenshot|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
     /^(?:remove|drop|revoke|withdraw|cancel)\b.{0,30}\b(?:requirement|constraint|restriction)s?\b/.test(en)
 }
 
@@ -70,7 +74,7 @@ export function revisionIntent(text: string) {
   // Quoted examples and source excerpts are not instructions from this turn.
   const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
     .replace(/^\s*>.*$|‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
-  const inherit = inheritance.test(words)
+  const inherit = inheritance.test(words) || /(?:保留|沿用|继承)(?:原有|已有|之前|原来|原先)?的?(?:图片|配图|截图|文件|附件|[^\s，。；]{1,240}\.(?:md|txt|html?))|\b(?:keep|retain|reuse) (?:the )?(?:existing|previous|original)\b/i.test(words)
   const clauses = words.split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
   const conditional = hypothetical.test(words)
   let blocked = !clauses.length || conditional
