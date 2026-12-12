@@ -431,6 +431,7 @@ interface StoredOwnerAction extends Omit<OwnerAction, 'workspaceName' | 'session
   traceId?: string
   generation?: number
   answerMessageId?: string
+  interruptedJob?: string
   resolved?: true
 }
 
@@ -1296,9 +1297,18 @@ export class WorkspaceV2Store {
     this.commit(board => {
       const jobs = board.engagementJobs ??= {}
       for (const row of fresh) {
+        // A fresh handoff supersedes only the host's interruption, never a substantive owner question.
+        if (row.orderId && row.turn !== 'owner') {
+          for (const action of Object.values(board.ownerActions ?? {})) {
+            if (!action.resolved && action.interruptedJob && action.orderId === row.orderId && action.sessionId === row.sessionId &&
+              action.generation === row.generation && (action.traceId ?? INITIAL_WORKSPACE_TRACE) === (row.traceId ?? INITIAL_WORKSPACE_TRACE) &&
+              (jobs[action.interruptedJob]?.seq ?? Infinity) < row.seq) action.resolved = true
+          }
+        }
         for (const waiting of Object.values(jobs)) {
           if (waiting.until && waiting.waitForMember && !waiting.done && waiting.seq < row.seq &&
             waiting.sessionId === row.sessionId && waiting.orderId === row.orderId && waiting.generation === row.generation &&
+            (waiting.traceId ?? INITIAL_WORKSPACE_TRACE) === (row.traceId ?? INITIAL_WORKSPACE_TRACE) &&
             row.turn === 'member' && row.memberId === waiting.waitForMember) waiting.done = true
         }
         jobs[row.id] = row
@@ -1439,6 +1449,10 @@ export class WorkspaceV2Store {
         findDelegation(board, row.workspaceId, row.orderId).reason = blocked ?? '交付材料已核对，待主人收单'
       }
       if (waitUntil && (row.attempts ?? 0) < 2) {
+        if (row.orderId) {
+          const reason = row.decision?.reason ?? row.decision?.text ?? '协调暂未完成'
+          findDelegation(board, row.workspaceId, row.orderId).reason = reason + '（接口人将于 ' + waitUntil + ' 复核）'
+        }
         delete row.decision
         row.until = waitUntil
         row.waitForMember = waitForMember
@@ -1448,6 +1462,48 @@ export class WorkspaceV2Store {
         if (waitUntil && row.orderId) findDelegation(board, row.workspaceId, row.orderId).reason =
           '已完成约定的复核次数，等待新的依赖信息或主人的后续安排'
       }
+    })
+  }
+
+  /** Only settled, still-current handoffs can lack a successor. A weekly digest is not an execution trigger. */
+  unattendedEngagements(orderId?: string): EngagementJob[] {
+    this.current()
+    const latest = new Map<string, EngagementJob>()
+    const scheduled = new Set<string>()
+    for (const row of Object.values(this.board.engagementJobs ?? {})) {
+      if (!row.orderId || orderId && row.orderId !== orderId || !this.activeEngagement(row)) continue
+      if (!row.done) scheduled.add(row.orderId)
+      else if (row.seq > (latest.get(row.orderId)?.seq ?? -1)) latest.set(row.orderId, row)
+    }
+    return [...latest].flatMap(([id, row]) => {
+      if (scheduled.has(id) || !row.decision || row.decision.kind === 'ask') return []
+      const order = this.delegation(row.workspaceId, id)
+      if (!order.reporting || order.acceptance?.awaitingOwner ||
+        this.engagementCheckpoints(id, order.generation, row.traceId).includes('final') ||
+        this.ownerActions(row.sessionId, id).length ||
+        this.board.groupStarts?.some(start => start.orderId === id && start.generation === order.generation) ||
+        this.board.starts?.some(start => start.delegationId === id && start.generation === order.generation) ||
+        Object.entries(this.board.commands ?? {}).some(([requestId, command]) => command.orderId === id &&
+          command.generation === order.generation && command.outcome === 'held' && !choiceTaken(this.board, requestId, command)) ||
+        Object.values(this.board.acceptances ?? {}).some(review => review.orderId === id &&
+          review.generation === order.generation && !review.cancelled && (review.state === 'pending' || review.pass))) return []
+      return [structuredClone(row)]
+    })
+  }
+
+  /** The ledger note is idempotent. The matching action and its visible order state commit together. */
+  interruptEngagement(job: EngagementJob, note: {seq:number; at:string; text:string}) {
+    if (!job.orderId || !this.unattendedEngagements(job.orderId).some(row => row.id === job.id)) return
+    const orderId = job.orderId
+    this.commit(board => {
+      const order = findDelegation(board, job.workspaceId, orderId)
+      const id = 'action-' + workspaceFingerprint([job.sessionId, orderId, job.generation, note.seq]).slice(0, 40)
+      const actions = board.ownerActions ??= {}
+      if (actions[id]) return
+      actions[id] = {id, workspaceId:job.workspaceId, sessionId:job.sessionId, orderId, traceId:job.traceId,
+        generation:job.generation, interruptedJob:job.id, messageId:'g-' + note.seq, question:note.text, at:note.at}
+      order.status = 'waiting'
+      order.reason = '协调中断，等待主人回应'
     })
   }
 
@@ -1480,9 +1536,16 @@ export class WorkspaceV2Store {
     if (!row || (!historical && !this.actionActive(row))) return
     const workspace = this.workspace(row.workspaceId)
     const session = this.session(row.workspaceId, row.sessionId)
-    if (row.orderId) this.delegation(row.workspaceId, row.orderId)
-    const {generation, resolved, answerMessageId, ...action} = row
-    return {...action, workspaceName: workspace.name, sessionTitle: session.title}
+    const order = row.orderId && this.delegation(row.workspaceId, row.orderId)
+    const {generation, resolved, answerMessageId, interruptedJob, ...action} = row
+    return {...action, ...interruptedJob && order && order.remainingTurns > 0 && {canContinue:true as const}, workspaceName: workspace.name, sessionTitle: session.title}
+  }
+
+  /** Recovery cards have their own explicit reply path. They must not intercept a fresh group instruction. */
+  awaitingOwnerAnswer(sessionId: string, orderId?: string) {
+    this.current()
+    return Object.values(this.board.ownerActions ?? {}).some(row => row.sessionId === sessionId &&
+      (!orderId || row.orderId === orderId) && !row.interruptedJob && this.actionActive(row))
   }
 
   ownerActions(sessionId?: string, orderId?: string): OwnerAction[] {

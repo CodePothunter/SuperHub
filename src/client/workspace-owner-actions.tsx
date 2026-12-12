@@ -18,6 +18,7 @@ export function isOwnerActionList(value: unknown): value is OwnerActionList {
       || ![row.id, row.workspaceId, row.sessionId, row.messageId, row.question, row.workspaceName, row.sessionTitle]
         .every(field => typeof field === 'string' && field.trim().length > 0)
       || (row.orderId !== undefined && (typeof row.orderId !== 'string' || !row.orderId.trim()))
+      || row.canContinue !== undefined && (row.canContinue !== true || !row.orderId)
       || typeof row.at !== 'string' || !Number.isFinite(Date.parse(row.at))
       || ids.has(row.id)) return false
     ids.add(row.id)
@@ -63,9 +64,9 @@ export function OwnerActionReply({ item, changed, showQuestion }: { item: OwnerA
     restoreFocus.current = true
     setReplying(false)
   }
-  async function reply() {
-    if (!draft.trim()) return
-    const receipt = await write.post(path + '/' + segment(item.id) + '/reply', { text: draft.trim() })
+  async function reply(text = draft.trim()) {
+    if (!text || write.busy) return
+    const receipt = await write.post(path + '/' + segment(item.id) + '/reply', { text })
     if (receipt) {
       setSent(true)
       setDraft('')
@@ -85,6 +86,10 @@ export function OwnerActionReply({ item, changed, showQuestion }: { item: OwnerA
         <button type="button" className="v2-link" disabled={write.busy} onClick={finishEditing}>取消</button>
       </div>
       <Issue text={write.error}/>
-    </form> : <button ref={replyButton} type="button" className="v2-link" onClick={() => setReplying(true)}>{sent ? '补充答复' : '答复'}</button>}
+    </form> : <>
+      {item.canContinue && !sent && <button type="button" className="v2-button primary" disabled={write.busy}
+        onClick={() => void reply('请按本单现有约定和授权继续核查。')}>继续核查</button>}
+      <button ref={replyButton} disabled={write.busy} type="button" className="v2-link" onClick={() => setReplying(true)}>{sent ? '补充答复' : '答复'}</button>
+    </>}
   </div>
 }

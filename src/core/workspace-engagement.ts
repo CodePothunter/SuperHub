@@ -9,6 +9,8 @@ export interface OwnerAction {
   orderId?: string
   messageId: string
   question: string
+  /** Host interruption with budget left to resume on the existing order. */
+  canContinue?: true
   at: string
   workspaceName: string
   sessionTitle: string
