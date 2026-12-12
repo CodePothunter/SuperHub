@@ -12,6 +12,8 @@
  * 宿主上报成员回合里的事件时用 `start` 效果给出的 `callId`，被叫停或已结束的回合迟到的上报一律忽略。
  */
 import { fits, permitsPlan, reservePlan, revisePlan, settlePlan, type PlanBudget, type PlanEvent } from './workspace-plan-budget.ts'
+import {planFinding} from './workspace-plan-finding.ts'
+import {progressOnly} from './workspace-revision.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
 import type { GroupLine, GroupLineInput, GroupSay } from './workspace-group-ledger.ts'
 
@@ -102,6 +104,8 @@ export type GroupCallReason = 'owner' | 'mention' | 'all' | 'wake' | 'unpark'
 
 export interface GroupCall {
   id: string
+  /** Only this plan attempt owns the call, even across restarts. */
+  planKey?: string
   /** Liaison relays sent to the conversation keep their no-order destination when calls queue or steer. */
   exactScope?: true
   memberId: string
@@ -183,7 +187,7 @@ export interface GroupSchedulerState {
 }
 
 export type GroupEffect =
-  | { type: 'start'; callId: string; memberId: string; by: string; reason: GroupCallReason; note: string; triggerSeq: number
+  | { type: 'start'; callId: string; planKey?: string; memberId: string; by: string; reason: GroupCallReason; note: string; triggerSeq: number
     batchId?: string; workOrderId?: string; coordinated?: true; coAnswering: string[]; done?: string[]; results?: number[] }
   | { type: 'continue'; callId: string; memberId: string; text: string }
   | { type: 'cancel'; callId: string; memberId: string }
@@ -369,7 +373,7 @@ export class GroupScheduler {
     const workOrderId = line.workOrderId
     if (steer) {
       for (const id of [...callees]) {
-        const busy = this.state.calls.find(call => call.memberId === id &&
+        const busy = this.state.calls.find(call => !call.planKey && call.memberId === id &&
           (call.exactScope ? call.workOrderId === workOrderId : this.sameOrder(call.workOrderId, workOrderId)) && RUNNING.includes(call.status))
         if (!busy) continue
         callees = callees.filter(other => other !== id)
@@ -458,12 +462,21 @@ export class GroupScheduler {
     return effects
   }
 
-  /** Host replay only. No route issues these events. The engine persists the snapshot before applying the effects. */
+  planBook(): PlanBudget { return clone(this.state.planBudget ?? {limits:[],receipts:[]}) }
+
+  replacePlanBook(book: PlanBudget) { this.state.planBudget = clone(book) }
+
+  /** The engine strictly persists this snapshot before applying any dispatch effects. */
   replayPlan(event: PlanEvent): {status: string; effects: GroupEffect[]} {
     const effects: GroupEffect[] = []
     const book = this.state.planBudget ??= {limits:[], receipts:[]}
     if (event.type === 'revise') {
       revisePlan(book,event.limit)
+      for (const row of book.receipts) {
+        if (row.live && row.order === event.limit.order && row.version < event.limit.version && row.state === 'dispatched') {
+          effects.push(...this.replayPlan({type:'stop',key:row.key}).effects)
+        }
+      }
       return {status:'revised',effects}
     }
     if (event.type === 'reserve') {
@@ -482,18 +495,21 @@ export class GroupScheduler {
     if (event.type === 'stop' && row.state !== 'settled') {
       row.stopped = true
       if (row.state === 'reserved') row.state = 'void'
-      const call = row.callId && this.running(row.callId)
+      const call = row.callId && this.calls.find(c => c.id === row.callId)
       if (call) {
-        effects.push({type:'cancel',callId:call.id,memberId:call.memberId})
+        if (RUNNING.includes(call.status)) effects.push({type:'cancel',callId:call.id,memberId:call.memberId})
+        else if (row.live) this.refusePlan(call.id)
         this.removeCall(call)
         const batch = this.batchOfCall(call)
         if (batch) this.dropBatch(batch)
+        this.pump(effects)
       }
       return {status:'stopped',effects}
     }
     if (event.type !== 'dispatch' || row.stopped || row.state === 'void' || row.state === 'settled') return {status:row.state,effects}
     const recorded = Object.hasOwn(this.state.engagementDispatches ?? {},event.key)
     if (recorded || row.state !== 'reserved') {
+      if (row.live && row.state === 'unknown') return {status:'unknown',effects}
       row.state = recorded ? 'dispatched' : 'unknown'
       return {status:row.state,effects}
     }
@@ -505,8 +521,13 @@ export class GroupScheduler {
     }
     // Avoid coalescing an independently reserved step into another queued call.
     if (this.retired || this.calls.some(c => c.memberId === row.member)) return {status:'queue',effects}
+    if (event.note !== undefined) {
+      if (!event.note.trim()) throw new Error('请填写计划步骤的交办内容')
+      row.live = true
+      row.startedAt = this.now()
+    }
     effects.push(...this.dispatchEngagement(row.key,[row.member],{workOrderId:row.order,triggerSeq:event.triggerSeq,
-      note:'按当前工单的计划处理这一步',exactScope:true}))
+      ...row.live && {planKey:row.key},note:event.note ?? '按当前工单的计划处理这一步',exactScope:true}))
     const started = effects.find(e => e.type === 'start' && e.memberId === row.member && e.workOrderId === row.order && e.triggerSeq === event.triggerSeq)
     if (started?.type === 'start') row.callId = started.callId
     row.state = row.callId ? 'dispatched' : 'unknown'
@@ -514,7 +535,7 @@ export class GroupScheduler {
   }
 
   /** Queue one recorded liaison decision. A replay uses the same ledger line and receipt. */
-  dispatchEngagement(request: string, memberIds: string[], spec: { triggerSeq: number; note: string; workOrderId?: string; exactScope?: true }): GroupEffect[] {
+  dispatchEngagement(request: string, memberIds: string[], spec: { triggerSeq: number; note: string; workOrderId?: string; exactScope?: true; planKey?: string }): GroupEffect[] {
     const receipts = this.state.engagementDispatches ??= {}
     if (Object.hasOwn(receipts, request)) return []
     const effects: GroupEffect[] = []
@@ -613,6 +634,8 @@ export class GroupScheduler {
     if (!call) return []
     const effects: GroupEffect[] = []
     call.lastEventAt = this.now()
+    // An in-flight observation is not a deliverable and cannot call additional members.
+    if (call.planKey) return effects
     const member = this.member(call.memberId)!
     const text = stripOwnName(member.name, raw)
     if (isPass(text)) return effects
@@ -642,12 +665,15 @@ export class GroupScheduler {
 
   /** 以成员身份写一行并处理其中的 `@`。 */
   private post(call: GroupCall, kind: 'message' | 'progress', text: string, effects: GroupEffect[],
-    terminal?: {substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']}) {
+    terminal?: {substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; planRisk?:GroupLine['planRisk']}) {
     if (this.canPublish && !this.canPublish(call)) return
     const member = this.member(call.memberId)!
-    const { ids, all } = parseMentions(text, this.members, { except: member.id })
+    const { ids, all } = call.planKey ? {ids:[],all:false} : parseMentions(text, this.members, { except: member.id })
     const line = this.say.say({
       kind, speakerId: member.id, author: member.name, text, mentions: ids, memberCallId: call.id,
+      ...call.planKey && {planKey:call.planKey},
+      ...terminal?.planUsage && {planUsage:terminal.planUsage},
+      ...terminal?.planRisk && {planRisk:terminal.planRisk},
       ...all && { all: true as const },
       replyTo: call.triggerSeq,
       ...call.workOrderId !== undefined && { workOrderId: call.workOrderId },
@@ -658,7 +684,7 @@ export class GroupScheduler {
       ...terminal && call.engagement && { engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement } },
     })
     call.posted.push(line.seq)
-    if (!this.retired && !call.engagement && !terminal?.repeated) this.callFrom(call, text, line.seq, effects)
+    if (!this.retired && !call.planKey && !call.engagement && !terminal?.repeated) this.callFrom(call, text, line.seq, effects)
     return line
   }
 
@@ -732,6 +758,50 @@ export class GroupScheduler {
     }
   }
 
+  /** An unknown or stopped attempt holds its reservation until the runner confirms termination. */
+  planReceipt(callId: string) {
+    return this.state.planBudget?.receipts.find(row => row.live && row.callId === callId &&
+      (row.state === 'dispatched' || row.state === 'unknown'))
+  }
+
+  /** No member admitted this request. No turn or other resource was charged. */
+  refusePlan(callId: string) {
+    const row = this.planReceipt(callId)
+    if (!row) return
+    row.state = 'void'
+    row.done = {at:this.now(),error:'派发前成员、权限、输入或额度已变化，请刷新分工。'}
+  }
+
+  /** Only a matching final ledger line can prove completion. A late receipt still settles expenses. */
+  private concludePlan(callId: string, usage: NonNullable<GroupLine['planUsage']>, line?: GroupLine, error?: string) {
+    const row = this.planReceipt(callId)
+    if (!row) return
+    const book = this.state.planBudget!
+    const at = this.now()
+    const current = !this.retired && !row.stopped && book.limits.findLast(limit => limit.order === row.order)?.version === row.version
+    const seq = current && line?.planKey === row.key && line.memberCompleted ? line.seq : undefined
+    const actual = {turns:1, tools:usage.tools, ...usage.calls !== undefined && {calls:usage.calls},
+      ...row.startedAt !== undefined && {millis:Math.max(0,at-row.startedAt)}}
+    if (!settlePlan(book,row.key,actual,usage.actions ?? 0,seq ? String(seq) : undefined)) return
+    if (usage.actions === undefined) delete row.actions
+    row.done = seq ? {seq,at} : {at,error:!current ? '此步骤已停止或分工已更新。' : error ?? '未取得本步可核实的结果。'}
+  }
+
+  /** On restart, re-use the original invocation only when the durable admission record proves no runner was called. */
+  recoverPlan(call: GroupCall, completed: GroupLine | undefined, unclaimed: boolean, permitted: boolean) {
+    if (!call.planKey) return
+    if (completed?.planKey === call.planKey && completed.memberCallId === call.id &&
+        completed.workOrderId === call.workOrderId && completed.speakerId === call.memberId && completed.planUsage) {
+      this.concludePlan(call.id,completed.planUsage,permitted ? completed : undefined)
+      this.removeCall(call)
+    } else if (!permitted) {
+      if (unclaimed) this.refusePlan(call.id)
+      this.removeCall(call)
+    } else if (unclaimed) {
+      call.status = 'queued'
+    }
+  }
+
   /**
    * 成员回合结束（`text` 是最终回复）。
    * - 只回「收到/我去查」且整回合 0 工具：这句作为进度入账本，同一会话续推一次（turns.js:1449-1466）；
@@ -740,15 +810,33 @@ export class GroupScheduler {
    *   （groups.js:1611-1635）；主人直接叫的批次不唤醒任何人。
    * `toolCalls` 给只在结束时报工具数的执行器用（多出的按非团队工具算）。
    */
-  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn }: { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn'] } = {}): GroupEffect[] {
+  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage }: { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage'] } = {}): GroupEffect[] {
     const call = this.running(callId)
-    if (!call) return []
+    if (!call) {
+      // A requested cancellation removes the call immediately, but its runner may settle later.
+      this.concludePlan(callId,planUsage ?? {tools:toolCalls ?? 0})
+      return []
+    }
     const effects: GroupEffect[] = []
     const member = this.member(call.memberId)!
     call.lastEventAt = this.now()
     if (toolCalls !== undefined && toolCalls > call.toolCalls) {
       call.toolCalls = toolCalls
       this.markWorked(call)
+    }
+    if (call.planKey) {
+      const usage = {...planUsage,tools:Math.max(call.toolCalls,planUsage?.tools ?? 0)}
+      const raw = stripOwnName(member.name, String(text ?? '').trim())
+      const row = this.planReceipt(callId)
+      const {text:reply,risk} = row && !row.performance && (row.kind==='work' || row.kind==='retry') ? planFinding(raw) : {text:raw,risk:undefined}
+      const usable = row?.key === call.planKey && row.state === 'dispatched' && !row.stopped && !this.retired &&
+        row.version === this.state.planBudget?.limits.findLast(limit => limit.order === row.order)?.version &&
+        status === 'completed' && !isPass(reply) && !promisesWork(reply) && !progressOnly(reply) && !isIdleRelayText(reply,this.members,[])
+      const line = usable ? this.post(call,'message',reply,effects,{substantiveReply:true,ownerQuestionCheck:false,nativeTurn,planUsage:usage,planRisk:risk}) : undefined
+      this.concludePlan(callId,usage,line,status === 'failed' ? '成员未能完成这一步。' : undefined)
+      this.endCall(call,!!line,effects)
+      this.pump(effects)
+      return effects
     }
     if (status === 'cancelled') {
       this.endCall(call, false, effects)
@@ -801,6 +889,10 @@ export class GroupScheduler {
     const now = this.now()
     for (const call of [...this.state.calls]) {
       if (!RUNNING.includes(call.status)) continue
+      if (call.planKey && now >= (call.startedAt ?? call.queuedAt) + this.limits.replyTimeoutMs) {
+        effects.push(...this.replayPlan({type:'stop',key:call.planKey}).effects)
+        continue
+      }
       if (call.held.length > 0 && now - call.lastFlushAt >= this.limits.stepGapMs) this.flush(call, effects)
       if (call.status !== 'speaking') continue
       if (call.firstWorkAt !== undefined && now - call.firstWorkAt >= this.limits.workGraceMs) {
@@ -822,6 +914,7 @@ export class GroupScheduler {
     const at = (time: number) => { next = next === undefined ? time : Math.min(next, time) }
     for (const call of this.state.calls) {
       if (!RUNNING.includes(call.status)) continue
+      if (call.planKey) at((call.startedAt ?? call.queuedAt) + this.limits.replyTimeoutMs)
       if (call.held.length > 0) at(call.lastFlushAt + this.limits.stepGapMs)
       if (call.status !== 'speaking') continue
       if (call.firstWorkAt !== undefined) at(call.firstWorkAt + this.limits.workGraceMs)
@@ -880,6 +973,12 @@ export class GroupScheduler {
       if (!RUNNING.includes(call.status)) continue
       if (keep.has(call.id)) { call.lastEventAt = this.now(); continue }
       if (settled.has(call.id)) { this.endCall(call, false, effects); continue }
+      if (call.planKey) {
+        const row = this.planReceipt(call.id)
+        if (row) row.state = 'unknown'
+        this.endCall(call, false, effects)
+        continue
+      }
       this.flush(call, effects)
       this.event('interrupted', `${this.nameOf(call.memberId)} 的工作因重启中断了；还需要的话可以让它接着做。`, effects, call)
       this.endCall(call, false, effects)
@@ -899,7 +998,7 @@ export class GroupScheduler {
       return {
         memberId: member.id,
         status: current?.status ?? 'idle',
-        ...current && { callId: current.id, since: current.startedAt, note: current.note, by: current.by },
+        ...current && { callId: current.id, since: current.startedAt, note: current.planKey ? '按已确认的分工办理' : current.note, by: current.by },
         ...current?.workOrderId !== undefined && { workOrderId: current.workOrderId },
         queued: mine.filter(call => call.status === 'queued').length,
       }
@@ -922,14 +1021,14 @@ export class GroupScheduler {
    * 叫一组成员，同一次叫人共享一个批次（groups.js:1273-1298 `callIn`）。成员已有兼容的排队叫人（同一派活者，
    * 或任一方是主人/宿主）时只更新那一条，不重复叫；同一派活者再叫同一成员，并入其最新批次（groups.js:993-1026）。
    */
-  private callIn(callees: string[], spec: { by: string; reason: GroupCallReason; note: string; triggerSeq: number; workOrderId?: string; exactScope?: true; coAnswering?: string[]; done?: string[]; results?: number[] }) {
+  private callIn(callees: string[], spec: { by: string; reason: GroupCallReason; note: string; triggerSeq: number; workOrderId?: string; exactScope?: true; planKey?: string; coAnswering?: string[]; done?: string[]; results?: number[] }) {
     const list = [...new Set(callees)].filter(id => this.isMember(id) && id !== spec.by)
     if (list.length === 0) return
     const coAnswering = spec.coAnswering ?? list
     const fresh: { id: string; queued?: GroupCall }[] = []
     const merged: { call: GroupCall; joins: boolean }[] = []
     for (const id of list) {
-      const queued = this.state.calls.find(call => call.memberId === id && call.status === 'queued' && this.currentEngagement(call)
+      const queued = this.state.calls.find(call => !spec.planKey && !call.planKey && call.memberId === id && call.status === 'queued' && this.currentEngagement(call)
         && (call.exactScope || spec.exactScope ? call.workOrderId === spec.workOrderId : this.sameOrder(call.workOrderId, spec.workOrderId))
         && (call.by === spec.by || plainCaller(call.by) || plainCaller(spec.by)))
       if (!queued) { fresh.push({ id }); continue }
@@ -956,12 +1055,13 @@ export class GroupScheduler {
       }
     }
     for (const { id } of fresh) {
-      const engagement = this.engage?.(spec.workOrderId, id)
+      const engagement = !spec.planKey && this.engage?.(spec.workOrderId, id)
       this.state.calls.push({
         id: this.id('c'), memberId: id, ...engagement && {engagement}, by: spec.by, reason: spec.reason, note: spec.note, triggerSeq: spec.triggerSeq,
         ...batch && { batchId: batch.id },
         ...spec.workOrderId !== undefined && { workOrderId: spec.workOrderId },
         ...spec.exactScope && { exactScope: true },
+        ...spec.planKey && {planKey:spec.planKey},
         ...spec.results && { done: [...(spec.done ?? [])], results: [...spec.results] },
         coAnswering, status: 'queued', queuedAt: this.now(),
         toolCalls: 0, worked: false, retried: false, called: [], posted: [], held: [], lastFlushAt: 0,
@@ -1017,6 +1117,12 @@ export class GroupScheduler {
   }
 
   private removeCall(call: GroupCall) {
+    // All other removal paths (member left, order paused, explicit stop) still owe a terminal receipt.
+    const row = call.planKey && this.planReceipt(call.id)
+    if (row && row.state === 'dispatched') {
+      row.state = 'unknown'
+      row.stopped = true
+    }
     this.state.calls = this.state.calls.filter(other => other !== call)
   }
 
@@ -1066,6 +1172,7 @@ export class GroupScheduler {
       effects.push({
         type: 'start', callId: next.id, memberId: next.memberId, by: next.by, reason: next.reason, note: next.note, triggerSeq: next.triggerSeq,
         ...next.batchId !== undefined && { batchId: next.batchId },
+        ...next.planKey && {planKey:next.planKey},
         ...next.workOrderId !== undefined && { workOrderId: next.workOrderId },
         ...next.engagement && {coordinated: true},
         coAnswering: next.coAnswering.filter(id => id !== next.memberId),

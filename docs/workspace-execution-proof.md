@@ -24,6 +24,6 @@
 
 ## 复跑
 
-`CHIEF_ACCEPTANCE_PACKAGE=/绝对路径/SuperHub-0.8.28.tgz node scripts/workspace-execution-acceptance.mjs` 启动隔离宿主，分别运行打印相同成功字样的两个进程。一个退出 0，一个退出 1。重新启动后只应保留第一项成果。
+`CHIEF_ACCEPTANCE_PACKAGE=/绝对路径/SuperHub-0.8.29.tgz node scripts/workspace-execution-acceptance.mjs` 启动隔离宿主，分别运行打印相同成功字样的两个进程。一个退出 0，一个退出 1。重新启动后只应保留第一项成果。
 
 `node --experimental-transform-types scripts/workspace-proof-bench.mjs` 以一万条合成观察、12500 项结论比较增量更新与重新建立整张依赖图，逐项核对结果并输出触及节点和耗时。此基准仅衡量内存依赖计算。发布时仍会重读授权和必要归档，重启后从原记录重建依据。

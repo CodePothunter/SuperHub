@@ -17,6 +17,7 @@ import { directoryLocks, type DirectoryHolder, type DirectoryLocks } from './dir
 import { directoryKey } from './project-directory.ts'
 import type { Logger } from './ports.ts'
 import { GroupEngine, GROUP_SCHEDULER_FILE, type GroupEngineOptions } from './workspace-group-engine.ts'
+import { pendingProposals } from './workspace-plan-budget.ts'
 import { keepGroupFile, readGroupFile } from './workspace-group-files.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
 import { snapshotDocumentMedia } from './workspace-document-media.ts'
@@ -57,6 +58,7 @@ export interface GroupHostOptions {
 
 /** What the routes add: budget and staff checks before a call, acceptance after a batch, order status after a change. */
 export interface GroupHostHandlers {
+  canRunPlan?: (session: V2Session, engine: GroupEngine, order:string, key:string, member:string)=>boolean
   pickedUp?: GroupEngineOptions['pickedUp']
   admit?: (session: V2Session, call: Parameters<NonNullable<GroupEngineOptions['admit']>>[0]) => string | undefined
   onEffects?: (session: V2Session, effects: readonly GroupEffect[], engine: GroupEngine) => void
@@ -264,6 +266,8 @@ export class WorkspaceGroupHost {
         catch { return false }
       },
       pickedUp: (...args)=>{if (canStart()) this.handlers.pickedUp?.(...args)},
+      canRunPlan: (order,key,member) => canStart() && (this.handlers.canRunPlan?.(current(),engine,order,key,member) ?? false),
+      planClaimed: (order,key,callId) => this.options.store.planClaimed(workspaceId,groupId,order,key,callId),
       admit: call => canStart() ? this.handlers.admit?.(current(), call) : '对话版本已更新',
       engage: (orderId, memberId) => this.handlers.engage?.(current(), orderId, memberId),
       checkOwnerQuestions: this.handlers.checkOwnerQuestions,
@@ -350,9 +354,10 @@ export class WorkspaceGroupHost {
       const path = join(dir, name)
       try { return existsSync(path) && lstatSync(path).isFile() ? JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown> : undefined } catch { return undefined }
     }
-    const state = (read(GROUP_SCHEDULER_FILE)?.state ?? {}) as { calls?: unknown[]; batches?: unknown[]; parked?: unknown[] }
+    const state = (read(GROUP_SCHEDULER_FILE)?.state ?? {}) as { calls?: unknown[]; batches?: unknown[]; parked?: unknown[]; planBudget?: import('./workspace-plan-budget.ts').PlanBudget }
     const live = (read(GROUP_MEMBERS_FILE)?.live ?? {}) as Record<string, unknown>
-    return !!state.calls?.length || !!state.batches?.length || !!state.parked?.length || Object.keys(live).length > 0
+    return !!state.planBudget?.runs?.length || !!pendingProposals(state.planBudget).length ||
+      !!state.calls?.length || !!state.batches?.length || !!state.parked?.length || Object.keys(live).length > 0
   }
 
   /** Staff joined, left or changed in a workspace: its running groups take the new roster. */

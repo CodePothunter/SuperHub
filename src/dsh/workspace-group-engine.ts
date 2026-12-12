@@ -15,6 +15,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { guarantees } from '../core/workspace-plan.ts'
+import type { PlanBudget, PlanEvent } from './workspace-plan-budget.ts'
 import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
@@ -102,7 +103,9 @@ export interface GroupEngineOptions {
    * 成员这一次被叫之前的最后核对（工单额度、工单是否还在办、幕僚资料令牌）：返回原因即不叫，账本记「没能答完」。
    * `member` 是现读的名册里的这位成员。
    */
-  admit?: (call: { requestId?:string; callId: string; member: GroupRosterMember; workOrderId?: string; by: string; reason: GroupCallReason }) => string | undefined
+  canRunPlan?: (orderId:string, key:string, memberId:string) => boolean
+  planClaimed?: (orderId:string, key:string, callId:string) => boolean
+  admit?: (call: { requestId?:string; planKey?:string; callId: string; member: GroupRosterMember; workOrderId?: string; by: string; reason: GroupCallReason }) => string | undefined
   /** Independent delivery boundary after asynchronous preparation and actual runner receipt. */
   mayDeliver?: (orderId:string,requestId:string)=>boolean
   pickedUp?: (orderId:string,requestId:string,callId:string,by:string)=>void
@@ -257,7 +260,7 @@ export interface PromptInput {
   member: GroupRosterMember
   members: readonly GroupRosterMember[]
   info: GroupInfo
-  start: Pick<StartEffect, 'note' | 'coAnswering' | 'results' | 'coordinated'>
+  start: Pick<StartEffect, 'note' | 'coAnswering' | 'results' | 'coordinated' | 'planKey'>
   /** 给这位成员看的账本行（自上次读后的新行，或重开会话时最近几行）。 */
   lines: readonly GroupLine[]
   /** 唤醒时、新行里没有的结果行。 */
@@ -271,7 +274,7 @@ export interface PromptInput {
 /** 成员每次被叫时收到的话（design §3，DS-Bot groups.js:870-909 `roomPrompt`）。 */
 export function memberPrompt(input: PromptInput): string {
   const { member, members, info, start } = input
-  const coordination = start.coordinated ? '〔交接〕交回本次负责的结果、证据和仍缺的内容，接口人会决定后续动作。正文中的 @ 可提议接力。需要主人才能继续时，说清具体问题和阻塞原因。' : ''
+  const coordination = start.planKey ? '〔分工计划〕只完成本步。由宿主按计划派发，正文中的 @ 不调用其他成员。直接交回可核实的结果和仍缺的材料。' : start.coordinated ? '〔交接〕交回本次负责的结果、证据和仍缺的内容，接口人会决定后续动作。正文中的 @ 可提议接力。需要主人才能继续时，说清具体问题和阻塞原因。' : ''
   const nameOf = (id: string) => id === OWNER_ID ? OWNER_NAME : members.find(row => row.id === id)?.name ?? id
   const roster = members.filter(row => row.id !== member.id).map(row => {
     const notes = [row.admin && '管理员', KIND_TEXT[row.kind], row.duty && `分工：${cut(row.duty.replace(/\s+/g, ' '), 160)}`].filter(Boolean)
@@ -280,7 +283,7 @@ export function memberPrompt(input: PromptInput): string {
   const together = start.coAnswering.filter(id => id !== member.id).map(nameOf)
   return [
     coordination,
-    `群成员：主人、${roster.join('、')}${roster.length ? ' 和 ' : ''}你（${member.name}）。${GROUP_CALLS}`,
+    `群成员：主人、${roster.join('、')}${roster.length ? ' 和 ' : ''}你（${member.name}）。${start.planKey ? '' : GROUP_CALLS}`,
     `群公告：工作区「${info.workspaceName}」${info.goal.trim() ? `的目标：${cut(info.goal.trim(), 2000)}` : ''}；本群：「${info.title}」。`,
     `这次：${start.note}${start.results?.length ? `，结果见 ${start.results.map(seq => '#' + seq).join('、')}` : ''}。`,
     together.length ? `同时被叫的还有：${together.join('、')}（同时回答，在对方发言前看不到彼此的回复）。` : '',
@@ -360,9 +363,16 @@ export class GroupEngine {
     this.sessions = new GroupMemberSessions(options.dir, this.now)
     this.statePath = join(options.dir, GROUP_SCHEDULER_FILE)
     this.deliveriesPath = join(options.dir, GROUP_DELIVERIES_FILE)
-    const report = (fn: (scheduler: GroupScheduler) => GroupEffect[], save = true) => {
+    const report = (fn: (scheduler: GroupScheduler) => GroupEffect[], save = true, terminal?: string) => {
       if (this.disposed) return
-      const run = () => this.handle(fn, save)
+      const run = () => {
+        const plan = terminal && this.schedule.planReceipt(terminal)
+        this.handle(fn, save, !!plan)
+        if (plan && terminal) {
+          try { this.sessions.clearLive(terminal) }
+          catch (error) { this.options.logger?.warn('分工步骤已结算，投递记录清理失败：%s', String(error)) }
+        }
+      }
       if (this.ready) run()
       else this.early.push(run)
     }
@@ -398,11 +408,11 @@ export class GroupEngine {
           if (!this.experienceCurrent(s, callId)) {
             const detail = '本轮经验授权已变化，请重新叫这位成员。'
             this.failedDelivery(s, callId, detail)
-            return s.finished(callId, {status:'failed', detail})
+            return s.finished(callId, {...result,status:'failed', detail})
           }
           if (result.status === 'failed') this.failedDelivery(s, callId, result.detail ?? '成员没有接下材料')
           return s.finished(callId, result)
-        })
+        },true,callId)
       },
     }
   }
@@ -419,7 +429,7 @@ export class GroupEngine {
     const state = readState(this.statePath, this.options.logger)
     const blocked = this.options.recoveryRefusal
     if (state && blocked) {
-      state.calls = state.calls.filter(call => !blocked(call.workOrderId))
+      state.calls = state.calls.filter(call => call.planKey || !blocked(call.workOrderId))
       state.parked = state.parked.filter(call => !blocked(call.workOrderId))
       state.batches = state.batches.filter(batch => !blocked(batch.workOrderId))
     }
@@ -428,7 +438,7 @@ export class GroupEngine {
     const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage,
       checkOwnerQuestions: this.options.checkOwnerQuestions, idPrefix: this.options.idPrefix, ...state && { state }, ...this.options.limits && { limits: this.options.limits },
       ...this.options.holdOrderWakes && { holdOrderWakes: true },
-      ...(this.options.experience || this.options.memory) && {canPublish:call=>this.canPublishExperience(call) && this.canPublishMemory(call)} })
+      canPublish:call=>this.planAllowed(call) && this.canPublishExperience(call) && this.canPublishMemory(call) })
     this.scheduler = scheduler
     if (this.retired) scheduler.retire()
     const alive: string[] = []
@@ -438,16 +448,29 @@ export class GroupEngine {
     }))
     const group = this.context()
     for (const call of scheduler.calls) {
+      if (call.planKey && call.workOrderId) {
+        const key = call.planKey
+        const completed = this.ledger.all().findLast(line => line.planKey === key && line.memberCallId === call.id && line.kind === 'message')
+        const permitted = !blocked?.(call.workOrderId) && this.planAllowed(call)
+        // A strict snapshot precedes admission. Only the durable claim ledger may prove the runner never started.
+        const unclaimed = !this.sessions.live(call.id) && this.options.planClaimed?.(call.workOrderId,key,call.id) === false
+        if (completed || unclaimed || !permitted) {
+          scheduler.recoverPlan(call,completed,unclaimed,permitted)
+          continue
+        }
+      }
       if (!RUNNING.includes(call.status) || !scheduler.currentEngagement(call) || settled.has(call.id) || blocked?.(call.workOrderId)) continue
-      const member = this.roster.find(row => row.id === call.memberId)
+      const original = this.roster.find(row => row.id === call.memberId)
+      const member = call.planKey && original ? {...original,memories:undefined} : original
       const runner = member && this.options.runners[member.kind]
       if (!member || !runner) continue
       try {
-        const experience = this.selectExperience(member, call.triggerSeq, call.workOrderId)
+        const experience = call.planKey ? undefined : this.selectExperience(member, call.triggerSeq, call.workOrderId)
         if (experience) this.callExperience.set(call.id, experience)
         const identity = memberIdentity(experience ? {...member, memories: undefined} : member, this.options.info(), group.workDir)
         const live = this.sessions.live(call.id)
-        if (await runner.reattach({ callId: call.id, group, member, identity, experience, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)) {
+        if (await runner.reattach({ callId: call.id, group:this.planContext(group,call), member, identity, experience,
+          ...call.planKey && {planKey:call.planKey,performanceFile:this.performanceFile(call.id)}, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)) {
           if (this.closing || blocked?.(call.workOrderId)) runner.cancel(call.id, group)
           else {
             alive.push(call.id)
@@ -460,10 +483,28 @@ export class GroupEngine {
         }
       } catch (error) { this.options.logger?.warn('群成员 %s 的回合没能续上：%s', member.name, String(error)) }
     }
-    for (const callId of Object.keys(this.sessions.lives())) if (!alive.includes(callId)) this.sessions.clearLive(callId)
+    // Resolve stopped attempts that still have a durable runner receipt without ever
+    // authorizing another request or admitting the late output into the plan.
+    for (const row of scheduler.planBook().receipts) {
+      if (!row.live || !row.stopped || row.state !== 'unknown' || !row.callId || !this.sessions.live(row.callId)) continue
+      const member = this.roster.find(m => m.id === row.member)
+      const runner = member && this.options.runners[member.kind]
+      if (!member || !runner || scheduler.calls.some(c => c.memberId === member.id)) continue
+      try {
+        const resumed = await runner.reattach({callId:row.callId,planKey:row.key,workOrderId:row.order,member,
+          group:{...group,canStart:()=>false},identity:''},this.sink)
+        if (resumed) {
+          alive.push(row.callId)
+          runner.cancel(row.callId,group)
+        }
+      } catch { /* No confirmation, so leave the reservation in place. */ }
+    }
+    for (const callId of Object.keys(this.sessions.lives())) {
+      if (!alive.includes(callId) && !scheduler.planReceipt(callId)) this.sessions.clearLive(callId)
+    }
     if (this.disposed) return
     this.ready = true
-    this.handle(s => s.restart(alive, settled))
+    this.handle(s => s.restart(alive, settled),true,!!state?.planBudget)
     for (const run of this.early.splice(0)) run()
     this.refreshMembers()
   }
@@ -684,8 +725,21 @@ export class GroupEngine {
     this.handle(s => s.forwardEngagementMember(request, line), true, true)
   }
 
-  /** Internal, explicit host replay. There is no scheduler policy or HTTP action enabling automatic dispatch. */
-  replayPlan(event: import('./workspace-plan-budget.ts').PlanEvent) {
+  /** A read never initializes a budget or lets the caller mutate a scheduler snapshot. */
+  planBook(): PlanBudget { return this.scheduler?.planBook() ?? {limits:[],receipts:[]} }
+
+  /** The host may update plan metadata in the same single-writer snapshot as the dispatch receipts. */
+  editPlan<T>(edit: (book: PlanBudget) => T): T {
+    if (this.disposed || this.viewOnly || this.retired) throw new Error('当前会话不支持更新分工。')
+    const book = this.schedule.planBook()
+    const before = JSON.stringify(book)
+    const result = edit(book)
+    if (JSON.stringify(book) !== before) this.handle(s => { s.replacePlanBook(book); return [] },true,true)
+    return result
+  }
+
+  /** Host-only. The caller rechecks input, grants and the plan version for each operation. */
+  replayPlan(event: PlanEvent) {
     let status = 'unavailable'
     this.handle(s => {
       if (event.type === 'reserve' || event.type === 'dispatch') {
@@ -724,7 +778,7 @@ export class GroupEngine {
    */
   ownerSourceOf(callId: string): GroupLine | undefined {
     const call = this.schedule.calls.find(row => row.id === callId)
-    if (!call || call.memberId !== LIAISON_MEMBER_ID || !['speaking', 'working', 'approval'].includes(call.status)) return
+    if (!call || call.planKey || call.memberId !== LIAISON_MEMBER_ID || !['speaking', 'working', 'approval'].includes(call.status)) return
     const owner = (line?: GroupLine) => line?.speakerId === OWNER_ID && line.kind === 'message' && line.requestId ? line : undefined
     const trigger = this.ledger.get(call.triggerSeq)
     return call.by === OWNER_ID ? owner(trigger)
@@ -1172,7 +1226,7 @@ export class GroupEngine {
       switch (effect.type) {
         case 'start':
           // The owner's words that waited for this member are read now: the new call sees every line it has not read.
-          this.answering(effect.memberId, effect.triggerSeq, effect.workOrderId)
+          if (!effect.planKey) this.answering(effect.memberId, effect.triggerSeq, effect.workOrderId)
           this.begin(effect)
           break
         case 'continue': {
@@ -1196,12 +1250,15 @@ export class GroupEngine {
     return kind && this.options.runners[kind]
   }
 
-  private fail(callId: string, detail: string) {
+  private fail(callId: string, detail: string, unclaimed = false) {
     // Reported on a later turn so the effect loop that asked for the work finishes first.
     queueMicrotask(() => {
       if (!this.ready) return
       this.failedDelivery(this.schedule, callId, detail)
-      this.handle(s => s.finished(callId, { status: 'failed', detail: detail.slice(0, 300) }))
+      this.handle(s => {
+        if (unclaimed) s.refusePlan(callId)
+        return s.finished(callId, {status:'failed', detail:detail.slice(0, 300)})
+      })
     })
   }
 
@@ -1292,7 +1349,8 @@ export class GroupEngine {
     try { this.markFiles(changedFiles(workDir, started - 2000), refs, sources) } catch (error) { this.options.logger?.warn('扫描回合写出的文件失败：%s', String(error)) }
   }
 
-  private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[]): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
+  private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[],
+    allow?: (line:GroupLine)=>boolean): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
     if (!this.ledger.hasInputs) return {materials: {}, note: '', memoryRefs: []}
     const sequences = new Set<number>()
     let primary: ChatInputAttachment[] | undefined
@@ -1301,7 +1359,7 @@ export class GroupEngine {
     const include = (seq: number | undefined, trigger = false) => {
       while (seq !== undefined && !sequences.has(seq) && !hidden.has(seq)) {
         const line = this.ledger.get(seq)
-        if (!line || line.workOrderId !== workOrderId) break
+        if (!line || line.workOrderId !== workOrderId || allow && !allow(line)) break
         // 用到它不能用的个人记忆的行：这一行带的材料也不给它（回复链照常往上找主人的原件）。
         if (!this.memoryVisible(line, receiver, workOrderId)) { hidden.add(seq); seq = line.replyTo; continue }
         sequences.add(seq)
@@ -1343,7 +1401,7 @@ export class GroupEngine {
     if (!runner?.steer) { this.steering.set(key, Promise.resolve(fallback())); return }
     const participant = this.roster.find(row => row.id === effect.memberId)
     const receiver = participant ?? {id: effect.memberId, kind: this.kinds.get(effect.memberId) ?? 'dsh'}
-    let lines = this.ledger.unseen(effect.memberId).filter(line => line.seq <= effect.seq && (!line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
+    let lines = this.ledger.unseen(effect.memberId).filter(line => !line.planKey && line.seq <= effect.seq && (!line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
       && this.memoryVisible(line, receiver, effect.workOrderId))
     const experience = this.callExperience.get(effect.callId)
     let steeringExperience = experience
@@ -1394,27 +1452,56 @@ export class GroupEngine {
     this.steering.set(key, done)
   }
 
+  private performanceFile(callId: string) {
+    const row = this.scheduler?.planReceipt(callId)
+    return row?.performance ? row.performanceFile : undefined
+  }
+
+  private planAllowed(call: Pick<GroupCall,'workOrderId'|'planKey'|'memberId'>): boolean {
+    if (!call.planKey) return true
+    try {
+      return !!call.workOrderId && !this.retired && !this.disposed &&
+        this.options.canRunPlan?.(call.workOrderId,call.planKey,call.memberId) !== false
+    } catch { return false }
+  }
+
+  private planContext(group: GroupContext, call: Pick<GroupCall,'workOrderId'|'planKey'|'memberId'>) {
+    return !call.planKey ? group : {...group,canStart:() => group.canStart?.() !== false && this.planAllowed(call) &&
+      !!this.scheduler?.calls.some(active => active.planKey === call.planKey)}
+  }
+
   /** 给被叫的成员拼话并交给运行器；送达后记下已读。名册、身份与工单额度都在这一刻现读、现核对。 */
   private begin(effect: StartEffect) {
-    if (this.retired || this.options.canStart?.() === false) { this.fail(effect.callId, '对话版本已更新'); return }
+    if (this.retired || this.options.canStart?.() === false || !this.planAllowed(effect)) {
+      this.fail(effect.callId, '对话版本或计划授权已更新', !!effect.planKey)
+      return
+    }
     let fresh: GroupRosterMember | undefined
     try { fresh = this.options.roster().find(row => row.id === effect.memberId) } catch (error) { this.options.logger?.warn('群名册读不出：%s', String(error)) }
-    const member = fresh ?? this.roster.find(row => row.id === effect.memberId)
+    const member = effect.planKey && fresh ? {...fresh,memories:undefined} : fresh ?? this.roster.find(row => row.id === effect.memberId)
     const runner = member && this.options.runners[member.kind]
     if (!fresh || !member || !runner) {
-      this.fail(effect.callId, fresh ? '这位成员现在没法运行' : '这位成员已不在本群')
+      this.fail(effect.callId, fresh ? '这位成员现在没法运行' : '这位成员已不在本群', !!effect.planKey)
       // After the failure line: the group takes the new roster (who left is no longer called).
       if (!fresh) queueMicrotask(() => { if (this.ready && !this.disposed) this.refreshMembers() })
       return
     }
     let refused: string | undefined
-    const requestId = this.ledger.get(effect.triggerSeq)?.ref
-    try { refused = this.options.admit?.({ requestId, callId: effect.callId, member, by: effect.by, reason: effect.reason, ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } }) }
+    const requestId = effect.planKey ? undefined : this.ledger.get(effect.triggerSeq)?.ref
+    try { refused = this.options.admit?.({ requestId, ...effect.planKey && {planKey:effect.planKey}, callId: effect.callId, member, by: effect.by, reason: effect.reason, ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } }) }
     catch (error) { refused = error instanceof Error ? error.message : String(error) }
-    if (refused) { this.fail(effect.callId, refused); return }
+    if (refused) {
+      const unclaimed = effect.planKey && effect.workOrderId &&
+        !this.options.planClaimed?.(effect.workOrderId,effect.planKey,effect.callId)
+      this.fail(effect.callId,refused,!!unclaimed)
+      return
+    }
     let group: GroupContext, experience: MemberCall['experience'], liaisonScope: LiaisonScope | undefined
     try {
-      group = this.context(); experience = this.selectExperience(member, effect.triggerSeq, effect.workOrderId)
+      group = this.planContext(this.context(),effect)
+      // A public plan may share an output across members. Do not pre-load private
+      // examples or personal context and then try to remove their provenance.
+      experience = effect.planKey ? undefined : this.selectExperience(member, effect.triggerSeq, effect.workOrderId)
       // The liaison reads members' results built on their own staff experience; members stay isolated from each other.
       if (experience && member.id === LIAISON_MEMBER_ID) liaisonScope = this.liaisonScope(effect.triggerSeq, effect.workOrderId)
     }
@@ -1424,7 +1511,7 @@ export class GroupEngine {
       try { group.experience?.recordExperienceSelection?.(experience,group.groupId,effect.workOrderId,group.traceId) }
       catch { /* Optional local observation must never block a call. */ }
     }
-    const memory = this.options.memory
+    const memory = effect.planKey ? undefined : this.options.memory
     if (!memory) { this.launch(effect, member, runner, group, experience, liaisonScope); return }
     // 个人记忆：回合开始前异步准备一次（只给 DSH 成员；工单回合要 ④ 的开关开着），结果绑定到这一轮、这位接收者。
     const reader = this.memoryReader(member)
@@ -1439,7 +1526,7 @@ export class GroupEngine {
     const triggerVisible = !trigger || this.memoryVisible(trigger, member, effect.workOrderId)
     const ownerText = !triggerVisible ? this.redraftWords(trigger!, member, effect.workOrderId) ?? ''
       : trigger?.speakerId === OWNER_ID ? trigger.text : trigger?.quote?.text ?? trigger?.text ?? ''
-    const recent = this.ledger.all().filter(line => line.seq < effect.triggerSeq && line.workOrderId === effect.workOrderId && line.kind === 'message'
+    const recent = this.ledger.all().filter(line => !line.planKey && line.seq < effect.triggerSeq && line.workOrderId === effect.workOrderId && line.kind === 'message'
       && !line.memoryRefs?.length).slice(-6).map(lineText)
     const currentSource = trigger?.speakerId === OWNER_ID ? {sourceId: groupSourceId(this.options.groupId, trigger.seq), channel: 'group' as const,
       revision: trigger.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: this.options.workspaceId, sessionId: this.options.groupId,
@@ -1487,14 +1574,19 @@ export class GroupEngine {
         ...called.workOrderId !== undefined && {workOrderId: called.workOrderId}, ...called.batchId !== undefined && {batchId: called.batchId},
         ...called.ref !== undefined && {ref: called.ref}, ...called.traceId !== undefined && {traceId: called.traceId}}
     }
+    const planInput = effect.planKey ? (line:GroupLine) =>
+      line.workOrderId === effect.workOrderId && !line.memoryRefs?.length && !line.experienceRefs?.length &&
+      (line.speakerId === OWNER_ID || line.seq === effect.triggerSeq || !!effect.results?.includes(line.seq)) : undefined
     const promptFor = (asFresh: boolean, authorizedOnly = false) => {
       const visible = (line: GroupLine) => {
+        if (planInput && !planInput(line)) return
+        if (line.planKey && !effect.results?.includes(line.seq)) return
         if (redrafted && line.seq === redrafted.seq) return redrafted
         if (!this.memoryVisible(line,member,effect.workOrderId)) return
         const allowed = liaisonScope ? this.liaisonLine(line,liaisonScope,effect.triggerSeq,effect.workOrderId,undefined,authorizedOnly)
           : this.replayAllowed(line,experience,authorizedOnly) ? line : undefined
-        return allowed && this.projectReply(allowed,member,effect.workOrderId,target => liaisonScope
-          ? this.liaisonReadable(target,liaisonScope,authorizedOnly) : this.replayAllowed(target,experience,authorizedOnly))
+        return allowed && this.projectReply(allowed,member,effect.workOrderId,planInput ?? (target => liaisonScope
+          ? this.liaisonReadable(target,liaisonScope,authorizedOnly) : this.replayAllowed(target,experience,authorizedOnly)))
       }
       const lines = (asFresh ? this.ledger.all() : this.ledger.unseen(member.id)).flatMap(line =>
         (!line.workOrderId || scheduler.sameOrder(line.workOrderId, effect.workOrderId)) && visible(line) || [])
@@ -1510,7 +1602,7 @@ export class GroupEngine {
       const shown = new Set(lines.map(line => line.seq))
       const results = (effect.results ?? []).filter(seq => !shown.has(seq)).flatMap(seq => this.ledger.get(seq) ?? [])
         .flatMap(line => line.workOrderId === effect.workOrderId && visible(line) || [])
-      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results])
+      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results],planInput)
       return {text: memberPrompt({ member, members: this.roster, info, start: effect, lines, results, busy, fresh: asFresh }) + note, inputs: materials,
         memoryRefs: mergeMemoryRefs(materialRefs, ...[...lines, ...results].map(line => line.memoryRefs)), sources: this.ownerSources([...lines, ...results])}
     }
@@ -1536,10 +1628,14 @@ export class GroupEngine {
     this.callStarted.set(effect.callId, this.now())
     this.callSources.set(effect.callId, [...new Set([...initial.sources, ...recap.sources])])
     const identity = memberIdentity(experience ? {...member, memories: undefined} : member, info, group.workDir)
-    const call: MemberCall = { callId: effect.callId, group, member, identity, prompt: initial.text, recap: authorizedOnly => authorizedOnly && ownerRecap ? ownerRecap.text : recap.text,
+    const call: MemberCall = { callId: effect.callId, group, member, identity, ...effect.planKey && {planKey:effect.planKey,performanceFile:this.performanceFile(effect.callId)}, prompt: initial.text, recap: authorizedOnly => authorizedOnly && ownerRecap ? ownerRecap.text : recap.text,
       ...initial.inputs, recapInputs: recap.inputs, ownerRecapInputs: ownerRecap?.inputs, experience,
       ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId }, ...memory && { memory } }
-    const requestId = called?.ref
+    if (effect.planKey && group.canStart?.() === false) {
+      this.fail(effect.callId,'分工版本或执行权限已变化。')
+      return
+    }
+    const requestId = effect.planKey ? undefined : called?.ref
     if (requestId && effect.workOrderId && this.options.mayDeliver?.(effect.workOrderId,requestId) === false) {
       this.fail(effect.callId,'资料交接已处理或授权已变更。')
       return

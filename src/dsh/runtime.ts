@@ -51,6 +51,7 @@ import { createScheduledConnectors } from './scheduled-connectors.ts'
 import { Discussions } from './discussions.ts'
 import { DshExecutors, ticketDesk, type ParentFor } from './executors.ts'
 import { json, runtimeRoutes, type Route } from './http.ts'
+import { WorkspacePlanNative } from './workspace-plan-native.ts'
 import { WorkspaceReportChecks } from './workspace-native-report.ts'
 import { workspaceV2Routes } from './workspace-v2.ts'
 import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
@@ -1436,7 +1437,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => groupHost.dispose())
     const reportChecks = new WorkspaceReportChecks(ctx)
     releases.push(() => reportChecks.dispose())
-    const v2Routes = workspaceV2Routes({ reportChecks, syncPractices, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+    const planNative = new WorkspacePlanNative(ctx)
+    releases.push(() => planNative.dispose())
+    const v2Routes = workspaceV2Routes({ planNative, reportChecks, syncPractices, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
       memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),

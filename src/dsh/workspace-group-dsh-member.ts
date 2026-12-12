@@ -15,7 +15,7 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
-import {observeExecution,bindExecutions,type Executions} from './workspace-native-execution.ts'
+import {observeExecution,bindExecutions,inputVersion,type Executions} from './workspace-native-execution.ts'
 import { nativeTurn, reportMode } from './workspace-native-report.ts'
 import { externalTool, PROJECT_SCOPE, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { lstatSync, realpathSync } from 'node:fs'
@@ -75,6 +75,29 @@ function modelResponded(event: SessionEventLike, turn?: number) {
   return event.type === 'tool/call' || event.type === 'assistant/message' && data.interrupted !== true
 }
 
+/** Count the native attempts of this receipt only. A tool call without a matching
+ * success event, or a provider's absent cost report, proves no external effect. */
+function planCounters(events: readonly SessionEventLike[], tracker: Tracker) {
+  const {claimed, request, eventSeq} = tracker
+  if (claimed === undefined) return
+  const begin = events.findIndex(event => claims(event,request))
+  if (begin < 0) return
+  const attempts = new Set<number>(), tools = new Set<string>(), completed = new Set<string>()
+  for (let i = begin + 1; i < events.length; i++) {
+    const event = events[i]!
+    const data = obj(event.data)
+    if (event.seq > eventSeq || event.type === 'turn/end' || event.type === 'turn/start' && data.turn !== claimed) break
+    if (data.turn !== undefined && data.turn !== claimed) continue
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') attempts.add(event.seq)
+    if (event.type === 'tool/call' && typeof data.callId === 'string') tools.add(data.callId)
+    if (event.type === 'tool/result') {
+      const message = obj(data.message), id = message.toolCallId ?? obj(message.source).callId
+      if (typeof id === 'string' && !message.isError && !data.error && tools.has(id)) completed.add(id)
+    }
+  }
+  return {tools:Math.max(tools.size,tracker.toolCalls),actions:completed.size,...attempts.size && {calls:attempts.size}}
+}
+
 interface Tracker {
   key: string
   call: MemberReattach
@@ -98,6 +121,8 @@ interface Tracker {
   lease?: GateLease
   eventSeq: number
   observed?: Executions
+  approvedTest?: string
+  planTools?: Set<string>
   /** 送进这一轮、还没被会话认领的主人的话。 */
   steers: { request: string; resolve: (outcome: MemberSteer) => void }[]
 }
@@ -137,7 +162,15 @@ export class DshMemberRunner implements MemberRunner {
     add(ctx.on?.('session/event', (session, event) => this.onEvent(session.id, event)))
     add(ctx.on?.('tools/execute',async (call,next)=>{
       const id=call.agent?.id
-      const tracker=id && this.bySession.get(id)
+      const tracker=id ? this.bySession.get(id) : undefined
+      // The grant can be revoked between approval and the native tool invocation.
+      if (id?.startsWith(this.prefix+'plan-')) {
+        if (!tracker?.call.planKey || this.readDenied(id,tracker,call.name,call.arguments)) throw Error(READ_ONLY_SCOPE)
+        if (call.name==='bash') {
+          if (!tracker.approvedTest || tracker.approvedTest!==call.callId) throw Error(READ_ONLY_SCOPE)
+          delete tracker.approvedTest
+        }
+      }
       if (!tracker || tracker.cancelled || tracker.lastTurnStart===undefined || !tracker.call.workOrderId ||
           call.name!=='bash' || (tracker.observed?.length ?? 0)>=32 ||
           this.readDenied(id!,tracker,call.name,call.arguments)) return next()
@@ -193,15 +226,25 @@ export class DshMemberRunner implements MemberRunner {
 
   isMemberSession(id: string | undefined) { return !!id && id.startsWith(this.prefix) }
 
+  private planSession(call: MemberReattach) {
+    const {group,member,planKey} = call
+    if (!planKey) return
+    return this.prefix+'plan-'+dialogueKey(group.workspaceId,group.groupId,group.traceId ?? INITIAL_WORKSPACE_TRACE,
+      member.id,group.workDir,planKey).slice(0,28)
+  }
+
   async run(call: MemberCall, sink: MemberCallSink): Promise<void> {
     if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
     const latest = call.group.sessions.member(call.member.id)
     const binding = call.group.sessions.native(call.member.id, call.workOrderId)
     const bindingGroup = call.group.traceId && call.group.traceId !== INITIAL_WORKSPACE_TRACE ? call.group.groupId + ':' + call.group.traceId : call.group.groupId
-    const base = memberSessionId(this.options.scope, call.group.workspaceId, bindingGroup, call.member.id, call.group.workDir,
-      latest?.inputScoped ? call.workOrderId ?? null : undefined)
+    // A new attempt can depend only on the inputs in the host's dispatch note.
+    // Never resume a different plan or ordinary chat through a member's native history.
+    const base = this.planSession(call) ??
+      memberSessionId(this.options.scope, call.group.workspaceId, bindingGroup, call.member.id, call.group.workDir,
+        latest?.inputScoped ? call.workOrderId ?? null : undefined)
     const legacy = memberSessionId(this.options.scope, call.group.workspaceId, bindingGroup, call.member.id, call.group.workDir)
-    const known = binding?.kind === 'dsh' && binding.cwd === call.group.workDir && (binding.session?.startsWith(base) || binding.session?.startsWith(legacy)) ? binding.session : undefined
+    const known = binding?.kind === 'dsh' && binding.cwd === call.group.workDir && (binding.session?.startsWith(base) || !call.planKey && binding.session?.startsWith(legacy)) ? binding.session : undefined
     // An experience it was given is revoked: the old session still holds it in earlier system prompts, so start a new one.
     const invalidHistory = call.experience
       ? !!binding?.memories?.length || experienceRevoked(call.experience, binding?.experience)
@@ -210,7 +253,10 @@ export class DshMemberRunner implements MemberRunner {
     const memoryStale = !!binding?.memory?.length && (!call.memory || !!call.workOrderId && !call.memory.orders || !call.memory.port.historyUsable(binding.memory, call.memory.reader)
       // 上一回合因会话里留着 chief_memory 的结果挡下过转交：换一场不带这些历史的新会话。
       || binding.memoryFresh === true)
-    const revoked = !!known && (invalidHistory || memoryStale)
+    // An attempt replaced the binding of any pre-plan thread. Its grants can no
+    // longer be reconstructed from that binding, so do not reopen it by base ID.
+    const revoked = !!known && (invalidHistory || memoryStale) ||
+      !call.planKey && !!binding?.session?.startsWith(this.prefix+'plan-')
     const ownerReplayOnly = !!call.experience && (invalidHistory || binding?.ownerReplayOnly === true || latest?.ownerReplayOnly === true)
     const sessionId = revoked ? `${base}-${randomUUID().slice(0, 8)}` : known ?? base
     if (this.bySession.has(sessionId)) throw new Error(`${call.member.name} 在本群还有一回合没结束。`)
@@ -219,6 +265,7 @@ export class DshMemberRunner implements MemberRunner {
     if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
     call.group.sessions.setMember(call.member.id, {
       kind: 'dsh', cwd: call.group.workDir, session: sessionId, workOrderId: call.workOrderId,
+      ...call.planKey && {inputScoped:true},
       ...ownerReplayOnly && {ownerReplayOnly:true},
       ...(call.experience ? {experience: experienceHistory(sessionId === known ? binding?.experience : undefined)}
         : {memories: seenMemories(binding, call.member, sessionId !== known)}),
@@ -235,7 +282,7 @@ export class DshMemberRunner implements MemberRunner {
   async continue(callId: string, text: string, group: GroupIdentity): Promise<void> {
     const key = groupCallKey(group, callId)
     const tracker = this.ended.get(key)
-    if (!tracker) throw new Error('这一回合已经不在了，没法续推。')
+    if (!tracker || tracker.call.planKey) throw new Error('这一回合已经不在了，没法续推。')
     this.ended.delete(key)
     if (this.bySession.has(tracker.sessionId)) throw new Error('成员的会话还有另一回合在跑。')
     const {call} = tracker
@@ -262,7 +309,10 @@ export class DshMemberRunner implements MemberRunner {
       try { tracker.call.memory!.port.assertCurrent(prepared); memoryText = prepared.text }
       catch { this.options.logger?.warn('群成员 %s 的个人记忆已失效，本轮不带记忆', tracker.call.member.name) }
     }
-    const body = [this.canEditProject(tracker) ? PROJECT_SCOPE : this.restricted(tracker) ? READ_ONLY_SCOPE : '', mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
+    const scope = tracker.call.planKey
+      ? tracker.call.performanceFile ? '本步仅允许查阅材料和运行一次指定的性能测试。' : READ_ONLY_SCOPE
+      : this.canEditProject(tracker) ? PROJECT_SCOPE : this.restricted(tracker) ? READ_ONLY_SCOPE : ''
+    const body = [scope, mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
     const content: NativePromptPart[] = [{type: 'text', text: body}]
     const refs = memberInputs(materials)
     if (refs.length) {
@@ -345,7 +395,7 @@ export class DshMemberRunner implements MemberRunner {
    */
   async steer(callId: string, words: MemberWords, group: GroupIdentity): Promise<MemberSteer> {
     const tracker = this.byCall.get(groupCallKey(group, callId))
-    if (!tracker || tracker.cancelled || !tracker.taken) return 'rejected'
+    if (!tracker || tracker.call.planKey || tracker.cancelled || !tracker.taken) return 'rejected'
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
     if (agent?.status !== 'running') return 'rejected'
     const request = `chief-grp-steer-${callId}-${words.id}-${randomUUID().slice(0, 8)}`.slice(0, 120)
@@ -402,12 +452,15 @@ export class DshMemberRunner implements MemberRunner {
     const key = groupCallKey(call.group, call.callId)
     const following = this.byCall.get(key)
     if (following) {
+      if (following.call.planKey !== call.planKey) return false
       following.sink = sink
       following.call = {...call, experience: following.call.experience}
       return true
     }
     const live = call.group.sessions.live(call.callId)
     if (!live || !this.isMemberSession(live.session) || live.memberId !== call.member.id) return false
+    const expected = this.planSession(call)
+    if (expected ? !live.session.startsWith(expected) : live.session.startsWith(this.prefix+'plan-')) return false
     this.identities.set(live.session, call.identity)
     let agent = this.ctx.agents.get(live.session) as unknown as Agent | undefined
     if (agent?.id !== live.session) {
@@ -444,7 +497,7 @@ export class DshMemberRunner implements MemberRunner {
       const end = following.findIndex(event => event.type === 'turn/end' && (tracker.claimed === undefined || obj(event.data).turn === tracker.claimed))
       // A turn the host aborted while nobody listened (DSH stops running turns when it shuts down) was cut off by the
       // restart, not failed by the member: not resumed, so the scheduler marks it interrupted.
-      alive = end >= 0 ? obj(obj(following[end]?.data).reason).kind !== 'aborted' : agent.status === 'running'
+      alive = end >= 0 ? !!call.planKey || obj(obj(following[end]?.data).reason).kind !== 'aborted' : agent.status === 'running'
       if (following.slice(0,end >= 0 ? end : undefined).some(event => modelResponded(event,tracker.claimed))) this.recordExperience(tracker)
     }
     for (const steer of live.inputSteers ?? []) {
@@ -465,6 +518,13 @@ export class DshMemberRunner implements MemberRunner {
     this.byCall.set(key, tracker)
     // Catch up with what happened while nobody listened; what was already reported is skipped.
     const reported = live.eventSeq ?? 0
+    if (call.planKey && at >= 0) {
+      for (const event of events.slice(at+1)) {
+        if (event.seq > reported || event.type === 'turn/end') break
+        const id = obj(event.data).callId
+        if (event.type === 'tool/call' && typeof id === 'string') (tracker.planTools ??= new Set()).add(id)
+      }
+    }
     for (const event of events.slice(at + 1)) if (event.seq > reported && this.byCall.get(key) === tracker) this.consume(tracker, event)
     tracker.eventSeq = Math.max(tracker.eventSeq, reported)
     return true
@@ -558,6 +618,19 @@ export class DshMemberRunner implements MemberRunner {
   }
 
   private readDenied(id: string, tracker: Tracker | undefined, tool: string, input: unknown) {
+    if (!tracker && id.startsWith(this.prefix+'plan-')) return true
+    if (tracker?.call.planKey) {
+      if (tracker.cancelled || tracker.call.group.canStart?.() === false) return true
+      if (['read','glob','grep','chief_read_attachment'].includes(tool)) return false
+      // Research cannot mutate a project or acquire a shell. An owner-selected performance
+      // test is the only exception and still has to pass the ordinary command gate.
+      const file = tracker.call.performanceFile, cwd = tracker.call.group.workDir, args = obj(input)
+      return !file || !tracker.lease || tracker.lease.readOnly || tool !== 'bash' || !tracker.taken || tracker.claimed===undefined ||
+        !/^[\p{L}\d_][\p{L}\d_./-]*\.[cm]?js$/u.test(file) ||
+        args.command !== 'node --test ' + file || !!args.run_in_background ||
+        args.workdir !== undefined && args.workdir !== cwd || args.sandbox_permissions !== undefined ||
+        !inputVersion(cwd,file)
+    }
     if (!(tracker ? this.restricted(tracker) : this.scoped.has(id))) return false
     if (['read','glob','grep','chief_read_attachment'].includes(tool)) return false
     if (!tracker || !['edit','write'].includes(tool) || !this.canEditProject(tracker)) return true
@@ -584,7 +657,8 @@ export class DshMemberRunner implements MemberRunner {
     }
     const policy = this.ctx.get('sandboxPolicy')
     const session = agent.session
-    const mode = this.fileGuards && tracker.lease?.projectWrite ? 'workspace-write' : this.restricted(tracker) ? 'read-only' : 'danger-full-access'
+    const mode = call.planKey && !call.performanceFile ? 'read-only' :
+      this.fileGuards && tracker.lease?.projectWrite ? 'workspace-write' : this.restricted(tracker) ? 'read-only' : 'danger-full-access'
     if (policy && session?.append && policy.resolve({ session }).mode !== mode) session.append('sandbox/mode', { mode })
   }
 
@@ -638,7 +712,10 @@ export class DshMemberRunner implements MemberRunner {
       tracker.sink.touched(callId)
       return
     }
-    if (event.type === 'turn/start' && typeof data.turn === 'number') tracker.lastTurnStart = data.turn
+    if (event.type === 'turn/start' && typeof data.turn === 'number') {
+      tracker.lastTurnStart = data.turn
+      if (tracker.taken && tracker.call.planKey) tracker.claimed ??= data.turn
+    }
     if (!tracker.taken) return
     if (modelResponded(event,tracker.claimed)) { this.recordExperience(tracker); this.recordMemory(tracker) }
     if (event.type === 'assistant/message' || event.type === 'tool/call' || event.type === 'turn/end') {
@@ -657,6 +734,11 @@ export class DshMemberRunner implements MemberRunner {
     }
     switch (event.type) {
       case 'tool/call': {
+        if (tracker.call.planKey && typeof data.callId === 'string') {
+          const tools = tracker.planTools ??= new Set()
+          if (tools.has(data.callId)) break
+          tools.add(data.callId)
+        }
         const name = typeof data.name === 'string' ? data.name : 'tool'
         this.flush(tracker)
         tracker.toolCalls += 1
@@ -747,17 +829,18 @@ export class DshMemberRunner implements MemberRunner {
     if (status === 'failed') this.flush(tracker)
     const text = status === 'completed' ? tracker.pending ?? '' : ''
     tracker.pending = undefined
-    this.forget(tracker)
+    this.forget(tracker,!!call.planKey)
     this.ended.set(tracker.key, tracker)
     if (this.ended.size > 64) this.ended.delete(this.ended.keys().next().value!)
-    let execution
+    let execution, planUsage
     const recordTurn=reportMode(call.group.workspaceId)
-    if (status === 'completed' && call.workOrderId && tracker.claimed !== undefined && (recordTurn || tracker.observed?.length)) {
+    if (call.workOrderId && tracker.claimed !== undefined && (call.planKey || status === 'completed' && (recordTurn || tracker.observed?.length))) {
       const agent = this.ctx.agents.get(tracker.sessionId) as Agent | undefined
       let events: readonly SessionEventLike[] = []
       try { events = agent?.session?.snapshotEvents() ?? [] } catch { /* A released session has no declaration evidence. */ }
-      if (recordTurn) execution = nativeTurn(tracker.sessionId, call.group.workDir, tracker.claimed, tracker.eventSeq, events)
-      if (tracker.observed) {
+      if (call.planKey) planUsage = planCounters(events,tracker)
+      if (status === 'completed' && recordTurn) execution = nativeTurn(tracker.sessionId, call.group.workDir, tracker.claimed, tracker.eventSeq, events)
+      if (status === 'completed' && tracker.observed) {
         const verified=bindExecutions(tracker.observed,events,tracker.claimed,tracker.eventSeq)
         if (verified.length) {
           execution ??= {sessionId:tracker.sessionId,turn:tracker.claimed,end:tracker.eventSeq,presented:[]}
@@ -765,10 +848,10 @@ export class DshMemberRunner implements MemberRunner {
         }
       }
     }
-    tracker.sink.finished(call.callId, { text, status, toolCalls: tracker.toolCalls, ...detail && { detail }, ...execution && {nativeTurn:execution} })
+    tracker.sink.finished(call.callId, { text, status, toolCalls: tracker.toolCalls, ...planUsage && {planUsage}, ...detail && { detail }, ...execution && {nativeTurn:execution} })
   }
 
-  private forget(tracker: Tracker) {
+  private forget(tracker: Tracker, keepLive = false) {
     tracker.lease?.close()
     tracker.lease = undefined
     if (tracker.steers.length) {
@@ -781,6 +864,8 @@ export class DshMemberRunner implements MemberRunner {
     }
     if (this.bySession.get(tracker.sessionId) === tracker) this.bySession.delete(tracker.sessionId)
     if (this.byCall.get(tracker.key) === tracker) this.byCall.delete(tracker.key)
+    // Live plan requests are cleared by the group engine after its terminal snapshot commits.
+    if (keepLive) return
     try { tracker.call.group.sessions.clearLive(tracker.call.callId) } catch (error) { this.options.logger?.warn('群成员回合的投递记录没清掉：%s', String(error)) }
   }
 
@@ -825,10 +910,23 @@ export class DshMemberRunner implements MemberRunner {
     try { answer = await lease.decide({ tool_name: call.name, tool_input: args, cwd: workdir, tool_use_id: call.callId }, call.signal) }
     catch { return { kind: 'deny', reason: '这一回合已经结束，命令没有执行。' } }
     if (tracker) {
+      if (tracker.call.planKey && this.readDenied(id!,tracker,call.name,call.arguments)) return {kind:'deny',reason:READ_ONLY_SCOPE}
       try { this.assertExperience(tracker) }
       catch { return {kind:'deny',reason:'群成员的经验授权已变化，命令未执行。'} }
     }
     if (answer.decision === 'deny') return { kind: 'deny', reason: answer.reason }
+    if (tracker?.call.planKey) {
+      // An approval can resolve after cancellation. Claim the exact attempt before
+      // executing so two tool calls, or a model retry, cannot run the same test.
+      const {group,callId} = tracker.call
+      const live = group.sessions.live(callId)
+      if (tracker !== this.bySession.get(id!) || !live || live.request !== tracker.request || live.performanceStarted) {
+        return {kind:'deny',reason:'本次性能测试已调用或回合已变化，请核对原回执。'}
+      }
+      try { group.sessions.setLive(callId,{...live,performanceStarted:true}) }
+      catch { return {kind:'deny',reason:'无法记录测试请求，操作未执行。'} }
+      tracker.approvedTest=call.callId
+    }
     return next()
   }
 }

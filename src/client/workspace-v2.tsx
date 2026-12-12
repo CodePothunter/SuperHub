@@ -871,23 +871,30 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
   const write = useV2Write()
   const [pickingStaff,setPickingStaff] = useState(false)
   const [pickedId,setPickedId] = useState('')
+  const [session,setSession] = useState('')
+  const [planFirst,setPlanFirst] = useState(false)
   const roster = useV2Read(pickingStaff ? staffPath(view.workspace.id) : undefined,isStaffView)
   const assigned = staff ?? roster.data?.members.find(m => m.id === pickedId)
   const available = view.sessions.filter(s => !s.closed && (!assigned || s.executor === 'dsh'))
   const existing = available.find(s => s.id === inSession)
+  const target = inSession || session
+  const canPlan = !assigned && (!target || available.some(s => s.id === target && s.engine === 'roster'))
+  const blocked = write.busy || !!inSession && !existing || !!pickedId && !assigned || planFirst && !canPlan
   return <V2Dialog title="新建工单" meta={existing?.title ?? view.workspace.name} close={close}><form onSubmit={async event => {
     const data = values(event)
+    if (blocked) return
     const title = field(data,'title')
     const sessionId = inSession || field(data,'session')
     const result = await write.post<Scoped & { order: V2Delegation }>(V2_ROOT + '/' + segment(view.workspace.id) + '/orders', {
       title, promise: field(data,'promise') || title, owner: assigned?.name ?? (field(data,'owner') || '接口人'), ...(assigned && {staffId:assigned.id}),
       ...(sessionId && {sessionId}),
+      ...(planFirst && {planFirst:true}),
     })
     if (result) await done(result.order)
   }}>
     <label>你想交办什么？<textarea name="title" required maxLength={500} placeholder="写下希望团队完成的事"/></label>
     <label>承诺结果<input name="promise" maxLength={8000} placeholder="可补充怎样才算完成"/></label>
-    {!staff && !inSession && available.length > 0 && <label>所属会话<select name="session" defaultValue=""><option value="">新建会话</option>
+    {!staff && !inSession && available.length > 0 && <label>所属会话<select name="session" value={session} onChange={e=>setSession(e.target.value)}><option value="">新建会话</option>
       {available.map(s => <option value={s.id} key={s.id}>{s.title}</option>)}</select></label>}
     <label>负责人<input key={assigned?.id ?? 'free'} name="owner" defaultValue={assigned?.name} readOnly={!!assigned} maxLength={160} placeholder="接口人"/></label>
     {!staff && (!existing || existing.executor === 'dsh') && <details className="v2-settings-fold" onToggle={e=>{if (e.currentTarget.open) setPickingStaff(true)}}>
@@ -895,8 +902,14 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
       {roster.data && (roster.data.members.length ? <label>指派幕僚<select value={pickedId} onChange={e=>setPickedId(e.target.value)}>
         <option value="">自行填写负责人</option>{roster.data.members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
         : <p>可在工作区的「幕僚」页邀请一位幕僚。</p>)}</details>}
+    {(canPlan || planFirst) && <fieldset>
+      <label className="v2-check"><input type="checkbox" checked={planFirst} onChange={e=>setPlanFirst(e.target.checked)}/>先看分工，确认后再派发</label>
+      {planFirst && (canPlan
+        ? <p role="status">本次只建单。请到「工单信息」打开「预览分工与预算」，核对后再启用。</p>
+        : <Issue text="请选用群聊并取消指定幕僚，或取消勾选后直接交办。"/>)}
+    </fieldset>}
     <Issue text={write.error}/>
-    <button className="v2-button primary" disabled={write.busy || !!inSession && !existing || !!pickedId && !assigned}>{write.busy ? '正在交办…' : '交给团队'}</button></form></V2Dialog>
+    <button className="v2-button primary" disabled={blocked}>{write.busy ? '正在创建…' : planFirst ? '只创建工单' : '交给团队'}</button></form></V2Dialog>
 }
 
 /** Every new conversation is a group of the owner, the liaison and the workspace's staff: there is no executor to choose. */

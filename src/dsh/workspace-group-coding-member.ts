@@ -172,7 +172,7 @@ export class CodingMemberRunner implements MemberRunner {
     const { tool } = this.options
     const subprocess = this.options.subprocess(), binary = this.options.executable()
     if (!subprocess || !binary) return { status: 'failed', text: '', detail: `当前宿主没有可用的 ${label(tool)}` }
-    const known = call.group.sessions.native(call.member.id, call.workOrderId)
+    const known = call.planKey ? undefined : call.group.sessions.native(call.member.id, call.workOrderId)
     const access = call.group.experience
     const selection = access && call.experience && (first ? call.experience
       : access.selectExperience({...call.experience.query, task: call.experience.query.task + '\n' + text,
@@ -199,11 +199,12 @@ export class CodingMemberRunner implements MemberRunner {
       try {
         const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(MEMBER_TURN_LIMIT_MS)])
         const inputs = await this.inputs(materials, signal)
+        if (call.planKey && call.group.canStart?.()===false) throw new Error('分工或权限已变化。')
         const history = resume ? known?.experience : undefined
         const seen = resume ? known?.experienceSeen : undefined
         const sent = selection ? experienceDelta(selection, seen) : []
         const prompt = selection ? experiencePrompt(selection, sent) + '\n\n' + body : body
-        const readOnly = lease?.readOnly ?? (!!call.workOrderId && !lease)
+        const readOnly = !!call.planKey || (lease?.readOnly ?? (!!call.workOrderId && !lease))
         let currentSession: string | undefined, submitting = false
         const current = () => {
           if (!readOnly && lease?.readOnly) throw new Error('工单已收窄为只读，请按新范围重启本轮。')
@@ -217,7 +218,7 @@ export class CodingMemberRunner implements MemberRunner {
           }
         }
         const rememberBinding = (session: string, taken = false) => {
-          if (run.controller.signal.aborted) return
+          if (call.planKey || run.controller.signal.aborted) return
           call.group.sessions.setMember(call.member.id, { kind: tool, cwd: call.group.workDir, session, workOrderId: call.workOrderId,
             ...((inputs?.length || run.scoped) && {inputScoped: true}),
             ...ownerReplayOnly && {ownerReplayOnly:true},

@@ -72,6 +72,8 @@ interface FollowupReceipt { kind: 'followup'; hash: string; reportId?: string }
 interface GroupSaid { kind: 'group-say'; query?: true; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
 type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupReceipt | GroupSaid | {kind: 'notice-read'; hash: string}
   | {kind: 'access-only'; hash: string}
+  | {kind: 'plan-claim'; hash: string; binding: string; published?: string; partials?: string[]}
+  | {kind: 'plan-call'; hash: string}
   | {kind: 'trace-edit'; hash: string; traceId: string; sessionId: string}
 /**
  * Work the liaison hands to a roster group (an assignment, a supplement, a staff order from the order form), saved in
@@ -441,6 +443,49 @@ function agreementToken(board:Board, order:V2Delegation) {
   return workspaceFingerprint([order.workspaceId,order.sessionId,order.id,order.generation,agreementTrace(board,order),
     board.agreements?.[order.id]?.at(-1),order.accessHistory?.length,order.permissionChangedAt,order.staffId,order.owner,order.boundary])
 }
+/** The scheduler's opaque attempts and calls never enter the public order projection.
+ * Index both identities so neither can be reused to charge a different counterpart. */
+function planRefs(board: Board, order: V2Delegation, key: string, callId: string) {
+  const scope = [order.workspaceId, order.sessionId, agreementTrace(board,order), order.id]
+  return {claim: 'plan-claim-' + workspaceFingerprint([...scope,key]), call: 'plan-call-' + workspaceFingerprint([...scope,callId])}
+}
+
+/** #83 owns both receipt and pickup. A queued or even charged handoff has not yet
+ * been picked up. Bind plan inputs to these transitions, never to reminder ticks. */
+function trackedPlanDependency(board: Board, order: V2Delegation): {token?:string;blocked?:string} {
+  if (board.orderMemory?.[order.id]?.length) return {blocked:'本单含个人记忆，请在原会话继续，或只用可共享的材料新建工单'}
+  let blocked: string | undefined
+  const tracked = (board.followups?.[order.id]?.commitments ?? []).flatMap(row => {
+    const track = row.condition?.tracking
+    if (!track) return []
+    const arrival = track.arrival
+    if (!track.stoppedAt && !blocked) {
+      if (arrival && !arrival.acceptedAt) blocked = '约定资料已收到，等待原负责人接手'
+      else if (!row.resolvedAt) blocked = '约定资料尚未收到，请在原工单核对到件'
+    }
+    return [[row.id,track.traceId,track.version,track.stoppedAt,row.resolvedAt,arrival?.requestId,arrival?.acceptedAt]]
+  })
+  return tracked.length ? {token:workspaceFingerprint(tracked),blocked} : {}
+}
+
+function planBinding(board: Board, order: V2Delegation) {
+  const {token} = trackedPlanDependency(board,order)
+  return workspaceFingerprint([agreementToken(board,order), sessionRecord(board,order.workspaceId,order.sessionId)?.lifecycleVersion,
+    board.decisions.filter(row => row.delegationId === order.id).map(row => [row.id,row.version]),...token ? [token] : []])
+}
+
+/** Accept only canonical planKey() identities. Alternate encodings cannot claim a second turn. */
+function planAttempt(key: string, orderId: string): {step:string; version:number} | undefined {
+  if (!key.startsWith('plan:')) return
+  try {
+    const tuple: unknown = JSON.parse(key.slice(5))
+    if (!Array.isArray(tuple) || tuple.length !== 4 || 'plan:' + JSON.stringify(tuple) !== key) return
+    const [order,version,step,attempt] = tuple
+    if (order === orderId && typeof step === 'string' && step.trim() &&
+        Number.isSafeInteger(version) && version > 0 && Number.isSafeInteger(attempt) && attempt > 0) return {step,version}
+  } catch { return }
+}
+
 function assertReading(board:Board, order:V2Delegation, reading?:Reading) {
   if (reading && reading.token !== agreementToken(board,order)) workspaceError(409,'工单约定、授权或对话分支已改变，请刷新后重试')
 }
@@ -1004,6 +1049,15 @@ export class WorkspaceV2Store {
     if (!row) return true
     const arrival = row.condition!.tracking!.arrival!
     return arrival.generation === order.generation && !arrival.acceptedAt && currentWait(this,order,row,this.waitAccess)
+  }
+
+  /** Only an enqueued #83 receipt can pick up an order while a plan owns it.
+   * chargeGroupCall still verifies authorization and atomically claims the receipt. */
+  isWaitHandoff(orderId:string, requestId?:string): boolean {
+    if (!requestId) return false
+    this.current()
+    const arrival = handoffFor(this.board.followups?.[orderId]?.commitments,requestId)?.condition?.tracking?.arrival
+    return !!arrival?.queuedAt && !arrival.claim && !arrival.acceptedAt
   }
 
   /** A budget claim is not proof of pickup. Only the runner can acknowledge that exact call. */
@@ -1932,6 +1986,113 @@ export class WorkspaceV2Store {
     })
   }
 
+  /** Link the immutable previous version, current agreement and new report in the publication transaction. */
+  private linkFinal(board: Board, workspaceId: string, sessionId: string, result: StoredResult): boolean {
+    const trace = board.dialogueTraces?.[sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+    const order = findDelegation(board,workspaceId,result.orderId)
+    if (order.generation !== finalGeneration(result) || (result.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace ||
+        order.sessionId !== result.sessionId || orderEnded(order) || order.paused) return false
+    // Search the read-only snapshot before cloning just the superseded record.
+    const prior = latestFinal(Object.values(this.board.resultNotices ?? {}), order.id, sessionId, trace)
+    if (prior && finalGeneration(prior)! >= order.generation) return false
+    const previous = prior && board.resultNotices?.[prior.id]
+    if (previous) {
+      previous.delivery ??= 1
+      previous.supersededBy = result.id
+      result.previous = previous.id
+    }
+    result.delivery = (previous?.delivery ?? 0) + 1
+    const agreement = board.agreements?.[order.id]?.findLast(a => a.traceId === trace && a.generation === order.generation)
+    if (agreement) result.agreementVersion = agreement.version
+    return true
+  }
+
+  planDependency(order: V2Delegation) {
+    this.current()
+    return trackedPlanDependency(this.board,order)
+  }
+
+  private activePlanOrder(workspaceId: string, orderId: string) {
+    this.current()
+    const order = orderRecord(this.board,workspaceId,orderId)
+    if (!order || order.deletedAt || order.paused || orderEnded(order) || trackedPlanDependency(this.board,order).blocked) return
+    const session = sessionRecord(this.board,workspaceId,order.sessionId)
+    if (!session || session.deletedAt || session.closed || !isRosterGroup(session) || !session.delegationIds.includes(orderId)) return
+    if (!this.board.workspaces.some(space => space.id === workspaceId && !workspaceArchived(space))) return
+    return order
+  }
+
+  /** The same checkpoint identity is used by regular engagement publication. */
+  private planCheckpointId(order: V2Delegation, checkpoint = 'final') {
+    const trace = agreementTrace(this.board,order)
+    return workspaceFingerprint([this.scope,order.sessionId,order.id,order.generation,checkpoint,...trace === INITIAL_WORKSPACE_TRACE ? [] : [trace]])
+  }
+
+  /** Caller has checked the actual step outputs. Never use a summary or a reviewer as a source of partial evidence. */
+  publishPlanPartial(result: StoredResult, key: string, callId: string, generation: number): boolean {
+    const source = planAttempt(key,result.orderId)
+    const version = Number(/:plan-([1-9]\d*)$/.exec(result.requestId ?? '')?.[1])
+    if (!source || !/^(?:work[1-9]\d*|perf|more)$/.test(source.step) || !Number.isSafeInteger(version) ||
+        source.version > version || result.kind !== 'partial' || result.delivery !== undefined || result.previous ||
+        result.supersededBy || result.requestId !== 'checkpoint:'+generation+':plan-'+version) return false
+    return this.publishPlanCheckpoint(result,key,callId,generation,'plan-'+version)
+  }
+
+  publishPlanResult(result: StoredResult, key: string, callId: string, generation: number): boolean {
+    if (finalGeneration(result) !== generation) return false
+    return this.publishPlanCheckpoint(result,key,callId,generation,'final')
+  }
+
+  /** Recovery may replay the same publication. Only a final links versions or changes the order's status. */
+  private publishPlanCheckpoint(result: StoredResult, key: string, callId: string, generation: number, checkpoint: string): boolean {
+    const {workspaceId,sessionId,orderId} = result
+    const order = this.activePlanOrder(workspaceId,orderId)
+    const final = checkpoint === 'final'
+    if (!order || order.generation !== generation || !final && order.reporting !== 'each' ||
+        result.incomplete || !result.text.trim() || !this.planClaimed(workspaceId,sessionId,orderId,key,callId)) return false
+    const trace = agreementTrace(this.board,order)
+    const id = this.planCheckpointId(order,checkpoint)
+    if ((result.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace || result.id !== id ||
+        result.version !== workspaceFingerprint([result.text,result.attachments])) return false
+    const {claim} = planRefs(this.board,order,key,callId)
+    const receipt = this.board.receipts[claim]
+    if (receipt?.kind !== 'plan-claim' || receipt.binding !== planBinding(this.board,order)) return false
+    const saved = this.board.resultNotices?.[id]
+    if (saved) {
+      const published = final ? receipt.published === id : receipt.partials?.includes(id)
+      return !!published && saved.version === result.version && saved.messageId === result.messageId
+    }
+    if (!final && this.board.resultNotices?.[this.planCheckpointId(order)]) return false
+    return this.commit((board, deliveries) => {
+      const current = board.receipts[claim]
+      const report = structuredClone(result)
+      if (current?.kind !== 'plan-claim' || current.published) return false
+      if (final) {
+        if (!this.linkFinal(board,workspaceId,sessionId,report)) return false
+        current.published = id
+        const job = findDelegation(board,workspaceId,orderId)
+        job.status = 'waiting'
+        job.reason = '交付材料已核对，待主人收单'
+      } else {
+        // Replanning may reuse a still-current input from the same generation.
+        ;(current.partials ??= []).push(id)
+      }
+      ;(board.resultNotices ??= {})[id] = report
+      deliveries.push(report)
+      return true
+    })
+  }
+
+  planWaiting(workspaceId: string, orderId: string, reason: string) {
+    const order = this.activePlanOrder(workspaceId,orderId)
+    if (!order || !reason.trim() || order.status === 'waiting' && order.reason === reason || this.board.resultNotices?.[this.planCheckpointId(order)]) return
+    this.commit(board => {
+      const job = findDelegation(board,workspaceId,orderId)
+      job.status = 'waiting'
+      job.reason = reason
+    })
+  }
+
   closeEngagement(id: string, result?: StoredResult, waitUntil?: string, waitForMember?: string, blocked?: string) {
     this.current()
     const saved = this.board.engagementJobs?.[id]
@@ -1940,23 +2101,7 @@ export class WorkspaceV2Store {
       const row = board.engagementJobs![id]!
       if (deletedReason(board, row.workspaceId, row.sessionId, row.orderId)) { row.done = true; return }
       if (result && !board.resultNotices?.[result.id]) {
-        if (finalGeneration(result)) {
-          const trace = board.dialogueTraces?.[row.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
-          const order = findDelegation(board, row.workspaceId, result.orderId)
-          if (order.generation !== finalGeneration(result) || (result.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace ||
-              order.sessionId !== result.sessionId || orderEnded(order) || order.paused) { row.done = true; return }
-          // Search the read-only snapshot before cloning just the superseded record.
-          const prior = latestFinal(Object.values(this.board.resultNotices ?? {}), order.id, row.sessionId, trace)
-          const previous = prior && board.resultNotices?.[prior.id]
-          if (previous) {
-            previous.delivery ??= 1
-            previous.supersededBy = result.id
-            result.previous = previous.id
-          }
-          result.delivery = (previous?.delivery ?? 0) + 1
-          const agreement=board.agreements?.[order.id]?.findLast(a=>a.traceId===trace && a.generation===order.generation)
-          if (agreement) result.agreementVersion=agreement.version
-        }
+        if (finalGeneration(result) && !this.linkFinal(board,row.workspaceId,row.sessionId,result)) { row.done = true; return }
         ;(board.resultNotices ??= {})[result.id] = result
         deliveries.push(result)
       }
@@ -2814,6 +2959,10 @@ export class WorkspaceV2Store {
           : newSession(workspace.id, title.slice(0,200), executorOf(body.executor))
         board.sessions.push(session)
       }
+      if (body.planFirst !== undefined && typeof body.planFirst !== 'boolean') return workspaceError(400, '请选择是否先确认分工')
+      if (body.planFirst === true && (!isRosterGroup(session) || staff || waiting)) {
+        return workspaceError(409, '先确认分工只适用于未点名、无需等待到件的群工单')
+      }
       // A verified connector condition must be durable in the same commit as its
       // destination. No start (including a roster handoff) exists before arrival.
       if (waiting) {
@@ -2833,7 +2982,10 @@ export class WorkspaceV2Store {
         if (requested !== undefined && this.checkDirectory(requested) !== session.directory) return workspaceError(400, GROUP_DIRECTORY)
         const delegation = makeDelegation(workspace, session.id, staff ? {...body,owner:staff.name} : body, this.turnLimit, session.directory, 'owner')
         if (staff) delegation.staffId = staff.id
-        if (staff || delegation.reporting) {
+        if (body.planFirst === true) {
+          delegation.status = 'waiting'
+          delegation.reason = '等待主人确认分工与预算'
+        } else if (staff || delegation.reporting) {
           ;(board.groupStarts ??= []).push({kind: 'order', requestId: 'staff-' + assignmentId('staff', mutation.id), workspaceId: workspace.id, sessionId: session.id,
             orderId: delegation.id, generation: delegation.reporting ? delegation.generation : undefined, staffId: staff?.id, handoff: assignHandoff(delegation.title, delegation.promise).replace(/。主人原话如下。$/, '。')})
         }
@@ -3128,11 +3280,21 @@ export class WorkspaceV2Store {
     return recorded
   }
 
+  /** This is an admission receipt only. A finished turn still needs its native result. */
+  planClaimed(workspaceId: string, sessionId: string, orderId: string, key: string, callId: string): boolean {
+    this.current()
+    const order = orderRecord(this.board,workspaceId,orderId)
+    if (!order || order.sessionId !== sessionId) return false
+    const {claim,call} = planRefs(this.board,order,key,callId)
+    const attempt = this.board.receipts[claim], receipt = this.board.receipts[call]
+    return attempt?.kind === 'plan-claim' && attempt.hash === call && receipt?.kind === 'plan-call' && receipt.hash === claim
+  }
+
   /**
    * One member call of a roster group on an order uses one turn of its budget. The refusal reason when the order cannot
    * take a call (finished, cancelled, paused, out of budget, or not this group's).
    */
-  chargeGroupCall(workspaceId: string, sessionId: string, orderId: string, requestId?:string, callId?:string): string | undefined {
+  chargeGroupCall(workspaceId: string, sessionId: string, orderId: string, requestId?:string, callId?:string, planKey?:string): string | undefined {
     this.current()
     const refusal = this.deletedReason(workspaceId, sessionId, orderId)
     if (refusal) return refusal
@@ -3140,6 +3302,16 @@ export class WorkspaceV2Store {
     if (!order || order.sessionId !== sessionId) return '这张工单不属于本群'
     if (this.board.workspaces.some(row => row.id === workspaceId && workspaceArchived(row))) return WORKSPACE_ARCHIVED
     if (orderEnded(order) || order.paused) return stoppedReason(order)
+    let plan: ReturnType<typeof planRefs> | undefined
+    if (planKey !== undefined) {
+      const waiting = trackedPlanDependency(this.board,order).blocked
+      if (waiting) return waiting
+      if (!this.activePlanOrder(workspaceId,orderId)) return '原群会话已变更，无法执行分工'
+      if (this.board.resultNotices?.[this.planCheckpointId(order)]) return '本版已交付，请提出新的修订要求后再分工'
+      if (!callId?.trim() || !planAttempt(planKey,orderId)) return '分工步骤或调用标识无效'
+      plan = planRefs(this.board,order,planKey,callId)
+      if (this.board.receipts[plan.claim] || this.board.receipts[plan.call]) return '这次分工已认领，请先核对执行回执'
+    }
     if (!order.remainingTurns) return BUDGET_USED
     if (requestId && (!this.mayTakeWait(order,requestId) ||
       handoffFor(this.board.followups?.[orderId]?.commitments,requestId)?.condition?.tracking?.arrival?.claim))
@@ -3148,6 +3320,10 @@ export class WorkspaceV2Store {
       const job = findDelegation(board, workspaceId, orderId)
       const row = requestId && handoffFor(board.followups?.[orderId]?.commitments,requestId)
       if (row && callId) row.condition!.tracking!.arrival!.claim = callId
+      if (plan) {
+        board.receipts[plan.claim] = {kind:'plan-claim',hash:plan.call,binding:planBinding(board,job)}
+        board.receipts[plan.call] = {kind:'plan-call',hash:plan.claim}
+      }
       job.remainingTurns--
       job.status = 'active'
       delete job.reason

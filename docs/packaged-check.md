@@ -78,7 +78,7 @@ node scripts/workspace-fact-matrix.mjs --sample Q18,Q20,D12,D13 --seed 93
 
 `SUMMARY` 按家族统计完成的样本，列出放行和拦截、接手和等待、执行和未知的分母与错误数。对照不符时退出 1。缺行、宿主故障或超时按未完成处理并退出 2。`--trace` 只新建文件，记录包摘要、种子、样本编号、统计和失败检查点。记录中不保存原文、宿主日志、身份凭据或用户路径。这组对照不计入真实模型和长期使用样本。
 
-PR 打包检查包含这 57 项，共 416 项。五个[联合流程](workspace-integrated-acceptance.md)沿用原计数。另用 `pnpm exec vitest run test/scheduled-connectors.test.ts -t receipt26` 覆盖两种派工方式、两种摘录范围和最初的五份记录，共 20 组。
+PR 打包检查包含这 57 项和 6 项[工单分工验收](workspace-plan.md)，共 422 项。五个[联合流程](workspace-integrated-acceptance.md)沿用原计数。另用 `pnpm exec vitest run test/scheduled-connectors.test.ts -t receipt26` 覆盖两种派工方式、两种摘录范围和最初的五份记录，共 20 组。
 
 ## 重启和变异检查
 
@@ -118,3 +118,7 @@ node scripts/packaged-check.mjs connectors
 ## 跨流程核对
 
 PR 检查在同一安装包上追加[命令退出状态对照](workspace-execution-proof.md)与[五项联合验收](workspace-integrated-acceptance.md)。两者使用真实 DSH 和本地固定响应。五项分别经过改约、报价到达、核价、双审超时恢复和经验撤回。命令统计一组，联合流程统计五组。失败、流程不足或脚本异常均阻止通过。
+
+## 按预算派工
+
+同一安装包还运行 `node scripts/workspace-plan-acceptance.mjs`。六组分别覆盖预算与只读预览、隔离提案重放、三支并行与双审、单并发排队、按实测值加测及停止单支、重启对账。实测用合成项目，核对命令、真实回执和用量。另用 `node scripts/workspace-plan-ui.mjs --host` 验证 1440、390 和 320 像素下的操作，用 `node scripts/workspace-plan-acceptance.mjs --benchmark 20` 比较四档。这两项不计入 PR 检查。

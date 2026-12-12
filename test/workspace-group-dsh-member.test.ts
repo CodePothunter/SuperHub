@@ -895,3 +895,112 @@ describe('DSH 成员与个人记忆', () => {
     expect(guard({ name: 'bash', agent: { id: t.sessionId }, arguments: { command: 'cat /brain/me.md /brain/goals.md; ls /brainstorm' } })).toBeUndefined()
   })
 })
+
+describe('计划步骤的原生回执', () => {
+  it('只统计当前回合的模型尝试与匹配成功的工具回执，重启后不会漏算前半段', async () => {
+    const t=setup(), {sink,finished,log}=sinkLog()
+    const call=t.call('live',{planKey:'attempt'})
+    await t.runner.run(call,sink)
+    const sessionId=t.host.prompts[0]!.sessionId
+    expect(sessionId).not.toBe(t.sessionId)
+    const agent=t.host.agents.get(sessionId)!
+    agent.status='running'
+    t.host.emit(sessionId,'assistant/message',{turn:0,message:{content:'历史回报'}})
+    t.host.turn(sessionId,t.host.prompts[0]!.requestId,(emit,turn) => {
+      emit('assistant/attempt',{turn})
+      emit('assistant/message',{turn,message:{content:'读取资料'}})
+      emit('tool/call',{turn,callId:'read1',name:'read'})
+      emit('tool/call',{turn,callId:'read1',name:'read'})
+      emit('tool/result',{turn,message:{toolCallId:'read1'}})
+      emit('tool/result',{turn,message:{toolCallId:'read1'}})
+      emit('tool/result',{turn,message:{toolCallId:'unknown'}})
+    },'')
+    t.runner.dispose()
+    t.host.emit(sessionId,'tool/call',{turn:1,callId:'read1',name:'read'})
+    t.host.emit(sessionId,'assistant/message',{turn:1,message:{content:'再核对'}})
+    t.host.emit(sessionId,'tool/call',{turn:1,callId:'read2',name:'read'})
+    t.host.emit(sessionId,'tool/result',{turn:1,message:{toolCallId:'read2',isError:true}})
+    t.host.emit(sessionId,'assistant/message',{turn:1,message:{content:'技术验证通过。'}})
+    t.host.emit(sessionId,'turn/end',{turn:1,reason:{kind:'completed'}})
+    const next=new DshMemberRunner(t.host.ctx,{scope:'brain'})
+    cleanups.push(()=>next.dispose())
+    await expect(next.reattach({...call,planKey:'different'},sink)).resolves.toBe(false)
+    await expect(next.reattach(call,sink)).resolves.toBe(true)
+    expect(log.filter(l=>l[0]==='tool')).toHaveLength(2)
+    expect(finished).toMatchObject([{text:'技术验证通过。',planUsage:{tools:2,calls:4,actions:1}}])
+  })
+
+  it('普通会话、分工及返回普通会话之间不沿用失去授权记录的原生历史', async () => {
+    const t=setup(), {sink}=sinkLog()
+    const original=memberSessionId('brain','w1','g1','res',t.dir,'d1')
+    t.sessions.setMember('res',{kind:'dsh',cwd:t.dir,session:original,inputScoped:true,workOrderId:'d1'})
+    await t.runner.run(t.call('before'),sink)
+    t.host.turn(original,t.host.prompts[0]!.requestId,()=>{})
+    await t.runner.run(t.call('step',{planKey:'step'}),sink)
+    const plan=t.host.prompts[1]!
+    expect(plan.sessionId).not.toBe(original)
+    t.host.turn(plan.sessionId,plan.requestId,()=>{})
+    await expect(t.runner.continue('step','再来一次',t.group)).rejects.toThrow()
+    await t.runner.run(t.call('after'),sink)
+    const current=t.host.prompts[2]!.sessionId
+    expect(current).not.toBe(plan.sessionId)
+    expect(current).not.toBe(original)
+  })
+
+  it('无需原生回报开关也能绑定确实成功的测试命令、文件版本及当前轮唯一的工具回执', async () => {
+    const project=temp()
+    const t=setup({tier:'full-access',project}), {sink,finished}=sinkLog()
+    writeFileSync(join(project,'perf.mjs'),'export const latency=4')
+    await t.runner.run(t.call('test',{planKey:'run',performanceFile:'perf.mjs'}),sink)
+    const {sessionId,requestId}=t.host.prompts[0]!
+    const args={command:'node --test perf.mjs'}
+    const tool={agent:t.host.agents.get(sessionId)!,name:'bash',arguments:args,callId:'test-1',signal:new AbortController().signal}
+    const emit=(name:string,data:unknown)=>t.host.emit(sessionId,name,data)
+    emit('user/message',{source:{kind:'user',rpcId:requestId}})
+    emit('turn/start',{turn:1})
+    emit('tool/call',{turn:1,name:'bash',callId:tool.callId,arguments:args})
+    await expect(t.host.preExecute(tool).result).resolves.toMatchObject({kind:'allow'})
+    const next=vi.fn(async()=>({isError:false,value:{kind:'foreground',exitCode:0,cwd:project,
+      timedOut:false,aborted:false,signal:null}}))
+    const execute=t.host.listeners['tools/execute']![0]!
+    await execute(tool,next)
+    await expect(execute(tool,next)).rejects.toThrow()
+    expect(next).toHaveBeenCalledOnce()
+    emit('tool/result',{turn:1,message:{toolCallId:tool.callId}})
+    emit('assistant/message',{turn:1,message:{content:'测试已通过。'}})
+    emit('turn/end',{turn:1,reason:{kind:'completed'}})
+    expect(finished[0]).toMatchObject({status:'completed',nativeTurn:{sessionId,turn:1,executions:[
+      {operation:'test',exit:0,version:expect.any(String)}]},planUsage:{calls:1,tools:1,actions:1}})
+  })
+
+  it('已授权的项目中一般研究仍只读。性能加测只接收约定的单个文件，过期后拒绝', async () => {
+    const project=temp()
+    const t=setup({tier:'full-access',project}), {sink}=sinkLog()
+    writeFileSync(join(project,'perf.mjs'),'export const latency=4')
+    const args={command:'node --test perf.mjs'}
+    await t.runner.run(t.call('work',{planKey:'first'}),sink)
+    let sessionId=t.host.prompts[0]!.sessionId
+    expect(sessionId).not.toBe(t.sessionId)
+    const run=(name='bash',input:Record<string,unknown>=args)=>t.host.preExecute({name,arguments:input,agent:t.host.agents.get(sessionId)!}).result
+    await expect(run('read')).resolves.toMatchObject({kind:'allow'})
+    await expect(run()).resolves.toMatchObject({kind:'deny'})
+    await expect(run('write')).resolves.toMatchObject({kind:'deny'})
+    t.host.turn(sessionId,t.host.prompts[0]!.requestId,()=>{})
+    let allowed=true
+    await t.runner.run(t.call('perf',{planKey:'second',performanceFile:'perf.mjs',group:{...t.group,canStart:()=>allowed}}),sink)
+    sessionId=t.host.prompts[1]!.sessionId
+    expect(sessionId).not.toBe(t.host.prompts[0]!.sessionId)
+    t.host.emit(sessionId,'user/message',{source:{kind:'user',rpcId:t.host.prompts[1]!.requestId}})
+    t.host.emit(sessionId,'turn/start',{turn:1})
+    await expect(run()).resolves.toMatchObject({kind:'allow'})
+    await expect(run()).resolves.toMatchObject({kind:'deny'})
+    for (const change of [{workdir:temp()},{run_in_background:true},{command:'node --test other.mjs'},{command:'node --test perf.mjs && echo x'}]) {
+      await expect(run('bash',{...args,...change})).resolves.toMatchObject({kind:'deny'})
+    }
+    allowed=false
+    await expect(run()).resolves.toMatchObject({kind:'deny'})
+    const next=vi.fn()
+    await expect(t.host.listeners['tools/execute']![0]!({agent:t.host.agents.get(sessionId),name:'bash',arguments:args,callId:'tc-1'},next)).rejects.toThrow()
+    expect(next).not.toHaveBeenCalled()
+  })
+})

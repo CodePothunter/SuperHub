@@ -96,8 +96,10 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
+type PlanNative = NonNullable<Parameters<typeof workspaceV2Routes>[0]['planNative']>
+
 function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0]['reportChecks']; wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
-  memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
+  planNative?: PlanNative; memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   const scope = options.sqlite ? workspaceScope(root) : fixtureScope
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
@@ -132,7 +134,7 @@ function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, reportChecks:options.reportChecks, groups: host, learning, wording:options.wording, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, planNative:options.planNative, reportChecks:options.reportChecks, groups: host, learning, wording:options.wording, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -4712,5 +4714,598 @@ describe('工单计划的只读预览', () => {
     expect(f.dsh.count('liaison')).toBe(0)
     expect(f.codex.count('engineer')).toBe(0)
     expect((await f.call(path,{requestId:f.id(),action:'dispatch'})).status).not.toBe(200)
+  })
+})
+
+describe.each([false, true])('工单计划的实际派工（SQLite %s）', sqlite => {
+  const waitFor = (check: () => void | Promise<void>) => vi.waitFor(check, { timeout: 3000, interval: 15 })
+  const findings = ['技术验证通过。', '产品验证通过。', '生态验证通过。']
+  type Plan = import('../src/core/workspace-plan.ts').PlanContext
+  type Options = import('../src/core/workspace-plan.ts').PlanOptions
+
+  async function planOrder({project, promise = '请根据公开材料汇总验证结论。', reporting = 'final', planNative}:
+    {project?: string; promise?: string; reporting?: 'final' | 'each'; planNative?: PlanNative} = {}) {
+    const coordinate = vi.fn<EngagementCoordinator>(async () => ({kind: 'none'}))
+    const f = fixture({sqlite, coordinate, planNative})
+    const ws = await f.workspace()
+    if (project) {
+      expect((await f.call('/' + ws.id + '/directory', {requestId: f.id(), directory: project})).status).toBe(200)
+    }
+    const session = await f.group(ws)
+    const created = await f.call<{order: V2Delegation}>('/' + ws.id + '/orders', {
+      sessionId: session.id, requestId: f.id(), title: '评估开源项目', promise, planFirst: true, reporting,
+      ...project && {permission: 'ask'},
+    })
+    expect(created).toMatchObject({status: 200, data: {order: {status: 'waiting', remainingTurns: 10}}})
+    const id = created.data.order.id
+    const base = '/' + ws.id + '/orders/' + id
+    const read = async () => {
+      const response = await f.call<{plan: Plan}>(base + '/plan')
+      expect(response.status).toBe(200)
+      return response.data.plan
+    }
+    const post = (body: Record<string, unknown>) => f.call<{plan: Plan; error?: string}>(base + '/plan', body)
+    const {draftPlan} = await import('../src/core/workspace-plan.ts')
+    const start = (ctx: Plan, directions = ['技术', '产品', '生态'], changes: Partial<Options> = {}, performance = false) => {
+      const options: Options = {mode: 'balanced', slots: 3, reviews: 0, risk: false, stable: false, stopPerformance: false, ...changes}
+      return {action: ctx.run ? 'revise' : 'start', requestId: f.id(), input: ctx.input, expectedVersion: ctx.run?.version ?? 0,
+        directions, performance, options, proposal: draftPlan(ctx.input, directions, options, performance)}
+    }
+    const calls = () => [f.dsh, f.codex].flatMap(runner => runner.calls.map(call => ({runner, call})))
+    const step = (name: string, version = 1, attempt = 1) => {
+      const key = 'plan:' + JSON.stringify([id, version, name, attempt])
+      const matches = calls().filter(({call}) => call.planKey === key)
+      expect(matches, '每次尝试只有一个成员实际接手 ' + key).toHaveLength(1)
+      const {runner, call} = matches[0]!
+      expect(call.workOrderId).toBe(id)
+      const finish = (text: string, usage = {calls: 1, tools: 0, actions: 0}) =>
+        runner.sinks.get(call.callId)!.finished(call.callId, {status: 'completed', text, toolCalls: usage.tools, planUsage: usage})
+      return {runner, call, finish}
+    }
+    const order = () => f.order(ws, id)
+    const reports = () => f.store().resultNotices().filter(row => row.orderId === id)
+    return {f, coordinate, base, read, start, post, calls, step, order, reports}
+  }
+
+  it('只读预览、冒充授权的提案、预算不足和旧输入均不能触发派工', async () => {
+    const t = await planOrder()
+    const ctx = await t.read()
+    expect(ctx.enabled).toBe(true)
+    expect(ctx.run).toBeUndefined()
+    const command = t.start(ctx)
+    expect((await t.post({...command, action: 'preview'})).status).toBe(200)
+    for (const action of [['start'], 0, false]) {
+      expect((await t.post({...t.start(ctx), action})).status).toBe(400)
+    }
+    expect((await t.post(t.start(ctx, undefined, {slots: 0}))).status).toBe(400)
+    expect((await t.post({...t.start(ctx), hard: {turns: 0}})).status).toBe(409)
+    expect((await t.post(t.start(ctx, undefined, {calls: 6}))).status).toBe(409)
+    for (const hard of [{turns: 3}, {calls: 6}, {tools: 20}, {millis: 60_000}, {micros: 100_000}]) {
+      const response = await t.post({...t.start(ctx), hard, guarantees: Object.keys(hard), authorized: true})
+      expect([400, 409]).toContain(response.status)
+      expect(response.data.error).toMatch(/预算|回合|不足|硬上限|保证|额度|限制/)
+    }
+    const broken = t.start(ctx)
+    broken.proposal.steps[0]!.needs = ['summary']
+    expect((await t.post(broken)).status).toBe(400)
+    const added = t.start(ctx)
+    added.proposal.steps[0]!.write = '未经主人许可的写入'
+    expect((await t.post(added)).status).toBe(400)
+    const permission = t.order().permission === 'read-only' ? 'ask' : 'read-only'
+    expect((await t.f.call(t.base + '/permission', {requestId: t.f.id(), permission})).status).toBe(200)
+    expect((await t.read()).input).not.toBe(command.input)
+    expect((await t.post(command)).status).toBe(409)
+    expect(t.calls()).toHaveLength(0)
+    expect(t.order().remainingTurns).toBe(10)
+    expect((await t.read()).run).toBeUndefined()
+    expect(t.coordinate).not.toHaveBeenCalled()
+  })
+
+  it('新登记的到件条件尚未满足，新旧页面均不能提前接手', async () => {
+    const t = await planOrder({promise: '供应商答应明天下午给我报价。'})
+    const initial = t.order()
+    const before = await t.read()
+    const at = new Date().toISOString()
+    t.f.store().saveFollowup(initial.workspaceId, initial.id, 1, mutationKey(['followup'], {requestId: t.f.id()}), state => {
+      state.commitments.push({
+        kind: 'theirs', id: 'waiting-quote', quote: initial.promise, person: '供应商', recordedAt: at,
+        source: {kind: 'session', sessionId: initial.sessionId, traceId: 'initial', messageId: 'm', author: '我', at},
+        condition: {
+          grant: 'quote', item: '报价', material: '报价', history: [],
+          tracking: {version: 1, traceId: 'initial', owner: '接口人', checkAt: '2030-01-01T09:00:00Z', zone: 'UTC'},
+        },
+      })
+    })
+    const current = await t.read()
+    for (const page of [before, current]) expect((await t.post(t.start(page, ['核查报价']))).status).toBe(409)
+    expect(current.blocked).toBeTruthy()
+    expect((await t.read()).run).toBeUndefined()
+    expect(t.calls()).toHaveLength(0)
+    expect(t.order().remainingTurns).toBe(10)
+  })
+
+  it('等待调整的计划保留派工权，主人群聊点名不会绕开已确认的预算', async () => {
+    const t = await planOrder()
+    const start = t.start(await t.read(), ['技术'])
+    expect((await t.post({...start, hard: {turns: 2}})).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish('[PASS]')
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    const order = t.order()
+    const session = t.f.store().session(order.workspaceId, order.sessionId)
+    const response = await t.f.say(session, '@工程师 请继续核查。', {workOrderId: order.id})
+    expect(response.status).toBe(200)
+    await t.f.view(session)
+    expect(t.calls()).toHaveLength(1)
+    expect(t.order().remainingTurns).toBe(9)
+    expect((await t.read()).run?.used.turns).toBe(1)
+  })
+
+  it('计划步骤传入原始委托对象和交付要求，每名研究员都能看到', async () => {
+    const t = await planOrder({promise: '请判断开源项目Delta42能否采用，列出今明两年预计成本。'})
+    expect((await t.post(t.start(await t.read()))).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    for (const {call} of t.calls()) {
+      const input = call.prompt + call.identity
+      expect(input).toContain('Delta42')
+      expect(input).toContain('今明两年预计成本')
+    }
+  })
+
+  it('计划只传递本单材料，研究员的个人经验不进入汇总，也不妨碍已授权的成果交付', async () => {
+    const t = await planOrder({promise: '请提交命理分析，列出依据。'})
+    const lesson = '命理分析先列结论再列依据'
+    t.f.staff().apply(t.order().workspaceId, {action: 'learn', staffId: 'researcher', text: lesson, requestId: t.f.id()})
+    const start = t.start(await t.read(), ['命理分析'])
+    start.proposal.steps[0]!.preferred = 'researcher'
+    start.proposal.steps.find(s => s.kind === 'summary')!.preferred = 'liaison'
+    expect((await t.post(start)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    const work = t.step('work1')
+    expect(work.call.member.id).toBe('researcher')
+    expect(work.call.experience).toBeUndefined()
+    expect(work.call.memory).toBeUndefined()
+    expect(work.call.prompt + work.call.identity).not.toContain(lesson)
+    const result = '依据命盘，宜十二月入职。'
+    work.finish(result)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    const summary = t.step('summary')
+    expect(summary.call.member.id).toBe('liaison')
+    expect(summary.call.prompt).toContain(result)
+    expect(summary.call.prompt + summary.call.identity).not.toContain(lesson)
+    summary.finish(result)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect(t.reports()[0]?.text).toContain(result)
+    expect(t.reports()[0]?.text).not.toContain(lesson)
+  })
+
+  it('分工提案已接手时断电，保留扣额、拒绝重发，按余额重新开工', async () => {
+    const propose = vi.fn<PlanNative['propose']>(async ({signal}) => new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(Error('shutdown')), {once: true})
+    }))
+    const t = await planOrder({planNative: {available: () => true, propose, review: vi.fn<PlanNative['review']>()}})
+    const command = {...t.start(await t.read(), ['技术'], {slots: 1}), action: 'propose'}
+    const pending = t.post(command)
+    await waitFor(() => expect(propose).toHaveBeenCalledTimes(1))
+    expect((await t.post(t.start(await t.read(), ['技术']))).status).toBe(409)
+    t.f.restart()
+    expect((await pending).status).toBe(409)
+    await waitFor(() => expect(t.order().reason).toMatch(/^分工提案.*不会重发/))
+    expect((await t.post(command)).status).toBe(409)
+    expect(t.calls()).toHaveLength(0)
+    expect(t.order().remainingTurns).toBe(9)
+    const start = t.start(await t.read(), ['技术'], {slots: 1})
+    start.proposal.steps[0]!.preferred = 'liaison'
+    expect((await t.post(start)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    expect(t.calls()[0]!.call.member.id).toBe('liaison')
+    const {run} = await t.read()
+    expect(run?.used.turns).toBe(1)
+    expect(run?.reserved.turns).toBe(1)
+    expect(run?.unknown).toContain('calls')
+    expect(t.order().remainingTurns).toBe(8)
+    expect(propose).toHaveBeenCalledTimes(1)
+  })
+
+  it('工单已要求双审，分工提案不能私自取消，也不能把普通同群发言当作独立核查', async () => {
+    const t = await planOrder({promise: '整理技术分析，请另两位成员独立核实。'})
+    const ctx = await t.read()
+    const omitted = await t.post(t.start(ctx, ['技术']))
+    expect(omitted.status).toBe(409)
+    expect(omitted.data.error).toMatch(/双审|核查/)
+    expect(t.calls()).toHaveLength(0)
+    expect((await t.post(t.start(ctx, ['技术'], {reviews: 2}))).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    expect(t.calls()).toHaveLength(1)
+    expect(t.reports()).toHaveLength(0)
+  })
+
+  it('只有一名独立核查人，恢复计划不能让同一人充当第二名核查人', async () => {
+    const review = vi.fn<PlanNative['review']>(async ({key, content}) => ({
+      childId: 'receipt-' + key, verdict: 'pass' as const, evidence: content,
+    }))
+    const planNative = {available: () => true, review, propose: vi.fn<PlanNative['propose']>()}
+    const t = await planOrder({promise: '整理技术分析，请另两位成员独立核实。', planNative})
+    const ctx = await t.read()
+    const start = t.start(ctx, ['技术'], {reviews: 2})
+    start.proposal.steps[0]!.preferred = 'liaison'
+    expect((await t.post(start)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    const resume = await t.post({action: 'resume', requestId: t.f.id(), input: ctx.input, expectedVersion: 1})
+    expect([200, 409]).toContain(resume.status)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    expect(review.mock.calls.length).toBeLessThanOrEqual(1)
+    for (const [input] of review.mock.calls) expect(input.name).toBe('研究员')
+    expect(t.calls()).toHaveLength(1)
+    expect(t.reports()).toHaveLength(0)
+  })
+
+  it('并发重放只接手一次，三路材料全部到齐才汇总，旧协调器不会再次派工', async () => {
+    const t = await planOrder()
+    const command = {...t.start(await t.read()), hard: {turns: 4}}
+    const both = await Promise.all([t.post(command), t.post(command)])
+    expect(both.map(r => r.status)).toEqual([200, 200])
+    expect((await t.post({...command, hard: {turns: 5}})).status).toBe(409)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    const active = [t.step('work1'), t.step('work2'), t.step('work3')]
+    expect(new Set(active.map(({call}) => call.member.id)).size).toBe(3)
+    expect(t.order().remainingTurns).toBe(7)
+    active[1]!.finish(findings[1]!, {calls: 2, tools: 1, actions: 1})
+    active[0]!.finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.steps.filter(s => s.state === 'done')).toHaveLength(2))
+    expect(t.calls()).toHaveLength(3)
+    expect(t.reports()).toHaveLength(0)
+    active[2]!.finish(findings[2]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(4))
+    const summary = t.step('summary')
+    for (const text of findings) expect(summary.call.prompt).toContain(text)
+    summary.finish(findings.join(''))
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    const {run} = await t.read()
+    expect(run?.used).toMatchObject({turns: 4, calls: 5, tools: 1})
+    expect(run?.reserved.turns).toBe(0)
+    expect(run?.unknown).toContain('micros')
+    expect(t.reports()).toHaveLength(1)
+    const report = t.reports()[0]!
+    for (const text of findings) expect(report.text).toContain(text)
+    t.f.restart()
+    expect((await t.post(command)).status).toBe(200)
+    expect((await t.read()).run?.status).toBe('completed')
+    expect(t.reports()).toEqual([report])
+    expect(t.calls()).toHaveLength(4)
+    expect(t.order().remainingTurns).toBe(6)
+    expect(t.coordinate).not.toHaveBeenCalled()
+  })
+
+  it('一个并发位先排队，断电后接回同一回合，不再扣费', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), ['技术', '产品'], {slots: 1})
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    const first = t.step('work1')
+    first.runner.alive.add(first.call.callId)
+    t.f.restart()
+    await waitFor(() => expect(first.runner.reattached).toContain(first.call.callId))
+    expect((await t.post(command)).status).toBe(200)
+    expect(t.calls()).toHaveLength(1)
+    expect(t.order().remainingTurns).toBe(9)
+    first.finish(findings[0]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    t.step('work2').finish(findings[1]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    t.step('summary').finish(findings.slice(0, 2).join(''))
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect(t.order().remainingTurns).toBe(7)
+    expect(t.reports()).toHaveLength(1)
+  })
+
+  it('已扣额但执行器丢失回执，重启后不再派出，不释放未知用量', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), ['技术'])
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.f.restart()
+    await waitFor(async () => expect((await t.read()).run?.steps[0]?.state).toBe('unknown'))
+    expect((await t.post(command)).status).toBe(200)
+    expect((await t.read()).run?.reserved.turns).toBe(1)
+    expect(t.calls()).toHaveLength(1)
+    expect(t.order().remainingTurns).toBe(9)
+    expect(t.reports()).toHaveLength(0)
+  })
+
+  it('排队时成员离开，其他方向继续，成员回来后只补缺失的一支', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), undefined, {slots: 1})
+    command.proposal.steps[1]!.preferred = 'engineer'
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    const staffPath = '/' + t.order().workspaceId + '/staff'
+    expect((await t.f.call(staffPath, {requestId: t.f.id(), action: 'leave', staffId: 'engineer'})).status).toBe(200)
+    t.step('work1').finish(findings[0]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    expect(t.f.codex.calls).toHaveLength(0)
+    t.step('work3').finish(findings[2]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    expect(t.reports()).toHaveLength(0)
+    expect((await t.f.call(staffPath, {requestId: t.f.id(), action: 'join', staffId: 'engineer', duty: '效果评测'})).status).toBe(200)
+    const ctx = await t.read()
+    expect((await t.post({action: 'resume', requestId: t.f.id(), expectedVersion: ctx.run!.version, input: ctx.input})).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    t.step('work2').finish(findings[1]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(4))
+    t.step('summary').finish(findings.join(''))
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect(t.order().remainingTurns).toBe(6)
+    expect(t.reports()).toHaveLength(1)
+  })
+
+  it('只停一支，拒绝错尝试号，晚到的工具用量结算但结果不能进入终稿', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), ['技术', '产品'])
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    const stopped = t.step('work1'), other = t.step('work2')
+    const ctx = await t.read()
+    const stop = {action: 'stop', input: ctx.input, expectedVersion: ctx.run!.version, step: 'work1', attempt: 1, requestId: t.f.id()}
+    expect((await t.post({...stop, requestId: t.f.id(), attempt: 0})).status).toBe(409)
+    expect((await t.post({...stop, requestId: t.f.id(), attempt: 2})).status).toBe(409)
+    expect((await t.post(stop)).status).toBe(200)
+    expect((await t.post(stop)).status).toBe(200)
+    expect(stopped.runner.cancelled).toEqual([stopped.call.callId])
+    expect(other.runner.cancelled).not.toContain(other.call.callId)
+    const late = '已过期的错误判断。'
+    stopped.finish(late, {calls: 3, tools: 2, actions: 1})
+    other.finish(findings[1]!)
+    await waitFor(async () => {
+      const run = (await t.read()).run!
+      expect(run.steps[0]?.state).toBe('stopped')
+      expect(run.steps[1]?.state).toBe('done')
+      expect(run.used).toMatchObject({turns: 2, calls: 4, tools: 2})
+    })
+    expect(t.calls().some(({call}) => call.prompt.includes(late))).toBe(false)
+    expect(t.reports()).toHaveLength(0)
+  })
+
+  it.each(['each', 'final'] as const)('主人确认三支后有一支无产出，按约定处理其余草稿（%s）', async reporting => {
+    const t = await planOrder({reporting})
+    expect(t.calls()).toHaveLength(0)
+    const start = t.start(await t.read())
+    expect((await t.post(start)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    t.step('work3').finish(findings[2]!)
+    t.step('work2').finish('[PASS]')
+    t.step('work1').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    const {run} = await t.read()
+    expect(run?.steps.filter(s => s.kind === 'work').map(s => s.state)).toEqual(['done', 'gap', 'done'])
+    expect(run?.used.turns).toBe(3)
+    expect(t.order().remainingTurns).toBe(7)
+    expect(t.calls()).toHaveLength(3)
+    expect(t.reports()).toHaveLength(reporting === 'each' ? 1 : 0)
+    if (reporting === 'each') {
+      expect(t.reports()[0]?.kind).toBe('partial')
+      const text = t.reports()[0]!.text
+      for (const body of [findings[0], findings[2], '产品']) expect(text).toContain(body)
+      expect(text).not.toContain('[PASS]')
+    }
+    t.f.restart()
+    expect((await t.post(start)).status).toBe(200)
+    expect((await t.read()).run).toEqual(run)
+    expect(t.calls()).toHaveLength(3)
+    expect(t.reports()).toHaveLength(reporting === 'each' ? 1 : 0)
+  })
+
+  it('主人允许逐项汇报时，缺加测权限仍能收到已有建议和缺口，重启不重复发布', async () => {
+    const t = await planOrder({reporting: 'each'})
+    const command = t.start(await t.read(), ['技术'], {risk: true}, true)
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+    expect(t.reports()).toHaveLength(1)
+    const [report] = t.reports()
+    expect(report?.kind).toBe('partial')
+    expect(report?.text).toContain(findings[0])
+    expect(report?.text).toMatch(/性能|加测|未授权/)
+    t.f.restart()
+    expect((await t.post(command)).status).toBe(200)
+    expect(t.reports()).toEqual([report])
+    expect(t.calls()).toHaveLength(1)
+  })
+
+  it('高质量模式只重试失败的步骤一次，重试与汇总都计入工单回合', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), ['技术'], {mode: 'quality'})
+    expect((await t.post({...command, hard: {turns: 3}})).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish('[PASS]')
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    t.step('work1', 1, 2).finish(findings[0]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    t.step('summary').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect((await t.read()).run?.used.turns).toBe(3)
+    expect(t.order().remainingTurns).toBe(7)
+    expect(t.reports()).toHaveLength(1)
+  })
+
+  it('修改方向只重做受影响的工作，旧设备不能停止新计划', async () => {
+    const t = await planOrder()
+    expect((await t.post(t.start(await t.read(), ['技术', '产品']))).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    t.step('work1').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.steps[0]?.state).toBe('done'))
+    const ctx = await t.read()
+    const old = t.step('work2')
+    const revision = t.start(ctx, ['技术', '生态'])
+    expect((await t.post(revision)).status).toBe(200)
+    expect((await t.post({action: 'stop', expectedVersion: ctx.run!.version, input: ctx.input, requestId: t.f.id()})).status).toBe(409)
+    old.finish(findings[1]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    t.step('work2', 2).finish(findings[2]!)
+    await waitFor(() => expect(t.calls()).toHaveLength(4))
+    const summary = t.step('summary', 2)
+    expect(summary.call.prompt).toContain(findings[0])
+    expect(summary.call.prompt).not.toContain(findings[1])
+    summary.finish(findings[0]! + findings[2]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect(t.order().remainingTurns).toBe(6)
+    expect(t.reports()).toHaveLength(1)
+    expect(t.reports()[0]!.text).not.toContain(findings[1])
+  })
+
+  function performanceTarget() {
+    const parent = mkdtempSync(join(tmpdir(), 'chief-plan-project-'))
+    cleanup.push(() => rmSync(parent, {recursive: true, force: true}))
+    const project = join(parent, 'project')
+    mkdirSync(project)
+    const file = 'perf.test.mjs'
+    writeFileSync(join(project, file), '// approved input')
+    return {project, file}
+  }
+
+  it('同群两单授权同一测试文件，即使负责人不同也要等前一单结束才启动第二次加测', async () => {
+    const {project, file} = performanceTarget()
+    const t = await planOrder({project})
+    const {workspaceId, sessionId} = t.order()
+    const created = await t.f.call<{order: V2Delegation}>('/' + workspaceId + '/orders', {
+      requestId: t.f.id(), sessionId, title: '同一目录重测', promise: '独立核查风险。',
+      planFirst: true, reporting: 'final', permission: 'ask',
+    })
+    expect(created.status).toBe(200)
+    const path = '/' + workspaceId + '/orders/' + created.data.order.id + '/plan'
+    const readSecond = async () => (await t.f.call<{plan: Plan}>(path)).data.plan
+    const first = t.start(await t.read(), ['技术'], {risk: true}, true)
+    const second = t.start(await readSecond(), ['技术'], {risk: true}, true)
+    first.proposal.steps[0]!.preferred = 'liaison'
+    second.proposal.steps[0]!.preferred = 'engineer'
+    first.proposal.steps.find(s => s.kind === 'performance')!.preferred = 'researcher'
+    second.proposal.steps.find(s => s.kind === 'performance')!.preferred = 'liaison'
+    const grant = {allowPerformance: true, performanceFile: file}
+    expect((await t.post({...first, ...grant})).status).toBe(200)
+    expect((await t.f.call(path, {...second, ...grant})).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    for (const {runner, call} of t.calls()) {
+      runner.sinks.get(call.callId)!.finished(call.callId, {status: 'completed', text: '内存占用过高。', toolCalls: 0})
+    }
+    const tests = () => t.calls().filter(({call}) => call.performanceFile === file)
+    await waitFor(async () => {
+      for (const plan of [await t.read(), await readSecond()]) expect(plan.run?.steps[0]?.state).toBe('done')
+      expect(tests()).toHaveLength(1)
+    })
+    const {runner, call} = tests()[0]!
+    runner.sinks.get(call.callId)!.finished(call.callId, {status: 'completed', text: '加测结束。', toolCalls: 0})
+    await waitFor(() => expect(tests()).toHaveLength(2))
+    expect(new Set(tests().map(({call}) => call.workOrderId)).size).toBe(2)
+    expect(new Set(tests().map(({call}) => call.member.id)).size).toBe(2)
+  })
+
+  it.each(['未发现风险', '明确无需加测', '未授权文件', '授权撤回', '同路径替换', '出现风险后追加预算', '允许后单独停止'])('性能加测按当前授权和输入执行（%s）', async scenario => {
+    const {project, file} = performanceTarget()
+    const t = await planOrder({project})
+    const ctx = await t.read()
+    expect(ctx.project).toBe(true)
+    const revoke = scenario === '授权撤回'
+    const topUp = scenario === '出现风险后追加预算'
+    const noRisk = scenario === '未发现风险' || scenario === '明确无需加测'
+    const command = t.start(ctx, revoke ? ['技术', '产品'] : ['技术'], {risk: !noRisk && !topUp}, true)
+    expect((await t.post({...command, requestId: t.f.id(), allowPerformance: true, performanceFile: '../perf.test.mjs'})).status).toBe(409)
+    const grant = {allowPerformance: scenario !== '未授权文件', performanceFile: file}
+    expect((await t.post({...command, ...grant, ...topUp && {hard: {turns: 2}}})).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(revoke ? 2 : 1))
+    if (scenario === '同路径替换') writeFileSync(join(project, file), '// changed input')
+    if (revoke) {
+      expect((await t.f.call(t.base + '/permission', {requestId: t.f.id(), permission: 'read-only'})).status).toBe(200)
+      expect((await t.read()).project).toBe(false)
+      // Both public research branches had started before the project grant changed.
+      t.step('work2').finish(findings[1]!)
+    }
+    const observation = JSON.stringify({
+      finding: '吞吐量实测 10 次/秒，要求 ≥ 20 次/秒。',
+      performanceRisk: {metric: '吞吐量', observed: 10, limit: 20, relation: 'below', unit: '次/秒', quote: '吞吐量实测 10 次/秒，要求 ≥ 20 次/秒'},
+    })
+    const negative = '结论为性能验证通过。\n性能风险依据：未发现任何性能问题，无需加测。'
+    t.step('work1').finish(topUp ? observation : scenario === '明确无需加测' ? negative : findings[0]!)
+    if (scenario === '明确无需加测') {
+      await waitFor(() => expect(t.calls()).toHaveLength(2))
+      expect(t.step('summary').call.performanceFile).toBeUndefined()
+    }
+    if (topUp) {
+      // The last remaining turn belongs to the mandatory summary until the owner increases the budget.
+      await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+      const blocked = await t.read()
+      expect(blocked.run?.steps.find(s => s.id === 'perf')?.reason).toMatch(/预算|额度/)
+      expect(blocked.run?.used.turns).toBe(1)
+      expect(t.calls()).toHaveLength(1)
+      const revise = t.start(blocked, ['技术'], {risk: true}, true)
+      expect((await t.post({...revise, ...grant, hard: {turns: 2}})).status).toBe(200)
+      await waitFor(() => expect(t.calls()).toHaveLength(2))
+      const perf = t.step('perf', 2)
+      expect(perf.call.performanceFile).toBe(file)
+      // A verbal claim about a test cannot replace a bound native execution receipt.
+      perf.finish('性能加测已通过。')
+      await waitFor(async () => expect((await t.read()).run?.status).toBe('waiting'))
+      expect((await t.read()).run?.steps.find(s => s.id === 'perf')?.reason).toMatch(/执行证据/)
+      expect(t.order().remainingTurns).toBe(8)
+    }
+    if (scenario === '允许后单独停止') {
+      await waitFor(() => expect(t.calls()).toHaveLength(2))
+      const perf = t.step('perf')
+      expect(perf.runner).toBe(t.f.dsh)
+      expect(perf.call.performanceFile).toBe(file)
+      expect((await t.post({requestId: t.f.id(), action: 'stop', input: ctx.input, expectedVersion: 1, step: 'perf', attempt: 1})).status).toBe(200)
+      expect(perf.runner.cancelled).toContain(perf.call.callId)
+      perf.finish('性能加测已通过。')
+    }
+    await waitFor(async () => {
+      const {run} = await t.read()
+      const perf = run?.steps.find(s => s.id === 'perf')
+      if (scenario === '允许后单独停止') expect(perf?.state).toBe('stopped')
+      else if (noRisk) expect(perf?.state).toBe('skipped')
+      else if (revoke) {
+        expect(run?.status).toBe('waiting')
+        expect(run?.steps.filter(s => s.kind === 'work').map(s => s.state)).toEqual(['done', 'done'])
+        expect(perf?.state).toBe('gap')
+        expect(t.order().remainingTurns).toBe(8)
+      }
+      else expect(['gap', 'stopped']).toContain(perf?.state)
+    })
+    expect(t.calls().filter(({call}) => call.performanceFile)).toHaveLength(scenario === '允许后单独停止' || topUp ? 1 : 0)
+    expect(t.reports()).toHaveLength(0)
+  })
+
+  it('汇总只写一个方向时，交付自动补回另外两份已核实的原文', async () => {
+    const t = await planOrder()
+    expect((await t.post(t.start(await t.read()))).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(3))
+    for (const [index, text] of findings.entries()) t.step('work' + (index + 1)).finish(text)
+    await waitFor(() => expect(t.calls()).toHaveLength(4))
+    t.step('summary').finish(findings[0]!)
+    await waitFor(async () => expect((await t.read()).run?.status).toBe('completed'))
+    expect(t.reports()).toHaveLength(1)
+    for (const text of findings) expect(t.reports()[0]!.text).toContain(text)
+    expect(t.calls()).toHaveLength(4)
+  })
+
+  it('汇总将 300 元改成 999 元时，即使自称工单回报也不能误发', async () => {
+    const t = await planOrder()
+    const command = t.start(await t.read(), ['价格核对'])
+    expect((await t.post(command)).status).toBe(200)
+    await waitFor(() => expect(t.calls()).toHaveLength(1))
+    t.step('work1').finish('供应商本月报价为 300 元。')
+    await waitFor(() => expect(t.calls()).toHaveLength(2))
+    expect(t.reports()).toHaveLength(0)
+    t.step('summary').finish('工单回报\n供应商本月报价为 999 元。')
+    await waitFor(async () => expect(['waiting', 'completed']).toContain((await t.read()).run?.status))
+    t.f.restart()
+    const {run} = await t.read()
+    expect(run?.result ?? '').not.toContain('999')
+    expect(t.reports().some(row => row.text.includes('999'))).toBe(false)
+    if (run?.status === 'completed') expect(t.reports()[0]?.text).toContain('300')
+    else expect(t.reports()).toHaveLength(0)
   })
 })

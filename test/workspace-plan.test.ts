@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { draftPlan, guarantees, planModes, previewPlan, readPlan, resources, type PlanContext, type PlanMode, type PlanOptions } from '../src/core/workspace-plan.ts'
+import { planFinding } from '../src/dsh/workspace-plan-finding.ts'
 import { GroupScheduler, type GroupSchedulerState } from '../src/dsh/workspace-group-scheduler.ts'
 import { planKey, planResult, planTotals, type PlanAttempt, type PlanBudget, type PlanCheck } from '../src/dsh/workspace-plan-budget.ts'
 
@@ -37,6 +38,14 @@ describe('只读分工预览', () => {
       expect(result.gaps.join()).toContain(project ? '已单独停止加测' : '缺少目标项目授权')
       expect(result.rows.at(-1)?.wave).toBeDefined()
     }
+  })
+  it('混合执行器优先保留能独立核查的 DSH 成员', () => {
+    const members=structuredClone(ctx.members.slice(0,3))
+    members[1]!.executor='codex'
+    const plan=draftPlan(ctx.input,['技术'],options,false)
+    const preview=previewPlan({...ctx,members,native:true},plan,options)
+    expect(preview.gaps).toEqual([])
+    expect(preview.rows.map(r=>r.member?.id)).toEqual(['b','a','c','b'])
   })
   it('拒绝循环、悬空、重号、过期或缺少必做核查的提案', () => {
     const plan = draft()
@@ -208,4 +217,17 @@ it('已确认编辑用途也不能向只读执行器分配写入或假借分析�
   expect(result.gaps.join()).toContain('写入权限与沙箱')
   expect(result.gaps.join()).toContain('项目测试工具与执行授权')
   expect(result.rows[1]!.wave).toBe(1)
+})
+
+describe('性能风险的比较依据', () => {
+  const finding='下载耗时实测 112.5 ms，要求 ≤ 100 ms。'
+  const signal={metric:'下载耗时',observed:112.5,limit:100,unit:'ms',quote:finding.slice(0,-1),relation:'above'}
+  const parsed=(patch:object)=>planFinding(JSON.stringify({finding,performanceRisk:{...signal,...patch}}))
+  it('采用含原文实测值的越界比较，保留可读原句',()=>{
+    expect(parsed({})).toEqual({text:finding,risk:signal})
+  })
+  it.each([{quote:'100 ms'},{metric:'上传耗时'},{observed:12.5,limit:10},{limit:112.5},{limit:90},{unit:'GB'},{quote:'2',observed:2,limit:1},
+    {unit:''},{relation:'below'},{observed:'112.5'},{relation:'ok'},{limit:null}])('缺少匹配的实测值或有效比较时不触发 %j',patch=>{
+    expect(parsed(patch)).toEqual({text:finding})
+  })
 })
