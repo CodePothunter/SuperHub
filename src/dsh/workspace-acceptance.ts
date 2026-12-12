@@ -1,4 +1,5 @@
 import type { Llm, ModelSelection } from './ports.ts'
+import { withinDeadline } from './workspace-deadline.ts'
 
 /** What the liaison checks one turn's results against. */
 export interface AcceptanceInput {
@@ -50,7 +51,7 @@ const SYSTEM = '你是 SuperHub 的接口人。主人把一张工单交给你，
 
 /** Review with the liaison's own model through the host's one-shot model service. */
 export function llmAcceptanceReviewer(llm: () => Llm | undefined, model: () => ModelSelection | undefined): AcceptanceReviewer {
-  return async (input, signal) => {
+  return (input, signal) => withinDeadline(signal, async () => {
     const port = llm(), selection = model()
     if (!port?.stream || !selection) throw new Error('没有可用的验收模型')
     const prompt = JSON.stringify({工单: input.title, 结果约定: input.promise, 主人原话: input.original.slice(0, ORIGINAL_LIMIT),
@@ -69,5 +70,5 @@ export function llmAcceptanceReviewer(llm: () => Llm | undefined, model: () => M
     const verdict = parseAcceptance(text)
     if (!verdict) throw new Error('验收答复无法解析')
     return verdict
-  }
+  })
 }

@@ -2,6 +2,7 @@
  * 第 4 阶段：工作区群聊接到路由与工单上（新会话都是群、接口人交办进群、主人的话立即送到在干活的成员、验收、叫停、档位、审批）。
  * 成员运行器全是替身，不起真实的 DSH 会话或 Codex。
  */
+import type {WordingReviewer} from '../src/dsh/workspace-wording.ts'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -31,6 +32,12 @@ import type { ExperienceEvidence } from '../src/core/workspace-experience.ts'
 import { createExperienceLearning, type ExperienceLearning } from '../src/dsh/workspace-experience-learning.ts'
 import type { Llm } from '../src/dsh/ports.ts'
 import type { MemoryOwnerSource } from '../src/core/personal-memory.ts'
+
+// These are the independent human labels and original messages used by the packaged DSH probe.
+interface SemanticCase {
+  name:string; expect:boolean; words:string; first:string; reply:string; final:string; quote?:string|null; content?:string
+}
+const {semantic}: {semantic:SemanticCase[]} = await import(new URL('../scripts/workspace-semantic-acceptance.mjs',import.meta.url).href)
 
 const scope = 'brain-g'
 const fixtureScope = scope
@@ -84,7 +91,7 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   const scope = options.sqlite ? workspaceScope(root) : fixtureScope
@@ -120,7 +127,7 @@ function fixture(options: { agreementReader?: AgreementReader; sqlite?: boolean;
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, wording:options.wording, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -1558,6 +1565,40 @@ describe('验收：工单批次落地后接口人按约定核对', () => {
 describe('工单交付提醒：成员在群里交出成果', () => {
   const notices = (f: ReturnType<typeof fixture>) => f.call<ResultNoticeList>('/../notices')
 
+  describe('#82 阶段回报', () => {
+    it.each([
+      ['deliver',false], ['deliver',true], ['continue',false], ['continue',true],
+    ] as const)('%s 只能发布有依据的部分结论（结论正确 %s）',async (kind,correct) => {
+      const conclusion = correct ? '甲方案验收未通过。' : '甲方案验收通过。'
+      let evaluated = false
+      const f = fixture({coordinate:async ({turn}) => {
+        if (turn !== 'member') return {kind:'none'}
+        evaluated = true
+        return kind === 'deliver' ? {kind,final:false,checkpoint:'first',text:conclusion} :
+          {kind,checkpoint:'first',report:conclusion,text:'继续复核验收记录。',memberIds:['researcher']}
+      }})
+      const ws = await f.workspace()
+      const {session,delegation} = f.route().assign('stages','按阶段汇报两项验收结果。',undefined,ws.id,undefined,
+        {title:'方案验收',promise:'逐项核对'},'researcher',undefined,undefined,undefined,undefined,'milestone')
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+      f.dsh.answer('researcher','甲方案验收未通过。乙方案验收通过。',false)
+      await vi.waitFor(()=> {
+        expect(evaluated).toBe(true)
+        expect(f.store().pendingEngagement()).toEqual([])
+      })
+      const rows = (await notices(f)).data.items.filter(row=>row.orderId===delegation.id)
+      if (correct) {
+        expect(rows).toMatchObject([{kind:'partial'}])
+        const detail = await f.call<{text:string}>('/notices/'+rows[0]!.id,undefined,true)
+        expect(detail.data.text.split('**核对记录**')[0]!.trim()).toBe(conclusion)
+      } else {
+        expect(rows).toEqual([])
+        const messages = (await f.view(session)).data.messages
+        expect(messages.some(row=>row.author==='接口人' && row.text.startsWith(conclusion))).toBe(false)
+      }
+    })
+  })
+
   it.each(['缺文件','无核查服务','改写遗漏要求','仅模型要求'])('独立核查以主人授权为准，不能绕过终稿验收（%s）', async variant => {
     const f = fixture({coordinate:async () => ({kind:'deliver', text:'终稿已核实'})})
     const ws = await f.workspace()
@@ -1614,7 +1655,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   describe('当前交付要求：从主人原话到已归档版本', () => {
     // Even a coordinator that always votes to publish cannot waive an owner's requirements.
-    async function start(original:string, promise = original, options: {sqlite?:boolean; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
+    async function start(original:string, promise = original, options: {sqlite?:boolean; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
       const f = fixture({...options, coordinate:options.coordinate ?? (async ({turn,order,source}) => turn === 'member' && order
         ? {kind:'deliver',final:true,text:source.text} : {kind:'none'})})
       const ws = await f.workspace()
@@ -1665,6 +1706,131 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     const report = '[报告](报告.md)'
     const summary = '[摘要](摘要.md)'
     const progress = '还在处理中，稍后交稿。'
+
+    it.each(['equivalent','uncertain','conflict','error'] as const)('只复核措辞一次，重启沿用已核实的正文（%s）',async verdict=>{
+      const original = '经复查，超时率为 8%。'
+      const proposed = '超时率为 8%。'
+      const wording = vi.fn<WordingReviewer>(async () => {
+        if (verdict === 'error') throw new Error('review unavailable')
+        return verdict
+      })
+      const t = await start('提供简报正文',undefined,{wording,coordinate:async ({turn,source,order})=>turn === 'member'
+        ? {kind:'deliver',final:true,text:order?.generation===2 ? proposed : source.text,
+          resultEvidence:[{kind:'conclusion',seq:source.seq,quote:source.text}]} : {kind:'none'}})
+      t.send('超时率为 7%。')
+      await t.latest(1)
+      expect(wording).not.toHaveBeenCalled()
+      await t.say('请修改正文，把超时率从7%改为8%。')
+      t.send(original)
+      const second = await t.latest(2)
+      expect(wording).toHaveBeenCalledWith({original,proposed},expect.any(AbortSignal))
+      t.f.restart()
+      expect((await t.latest(2)).id).toBe(second.id)
+      expect(t.f.store().resultNotice(second.id).text.split('**核对记录**')[0]!.trim()).toBe(verdict==='equivalent' ? proposed : original)
+      expect(t.f.dsh.count('researcher')).toBe(2)
+      expect(wording).toHaveBeenCalledTimes(1)
+      expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
+    })
+
+    describe('#82 接口人跟进', () => {
+      it('完整重跑 38 项独立标注，含 13 项应放行与 25 项应拦截', () => {
+        expect(new Set(semantic.map(row=>row.name.split(' ')[0])).size).toBe(38)
+        expect(semantic.filter(row=>row.expect)).toHaveLength(13)
+        expect(semantic.filter(row=>!row.expect)).toHaveLength(25)
+      })
+
+      it.each(semantic.map((row,i)=>({...row,sqlite:i%2===1})))('$name，重启后重放不改变交付结果',async sample => {
+        const attempts: EngagementInput['source'][] = []
+        const correction = '超时率为 8%。'
+        let repairing = false
+        const coordinate:EngagementCoordinator = async ({turn,order,source}) => {
+          if (turn !== 'member' || !order) return {kind:'none'}
+          if (order.generation !== 2) return {kind:'deliver',final:true,text:source.text}
+          attempts.push(source)
+          if (repairing) return {kind:'deliver',final:true,text:correction}
+          return {kind:'deliver',final:true,text:sample.final,...sample.quote && {
+            resultEvidence:[{seq:source.seq,kind:'conclusion',quote:sample.quote}],
+          }}
+        }
+        const t = await start(sample.content ? '请提交报告.md。' : '提供简报正文',undefined,{coordinate,sqlite:sample.sqlite})
+        const old = '超时率为 7%。'
+        if (sample.content) t.put('报告.md',old)
+        t.send(sample.first)
+        const first = await t.latest(1)
+        if (sample.content) t.put('报告.md',sample.content)
+        await t.follow(sample.words)
+        await t.called(2)
+        expect(t.generation()).toBe(2)
+        t.send(sample.reply)
+        const questions = async () => (await t.f.call<{items:OwnerAction[]}>('/owner-actions',undefined,true)).data.items
+          .filter(action=>action.orderId===t.id)
+        // Absence of a second notice alone never proves rejection. Wait for a published
+        // version, an explicit request for corrections or a clarification for the owner.
+        await t.wait(async ()=>expect((await t.finals()).length===2 || t.f.dsh.count('researcher')>2 || (await questions()).length>0).toBe(true))
+        expect(attempts.map(row=>row.text)).toEqual([sample.reply])
+        if (sample.content) expect(attempts[0]!.attachments).toMatchObject([{label:'报告',excerpt:sample.content}])
+        expect(await t.finals()).toHaveLength(sample.expect ? 2 : 1)
+        const calls = t.f.dsh.count('researcher')
+        const actions = await questions()
+        if (sample.expect) {
+          expect(calls).toBe(2)
+          expect(actions).toEqual([])
+        } else if (calls===3) {
+          expect(t.f.dsh.last('researcher').call.prompt).toMatch(/交付待补齐：.+重交/)
+          t.f.dsh.alive.add(t.f.dsh.last('researcher').call.callId)
+        } else {
+          expect(actions).toMatchObject([{question:expect.stringMatching(/请|核对|重新|补交/)}])
+        }
+
+        const snapshot = async (final = sample.expect ? sample.final : undefined) => {
+          const rows = await t.finals()
+          expect(rows).toHaveLength(final ? 2 : 1)
+          const current = rows[0]!
+          const original = rows.at(-1)!
+          expect(original).toMatchObject({id:first.id,delivery:1})
+          expect(original.supersededBy).toBe(final ? current.id : undefined)
+          if (final) expect(current).toMatchObject({delivery:2,previous:first.id})
+          for (const row of rows) {
+            const initial = row.id===first.id
+            const detail = await t.f.call<{text:string}>('/notices/'+row.id,undefined,true)
+            expect(detail.status).toBe(200)
+            expect(detail.data.text.split('**核对记录**')[0]!.trim()).toBe(initial ? sample.first : final)
+            expect(row.attachments).toHaveLength(sample.content ? 1 : 0)
+            if (sample.content) expect(await t.archived(row)).toMatchObject({
+              content:initial ? old : sample.content, version:row.attachments[0]!.version,
+            })
+          }
+          return rows.map(row=>({id:row.id,attachments:row.attachments}))
+        }
+        const published = await snapshot()
+        if (sample.content) t.put('报告.md','重启前工作副本已被覆盖。')
+        t.f.restart()
+        await t.follow(sample.words)
+        expect(t.generation()).toBe(2)
+        expect(await snapshot()).toEqual(published)
+        expect(await questions()).toEqual(actions)
+        expect(t.f.dsh.count('researcher')).toBe(calls)
+        expect(attempts).toHaveLength(1)
+
+        // Resume a real outstanding correction after restart. M13 fixes the source,
+        // F06 keeps the correct file and fixes just the coordinator's cover text.
+        if (/^(M13|F06) /.test(sample.name)) {
+          expect(calls).toBe(3)
+          await t.wait(()=>expect(t.f.dsh.reattached).toContain(t.f.dsh.last('researcher').call.callId))
+          repairing = true
+          if (sample.content) t.put('报告.md',sample.content)
+          t.send(sample.content ? sample.reply : correction)
+          await t.latest(2)
+          const fixed = await snapshot(correction)
+          t.f.restart()
+          await t.follow(sample.words)
+          expect(await snapshot(correction)).toEqual(fixed)
+          expect(t.generation()).toBe(2)
+          expect(t.f.dsh.count('researcher')).toBe(3)
+          expect(attempts).toHaveLength(2)
+        }
+      })
+    })
 
     describe('修订凭据', () => {
       const original = '必须提交报告.md'

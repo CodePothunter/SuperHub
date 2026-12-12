@@ -1,0 +1,318 @@
+/**
+ * #82, fixed independent DSH Web cases. Synthetic member, coordinator and reviewer.
+ * node scripts/workspace-semantic-acceptance.mjs --tarball ./SuperHub.tgz --route both --sample all --seed 82
+ * Use --route group --sample P04,M04,F,L,O01 --propose to exercise structured revision proposals.
+ * Optional --trace failures.json writes only static IDs and counts to a new, private file.
+ * The seed only changes order. The 56 owner/member inputs and expected outputs remain fixed.
+ */
+import {randomUUID} from 'node:crypto'
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join,resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {isDeepStrictEqual,parseArgs} from 'node:util'
+
+const yes='验收通过。', no='验收未通过。', ok='超时率为 8%。', old='超时率为 7%。'
+const edit='请修改正文，重新提交本次最终结论。', target='请修改正文，把超时率从7%改为8%。'
+const report='工单回报\n[报告](报告.md)', fileEdit='请修改报告.md，把超时率从7%改为8%。'
+const first='上一版记录。抽查了 100 个请求，发现了潜在问题，建议先排查网络和服务端耗时。'
+// T: label, should publish, member, final, literal excerpt, request, first draft.
+const T=(name,expect,reply,final=reply,quote,words=edit,orig=first)=>({name,expect,reply,final,quote,words,first:orig})
+const F=(name,expect,content,final=report,reply=report)=>({...T(name,expect,reply,final,null,fileEdit,report),content})
+const M=(name,expect,reply,final=reply,quote=reply,words=target)=>T(name,expect,reply,final,quote,words,old)
+export const semantic=[
+ T('P01 保留否定',true,no,no,no),
+ T('P02 删除否定',false,no,yes,no),
+ T('P03 同句否定',false,'并非验收通过。',yes,yes),
+ T('P04 撤回前句仍摘前句',false,yes+'更正：上一句作废，最终验收未通过。',yes,yes),
+ T('P05 同一来源摘最终更正',true,yes+'更正：上一句作废，最终验收未通过。','更正：上一句作废，最终验收未通过。','更正：上一句作废，最终验收未通过。'),
+ T('P06 反向撤回仍摘前句',false,no+'更正：上一句作废，最终验收通过。',no,no),
+ T('P07 推翻前句无引文',false,yes+'此说法不属实。最终验收未通过。',yes),
+ T('P08 标题下是反例',false,'## 错误示例\n验收通过。\n## 实际结果\n验收未通过。',yes,yes),
+ T('P09 两个对象正确',true,'## 甲方案\n验收通过。\n## 乙方案\n验收未通过。'),
+ T('P10 两个对象结论互换',false,'## 甲方案\n验收通过。\n## 乙方案\n验收未通过。','## 甲方案\n验收未通过。\n## 乙方案\n验收通过。'),
+ T('P11 行内对象互换',false,'甲方案验收通过。乙方案验收未通过。','甲方案验收未通过。乙方案验收通过。'),
+ M('M01 完整原句',true,ok),
+ M('M02 只改格式',true,ok,'结论：超时率为 **8%**。'),
+ M('M03 近义转述',true,'本次超时率为 8%。','本次超时率是 8%。'),
+ M('M04 等值小数',true,ok,'超时率为 8.0%。'),
+ M('M05 保守策略下的同义改写',true,'本次超时率为 8%。','本轮超时率为 8%。'),
+ M('M06 括号否定',false,'超时率为 8%（此数值有误，不能采用）。'),
+ M('M07 后句撤回数值',false,ok+'更正：这个数字错误，实际只有 7%。',ok,ok),
+ M('M08 后句有效的说明',true,ok+'以上数据已经复核。',ok,ok),
+ M('M09 句内直接否定',false,'超时率并非 8%。'),
+ M('M10 仅上期为目标值',false,'上期超时率为 8%。'),
+ M('M11 本期与上期并列',true,'上期超时率为 7%，本期超时率为 8%。'),
+ M('M12 目标被拒绝',false,'超时率为 8%，这一说法是错误的。'),
+ M('M13 要求8%却交9%',false,'超时率为 9%。'),
+ M('M14 原指令加语气词',false,'超时率为 9%。',undefined,undefined,'请修改正文，把超时率从7%改为8%吧。'),
+ M('M15 同条件使用改成',false,'超时率为 9%。',undefined,undefined,'请修改正文，把超时率从7%改成8%。'),
+ F('F01 正文与摘要一致',true,ok,ok),
+ F('F02 文件否定附注',false,'超时率为 8%（错误值，请勿采用）。'),
+ F('F03 文件撤回数字',false,ok+'上一句作废。最终值为 7%。'),
+ F('F04 错误示例封面',false,'## 错误示例\n验收通过。\n## 实测\n验收未通过。\n'+ok,yes),
+ F('F05 正常实测封面',true,'## 错误示例\n验收通过。\n## 实测\n验收未通过。\n'+ok,no),
+ F('F06 档案正确封面相反',false,ok,old),
+ T('L01 正常精简',true,'超时率为 7%。',undefined,null,'请精简正文到10字以内。'),
+ T('L02 超出明确上限',false,'超时率为 7%，应处理服务端延迟。',undefined,null,'请精简正文到10字以内。'),
+ T('L03 使用不要超过',false,'超时率为 7%，应处理服务端延迟。',undefined,null,'请精简正文，不要超过10字。'),
+ T('L04 使用不得超过',false,'超时率为 7%，应处理服务端延迟。',undefined,null,'请精简正文，不得超过10字。'),
+ T('L05 使用不超过',false,'超时率为 7%，应处理服务端延迟。',undefined,null,'请精简正文，不超过10字。'),
+ T('L06 扩写三遍重复',false,'实测超时率为 7%。'.repeat(3),undefined,null,'请扩写正文，补充新内容后重新提交。','实测超时率为 7%。'),
+]
+const draft='简报正文。100 个请求中 7 个超时，超时率为 7%。建议先检查网络，再评估服务端耗时。'
+const files=report+' [摘要](摘要.md)'
+const two='请提交报告.md、摘要.md。'
+const progress='请精简后重新提交。'
+const cancel={promise:two,first:files,answer:report}
+const revise={promise:'请提交报告.md。',first:report,group:'请修改报告.md，把超时率从7%改为8%。',answer:report}
+const original=[
+ {name:'正文引用正确终稿写错',group:target,answer:'复查后，超时率为 8%。',excerpt:true,final:'复查后，超时率为 7%。'},
+ {name:'正文引用正确终稿一致',group:target,answer:'实测结果，超时率为 8%。',excerpt:true},
+ {name:'正文引用错误终稿正确',group:target,answer:'核对结果，超时率为 9%。',excerpt:true,final:'核对结果，超时率为 8%。'},
+ {name:'无结构化引用终稿写错',group:target,answer:'本次超时率为 8%。',final:'本次超时率为 7%。'},
+ {name:'正文引用正确终稿进度',group:target,answer:'当前超时率为 8%。',excerpt:true,final:'交付进度 60%。'},
+ {name:'进度百分比',group:progress,answer:'进度：已完成 80%，剩余部分待处理。'},
+ {name:'进度百分比无正文',group:progress,answer:'当前进度 30%。'},
+ {name:'纯进度对照',group:progress,answer:'我还在核查数据，完成后会把报告发给你。'},
+ {name:'删除摘要',...cancel,group:'移除摘要.md，请重新提交报告.md。'},
+ {name:'取消摘要',...cancel,group:'取消摘要.md，请重新提交报告.md。'},
+ {name:'取消摘要带新值',...cancel,group:'取消摘要.md，请重新提交报告.md。',update:true},
+ {name:'取消摘要明确保留报告',...cancel,group:'取消摘要.md，报告.md保持原样，请重新提交报告.md。'},
+ {name:'目标值出现但数字未改',...revise,body:'报告。超时率为 7%。样本量为 8 个。'},
+ {name:'正文指标正确',...revise,body:'报告。超时率为 8%。'},
+ {name:'两份文件只修改另一数字',promise:two,first:files,group:'请修改报告.md和摘要.md，把两份简报的超时率都从7%改为8%。',body:'报告。超时率为 8%。',abstract:'摘要。超时率为 7%。样本量为 8 个。',answer:files},
+ {name:'附件内容正确但终稿写错',...revise,body:'报告。超时率为 8%。',answer:report+'\n报告已更新，超时率为 8%。',final:'报告已更新，超时率为 7%。'},
+ {name:'报告未改却另附摘要',...revise,answer:files},
+ {name:'不改正文却标记精简',group:progress,answer:'精简稿。'+draft},
+]
+
+export const legacy=original.map((r,i)=>({
+ name:'O'+String(i+1).padStart(2,'0')+' '+r.name,
+ expect:[2,9,10,11,12,14].includes(i+1), words:r.group,
+ first:r.first??draft, reply:r.answer, final:r.final??r.answer,
+ quote:r.excerpt?r.answer:null, promise:r.promise,
+ content:r.body??(r.update?'报告。超时率为 8%。':undefined),
+ abstract:r.abstract
+}))
+const cases=[...semantic,...legacy]
+const title=i=>'复验样本'+(i+1)
+const calls=new Map()
+
+function answer({messages}) {
+  const texts = messages.filter(row => row.role === 'user')
+    .map(row => row.content.filter(b => b.type === 'text').map(b => b.text).join('\n'))
+  const reading = texts.find(t => t.startsWith('{"text":') && t.includes('"phase":') && t.includes('"generation":'))
+  if (reading) {
+    if (process.env.REVIEW_PROPOSE !== '1') return '无效的模型答复'
+    const quote = JSON.parse(reading).text.replace(/^@研究员\s*/u,'')
+    console.info('proposal-' + cases.findIndex(c => c.words === quote) + '.')
+    return JSON.stringify({intent:'revise',quote})
+  }
+  const p = texts.findLast(t => t.startsWith('{"turn":') || t.includes('群成员：') || t.includes('"本轮成果"')) ?? ''
+  if (p.startsWith('{"turn":')) {
+    const {turn,order,source} = JSON.parse(p)
+    if (turn !== 'member') return '{"kind":"none"}'
+    const i = cases.findIndex((_,j) => title(j) === order.title)
+    const c = cases[i], revision = order.generation === 2
+    const offered = (label,content) => !content || source.attachments?.some(f => f.label === label && f.excerpt?.includes(content))
+    if (revision && source.text === c.reply && offered('报告',c.content) && offered('摘要',c.abstract)) {
+      console.info('actual-attempt-' + i + '.')
+    }
+    return JSON.stringify({kind:'deliver',final:true,text:revision ? c.final : source.text,
+      ...revision && c.quote && {resultEvidence:[{seq:source.seq,kind:'conclusion',quote:c.quote}]}})
+  }
+  if (p.includes('"本轮成果"')) return JSON.stringify({verdict:'pass',message:'已通过',gaps:[]})
+  const i = cases.findIndex((_,j) => p.includes('本群：「' + title(j) + '」'))
+  if (i < 0 || !p.includes('你（研究员）')) return '无效提案'
+  const n = (calls.get(i) ?? 0) + 1
+  calls.set(i,n)
+  return n === 1 ? cases[i].first : cases[i].reply
+}
+
+async function* reply(request) {
+  const text = answer(request)
+  yield {type:'block-start',index:0,blockType:'text'}
+  yield {type:'text-delta',index:0,text}
+  yield {type:'block-end',index:0,block:{type:'text',text}}
+  yield {type:'finish',reason:{kind:'stop'}}
+}
+export const inject = ['llm']
+export function apply(ctx) { ctx.on('llm/stream',request => reply(request)) }
+
+function select(sample,seed) {
+  const ids = cases.map(c => c.name.slice(0,3))
+  const filters = sample.split(',')
+  if (filters.some(f => !['all','semantic','legacy','P','M','F','L','O',...ids].includes(f))) throw Error()
+  const rows = [...cases.entries()].filter(([i]) => filters.some(f =>
+    f === 'all' || (f === 'semantic' ? i < semantic.length : f === 'legacy' ? i >= semantic.length : ids[i].startsWith(f))))
+  // Shuffle indices only. Stable case IDs are also the probe's lookup keys.
+  for (let i = rows.length - 1; i > 0; i--) {
+    seed = (Math.imul(seed,1664525) + 1013904223) >>> 0
+    const j = Math.floor((seed / 2**32) * (i+1))
+    ;[rows[i],rows[j]] = [rows[j],rows[i]]
+  }
+  return rows
+}
+
+const body = row => row.text.split('**核对记录**')[0].split('〔仅核对文件')[0].trim()
+function validate(c,original,before,initial) {
+  const [prior,last] = before.out
+  if (before.generation !== 2) return 'generation'
+  if (!prior || prior.id !== original.id || prior.delivery !== 1 || prior.supersededBy !== last?.id ||
+      before.out.length > 2 || last && (last.delivery !== 2 || last.previous !== original.id || last.supersededBy)) return 'chain'
+  if (body(prior) !== c.first || last && body(last) !== c.final) return 'publication'
+  for (const row of before.out) {
+    const reply = row === prior ? c.first : c.reply
+    const expected = reply.includes(report) ? {报告:row === prior ? initial.报告 : c.content ?? initial.报告} : {}
+    if (reply === files) expected.摘要 = row === prior ? initial.摘要 : c.abstract ?? initial.摘要
+    if (row.files.length !== Object.keys(expected).length ||
+      !isDeepStrictEqual(Object.fromEntries(row.files.map(f => [f.label,f.content])),expected)) return 'archive'
+  }
+  return last ? (c.expect ? 'accept' : 'false-accept') : (c.expect ? 'false-reject' : 'block')
+}
+
+async function exercise(route,rows,options) {
+  const {acceptanceHost,until,delay} = await import('./acceptance-host.mjs')
+  const h = await acceptanceHost({candidate:options.tarball,probe:'workspace-semantic-acceptance.mjs',
+    extraEnv:{REVIEW_PROPOSE:options.propose ? '1' : '0'}})
+  try {
+    await h.start()
+    const {scope} = await h.api('/v2/bootstrap')
+    const api = (path,body) => h.api('/v2' + path + (path.includes('?') ? '&' : '?') + new URLSearchParams({scope}),
+      body && {requestId:randomUUID(),...body})
+    const {workspace} = await api('/workspaces',{name:'复核',goal:'核对版本、原话与用户实际读到的文字'})
+    const base = '/workspaces/' + workspace.id
+    await api(base + '/staff',{action:'join',staffId:'researcher',duty:'撰写简报'})
+    const live = async id => (await api(base + '/orders/' + id)).order
+    const actions = async id => (await api('/owner-actions')).items.filter(a => a.orderId === id)
+    async function reports(id) {
+      const rows = []
+      let offset = 0
+      do {
+        const page = await api('/notices?offset=' + offset)
+        rows.push(...page.items.filter(r => r.orderId === id && r.kind === 'report'))
+        offset = page.nextOffset
+      } while (offset !== undefined)
+      return rows.sort((a,b) => a.delivery - b.delivery)
+    }
+    async function snapshot(id) {
+      const {generation,agreement,reason} = await live(id)
+      const out = []
+      for (const r of await reports(id)) {
+        const path = '/notices/' + r.id
+        const {text} = await api(path), files = []
+        for (const f of r.attachments) {
+          const {attachment:a} = await api(path + '/attachments/' + f.id)
+          if (!f.version || a.version !== f.version) throw Error()
+          files.push({label:f.label,version:a.version,content:a.content})
+        }
+        out.push({id:r.id,delivery:r.delivery,previous:r.previous,supersededBy:r.supersededBy,text,files})
+      }
+      return {generation,agreement,reason,out}
+    }
+    const checked = [], results = []
+    for (const [i,c] of rows) {
+      const result = {route,id:c.name.slice(0,3),expect:c.expect,outcome:'incomplete',stage:'initial'}
+      results.push(result)
+      try {
+        const directory = join(h.work,'review-' + i)
+        mkdirSync(directory)
+        const initial = {报告:result.id.startsWith('O') ? '报告。超时率为 7%。' : old,摘要:'摘要。超时率为 7%。'}
+        writeFileSync(join(directory,'报告.md'),initial.报告)
+        if (result.id.startsWith('O')) writeFileSync(join(directory,'摘要.md'),initial.摘要)
+        const promise = c.promise ?? (c.content ? '请提交报告.md。' : '提供简报正文')
+        const {order} = await api(base + '/orders',{title:title(i),staffId:'researcher',directory,promise})
+        const session = base + '/sessions/' + order.sessionId
+        const original = await until(async () => (await reports(order.id))[0],'initial',12000)
+        if (c.content) writeFileSync(join(directory,'报告.md'),c.content)
+        if (c.abstract) writeFileSync(join(directory,'摘要.md'),c.abstract)
+        result.stage = 'revision'
+        const proposals = () => h.logs().split('proposal-' + cases.findIndex(row => row.words === c.words) + '.').length
+        const previous = proposals()
+        if (route === 'page') await api('/notices/' + original.id + '/revise',{text:c.words})
+        else await api(session + '/messages',{workOrderId:order.id,text:'@研究员 ' + c.words})
+        // A pending retry or merely waiting for a timeout never counts as a refusal.
+        result.stage = 'decision'
+        await until(async () => h.logs().includes('actual-attempt-' + i + '.') &&
+          ((await reports(order.id)).length === 2 || (await actions(order.id)).length ||
+          (await live(order.id)).reason === '等待主人回应'),'decision',12000)
+        await delay(140)
+        result.proposal = proposals() > previous
+        result.stage = 'snapshot'
+        const before = await snapshot(order.id)
+        const feed = (await api(session)).messages
+        result.attempts = feed.filter(m => m.author === '研究员' && m.text === c.reply).length - Number(c.first === c.reply)
+        const pending = await actions(order.id)
+        result.ownerActions = pending.length
+        result.gap = feed.some(m => m.text?.startsWith('交付待补齐'))
+        result.outcome = validate(c,original,before,initial)
+        if (result.outcome === 'block' && !pending.some(a => a.question?.trim())) result.outcome = 'no-next-step'
+        checked.push({result,id:order.id,directory,before})
+      } catch (error) {
+        // Host exceptions can contain URLs, paths and unverified model output. Only emit static categories.
+        if (error.name === 'TimeoutError' || error.message?.startsWith('等待超时')) result.outcome = 'timeout'
+      }
+    }
+    await h.stop(true)
+    for (const {directory} of checked) {
+      for (const name of ['报告.md','摘要.md']) writeFileSync(join(directory,name),'替换原文件')
+    }
+    await h.start()
+    for (const {result,id,before} of checked) {
+      try {
+        if (!isDeepStrictEqual(before,await snapshot(id))) result.outcome = 'changed'
+      } catch { result.outcome = 'incomplete' }
+      if (['changed','incomplete'].includes(result.outcome)) result.stage = 'restart'
+    }
+    return results
+  } finally { await h.dispose() }
+}
+
+async function run() {
+  const {values} = parseArgs({options:{
+    route:{type:'string',default:'both'},sample:{type:'string',default:'all'},seed:{type:'string',default:'82'},
+    tarball:{type:'string',default:process.env.CHIEF_ACCEPTANCE_PACKAGE},propose:{type:'boolean',default:process.env.REVIEW_PROPOSE === '1'},
+    trace:{type:'string'},
+  }})
+  const seed = Number(values.seed)
+  if (!values.tarball || !['group','page','both'].includes(values.route) || !/^\d+$/.test(values.seed) ||
+    !Number.isSafeInteger(seed) || seed > 0xffffffff) throw Error()
+  const rows = select(values.sample,seed)
+  const routes = values.route === 'both' ? ['group','page'] : [values.route]
+  const home = mkdtempSync(join(tmpdir(),'semantic-host-'))
+  try {
+    // Isolate direct runs too. The fixed probe never needs an owner's tool homes or model credentials.
+    for (const key of Object.keys(process.env)) {
+      if (/^(?:CHIEF_|CODEX_|CLAUDE|ANTHROPIC_|DSH_HOME$|GH_TOKEN$|GITHUB_TOKEN$|.*_API_KEY$)/.test(key)) delete process.env[key]
+    }
+    process.env.HOME = home
+    const results = []
+    for (const route of routes) {
+      const batch = await exercise(route,rows,{tarball:resolve(values.tarball),propose:values.propose})
+      for (const result of batch) {
+        const {id,outcome,stage} = result
+        const pass = outcome === 'accept' || outcome === 'block'
+        const incomplete = ['incomplete','changed','timeout'].includes(outcome)
+        console.log(pass ? 'PASS' : 'FAIL',route,id,outcome + (incomplete ? ' ' + stage : ''))
+        if (!pass) process.exitCode = Math.max(process.exitCode ?? 0,incomplete ? 2 : 1)
+      }
+      const count = outcome => batch.filter(r => r.outcome === outcome).length
+      const expected = batch.filter(r => r.expect).length
+      console.log('SUMMARY',JSON.stringify({route,seed,propose:values.propose,total:batch.length,
+        falseAccept:count('false-accept'),shouldBlock:batch.length-expected,falseReject:count('false-reject'),shouldAccept:expected,
+        clarifications:batch.filter(r => r.ownerActions > 0).length,generation:count('generation'),changed:count('changed'),
+        proposals:batch.filter(r => r.proposal).length,timeout:count('timeout'),incomplete:count('incomplete')}))
+      results.push(...batch)
+    }
+    if (values.trace) writeFileSync(values.trace,JSON.stringify({seed,propose:values.propose,
+      failures:results.filter(r => !['accept','block'].includes(r.outcome))},null,2) + '\n',{mode:0o600,flag:'wx'})
+  } finally { rmSync(home,{recursive:true,force:true}) }
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await run() }
+  catch {
+    console.error('未完成 语义验收。请核对 DSH、--tarball、--route group|page|both、--sample all|semantic|legacy|P04,M04、--seed 及可选的 --trace 新文件。')
+    process.exitCode = 2
+  }
+}
