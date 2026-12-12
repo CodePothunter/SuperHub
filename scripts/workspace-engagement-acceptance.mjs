@@ -214,6 +214,18 @@ async function run() {
       console.log('PASS 隔离看板回退和重新升级，交付保持唯一')
     }
 
+    const {order: idle} = await api('/v2/workspaces/' + workspace.id + '/orders', {
+      title:'检查无人接续', staffId:'researcher', promise:'等待资料核对',
+    })
+    const interruptions = async () => (await api('/v2/owner-actions')).items.filter(row => row.orderId === idle.id)
+    const action = await until(async () => (await interruptions())[0], '协调无下一步时的恢复事项')
+    assert.equal(action.canContinue, true)
+    await host.stop(true)
+    await host.start()
+    assert.deepEqual((await interruptions()).map(row => row.id), [action.id])
+    assert.ok(!(await api('/v2/notices')).items.some(row => row.orderId === idle.id && row.kind === 'report'))
+    console.log('PASS 无下一步的协调产生唯一恢复事项，重启不重复')
+
     const {order} = await api('/v2/workspaces/' + workspace.id + '/orders', {
       title:'核对文件交付', staffId:'researcher', promise:missingFile,
     })

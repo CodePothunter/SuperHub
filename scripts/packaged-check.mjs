@@ -53,7 +53,7 @@ function run(name, minimum, args = [], extra = {}) {
   const where = output.match(/scripts\/[\w-]+\.mjs:\d+(?::\d+)?/)?.[0] ?? script
   const failures = scenarios
     .flatMap((line,i) => /^(FAIL |  ✗ |  失败：)/.test(line) ? [i + 1] : [])
-  const detail = 'exit=' + status + ' passed=' + count + (failures.length ? ' failed_cases=' + failures.join(',') : '')
+  const detail = 'exit=' + status + (name === 'room-compare' ? '' : ' passed=' + count) + (failures.length ? ' failed_cases=' + failures.join(',') : '')
   if (name === 'room-cases-acceptance' && status === 1 && failures.length) {
     // The immutable script must still fail for historical differences. The comparison below verifies each one.
     console.log('冻结脚本', name, detail)
@@ -67,7 +67,9 @@ function run(name, minimum, args = [], extra = {}) {
 try {
   if (suite === 'pr') {
     run('smoke', 50, ['--tarball',env.CHIEF_ACCEPTANCE_PACKAGE])
-    run('workspace-engagement-acceptance', 3)
+    run('workspace-engagement-acceptance', 4)
+    run('workspace-revision-acceptance', 1)
+    run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)
     console.log('跳过 发布前扩展套件 rooms memory connectors')
   } else if (suite === 'rooms') {
