@@ -429,7 +429,8 @@ async function run() {
         const {id,outcome,stage} = result
         const pass = outcome === 'accept' || outcome === 'block'
         const incomplete = ['incomplete','changed','timeout'].includes(outcome)
-        console.log(pass ? 'PASS' : 'FAIL',route,id,result.links ?? '-',outcome + (incomplete ? ' ' + stage : ''))
+        console.log(pass ? 'PASS' : 'FAIL',route,id,outcome + (incomplete ? ' ' + stage : '') +
+          (result.links ? ' links=' + result.links : ''))
         if (!pass) process.exitCode = Math.max(process.exitCode ?? 0,incomplete ? 2 : 1)
       }
       const byFamily = {}

@@ -18,6 +18,7 @@
 set -eu
 pnpm install --frozen-lockfile
 pnpm check
+node scripts/workspace-mutation-check.mjs
 (umask 077 && pnpm test test/acceptance-traces.test.ts)
 (umask 022 && pnpm test test/acceptance-traces.test.ts)
 node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
@@ -29,18 +30,34 @@ node scripts/packaged-check.mjs pr
 
 ## 单独复核交付语义
 
-在以上隔离环境中，用同一个包复跑[仓库已收录的 86 项输入](../scripts/workspace-semantic-acceptance.mjs)。[#82](https://github.com/CodePothunter/SuperHub/issues/82) 另有 12 项补交对照，复跑方法见该议题的折叠附录。这组对照未计入 0.8.24 的 289 项安装包验收。
+在以上隔离环境中，用同一个包复跑[固定样本](../scripts/workspace-semantic-acceptance.mjs)。[#82](https://github.com/CodePothunter/SuperHub/issues/82) 的 86 项原始输入、12 项补交、8 项报告指令共 106 种输入。群聊和成果页分别运行，补交另比较两种模型响应。PR 合计执行 236 次语义检查。同一输入的跨入口和重复标注结果分列。
 
 ```sh
 node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample all --seed 82
-node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample semantic --propose --seed 82
-node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample context --seed 88
-node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample context --propose --seed 88
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample retry,report --links both --seed 89
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample semantic,context --propose --seed 88
 ```
 
-`all` 覆盖三轮 86 个独立标注样本。`legacy` 选择原始 18 项，`semantic` 保留第二轮 38 项，`context` 选择 0.8.23 复核新增的 30 项。也可写 `--sample A06,B04,C,D03,E04` 组合指定样本和整组更正对照。种子用于稳定复现顺序。指定 `--trace` 和新文件名可仅保存脱敏的失败信息。每条路径单独统计误放和误拦。脚本强制重启并覆盖工作文件，核对归档、正文和版本关系。超时或缺失运行证据均不能算作成功拦截。
+前两条与 PR 检查相同。第三条单独验证带主人原话的结构化修订提案。也可以写 `--sample A06,B04,C,D03,E04` 组合指定样本和整组更正对照，或写 `--sample R02,S03,H04 --links once` 复现部分补交。种子只决定输入顺序。指定 `--trace` 和新文件名，以 0600 权限保存各组计数及失败样本的脱敏记录。
 
-`SUMMARY` 中的 `byFamily` 分列各组。新增组有 18 个应拦截样本和 12 个应放行样本。`clarifications` 统计关联待办，并不表示误拦。E04、M04、M05 还必须首次交回即成功且没有待办。结构化提案模式检查探针确实应答，并通过最终正文与归档核对处理结果。它不证明每个字段都被采用。宿主如何处理提议的指标名与来源关系另由路由和纯函数测试独立注入验证。
+| 选择器 | 每入口应放行 | 每入口应拦截 | 核对范围 |
+| --- | ---: | ---: | --- |
+| `legacy` | 6 | 12 | 原始 18 项 |
+| `semantic` | 13 | 25 | 语义对照 38 项 |
+| `context` | 12 | 18 | 章节、主体、条件与时期 |
+| `retry --links once` | 3 | 9 | 首次退回时标注限制，补交省略标注 |
+| `retry --links always` | 3 | 9 | 相同补交，每轮重复标注 |
+| `report` | 4 | 4 | 同一报告的四种指令，分别包含本期实测或仅含上期数据 |
+
+`all` 保留前三组 86 项。补交默认 `once`，指定 `both` 会让两个模式在独立工单上各跑一次。每一项都要观察到首次退回、实际补交及最终决定。R04、S04、H04 应在第二次交回时发布唯一新版，无额外待办。报告组 V01–V08 自动使用逐字修订提案，未提供额外指标名。V01–V04、E04、M04、M05 必须首次交回即成功且没有待办。探针能验证提案是否送达，不能证明模型每个字段都被采用。
+
+`SUMMARY` 的 `inputs` 为该入口去重后的输入数，`total` 为实际场景数，`byFamily` 按组和补交模式拆分。误放分母是应拦截数，误拦分母是应放行数。代次异常、重启变化、产生待办的场景、超时、未完成和多余重试以各组场景数为分母。待办可能是拒绝后的必要澄清。脚本强制停机并覆盖工作文件，再启动同一 DSH，核对归档内容、正文、约定及版本关系。超时或缺少真实补交记录均不能算作成功拦截。
+
+## 重启和变异检查
+
+运行 `pnpm test test/workspace-group-routes.test.ts -t '#82 补交与报告指代'`。接口人跟进使用真实路由、替身执行器和独立的 JSON、SQLite 存储，在首次退回与补交之间重启，验证复用原请求不会重复发布。12 个样本、两种标注模式和两种存储共 48 次。另核对四组报告指令及仅上期反例。
+
+`node scripts/workspace-mutation-check.mjs` 在私有临时目录复制源码和测试，仅共享已安装的依赖。先验证未修改副本能通过，再每次只引入一处退化。检查覆盖追加数量、附件版本、引用来源、终稿一致性、超时退出、更正、撤回及补交限制。若只按整份摘要匹配，R02、R03、S02、S03、H02、H03 必须在两种存储上都误发，并被 12 个版本数量断言检出。找不到唯一变更位置、基线失败、测试缺失或运行器超时都会阻止通过。CI 只报告固定标识和计数，结束后删除临时副本。
 
 ## 发布前
 

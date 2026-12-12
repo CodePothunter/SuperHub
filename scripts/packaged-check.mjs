@@ -41,12 +41,38 @@ function report(name, status, detail) {
   console.log(status, name, detail)
 }
 
+// Never reprint a host's SUMMARY line. Validate both routes against the fixed labels first,
+// then emit only allow-listed identifiers and bounded counts, including the expected denominators.
+function semanticCounts(output,original) {
+  const labels = original ? {legacy:[6,12],semantic:[13,25],context:[12,18]} :
+    {'retry-once':[3,9],'retry-always':[3,9],report:[4,4]}
+  const lines = output.split('\n').filter(line => line.startsWith('SUMMARY '))
+  if (lines.length !== 2) return false
+  const totals = []
+  for (const [i,route] of ['group','page'].entries()) {
+    let summary
+    try { summary = JSON.parse(lines[i].slice(8)) } catch { return false }
+    if (summary?.route !== route) return false
+    for (const [name,[accept,block]] of Object.entries(labels)) {
+      const row = summary.byFamily?.[name]
+      if (row?.total !== accept + block || row.shouldAccept !== accept || row.shouldBlock !== block) return false
+      const counters = ['falseAccept','falseReject','generation','changed','clarifications','timeout','incomplete','unnecessaryRetry']
+      if (counters.some(k => !Number.isSafeInteger(row[k]) || row[k] < 0 || row[k] > row.total)) return false
+      totals.push([route,name,...counters.map(k => k + '=' + row[k] + '/' +
+        (k === 'falseAccept' ? block : k === 'falseReject' ? accept : row.total))])
+    }
+  }
+  for (const fields of totals) console.log('复核',...fields)
+  return true
+}
+
 function run(name, minimum, args = [], extra = {}) {
   const script = 'scripts/' + name + '.mjs'
   const {status, stdout, stderr} = spawnSync(process.execPath, ['--experimental-transform-types', script, ...args], {
     env:{...env, ...extra}, encoding:'utf8', maxBuffer:8 * 1024 * 1024,
   })
   const output = (stdout ?? '') + '\n' + (stderr ?? '')
+  const complete = name !== 'workspace-semantic-acceptance' || semanticCounts(output,args.includes('all'))
   const scenarios = output.split('\n').filter(line => /^(?:PASS |FAIL |  [✓✗] |  (?:通过|失败)：)/.test(line))
   const count = scenarios.filter(line => /^(?:PASS |  ✓ |  通过：)/.test(line)).length
   // Only report static scenario ordinals and stack locations; never print captured child output.
@@ -59,7 +85,7 @@ function run(name, minimum, args = [], extra = {}) {
     console.log('冻结脚本', name, detail)
     return failures
   }
-  if (status === 2 || /等待超时 隔离宿主登录地址|隔离 DSH 启动失败|browserType\.launch:/.test(output)) report(name,'未完成',detail)
+  if (!complete || status === 2 || /等待超时 隔离宿主登录地址|隔离 DSH 启动失败|browserType\.launch:/.test(output)) report(name,'未完成',detail)
   else if (status !== 0 || failures.length || count < minimum) report(name,'失败',detail + ' ' + where)
   else report(name,'通过',detail)
 }
