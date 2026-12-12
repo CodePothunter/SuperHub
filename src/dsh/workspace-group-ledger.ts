@@ -66,6 +66,7 @@ export interface GroupLine {
   engagement?: { callId: string; triggerSeq: number; generation?: number; answerTo?: string; memberId?: string; by?: string }
   /** Host attribution for posted member replies, including in groups without a coordinator. */
   memberCallId?: string
+  nativeTurn?: import('./workspace-native-report.ts').NativeTurn
   /** The reply is the substantive result of a normally completed call. */
   memberCompleted?: true
   /** A plain group reply to check for a question the owner needs to answer. */
@@ -102,6 +103,14 @@ function validEngagement(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false
   const row = value as Record<string, unknown>
   return typeof row.callId === 'string' && row.triggerSeq !== undefined && optionalSeq(row.triggerSeq) && optionalSeq(row.generation) && optionalString(row.answerTo) && optionalString(row.memberId) && optionalString(row.by)
+}
+
+function validTurn(turn: NonNullable<GroupLine['nativeTurn']>) {
+  return typeof turn.sessionId === 'string' && /^chief-v2-member-[a-f0-9-]+$/.test(turn.sessionId) &&
+    Number.isSafeInteger(turn.turn) && turn.turn >= 0 && Number.isSafeInteger(turn.end) && turn.end > 0 &&
+    optionalSeq(turn.changes) && Array.isArray(turn.presented) && turn.presented.length <= 64 &&
+    turn.presented.every(row => row && Number.isSafeInteger(row.seq) && row.seq < turn.end &&
+      typeof row.callId === 'string' && /^[a-f0-9]{64}$/.test(row.pathHash))
 }
 
 function validMemoryRefs(value: unknown): boolean {
@@ -156,6 +165,8 @@ export function readGroupLedger(path: string): GroupLine[] {
     let value: unknown
     try { value = JSON.parse(raw) } catch { continue }
     if (!validLine(value) || value.seq <= last) continue
+    // Optional native evidence can degrade independently of the archived reply.
+    if (value.nativeTurn !== undefined && (!value.nativeTurn || !validTurn(value.nativeTurn))) delete value.nativeTurn
     lines.push(value)
     last = value.seq
   }
@@ -235,6 +246,7 @@ export class GroupLedger implements GroupSay {
       ...input.requestId !== undefined && { requestId: input.requestId },
       ...input.engagement && { engagement: { ...input.engagement,
         ...(input.speakerId === 'owner' && input.engagement.triggerSeq === minimum && {triggerSeq: seq}) } },
+      ...input.nativeTurn && {nativeTurn:structuredClone(input.nativeTurn)},
       ...input.memberCallId && { memberCallId: input.memberCallId },
       ...input.memberCompleted && { memberCompleted: input.memberCompleted },
       ...input.ownerQuestionCheck && { ownerQuestionCheck: input.ownerQuestionCheck },

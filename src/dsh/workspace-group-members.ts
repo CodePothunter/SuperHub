@@ -138,7 +138,7 @@ export interface MemberWords extends MemberInputs { id: string; text: string
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
 
-export interface MemberFinish { text: string; status: FinishStatus; toolCalls: number; detail?: string }
+export interface MemberFinish { nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {

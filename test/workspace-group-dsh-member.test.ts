@@ -148,6 +148,25 @@ function setup(options: { tier?: V2CodingPermission; review?: Reviewer; timeoutM
   return { host, runner, gate, approvals, asked, group, call, sessionId, dir, sessions }
 }
 
+it('原生工单先认领输入后通知回合开始，仍能从结束事件确定声明与改动所属回合', async () => {
+  vi.stubEnv('CHIEF_WORKSPACE_OBSERVE','w1')
+  try {
+    const {host, runner, call, sessionId} = setup()
+    const {sink, finished} = sinkLog()
+    await runner.run(call('report'), sink)
+    const event = (type:string, data:unknown) => host.emit(sessionId, type, data)
+    event('user/message', {source:{kind:'user', rpcId:host.prompts[0]!.requestId}})
+    event('turn/start', {turn:2})
+    event('deliverables/presented', {turn:1, callId:'other', files:[{path:'另一张工单.md'}]})
+    const presentation = event('deliverables/presented', {turn:2, callId:'mine', files:[{path:'报告.md'}]})
+    const change = event('workspace/changes', {turn:2})
+    event('assistant/message', {message:{content:'[报告](报告.md)'}})
+    const end = event('turn/end', {turn:2, reason:{kind:'completed'}})
+    expect(finished[0]?.nativeTurn).toMatchObject({sessionId, turn:2, end:end.seq, changes:change.seq,
+      presented:[{callId:'mine', seq:presentation.seq, pathHash:expect.stringMatching(/^[a-f0-9]{64}$/)}]})
+  } finally { vi.unstubAllEnvs() }
+})
+
 describe('群成员的原生材料输入', () => {
   const file: ChatInputAttachment = {id: 'file-a', name: '@所有人.docx', kind: 'file', bytes: 17}
   const image: ChatInputAttachment = {id: 'image-b', name: 'B.png', kind: 'image', bytes: 12, mediaType: 'image/png'}

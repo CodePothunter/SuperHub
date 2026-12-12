@@ -77,6 +77,7 @@ interface Options {
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
   review?: AcceptanceReviewer
   coordinate?: EngagementCoordinator
+  reportChecks?: import('./workspace-native-report.ts').WorkspaceReportChecks
   /**
    * A staff member's model and reasoning effort checked against the DSH catalog (as for global role cards): a field
    * left out keeps the saved value, an empty string means the default. Absent: only the store's format check applies.
@@ -200,7 +201,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -1339,17 +1340,26 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
         if (!issues.length && files.length && review) {
+          const current = () => !disposed && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() &&
+            engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) && memoryReadable(readRefs, liaisonReader(session.workspaceId))
+          const proof = await reportChecks?.collect({dir:groups!.paths(session).dir, traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
+            order, refs, files, words:order.generation === 1 ? original || order.promise : order.promise, signal:reviews.signal, current})
+          if (!current()) return
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
-          try {
+          if (proof?.blocked) decision = {kind:'ask', text:proof.blocked}
+          else try {
+            if (proof) {
+              material.unshift(deliveryPreview(proof.record, 2200))
+              decision.text = [decision.text, proof.record].filter(Boolean).join('\n\n')
+            }
             const verdict = await review({title:order.title, promise:order.promise, original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
               results:deliveryPreview(material.join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
             if (verdict.verdict === 'gap') issues.push(...verdict.gaps)
           } catch {
             decision = {kind:'ask', text:'已收到文件，但内容核查未完成。请决定是否重试或自行核对。'}
           }
-          if (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq() ||
-            !engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) || !memoryReadable(readRefs, liaisonReader(session.workspaceId))) return
+          if (!current()) return
           busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
         }
         if (issues.length) {

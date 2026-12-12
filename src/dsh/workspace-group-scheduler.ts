@@ -584,7 +584,7 @@ export class GroupScheduler {
 
   /** 以成员身份写一行并处理其中的 `@`。 */
   private post(call: GroupCall, kind: 'message' | 'progress', text: string, effects: GroupEffect[],
-    terminal?: {substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true}) {
+    terminal?: {substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']}) {
     if (this.canPublish && !this.canPublish(call)) return
     const member = this.member(call.memberId)!
     const { ids, all } = parseMentions(text, this.members, { except: member.id })
@@ -594,6 +594,7 @@ export class GroupScheduler {
       replyTo: call.triggerSeq,
       ...call.workOrderId !== undefined && { workOrderId: call.workOrderId },
       ...call.batchId !== undefined && { batchId: call.batchId },
+      ...terminal?.nativeTurn && {nativeTurn:terminal.nativeTurn},
       ...terminal?.substantiveReply && { memberCompleted: true as const },
       ...terminal?.ownerQuestionCheck && { ownerQuestionCheck: true as const },
       ...terminal && call.engagement && { engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement } },
@@ -681,7 +682,7 @@ export class GroupScheduler {
    *   （groups.js:1611-1635）；主人直接叫的批次不唤醒任何人。
    * `toolCalls` 给只在结束时报工具数的执行器用（多出的按非团队工具算）。
    */
-  finished(callId: string, { text = '', status = 'completed', toolCalls, detail }: { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string } = {}): GroupEffect[] {
+  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn }: { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn'] } = {}): GroupEffect[] {
     const call = this.running(callId)
     if (!call) return []
     const effects: GroupEffect[] = []
@@ -718,7 +719,7 @@ export class GroupScheduler {
     const final = held === '' ? (repeated || isPass(reply) ? '' : reply) : (isPass(reply) || repeated ? held : `${held}\n\n${reply}`)
     const substantiveReply = !isPass(reply) && !promisesWork(reply) && !isIdleRelayText(reply, this.members, [])
     const ownerQuestionCheck = this.checkOwnerQuestions && substantiveReply && call.workOrderId === undefined && !call.engagement && !member.admin
-    const terminal = {substantiveReply, ownerQuestionCheck}
+    const terminal = {substantiveReply, ownerQuestionCheck, nativeTurn}
     if (final !== '') this.post(call, 'message', final, effects, terminal)
     // A repeated progress line still needs a durable completion, with no second pass through the relay.
     else if (ownerQuestionCheck || call.engagement && !isPass(reply)) this.post(call, 'message', reply, effects, {...terminal, repeated: true})
