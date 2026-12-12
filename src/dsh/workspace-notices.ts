@@ -4,6 +4,7 @@ import { reportFromText } from '../core/report.ts'
 import { messageWorkOrder, type V2Attachment, type V2Delegation, type V2DialogueSource, type V2Session, type V2Workspace } from '../core/workspace-v2.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
+import {finalGeneration} from './workspace-revision.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import type { MemoryRef } from '../core/personal-memory.ts'
 
@@ -125,7 +126,10 @@ export class WorkspaceResultNotices {
     const order = this.store.reference(notice.workspaceId, 'order', notice.orderId)
     const session = this.store.reference(notice.workspaceId, 'session', notice.sessionId)
     const workspaceName = this.store.workspace(notice.workspaceId).name
-    return {...notice, orderTitle:order?.title ?? '原工单', workspaceName, ...(order?.status === 'done' && {orderDone: true as const}),
+    const generation = finalGeneration({...notice, text, requestId})
+    const canRevise = generation && order && !order.deletedAt && session && !session.deletedAt &&
+      this.store.revisable(notice.workspaceId, notice.orderId, notice.sessionId, notice.traceId, generation)
+    return {...notice, ...canRevise && {canRevise:true as const}, orderTitle:order?.title ?? '原工单', workspaceName, ...(order?.status === 'done' && {orderDone: true as const}),
       ...(order?.deletedAt && {orderDeletedAt: order.deletedAt}), ...(session?.deletedAt && {sessionDeletedAt: session.deletedAt})}
   }
 
@@ -157,9 +161,10 @@ export class WorkspaceResultNotices {
   list(offset: number): ResultNoticeList {
     this.current()
     if (!Number.isSafeInteger(offset) || offset < 0) return workspaceError(400,'请选择有效的提醒列表位置')
-    const rows = this.store.resultNotices().sort((a,b) => Number(a.read) - Number(b.read) || b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
+    const unread = (row: StoredResult) => !row.read && !row.supersededBy
+    const rows = this.store.resultNotices().sort((a,b) => Number(unread(b)) - Number(unread(a)) || b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
     const end = offset + 25
-    return {scope:this.store.scope,items:rows.slice(offset,end).map(row => this.present(row)),unread:rows.filter(row => !row.read).length,
+    return {scope:this.store.scope,items:rows.slice(offset,end).map(row => this.present(row)),unread:rows.filter(unread).length,
       total:rows.length,...(end < rows.length && {nextOffset:end})}
   }
   read(id: string, body: Record<string,unknown>) {

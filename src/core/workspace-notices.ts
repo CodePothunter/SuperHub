@@ -13,6 +13,11 @@ export interface OrderResultNotice {
   read: boolean
   kind: 'report' | 'partial' | 'weekly'
   version: string
+  /** Monotone within one order and dialogue branch. Older reports remain immutable. */
+  delivery?: number
+  previous?: string
+  supersededBy?: string
+  canRevise?: true
   messageId?: string
   reportId?: string
   /** The order has been completed since (shown with the result). */

@@ -17,6 +17,7 @@ import { groupLeadId, liaisonSpeakerId } from './workspace-speaker-id.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { OrderFollowupState } from './workspace-followup.ts'
 import { checkedOrderBrief, interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
+import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { weeklyResult, type StoredResult } from './workspace-notices.ts'
 import { checkProjectDirectory, suggestDirectories, type DirectoryRules } from './project-directory.ts'
 import { INITIAL_WORKSPACE_TRACE, initialTraceState, type WorkspaceDialogueEdit, type WorkspaceTraceState } from './workspace-dialogue-trace.ts'
@@ -58,7 +59,7 @@ interface Interjected {
 }
 interface FollowupReceipt { kind: 'followup'; hash: string; reportId?: string }
 /** Owner words said in a roster group (one ledger line, found again by its request id), or held words handed to it. */
-interface GroupSaid { kind: 'group-say'; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
+interface GroupSaid { kind: 'group-say'; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
 type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupReceipt | GroupSaid | {kind: 'notice-read'; hash: string}
   | {kind: 'trace-edit'; hash: string; traceId: string; sessionId: string}
 /**
@@ -66,7 +67,8 @@ type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupRecei
  * the same write as the order; the group line is posted once (by `requestId`) and the row is removed after it.
  */
 export interface GroupStart {
-  kind: 'assign' | 'follow' | 'order'
+  kind: 'assign' | 'follow' | 'order' | 'revision'
+  replySource?: MessageReply
   requestId: string; workspaceId: string; sessionId: string; orderId: string; generation?: number
   /** The liaison's words; `original` is the owner's wording it relays (absent for an order from the form). */
   handoff: string; original?: string
@@ -341,6 +343,25 @@ function advance(board: Board, order: V2Delegation) {
     return false
   })
 }
+/** Commit the new generation with the request receipt and the recoverable dispatch. */
+function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string) {
+  const intent = revisionIntent(text)
+  if (entry === 'group' && !intent.request || entry === 'follow' && intent.progress) return false
+  const trace = board.dialogueTraces?.[order.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+  const prior = latestFinal(Object.values(board.resultNotices ?? {}), order.id, order.sessionId, trace)
+  const current = prior && finalGeneration(prior) === order.generation
+  if (entry === 'result' && (!current || prior.id !== expected)) return workspaceError(409, '成果已更新或正在修订，请打开当前交付版本')
+  if (entry === 'group' && !current) return false
+  if (!order.remainingTurns) return workspaceError(409, BUDGET_USED)
+  advance(board, order)
+  if (prior) {
+    ;(board.revisions ??= {})[order.id] = {generation:order.generation, previous:prior.id, requestId, inherit:intent.inherit}
+    order.reason = '正在修订交付成果'
+  }
+  delete order.autoFollowUps
+  return true
+}
+
 /**
  * A pass belongs to one submitted result in one version of the conversation and the order. A new submission
  * takes precedence as soon as it enters review, even when the previous pass is still shown on the order.
@@ -451,6 +472,8 @@ interface Board {
   followups?: Record<string, OrderFollowupState>
   originals?: Record<string,V2OrderOriginal>
   resultNotices?: Record<string, StoredResult>
+  /** The version the owner chose to revise. Only the current turn can inherit from its predecessor. */
+  revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean}>
   resultNoticesBackfilled?: boolean
   /** Roster groups: the last ledger line whose results were published (lines after it are checked next). */
   groupResultsChecked?: Record<string, number>
@@ -1270,6 +1293,21 @@ export class WorkspaceV2Store {
   }
 
   resultNotices(): StoredResult[] { this.current(); return Object.values(this.board.resultNotices ?? {}) }
+  revisable(workspaceId: string, orderId: string, sessionId: string, traceId: string | undefined, generation: number) {
+    const order = orderRecord(this.board, workspaceId, orderId)
+    const active = this.board.dialogueTraces?.[sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+    const session = this.board.sessions.find(item => item.id === sessionId)
+    const workspace = this.board.workspaces.find(item => item.id === workspaceId)
+    return !!workspace && !workspaceArchived(workspace) && !!session && !session.closed && order?.reporting && !orderEnded(order) && !order.paused && order.remainingTurns > 0 && order.sessionId === sessionId &&
+      order.generation === generation && (traceId ?? INITIAL_WORKSPACE_TRACE) === active
+  }
+  revisionBase(order: V2Delegation, traceId: string) {
+    this.current()
+    const revision = this.board.revisions?.[order.id]
+    if (!revision?.inherit || revision.generation !== order.generation) return
+    const row = this.board.resultNotices?.[revision.previous]
+    if (row && row.orderId === order.id && row.sessionId === order.sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId) return row
+  }
   resultNotice(id: string): StoredResult {
     this.current()
     return (/^[a-f0-9]{64}$/.test(id) && this.board.resultNotices?.[id]) || workspaceError(404, '本脑没有这条交付提醒')
@@ -1444,7 +1482,22 @@ export class WorkspaceV2Store {
     this.commit(board => {
       const row = board.engagementJobs![id]!
       if (deletedReason(board, row.workspaceId, row.sessionId, row.orderId)) { row.done = true; return }
-      if (result) (board.resultNotices ??= {})[result.id] ??= result
+      if (result && !board.resultNotices?.[result.id]) {
+        if (finalGeneration(result)) {
+          const trace = board.dialogueTraces?.[row.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
+          const order = findDelegation(board, row.workspaceId, result.orderId)
+          if (order.generation !== finalGeneration(result) || (result.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace ||
+              order.sessionId !== result.sessionId || orderEnded(order) || order.paused) { row.done = true; return }
+          const previous = latestFinal(Object.values(board.resultNotices ?? {}), order.id, row.sessionId, trace)
+          if (previous) {
+            previous.delivery ??= 1
+            previous.supersededBy = result.id
+            result.previous = previous.id
+          }
+          result.delivery = (previous?.delivery ?? 0) + 1
+        }
+        ;(board.resultNotices ??= {})[result.id] = result
+      }
       if (row.orderId && (blocked || result?.kind === 'report')) {
         findDelegation(board, row.workspaceId, row.orderId).reason = blocked ?? '交付材料已核对，待主人收单'
       }
@@ -2448,13 +2501,13 @@ export class WorkspaceV2Store {
    * new follow-up. Replays return the saved state.
    */
   groupFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, handoffInput?: string, inputAttachments?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[],
-    memoryNote?: GroupStart['memoryNote']): 'queued' | 'sent' {
+    memoryNote?: GroupStart['memoryNote'], revision?: {from:string; mutation:Mutation}): 'queued' | 'sent' {
     this.current()
     const handoff = handoffOf(handoffInput)
     const job = this.delegation(workspaceId, workOrderId)
     const session = this.session(workspaceId, job.sessionId)
     const requestId = 'follow-' + workspaceFingerprint(sourceId)
-    const mutation = assignmentTurn(workspaceId, session.id, requestId, text, workOrderId, inputAttachments)
+    const mutation = revision?.mutation ?? assignmentTurn(workspaceId, session.id, requestId, text, workOrderId, inputAttachments)
     const saved = this.receipt(mutation)
     if (saved?.kind === 'follow') return (this.board.groupStarts ?? []).some(row => row.requestId === requestId) ? 'queued' : 'sent'
     writable(this.board, workspaceId)
@@ -2470,7 +2523,8 @@ export class WorkspaceV2Store {
       const order = findDelegation(board, workspaceId, job.id)
       delete order.autoFollowUps
       if (reporting) order.reporting = reporting
-      if (order.reporting) advance(board, order)
+      if (order.reporting) beginRevision(board, order, requestId, text, revision ? 'result' : 'follow', revision?.from)
+      else if (revision) return workspaceError(409, '此工单不支持修订交付')
       if (memoryRefs?.length) (board.orderMemory ??= {})[job.id] = mergeMemoryRefs(board.orderMemory?.[job.id], memoryRefs)
       ;(board.groupStarts ??= []).push({kind: 'follow', requestId, workspaceId, sessionId: session.id, orderId: job.id, generation: order.reporting ? order.generation : undefined, handoff: said, original: text,
         ...(job.staffId && {staffId: job.staffId}), ...inputAttachments?.length && {inputAttachments: structuredClone(inputAttachments)},
@@ -2484,24 +2538,31 @@ export class WorkspaceV2Store {
    * Owner words in a roster group (`mutation` is the owner's request): recorded before the line is written, so a retry
    * finds the same line instead of saying it twice. Checked like a turn: the session is open, the order can take words.
    */
-  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply) {
+  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply, owner?: {text:string; refs?:ChatInputAttachment[]}) {
     const traceId = this.assertActiveTrace(session, session.traceId)
     if (workOrderId) this.delegation(session.workspaceId, workOrderId)
     const saved = this.receipt(mutation)
     if (saved) {
       if (saved.kind !== 'group-say' || saved.sessionId !== session.id) return workspaceError(409, '这条请求已用于另一项操作，请重新确认')
       if ((saved.traceId ?? INITIAL_WORKSPACE_TRACE) !== traceId) return workspaceError(409, '这条发言已保存在原对话版本')
-      return
+      return saved.revision
     }
-    this.commit(board => {
+    return this.commit(board => {
       writable(board, session.workspaceId)
       if (findSession(board, session.workspaceId, session.id).closed) return workspaceError(409, '这场会话已关闭，重新打开原会话即可继续')
+      let revision: number | undefined
       if (workOrderId) {
         const order = findDelegation(board, session.workspaceId, workOrderId)
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
+        if (owner && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
+          revision = order.generation
+          ;(board.groupStarts ??= []).push({kind:'revision', requestId:mutation.id, workspaceId:session.workspaceId,
+            sessionId:session.id, orderId:order.id, generation:revision, handoff:owner.text, inputAttachments:owner.refs, replySource})
+        }
       }
-      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, ...replySource && {replySource}}
+      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, revision, ...replySource && {replySource}}
+      return revision
     })
   }
 

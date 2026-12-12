@@ -1597,6 +1597,119 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await f.view(job.session)).data.messages.at(-1)?.actions).toBeUndefined()
   })
 
+  it.each(['群聊点名','接口人补充','成果页继续修改'])('修订交付：%s 只提交一份第二稿，旧稿仍可读', async via => {
+    const f = fixture({coordinate:async ({source}) => ({kind:'deliver', final:true, text:'成果：' + source.text})})
+    const {ws,job,dir} = await assigned(f)
+    const id = job.delegation.id
+    const path = join(dir,'报告.md')
+    writeFileSync(path,'第一稿')
+    f.dsh.answer('researcher','[报告](报告.md)',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const revise = async () => {
+      if (via === '接口人补充') {
+        await f.route().follow('second','按新数据修订',ws.id,id)
+      } else if (via === '群聊点名') {
+        expect((await f.say(job.session,'@研究员 请重新修订并再次交给我',{requestId:'second',workOrderId:id})).status).toBe(200)
+      } else {
+        expect((await f.call('/notices/' + first.id + '/revise',{requestId:'second', text:'补入新数据'},true)).status).toBe(200)
+      }
+    }
+    await revise()
+    await revise()
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.order(ws,id).generation).toBe(2)
+    writeFileSync(path,'第二稿')
+    f.dsh.answer('researcher','[报告](报告.md)',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(2))
+    f.restart()
+    await revise()
+    const list = (await notices(f)).data
+    expect(list.items).toHaveLength(2)
+    expect(list.items[0]).toMatchObject({delivery:2, previous:first.id, attachments:[{label:'报告'}]})
+    expect(list.items[1]).toMatchObject({delivery:1, supersededBy:list.items[0]!.id})
+    expect(await f.route().liaisonOrderDocuments(ws.id,id)).toMatchObject([{attachment:{version:list.items[0]!.attachments[0]!.version}}])
+    expect(f.dsh.count('researcher')).toBe(2)
+    for (const [i,text] of ['第二稿','第一稿'].entries()) {
+      const result = list.items[i]!
+      const doc = await f.call<{attachment:V2Attachment}>('/notices/' + result.id + '/attachments/' + result.attachments[0]!.id, undefined, true)
+      expect(doc.data.attachment.content).toBe(text)
+    }
+    const stale = await f.call('/notices/' + first.id + '/revise',{requestId:'stale', text:'改版'},true)
+    expect(stale.status).toBe(409)
+    expect(f.order(ws,id).generation).toBe(2)
+  })
+
+  it('修订交付：查进度不重开已交付节点', async () => {
+    const f = fixture({coordinate: async () => ({kind:'deliver', text:'第一版'})})
+    const {ws,job} = await assigned(f)
+    const id = job.delegation.id
+    f.dsh.answer('researcher','第一版',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    await f.say(job.session,'@研究员 写得怎么样了',{workOrderId:id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.order(ws,id).generation).toBe(1)
+    f.dsh.answer('researcher','已交给你了。',false)
+    await f.route().follow('check-progress','写得怎么样了',ws.id,id)
+    expect(f.order(ws,id).generation).toBe(1)
+  })
+
+  it('修订交付：派活前重启能恢复，沿用未改的附件，只交付新版配图', async () => {
+    const f = fixture({coordinate:async ({source}) => ({kind:'deliver', text:source.text})})
+    const {ws,job,dir} = await assigned(f)
+    const id = job.delegation.id
+    const image = join(dir,'结果.png')
+    writeFileSync(join(dir,'报告.md'),'正文\n![结果](结果.png)')
+    writeFileSync(join(dir,'数据.txt'),'已核对的数据')
+    writeFileSync(image,readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url)))
+    f.dsh.answer('researcher','[报告](报告.md) [数据](数据.txt)',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const text = '@研究员 请重新修订，只替换结果图，其余附件沿用'
+    const mutation = mutationKey(['v2','workspaces',ws.id,'sessions',job.session.id,'messages'],{requestId:'recover',text,workOrderId:id})
+    f.store().recordGroupSay(mutation,job.session,id,undefined,{text})
+    f.restart()
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.dsh.last('researcher').call.prompt).toContain('只替换结果图')
+    writeFileSync(image,readFileSync(new URL('../screenshots/superhub/workspace.png', import.meta.url)))
+    f.dsh.answer('researcher','[报告](报告.md)',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(2))
+    const latest = (await notices(f)).data.items[0]!
+    expect(latest.attachments).toHaveLength(2)
+    expect(latest.attachments[0]?.version).not.toBe(first.attachments[0]?.version)
+    expect(latest.attachments[1]).toEqual(first.attachments[1])
+    expect((await notices(f)).data.unread).toBe(1)
+    const history = await f.call<{latest:OrderResultNotice}>('/' + ws.id + '/orders/' + id + '/outputs')
+    expect(history.data.latest).toMatchObject({id:latest.id, delivery:2, canRevise:true})
+  })
+
+  it('修订交付：旧回合的迟到交付不能成为新版，旧分支也不能继续修改', async () => {
+    const f = fixture({coordinate:async ({source}) => ({kind:'deliver', text:source.text})})
+    const {ws,job} = await assigned(f)
+    const id = job.delegation.id
+    f.dsh.answer('researcher','初稿',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    await f.say(job.session,'@研究员 写得怎么样了',{workOrderId:id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    const old = f.dsh.last('researcher')
+    await f.say(job.session,'@研究员 重新修订',{workOrderId:id})
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(3))
+    old.sink.finished(old.call.callId,{text:'迟到的初稿',status:'completed',toolCalls:0})
+    f.dsh.answer('researcher','正式修订稿',false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(2))
+    const latest = (await notices(f)).data.items[0]!
+    const detail = (await f.call<{text:string}>('/notices/' + latest.id,undefined,true)).data
+    expect(detail.text).toContain('正式修订稿')
+    expect(detail.text).not.toContain('迟到的初稿')
+    expect(latest.previous).toBe(first.id)
+    const edit = {sessionId:job.session.id,traceId:'new-branch',requestId:'edited',text:'改过',workOrderId:id}
+    f.store().startDialogueEdit(job.session,mutationKey(['edit'], edit),'initial','g-1',edit,{beforeSeq:1,frozenThrough:5})
+    expect((await f.call('/notices/' + latest.id + '/revise',{requestId:'wrong-branch',text:'改一下'},true)).status).toBe(409)
+    expect((await f.call<{text:string}>('/notices/' + latest.id,undefined,true)).data.text).toContain('正式修订稿')
+    expect(f.order(ws,id).generation).toBe(2)
+  })
+
   it('同一图文版本经对话、工单、私聊回执和提醒查询；只改图生成新版，重启可读旧图', async () => {
     const f = fixture()
     const {ws, job, dir} = await assigned(f)
