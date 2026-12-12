@@ -32,7 +32,7 @@ export interface RoomNote { by?: string; reason?: string; id: string; source: st
 export interface RoomOwnerAction {
   id: string; kind: 'execute' | 'question'; source?: string; text: string; at: string; ticketId?: string; answered?: boolean
   readAt?: string | null
-  notification?: PushState
+  notification?: PushState & {recipient?:string}
 }
 export const roomActionKey = (action: RoomOwnerAction) => `room-action:${action.id}`
 export interface RoomExecutionRequest {
@@ -139,7 +139,8 @@ export class NativeRooms {
     private readonly permitted: () => boolean = () => true, private readonly work?: RoomWork, private readonly modelDefaults: () => ModelDefaults = () => ({ liaisonPinned: false }),
     private readonly staffPortraits?:Pick<WorkspaceStaffStore,'bindRoomSpeaker'|'roomPortraits'>,
     private readonly experience?: NativeExperience,
-    private readonly workCurrent?: (workspaceId: string, orderId?: string) => boolean) {
+    private readonly workCurrent?: (workspaceId: string, orderId?: string) => boolean,
+    private readonly recipientKey?:()=>string | undefined) {
     mkdirSync(join(root, 'ops'), { recursive: true })
     this.file = join(root, 'ops', 'room-index.json')
     this.directory = join(root, 'ops', 'rooms')
@@ -500,7 +501,8 @@ ${honest}`
   }
   private actionView(roomId: string, action: RoomOwnerAction) {
     const ticketId = action.kind === 'execute' && action.source ? this.work?.executionTicket?.(roomId, action.source) : undefined
-    return { ...action, ticketId }
+    const {notification,...view}=action
+    return { ...view, ticketId, ...notification && {notification:{push:notification.push,attempts:notification.attempts}} }
   }
   ownerActions() {
     return this.rows.flatMap(room => (room.ownerActions ?? []).map(action => ({ ...this.actionView(room.id, action), roomId: room.id, roomTitle: room.title })))
@@ -522,12 +524,12 @@ ${honest}`
   pendingQuestions() {
     return this.rows.flatMap(room => (room.ownerActions ?? []).flatMap(a =>
       a.kind === 'question' && !a.answered && a.notification?.push === 'pending'
-        ? [{ key: roomActionKey(a), at: a.at, text: '讨论中有问题待回答，请打开接口人对话查看。', attempts: a.notification.attempts }] : []))
+        ? [{ key: roomActionKey(a), at: a.at, text: '讨论中有问题待回答，请打开接口人对话查看。', attempts: a.notification.attempts, recipient:a.notification.recipient }] : []))
   }
   finishQuestions(updates: ReadonlyMap<string, PushState>) {
     this.updateActions(a => {
       const notification = updates.get(roomActionKey(a))
-      return notification && !a.answered && a.notification?.push === 'pending' ? { ...a, notification } : a
+      return notification && !a.answered && a.notification?.push === 'pending' ? { ...a, notification:{...a.notification,...notification} } : a
     })
   }
   executionBlocked(id: string, lead: Agent) {
@@ -541,7 +543,7 @@ ${honest}`
     const old = room.ownerActions?.find(action => action.id === key)
     if (old) return old
     const action: RoomOwnerAction = { id: key, kind, text, at: new Date().toISOString(), readAt: null,
-      ...(source ? { source } : {}), ...(kind === 'question' && { notification: { push: 'pending', attempts: 0 } }) }
+      ...(source ? { source } : {}), ...(kind === 'question' && { notification: { push: 'pending', attempts: 0, recipient:this.recipientKey?.() } }) }
     const ownerActions = [...(room.ownerActions ?? []), action]
     this.saveRoom({ ...room, ownerActions })
     room.ownerActions = ownerActions

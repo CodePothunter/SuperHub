@@ -1,9 +1,22 @@
 import { unreadNotice } from '../core/liaison-unread.ts'
 import type { ChatView } from './chat.ts'
-import type { Notice, Outbox } from './outbox.ts'
+import { openDecisionKey, type Notice, type Outbox } from './outbox.ts'
 
 type OwnerNotice = ChatView['notices'][number]
 type State = Pick<OwnerNotice, 'done' | 'status'>
+
+// Reading a request does not settle it. Only an active decision or an
+// unread notice may outlive the normal 400-row history boundary.
+export function retainOwnerNotice(row:Notice,state:State|undefined,seenAt:number) {
+  return !!state && !state.done && (unreadNotice(row,seenAt) || openDecisionKey(row.key))
+}
+
+/** Recheck current authority, the order generation and the answer before every retry. */
+export function inactiveReminder(row:Notice,lookup:(row:Notice)=>State|undefined) {
+  if (!/^(?:workspace-|approval:|need:|stuck:|morning:)/.test(row.key)) return false
+  const state=lookup(row)
+  return !state || state.done===true
+}
 
 /** One visibility and receipt policy for the badge, the history window and direct lookup. */
 export class LiaisonNotices {

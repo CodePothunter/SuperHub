@@ -8,6 +8,7 @@
  *   - 作战台接口挂在 DSH 网页服务下，手机访问端口按设置开关（src/dsh/mobile-server.ts）。
  * 设计见 docs/DESIGN.md。
  */
+import {validReminders} from './core/reminder-policy.ts'
 import { createHash } from 'node:crypto'
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -245,6 +246,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const activeModel = runtime.settingsLiaisonModel()
       // 顶层：主人在任一入口都能看和改的（REMOTE_SETTINGS_FIELDS）；admin：入口自身与主机目录，只在 DSH 里给。
       return json(res, 200, { scope:runtime.scope, timeZone:s.timeZone, concurrency:s.concurrency,
+        ...(s.reminders && {reminders:s.reminders}),
         ...(activeModel && {activeModel}),
         liaisonModel:s.liaisonModel ?? '', liaisonReasoningEffort:s.liaisonReasoningEffort ?? '',
         backgroundModels:s.backgroundModels ?? {},
@@ -279,7 +281,12 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const liaison = await resolveLiaison({ ...typeof body.liaisonModel === 'string' ? { model: body.liaisonModel } : {}, ...typeof body.liaisonReasoningEffort === 'string' ? { effort: body.liaisonReasoningEffort } : {} })
       const background = await resolveBackground(body.backgroundModels)
       if (requestedScope !== null && stale()) return changedScope(), true
+      if (body.reminders!==undefined && !validReminders(body.reminders)) {
+        json(res,400,{error:'请检查勿扰时间、摘要频次和每日推送上限。'})
+        return true
+      }
       settings.update({
+        ...body.reminders && {reminders:body.reminders},
         ...liaison,
         ...background,
         ...typeof body.timeZone === 'string' ? { timeZone: body.timeZone } : {},
