@@ -75,6 +75,17 @@ describe('逐对象比较约定',()=>{
     expect(comparisonIssues(c,[doc('- A：![a](a.png) ![b](b.png)\n- B：![b](a.png)\n- C：![c](c.png)')])).toEqual([])
     expect(comparisonIssues(c,[doc('## A\n- B：![a](a.png)\n- X：![c](c.png)')])).toHaveLength(2)
   })
+  it.each(['暂无\nA：![a](b.png)','暂无\n**A**：![a](b.png)','暂无\nA：\n![a](b.png)',
+    '未提交\n\n旧图（无效）![false](b.png)','![截图](b.png)（已作废）','![旧图（无效）](b.png)',
+    '![图](b.png)\n上图已撤回。','~~![删除](b.png)~~','上一条\nX：![图](b.png)'])('段内标签与无效引用不借用上级对象 %s',row=>{
+    const c=plan('比较 A、B，每家一张图。')!
+    expect(comparisonIssues(c,[doc('## A\n![a](a.png)\n## B\n'+row)])).toEqual([expect.stringContaining('「B」缺')])
+  })
+  it('同一 Markdown 段落可逐行切换明确对象，星号样式无碍定位',()=>{
+    const c=plan('比较 A、B，每家一张图。')!
+    expect(comparisonIssues(c,[doc('## B\nA：![图](a.png)\n**B**：![图](b.png)')])).toEqual([])
+    expect(comparisonIssues(c,[doc('## A\n![图](a.png)\n## B\n旧图（无效）![图](a.png)\n新图 ![图](b.png)')])).toEqual([])
+  })
   it('历史中第一次绑定对象的代次优先，未换对象可以保留原图',()=>{
     const initial=plan(first)!
     const changed=plan('把 C 换成 D。',initial)!

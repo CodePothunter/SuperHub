@@ -187,10 +187,46 @@ function referencedImages(c:Comparison,file:Document,assigned:Map<string,Set<str
   const nameOf=(name:string)=>name.trim().replace(/\*\*|__/g,'').replace(/[：:]$/,'').trim()
   const inactive=/^(?:示例|错误|历史|旧稿|无效|反例|假设|引用|上期|已撤回|作废|example\b)/i
   type Section={depth:number;id?:string;skip?:boolean}
+  // Marked keeps soft breaks inside a paragraph. Flatten only visible inline
+  // nodes, carrying image tokens alongside each line. Never re-lex code or
+  // quoted examples as Markdown while recovering local subject labels.
+  const disputed=/旧图|旧截图|作废|无效|失效|已撤回|反例|错误示例|仅供参考|不可用|勿用|不采用|已废弃|不作数|invalid\b/i
+  const inline=(tokens:Token[],section?:Section)=>{
+    const line=()=>({text:'',images:[] as string[]})
+    const rows=[line()]
+    const collect=(parts:Token[])=>{
+      for (const part of parts) {
+        if (part.type==='image') {
+          const {href,text,title}=part as Tokens.Image
+          const id=assets.get(href)
+          if (id && !disputed.test(text) && !disputed.test(title??'')) rows.at(-1)!.images.push(id)
+        } else if (part.type==='strong' || part.type==='em' || part.type==='link') {
+          collect((part as Tokens.Strong).tokens)
+        } else {
+          const raw=part.type==='text' ? (part as Tokens.Text).text : part.raw.replace(/[^\n]/g,' ')
+          for (const [i,fragment] of raw.split('\n').entries()) {
+            if (i) rows.push(line())
+            rows.at(-1)!.text+=fragment
+          }
+        }
+      }
+    }
+    collect(tokens)
+    let subject=section?.id
+    for (const [index,row] of rows.entries()) {
+      const text=row.text.trim()
+      const label=/^([^：:\n]{1,40})[：:]/.exec(text)
+      if (label) subject=subjects.get(nameOf(label[1]!))
+      if (!subject || inactive.test(text) || disputed.test(text)) continue
+      const next=rows[index+1]?.text.trim()
+      if (next && /^(?:上图|前图|此图|该图|以上图片)/.test(next) && disputed.test(next)) continue
+      for (const id of row.images) assigned.get(subject)?.add(id)
+    }
+  }
   const visit=(tokens:Token[],base?:Section)=>{
     const stack:Section[]=[]
     for (const token of tokens) {
-      let section=stack.at(-1)??base
+      const section=stack.at(-1)??base
       if (token.type==='heading') {
         const {depth,text}=token as Tokens.Heading
         while (stack.length && stack.at(-1)!.depth>=depth) stack.pop()
@@ -210,14 +246,7 @@ function referencedImages(c:Comparison,file:Document,assigned:Map<string,Set<str
       }
       if (token.type==='paragraph' || token.type==='text') {
         const row=token as Tokens.Paragraph|Tokens.Text
-        const label=/^([^：:\n]{1,40})[：:]/.exec(row.text)
-        if (label) section={depth:0,id:subjects.get(nameOf(label[1]!))}
-        if (row.tokens && !inactive.test(row.text)) visit(row.tokens,section)
-      } else if (token.type==='image' && section?.id) {
-        const id=assets.get((token as Tokens.Image).href)
-        if (id) assigned.get(section.id)?.add(id)
-      } else if (token.type==='strong' || token.type==='em' || token.type==='link') {
-        visit((token as Tokens.Strong).tokens,section)
+        if (row.tokens) inline(row.tokens,section)
       }
     }
   }
