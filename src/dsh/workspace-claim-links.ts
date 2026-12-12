@@ -73,7 +73,7 @@ export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly C
  * The original proof must pass independently. These constraints can only
  * remove a route to publication. They cannot suppress a conflicting number. */
 export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Source[],files:readonly Document[],
-  text:string,title:string) {
+  text:string,title:string,quotedSources?:ReadonlySet<number>) {
   const issues=new Set<string>()
   const excluded:Restriction[]=[]
   const constraints:ClaimConstraint[]=[]
@@ -99,6 +99,10 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
     if (!heading && (!context || details.length!==1)) { issues.add(unavailable); continue }
     constraints.push({basis:basis(row,file===undefined ? undefined : files[file]),kind,claim:link.claim,context:link.context})
     if (kind==='withdrawn' || kind==='historical') excluded.push({seq,file,span:claim})
+    // Publication binds an explicit excerpt to its actual message. An
+    // unquoted contributor cannot revoke another member’s identical words.
+    // Still retain the constraint and exclude invalid data from value proof.
+    if (file===undefined && quotedSources && !quotedSources.has(seq)) continue
     // A heading is already bound by sectionKey, except for presentation
     // labels. Preserve even those if the model says they carry meaning.
     const id=key(claim)

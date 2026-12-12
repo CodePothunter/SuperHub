@@ -1371,7 +1371,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       const priorLinks=store.claimConstraints(order.id,order.generation,settled,engine.traceId)
       const documents=checked.files.map((file,i)=>({...file,name:submitted[i]!.name,seq:origins[i]!.line.seq}))
       activeLinks=reapplyClaimLinks(decision.claimLinks ?? [],priorLinks,contributors,documents)
-      const links=activeLinks.length ? checkClaimLinks(activeLinks,contributors,documents,report,order.title) : undefined
+      const quoted=body && draft.resultEvidence?.length ? new Set(draft.resultEvidence.map(item=>item.seq)) : undefined
+      const links=activeLinks.length ? checkClaimLinks(activeLinks,contributors,documents,report,order.title,quoted) : undefined
       if (links) {
         checked.issues.push(...links.issues)
         // Save only new, uniquely resolved links, never an invented relation.

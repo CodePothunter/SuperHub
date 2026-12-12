@@ -133,3 +133,17 @@ describe('退回补交时保留已核实的来源关系',()=>{
     expect(reapplyClaimLinks([],constraints,[reader],[{...next,content:other}])).toEqual([])
   })
 })
+
+it('相同结论无署名时按已核实的引文归属，未选择来源时仍保留撤回限制',()=>{
+  const changed={...source,author:'钱工',text:claim+'那行判定请划掉。'}
+  const otherAuthor={...source,seq:5,speakerId:'other',author:'赵工',text:claim}
+  const rows=[changed,otherAuthor]
+  const first=read({...link,kind:'withdrawn',context:'那行判定请划掉。'},{...input,source:changed})!.claimLinks!
+  const {constraints}=checkClaimLinks(first,[changed],[],claim,'测量')
+  const links=reapplyClaimLinks([],constraints,rows,[])
+  const check=(...seqs:number[])=>checkClaimLinks(links,rows,[],claim,'测量',seqs.length ? new Set(seqs) : undefined).issues
+  expect(check(5)).toEqual([])
+  expect(check(3)).not.toEqual([])
+  expect(check(3,5)).not.toEqual([])
+  expect(check()).not.toEqual([])
+})
