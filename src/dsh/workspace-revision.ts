@@ -1,15 +1,73 @@
 import type {StoredResult} from './workspace-notices.ts'
 import {INITIAL_WORKSPACE_TRACE} from './workspace-dialogue-trace.ts'
 
-/** Only explicit requests reopen a completed publication from ordinary conversation. */
+// Match whole clauses. A status prefix followed by an actual finding, link or
+// figure is still a deliverable, even when the finding is only a few characters.
+function statusClause(clause: string) {
+  const words = clause.trim().replace(/^(?:工单回报|阶段回报|成果|进度|状态|status|progress)\s*[：:]?\s*/i, '')
+  if (!words || /^(?:好的?|明白|收到|了解|请稍(?:等|候|后)|请查收|(?:详?见|请看)附件)(?:了|一下)?$/.test(words)) return true
+  const zh = words.replace(/^(?:我(?:们)?|这边|目前|现在|当前|报告|稿件|文档|任务|工作|修订稿|文件|附件)/, '')
+    .replace(/^(?:已经?|按要求|现已|还在|正在|仍在|还|仍|正|在|继续|刚刚?|开始|将会?|会|预计|打算|尚未|还没(?:有)?)+/, '')
+    .replace(/^(?:稍后|晚点|很快|一会儿?|马上|尽快|明天|今天|今晚|待会儿?|随后|弄好后|完成后|改好后|整理好后|重新|再|会)+/, '')
+    .replace(/(?:并(?:重新)?(?:提交|交付|重交))?了?呢?$/, '')
+  if (/^(?:处理|整理|准备|制作|编写|写|撰写|修改|修订|重写|改|做|完成|提交|交付|交稿|重交|发给你|发出|发送|返工|生成)(?:了?(?:报告|文档|稿件|文件|附件|任务|工作))?(?:中|过|完毕|好了?|完成|完)?$/.test(zh)
+    || /^(?:完成(?:修订|修改|重写|整理)|(?:修改|修订|重交|重写)已经?完成|好了?)$/.test(zh)) return true
+
+  const en = words.toLowerCase().replace(/’/g,"'")
+    .replace(/^(?:i(?: am|'m|'ll| will|'ve| have)?|we(?: are|'re|'ll| will|'ve| have)?|(?:the )?(?:report|draft|revision|work|task|file) (?:is|has been))\s+/, '')
+    .replace(/^(?:(?:still|currently|already|just|now|almost|have|am|are|will|being)\s+)+/, '')
+    .replace(/ (?:shortly|soon|later|as requested|now|today|tomorrow)$/, '')
+    .replace(/ (?:on )?(?:it|this|that|the (?:report|file|attachment|draft|revision))$/, '')
+  return /^(?:ok(?:ay)?|got it|understood|done|completed?|finished|ready|submitted|resubmitted|delivered|sent|in progress|working|processing|preparing|revising|writing|editing|finishing|send|submit|resubmit|deliver|please (?:wait|check|see))(?: and submitted)?$/.test(en)
+}
+
+export function progressOnly(text: string): boolean {
+  const plain = text.replace(/[*_#]/g, '').trim()
+  return plain.split(/[，,。；;！!\n]|\.(?=\s|$)/).every(statusClause)
+}
+
+const negative = /(?:不用|不必|不要|别再|先别|别改|别重|无需|不需要|不想|不打算|不是让|请勿|勿再|暂缓|暂不|停止|如果|假如|假设|只是举例|\b(?:if|unless|never|not|don['’]t|no need|stop|avoid|without|shouldn['’]t)\b)/i
+const status = /进度|进展|怎么样|怎样了|到哪|好了没|好了[吗么]|了吗|了没|还要多久|什么时候|何时|多久|是否需要|有没有|怎么|如何|什么变化|\b(?:status|progress|eta|update me|any updates?|how|when|where|why|what|whether|did you|have you|are you|is it|is the|do we need|should we)\b/i
+const polite = /(?:能否|能不能|可不可以|是否可以|可否|可以帮我|可以请你|方便帮我|麻烦你|请帮我)|\b(?:can|could|would|will) you\b/i
+const question = /[?？]|[吗呢](?:\s|$)|是否|能不能|可不可以|能否|有没有|有无|需不需要|要不要|还用/
+const inheritance = /(?:其余|其他|其它|未改|剩下).{0,12}(?:沿用|保留|不变|照旧|不动)|(?:保留|沿用).{0,10}(?:其余|其他|其它|未改)|只(?:替换|更换|修改|更新|改|换).{0,12}(?:图|附件|文件)|\b(?:keep|retain|reuse|leave) (?:all )?(?:the rest|everything else|other (?:files|attachments))\b|\bonly (?:update|change|replace|edit)\b/i
+
+function revisionClause(clause: string) {
+  const words = clause.trim()
+  if (!words) return false
+  // Discard a direct address, polite introduction or object before the action.
+  const action = words.replace(/^(?:请问|请你|请|麻烦你?|能否|能不能|可不可以|是否可以|可否|可以|方便|帮我|给我|你|务必|必须|需要|继续|只|再|重新|再一次|再次|\s)+/, '')
+    .replace(/^(?:按(?:照)?|根据|把|将|用|基于).{1,60}?(?=修订|修改|重做|重写|改成|改为|替换|换成|精简|压缩|重交|补充)/,'')
+  if (/^(?:修订|修改|重写|重做|精简|改写|配图)(?:稿|得|的|后|版|已经?|完成|中|好|了)/.test(action) && !/(?:再发|重交|提交|交给|交付)/.test(action)) return false
+  if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
+  if (/^(?:改|换)(?:第?[一二三四五六七八九十0-9]+[张幅份个]?)?(?:图片?|附件|文件)/.test(action)) return true
+  if (/^(?:追加|补充|补上|补入|补交|补齐|补一|补个|增加|加上|添加|附上|附加|更新|提交|提供|上传|交付).{0,48}(?:图|表|附件|文件|数据|资料|报告|来源|引用|证据|材料|\.[a-z0-9]{1,8}\b)/i.test(action)) return true
+  if (/^(?:撤销|取消|去掉|删除|移除|撤回).{0,32}(?:要求|条件|限制|约定)/.test(action)) return true
+  if (/(?:重新|再次?)(?:提交|交付|出一版|做一版|发给|交给|整理|制作|生成|排版|画|发(?:给我)?(?:一版|一份|一次)?$)/.test(words)) return true
+  const en = words.toLowerCase()
+    .replace(/^(?:you|(?:the |this )?(?:report|draft|revision)) must /, '')
+    .replace(/^(?:(?:(?:can|could|would|will) you|please|kindly|only|just|also|then)\s+)+/, '')
+  if (/^mind (?:rewriting|revising|resubmitting|shortening|adding|replacing)\b/.test(en)) return true
+  return /^(?:revise|rewrite|redo|rework|shorten|condense|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
+    /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
+    /^(?:remove|drop|revoke|withdraw|cancel)\b.{0,30}\b(?:requirement|constraint|restriction)s?\b/.test(en)
+}
+
+/** Only explicit requests reopen an existing delivery. Questions and denials
+ * never authorize an automatic rewrite. Unclear feedback is for review. */
 export function revisionIntent(text: string) {
-  const words = text.replace(/@[^\s，。]+/g, '').trim()
-  const request = words.split(/[，。；！\n]/).some(part =>
-    !/(?:不用|不必|不要|别再|无需|不需要|是否|怎么|如何|有没有|能否查看)/.test(part) &&
-    /(?:重交|重写|重做|修订|改稿|改写|返工|重新(?:提交|交付|发给|整理|制作|生成|排版|画)|再(?:次)?(?:交给|交付|提交|发一版|改一版|改一下)|(?:请|继续|再|帮我)修改|改成|换成|替换|补上.{0,12}(?:图|附件|文件|数据)|收窄(?:范围|材料)|改为)/.test(part))
-  const progress = !request && /(?:进度|进展|怎么样了|怎样了|到哪了|做好了[吗没]|还要多久|什么时候能)/.test(words)
-  const inherit = /(?:其余|其他|其它|未改|剩下).{0,10}(?:沿用|保留|不变|照旧)|(?:保留|沿用).{0,10}(?:其余|其他|其它|未改)|只(?:替换|更换|修改|更新|改|换).{0,10}(?:图|附件|文件)/.test(words)
-  return {request, progress, inherit}
+  // Quoted examples and source excerpts are not instructions from this turn.
+  const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
+    .replace(/^\s*>.*$|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
+  const inherit = inheritance.test(words)
+  const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(words) && progressOnly(words)
+  const blocked = !words || negative.test(words) || status.test(words) || statement
+  const clauses = words.split(/[，,。；;！!\n]/)
+  const action = clauses.some(revisionClause)
+  const inquiry = question.test(words) && !(action && polite.test(words))
+  const progress = blocked || inquiry
+  const request = !progress && action
+  return {request,progress,inherit,ambiguous:!request && !progress}
 }
 
 /** A final is unique within one order, dialogue branch and instruction generation. */
