@@ -30,10 +30,12 @@ export function backfillDerivedMemory(brain: string, apply = false): DerivedBack
   const root = realpathSync(brain)
   const unlock = acquireLock(root, true)
   const memory = createPersonalMemory({root, model: () => undefined, paused: true})
+  let opened: WorkspaceV2Store | undefined
   try {
     if (!memory.store) throw new Error('个人记忆库打不开，无法补标。')
     const scope = workspaceScope(root)
     const store = new WorkspaceV2Store(root, scope, undefined, {rosterGroups: true})
+    opened = store
     const host = new WorkspaceGroupHost({root, scope, store, roster: () => [], runners: {}})
     const report: DerivedBackfillReport = {apply, results: [], orders: [], unresolved: []}
     const ledgers = new Map<string, GroupLine[] | undefined>()
@@ -77,7 +79,8 @@ export function backfillDerivedMemory(brain: string, apply = false): DerivedBack
     }
     return report
   } finally {
-    memory.close()
-    unlock()
+    try { opened?.dispose() } finally {
+      try { memory.close() } finally { unlock() }
+    }
   }
 }

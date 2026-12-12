@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto'
  *   superhub export --for <chatgpt|claude|agents-md|session> [--write <文件>]
  *                                 把第二大脑里你确认过的"关于我"导出给别的系统。--write 只替换文件里 SuperHub 管理的区块
  *                                 Claude Code 的 SessionStart 钩子用 --for session，每开一个会话自动带上最新内容
+ *   superhub workspace-storage --brain <目录> [--check | --apply <摘要> | --rollback <摘要>]
  *   superhub cleanup-legacy-orders --brain <目录> [--apply <清单标识>]
  *   superhub memory-backfill-derived --brain <目录> [--apply]
  *                                 给 ② 上线后、④ 上线前生成的工单与回报补上个人记忆标记（只加不减，可重复执行；需先停 dsh-web）
@@ -225,6 +226,18 @@ async function exportCommand() {
   if (next !== existing) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, next); console.log(`已更新 ${path}`) }
 }
 
+async function workspaceStorageCommand() {
+  const [brainFlag, location, flag = '--check', digest, ...rest] = process.argv.slice(3)
+  if (brainFlag !== '--brain' || !location || location.startsWith('--') || rest.length ||
+      !['--check', '--apply', '--rollback'].includes(flag) || (flag === '--check' ? digest !== undefined : !/^[a-f0-9]{64}$/.test(digest ?? ''))) {
+    die('用法：superhub workspace-storage --brain <目录> [--check | --apply <摘要> | --rollback <摘要>]')
+  }
+  try {
+    const {workspaceStorage} = await import('../lib/workspace-board-migration.js')
+    console.log(JSON.stringify(workspaceStorage(resolve(expand(location)), flag.slice(2), digest), null, 2))
+  } catch (error) { die(error instanceof Error ? error.message : String(error)) }
+}
+
 async function cleanupLegacyOrdersCommand() {
   const [brainFlag, location, applyFlag, previewId, ...rest] = process.argv.slice(3)
   if (brainFlag !== '--brain' || !location || location.startsWith('--') || rest.length ||
@@ -292,10 +305,11 @@ else if (command === 'runner') { const { main } = await import('./runner.mjs'); 
 else if (command === 'remote-setup') remoteSetup()
 else if (command === 'doctor') doctor()
 else if (command === 'export') await exportCommand()
+else if (command === 'workspace-storage') await workspaceStorageCommand()
 else if (command === 'cleanup-legacy-orders') await cleanupLegacyOrdersCommand()
 else if (command === 'memory-backfill-derived') await memoryBackfillDerivedCommand()
 else if (command === 'memory-migrate') await memoryMigrateCommand()
 else {
-  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | cleanup-legacy-orders --brain 目录 [--apply 清单标识] | memory-backfill-derived --brain 目录 [--apply] | memory-migrate --brain 目录 [--check | --apply 清单标识 | --verify | --finish [清单标识] | --rollback [--keep-recall]] [--json] [--since 日期]>')
+  console.log('用法：superhub <doctor | remote-setup [公钥] | bridge | runner | export --for <chatgpt|claude|agents-md|session> [--write 文件] | workspace-storage --brain 目录 [--check | --apply 摘要 | --rollback 摘要] | cleanup-legacy-orders --brain 目录 [--apply 清单标识] | memory-backfill-derived --brain 目录 [--apply] | memory-migrate --brain 目录 [--check | --apply 清单标识 | --verify | --finish [清单标识] | --rollback [--keep-recall]] [--json] [--since 日期]>')
   process.exit(command ? 2 : 0)
 }
