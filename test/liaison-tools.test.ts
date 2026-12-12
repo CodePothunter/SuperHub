@@ -498,6 +498,74 @@ describe('从接口人查找工作区并执行日常操作', () => {
     {type: 'tool/result', seq: 4, time: 4, data: {message: {toolCallId: id}, meta: f.registered.get('chief_workspace')!.output.presentationMeta!(args, result)}},
   ]
 
+  it('同名标题中的项目名不能选单，明确指向无匹配项目时也不回退到别区', async () => {
+    const f = host()
+    const title = '技术文章'
+    const orders = ['技术','乙区'].map((name,i) => {
+      const space = project(f,'space-'+i,name)
+      const body = {requestId:'order-'+i,title}
+      const order = f.workspaceStore.createDelegation(mutationKey(['orders'],body),space,body).delegation
+      f.workspaceStore.markConversation(space.id,order.id,'hq')
+      return order
+    })
+    project(f,'other','丙区')
+    const follow = (text:string, id:string) => f.call('chief_workspace',{action:'follow_order',work_order_id:id},
+      f.liaison(f.ownerTurn(text,text)))
+    for (const text of ['继续「技术文章」','继续写“技术文章”','继续丙区的"技术文章"']) {
+      await expect(follow(text,orders[0]!.id)).rejects.toThrow('请给出工单号')
+    }
+    await expect(follow('继续乙区的「技术文章」',orders[0]!.id)).rejects.toThrow('不符')
+    expect(liaisonOrderContext(f.workspaceStore,{text:'继续丙区的「技术文章」'},[],[])).toBe('')
+    for (const order of orders) expect(f.workspaceStore.delegation(order.workspaceId,order.id).generation).toBe(order.generation)
+  })
+
+  it('跟进失败只提示当前项目内可补充的单，不返回别区的标题和编号', async () => {
+    const f = host()
+    const other = project(f,'other','其他项目')
+    const title = 'PRIVATE-OTHER-TITLE'
+    await f.call('chief_workspace',{action:'assign',executor:'codex',title,promise:title},f.liaison(f.ownerTurn(title,'open')))
+    const text = '补充两句'
+    await f.intake.submit({scope,requestId:'other-page',text,context:{surface:'workspace',selectedId:other.id}},{channel:'chat'})
+    const turn = f.liaison(f.ownerTurn(text,'other-page'))
+    await expect(f.call('chief_workspace',{action:'follow_order',work_order_id:'unknown'},turn)).rejects.toThrow(
+      /^请先打开要继续的工单或在本轮点明工单号。$/u)
+  })
+
+  it.each([{generation:0},{traceId:'previous'},{permissionChangedAt:'2025-10-01T00:00:00Z'}])(
+    '短句不能使用版本、分支或权限已经失效的回执 %j', async stale => {
+      let history: SessionEventLike[] = []
+      const f = host({workspaceHistory:() => history})
+      const title = '整理技术文档'
+      const args = {action:'assign',executor:'codex',title,promise:title}
+      const opened = plain(await f.call('chief_workspace',args,f.liaison(f.ownerTurn(title,'open'))))
+      const order = f.workspaceStore.assignedOrder('open')!
+      history = metadata(f,args,{...opened,instruction:{...opened.instruction as object,...stale}},'assign')
+      const text = '授权给他'
+      await f.intake.submit({scope,requestId:'stale',text},{channel:'chat'})
+      expect(liaisonOrderContext(f.workspaceStore,{text,at:new Date().toISOString()},[],history)).toBe('')
+      const turn = f.liaison(f.ownerTurn(text,'stale').map(row => ({...row,time:row.time+5})))
+      await expect(f.call('chief_workspace',{action:'follow_order',work_order_id:order.id},turn)).rejects.toThrow('请给出工单号')
+      expect(f.workspaceStore.delegation(order.workspaceId,order.id).generation).toBe(order.generation)
+    })
+
+  it('接续短句带标题、带引用或压缩后只剩一张单，都不能重派', async () => {
+    const f = host()
+    const title = '整理技术文档'
+    const args = {action:'assign',executor:'codex',title,promise:title}
+    await f.call('chief_workspace',args,f.liaison(f.ownerTurn(title,'open')))
+    const order = f.workspaceStore.assignedOrder('open')!
+    const source = {kind:'schedule',id:'schedule:orders:2030-12-04T09:00'} as const
+    const reply = {source,trace:'initial',resolve:async () => ({source,author:'接口人',text:title,at:new Date().toISOString()})}
+    const inputs = ['继续写「整理技术文档」','继续写','授权给他','继续写工单 ' + order.id,
+      '回到写作项目的「整理技术文档」，只用上次用过的材料','继续写「开单记录，第一篇」','继续写，不要重复派单']
+    for (const [i,text] of inputs.entries()) {
+      const requestId = 'repeat-' + i
+      await f.intake.submit({scope,requestId,text,...i === 2 && {replySource:source}},{channel:'chat',sessionId:'hq',reply})
+      await expect(f.call('chief_workspace',args,f.liaison(f.ownerTurn(text,requestId)))).rejects.toThrow('不要重复派单')
+      expect(f.workspaceStore.assignedOrder(requestId)).toBeUndefined()
+    }
+  })
+
   it('六轮交办经过压缩、换项目和重新加载仍核对同一位谋士与当前交付，旧来源和同名工单不替代它', async () => {
     let history: SessionEventLike[] = []
     const f = host({groups:true, workspaceHistory:() => history, memoryInOrders:() => true,

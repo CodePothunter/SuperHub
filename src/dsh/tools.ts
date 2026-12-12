@@ -52,7 +52,7 @@ import { hasWorkspaceTarget, workspaceListRow, workspaceMatches, workspaceOwnerE
   workspaceSessionTarget, workspaceSourceMeta, workspaceTarget, WorkspaceTargetChoices, workspaceTargetHistory, workspaceTargetProperties } from './liaison-workspace-target.ts'
 import { BRIEF_GUIDE, interimOrderBrief } from './workspace-order-brief.ts'
 import { revisionIntent } from './workspace-revision.ts'
-import { continuationOrder, liaisonOrderTarget, mentionedOrders, quotedOrderTargets } from './liaison-work-order-action.ts'
+import { continuationOrder, isOrderContinuation, liaisonOrderTarget, mentionedOrders, quotedOrderTargets } from './liaison-work-order-action.ts'
 import { applyResourceTransition, inspectResources, observedResources, RESOURCE_STATES, resourceMetadata, type ResourceView } from './liaison-resources.ts'
 import type { Notice, Outbox } from './outbox.ts'
 import type { MessageReplySource } from '../core/message-reply.ts'
@@ -1082,7 +1082,6 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           throw new Error('进度只需查询，请用 inspect_resources 或 read_order 核对当前工单。')
         }
         const continuation = () => {
-          if (origin?.replySource || mentionedOrders(store, source.text).length) return
           const boundary = events.findLastIndex(event => nativeIntakeSource([event])?.requestId === source.requestId)
           return continuationOrder(store, source, conversationId,
             [...deps.workspaceHistory?.(conversationId) ?? [], ...events.slice(0, Math.max(0,boundary))], deps.orderNotices?.recent(30) ?? [], origin?.context)
@@ -1101,9 +1100,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             ? {notice:deps.orderNotices?.get(reply.source.id)} : {refs:await deps.replyOrderReferences?.(reply.source)})
           assertCurrentOwner()
           const spoken = mentionedOrders(store, source.text)
-          const targets = quoted ? quotedOrderTargets(store, quoted, scope).filter(order => !spoken.length || spoken.some(row => row.id === order.id))
-            : spoken.filter(row => !scope || row.workspaceId === scope)
-          if ((quoted || spoken.length) && targets.length !== 1) throw new Error('要继续的是哪个工作区的哪张工单？请给出工单号。')
+          const targets = quoted ? quotedOrderTargets(store, quoted, scope).filter(order => !spoken || spoken.some(row => row.id === order.id))
+            : spoken?.filter(row => !scope || row.workspaceId === scope) ?? []
+          if ((quoted || spoken) && targets.length !== 1) throw new Error('要继续的是哪个工作区的哪张工单？请给出工单号。')
           const expected = targets[0]?.id ?? continuation()
           const named = str(args.work_order_id) ?? expected
           if (expected && named !== expected) throw new Error('工单号与主人本轮指向的工单不符。')
@@ -1116,7 +1115,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               || store.recentConversationOrders(conversationId).find(o => o.id === named)
           if (!order || !deps.follow) {
             // Name the orders this conversation can still add to, so a wrong id is corrected instead of asking the owner.
-            const recent = deps.follow ? store.recentConversationOrders(conversationId) : []
+            const recent = deps.follow ? store.recentConversationOrders(conversationId).filter(row => !scope || row.workspaceId === scope) : []
             throw new Error('请先打开要继续的工单或在本轮点明工单号。' + (recent.length ? '本段对话最近开出、还能补充的工单：'
               + recent.map(o => '「' + o.title + '」（' + o.id + '）').join('、') + '；主人说的是其中一张时，用它的 ID 再 follow_order。' : ''))
           }
@@ -1138,7 +1137,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             state:result.state,message}
         }
         if (args.action === 'assign') {
-          if (!carriedRequest && continuation()) throw new Error('主人正在补充已有委托，请使用 follow_order，不要重复派单。')
+          if (isOrderContinuation(source.text)) throw new Error('主人正在补充已有委托，请使用 follow_order，不要重复派单。')
           const reporting = args.reporting
           if (reporting !== undefined && !isEngagementReporting(reporting)) throw new Error('请选择有效的成果汇报约定。')
           if (!deps.assign) throw new Error('当前宿主无法接手新工单。')
