@@ -5,7 +5,7 @@ import {dirname, join} from 'node:path'
 import {BOARD_STORAGE_FOLDER} from './brain-private.ts'
 import type {Board} from './workspace-v2-store.ts'
 
-export const recordMaps = ['resultNotices', 'groupEvidence', 'receipts', 'engagementJobs', 'ownerActions'] as const
+export const recordMaps = ['resultNotices', 'groupEvidence', 'receipts', 'engagementJobs', 'ownerActions', 'agreements'] as const
 type Bucket = typeof recordMaps[number]
 type Rows = Record<string, unknown>
 type Entry = {bucket:Bucket; key:string; value?:string}

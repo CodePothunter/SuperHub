@@ -30,10 +30,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.8.19.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.8.20.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.19.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.20.tgz
 dsh web
 ```
 
@@ -111,6 +111,8 @@ npm pack
 ## 使用工作区
 
 **每个项目，都有自己的工作现场。** 工作区可以记录当前目标和绑定项目目录。「概览」按会话列出工单，「执行」可以打开原对话、继续发言或用 `@名字` 叫一位本区成员。打开工单可查看约定、范围与成果，并在原对话里找到交办和材料。仍在推进的工单可以暂停、恢复或收窄范围。
+
+协调工单的「交付材料」显示当前约定版本、必交文件和配图数量。补充要求后可在原工单核对变化。[查看约定与验收规则](docs/workspace-delivery-agreement.md)
 
 例如，产品研发保留接入排查的记录与验证方案，客户访谈保留原话与下一轮追问。回来时从本区的会话与工单接上。工作区的「经验」页集中查看共同做法，幕僚自己的成长记录留在「幕僚」页。
 

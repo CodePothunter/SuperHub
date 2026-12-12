@@ -46,6 +46,7 @@ export interface EngagementInput {
     id: string
     title: string
     promise: string
+    agreement?: import('./workspace-v2.ts').DeliveryAgreementView
     original: string
     generation?: number
     remainingTurns?: number

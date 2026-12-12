@@ -1,0 +1,180 @@
+import {mkdtempSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {describe, expect, it} from 'vitest'
+import {workspaceFingerprint} from '../src/dsh/superhub-goals.ts'
+import {actionable, evolve, excludedFiles, unsupportedRemoval, type Reading} from '../src/dsh/workspace-agreement.ts'
+import {workspaceStorage} from '../src/dsh/workspace-board-migration.ts'
+import {mutationKey, WorkspaceV2Store, workspaceScope} from '../src/dsh/workspace-v2-store.ts'
+
+const original = {names:['报告.md','附录.txt'], minFiles:2, images:2}
+const add = {names:['摘要.html'], minFiles:1, images:0}
+const request = (requestId:string) => mutationKey(['agreement'], {requestId})
+
+describe('owner delivery requirements', () => {
+  it('accumulates distinct outputs and keeps independent minima without mutating earlier versions', () => {
+    const before = structuredClone(original)
+    const next = evolve(before,'提交摘要.html，附上一张截图')
+    expect(next).toEqual({names:[...original.names,'摘要.html'], minFiles:3, images:2})
+    expect(evolve(next,'提交摘要.html')).toEqual(next)
+    expect(evolve(next,'把报告.md改成终稿.md，配图改为一张')).toEqual({
+      names:['终稿.md','附录.txt','摘要.html'], minFiles:3, images:1,
+    })
+    expect(before).toEqual(original)
+    expect(next.names[0]).toBe('报告.md')
+  })
+
+  it('requires localized cancellation evidence even with a broad removal proposal', () => {
+    const quote = '取消附录.txt'
+    expect(evolve(original,quote,{intent:'revise',quote,remove:{names:['附录.txt'],files:true,images:true}}))
+      .toEqual({names:['报告.md'], minFiles:1, images:2})
+    expect(evolve(original,'取消文件要求')).toEqual({names:[], minFiles:0, images:2})
+    expect(evolve(original,'无需配图')).toEqual({...original, images:0})
+  })
+
+  it('keeps quoted examples out of the cancellation and replacement instructions', () => {
+    for (const words of ['请重写，正文中保留‘旧约定，取消文件要求，其他保持不变’字样。','请重写，标题改成「小结，取消文件要求」，其余不变。','请重写，正文包含“这是一段说明，取消配图要求”。']) {
+      expect(evolve(original,words)).toEqual(original)
+      expect(unsupportedRemoval(original,words,{intent:'revise',quote:words,remove:{names:[],files:true}})).toBe(true)
+    }
+    expect(actionable('@研究员 请提交进度报告.md')).toBe(true)
+    expect(evolve(original,'@研究员 请提交进度报告.md').names).toContain('进度报告.md')
+  })
+
+  it('ignores questions, conditionals, negated cancellations and ungrounded proposals', () => {
+    for (const quote of ['取消附录.txt了吗？','如果取消附录.txt','不要取消配图','现在进度如何？']) {
+      expect(evolve(original,quote,{intent:'revise',quote,remove:{names:[],files:true,images:true}})).toEqual(original)
+    }
+    const text = '摘要.html 也算一份'
+    expect(evolve(original,text,{intent:'supplement',quote:'上次说的摘要.html',add})).toEqual(original)
+    expect(actionable(text,{intent:'supplement',quote:text,add})).toBe(true)
+    expect(evolve(original,text,{intent:'supplement',quote:text,add}).names).toEqual([...original.names,'摘要.html'])
+  })
+})
+
+describe.each(['json','sqlite'])('%s work order agreements', format => {
+  function fixture(onTestFinished:(cleanup:()=>void)=>void) {
+    const root = mkdtempSync(join(tmpdir(),'synthetic-agreement-'))
+    const open = () => new WorkspaceV2Store(root, workspaceScope(root), 10, {rosterGroups:true})
+    let store = open()
+    onTestFinished(() => { store.dispose(); rmSync(root,{recursive:true,force:true}) })
+    const {workspace} = store.createWorkspace(request('space'), {name:'合成工作区'})
+    const promise = '请提交报告.md，附上两张截图。摘要.html 也算一份'
+    const {delegation} = store.createDelegation(request('order'),workspace,
+      {title:'演练',promise,boundary:'限合成资料',reporting:'final',permission:'ask'},
+      {id:'staff-a',name:'甲',token:'synthetic'})
+    store.dispose()
+    if (format === 'sqlite') expect(workspaceStorage(root,'apply',workspaceStorage(root).digest).format).toBe('sqlite')
+    store = open()
+    const current = () => store.delegation(workspace.id,delegation.id)
+    return {
+      get store() { return store },
+      restart() { store.dispose(); store = open() },
+      current,
+      active: () => store.agreement(current()),
+      token: () => store.agreementContext(current()).token,
+      say: (id:string,text:string,reading?:Reading) => store.recordGroupSay(request(id),
+        store.session(workspace.id,delegation.sessionId),delegation.id,undefined,{text,reading}),
+    }
+  }
+
+  it('inherits only untouched attachments and exposes the current terms on the order', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    expect(excludedFiles(f.active(),'请重写，保留其他附件并修改报告.md。')).toEqual(['报告.md'])
+    expect(evolve(original,'请重写，保留其他附件并修改补充.md。').names).toContain('补充.md')
+    expect(excludedFiles(f.active(),'请修改报告.md并保留其余附件。')).toEqual(['报告.md'])
+    expect(excludedFiles(f.active(),'只修改非必交.md，报告.md沿用，其余附件不变')).toEqual(['非必交.md'])
+    f.say('add','请提交附录.txt')
+    f.say('drop','取消配图要求')
+    const order = f.current()
+    const session = f.store.session(order.workspaceId,order.sessionId)
+    const edit = {sessionId:session.id,traceId:'new-branch',requestId:'edit',text:'请精简正文',workOrderId:order.id}
+    f.store.startDialogueEdit(session,request('edit'),'initial','g-2',edit,{beforeSeq:2,frozenThrough:3,discarded:new Set(['drop'])})
+    f.restart()
+    expect(f.store.present(f.current(),'UTC').agreement).toEqual({version:4,...original})
+  })
+
+  it('persists snapshots and deltas, rejects stale authority and replays a receipt once', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const {id,workspaceId,promise,boundary} = f.current()
+    const initial = f.active()
+    expect(initial).toMatchObject({
+      source:'initial', version:1, generation:1, owner:'甲', staffId:'staff-a', permission:'ask', accessVersion:1,
+      instructionHash:workspaceFingerprint(promise), boundaryHash:workspaceFingerprint(boundary),
+      criteria:{names:['报告.md'], minFiles:1, images:2},
+    })
+    expect(JSON.stringify(initial)).not.toContain(promise)
+    const stale = {token:f.token()}
+    f.store.setPermission(request('access'),workspaceId,id,{permission:'report-only'})
+    f.restart()
+    const restricted = f.active()
+    expect(restricted).toMatchObject({
+      source:'access', version:2, generation:1, owner:'甲', staffId:'staff-a', permission:'report-only', accessVersion:2,
+      criteria:initial.criteria, change:{added:[],removed:[],files:0,images:0},
+    })
+    expect(() => f.say('more','提交附录.txt',stale)).toThrow(/已改变/)
+    expect(f.store.receipt(request('more'))).toBeUndefined()
+    expect(f.active()).toEqual(restricted)
+    const reading = {token:f.token()}
+    expect(f.say('more','提交附录.txt',reading)).toBe(2)
+    f.restart()
+    expect(f.say('more','提交附录.txt',reading)).toBe(2)
+    expect(f.active()).toMatchObject({
+      source:'group', version:3, generation:2, criteria:original,
+      change:{added:['附录.txt'],removed:[],files:1,images:0},
+    })
+    expect(() => f.say('late','取消文件要求',reading)).toThrow(/已改变/)
+    expect(() => f.store.interpretInitial(f.current(),reading)).toThrow(/已改变/)
+    expect(f.say('status','目前进度如何？')).toBeUndefined()
+    expect(f.active().version).toBe(3)
+    f.store.groupFollow('rename','把报告.md改成终稿.md，取消配图要求',workspaceId,id)
+    f.restart()
+    expect(f.active()).toMatchObject({
+      source:'follow', version:4, generation:3, owner:'甲', staffId:'staff-a', permission:'report-only',
+      criteria:{names:['终稿.md','附录.txt'],minFiles:2,images:0},
+      change:{added:['终稿.md'],removed:['报告.md'],files:0,images:-2},
+    })
+  })
+
+  it('isolates identical briefs and proposals across owners in the same conversation', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const {workspaceId,sessionId,title,promise,boundary} = f.current()
+    const {delegation:second} = f.store.createDelegation(request('other'),f.store.workspace(workspaceId),
+      {sessionId,title,promise,boundary,reporting:'final',permission:'ask'},
+      {id:'staff-b',name:'乙',token:'synthetic-b'})
+    const reading = {token:f.token()}
+    f.restart()
+    const other = () => f.store.delegation(workspaceId,second.id)
+    expect(() => f.store.interpretInitial(other(),reading)).toThrow(/已改变/)
+    expect(f.store.agreement(other())).toMatchObject({owner:'乙',staffId:'staff-b',criteria:f.active().criteria})
+    f.say('more','提交附录.txt',reading)
+    expect(f.active()).toMatchObject({owner:'甲',staffId:'staff-a',criteria:original})
+    expect(f.store.agreement(other()).criteria.names).toEqual(['报告.md'])
+  })
+
+  it('records a read-only instruction even when it does not request a new delivery', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const previous = f.active()
+    const prior = {token:f.token()}
+    f.say('restrict','不要改了，仅评审',prior)
+    f.restart()
+    expect(f.current().permission).toBe('read-only')
+    expect(f.active()).toMatchObject({
+      permission:'read-only', accessVersion:2, owner:previous.owner, staffId:previous.staffId, criteria:previous.criteria,
+    })
+    expect(() => f.say('late','提交附录.txt',prior)).toThrow(/已改变/)
+  })
+
+  it('invalidates in-flight proposals when the first interpretation refines the same version', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const prior = {token:f.token()}
+    f.store.interpretInitial(f.current(),{...prior, proposal:{intent:'supplement',quote:'摘要.html 也算一份',add}})
+    f.restart()
+    expect(f.active()).toMatchObject({
+      version:1, generation:1, interpreted:true, criteria:{names:['报告.md','摘要.html'],minFiles:2,images:2},
+    })
+    expect(() => f.say('late','取消文件要求',prior)).toThrow(/已改变/)
+    expect(f.store.receipt(request('late'))).toBeUndefined()
+    expect(f.current().generation).toBe(1)
+  })
+})

@@ -14,6 +14,7 @@ import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import type { StaffView } from '../src/core/workspace-staff.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { serveApi } from '../src/dsh/http.ts'
+import type { AgreementProposal, AgreementReader } from '../src/dsh/workspace-agreement-model.ts'
 import type { AcceptanceVerdict } from '../src/dsh/workspace-acceptance.ts'
 import { DirectoryLocks } from '../src/dsh/directory-locks.ts'
 import { GroupDirectoryLocks, WorkspaceGroupHost } from '../src/dsh/workspace-group-host.ts'
@@ -83,7 +84,7 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   const scope = options.sqlite ? workspaceScope(root) : fixtureScope
@@ -119,7 +120,7 @@ function fixture(options: { sqlite?: boolean; now?: () => Date; turnLimit?: numb
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -1611,6 +1612,238 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     }
   })
 
+  describe('当前交付要求：从主人原话到已归档版本', () => {
+    // Even a coordinator that always votes to publish cannot waive an owner's requirements.
+    async function start(original:string, promise = original, options: {sqlite?:boolean; agreementReader?:AgreementReader} = {}) {
+      const f = fixture({...options, coordinate:async ({turn,order,source}) => turn === 'member' && order
+        ? {kind:'deliver',final:true,text:source.text} : {kind:'none'}})
+      const ws = await f.workspace()
+      const assign = () => f.route().assign('original',original,undefined,ws.id,undefined,{title:'简报验收',promise},'researcher')
+      const {session,delegation:{id}} = assign()
+      expect(assign().delegation.id).toBe(id)
+      const wait = (check:()=>void|Promise<void>) => vi.waitFor(check,{timeout:3000,interval:15})
+      const called = (count:number) => wait(()=>expect(f.dsh.count('researcher')).toBe(count))
+      await called(1)
+      const dir = f.host().workDir(session)
+      const put = (name:string, content:string) => writeFileSync(join(dir,name),content)
+      writeFileSync(join(dir,'实测.png'),readFileSync(new URL('../screenshots/superhub/today.png',import.meta.url)))
+      const send = (text:string) => f.dsh.answer('researcher',text,false)
+      const finals = async () => (await notices(f)).data.items.filter(row=>row.orderId===id && row.kind==='report')
+      const latest = async (count:number) => {
+        await wait(async ()=>expect(await finals()).toHaveLength(count))
+        const [result,previous] = await finals()
+        expect(result).toMatchObject({orderId:id,delivery:count,...previous && {previous:previous.id}})
+        if (previous) expect(previous.supersededBy).toBe(result!.id)
+        return result!
+      }
+      const retry = async (reply:string,missing:RegExp,prior?:OrderResultNotice) => {
+        const count = f.dsh.count('researcher')
+        send(reply)
+        await wait(async ()=>expect(f.dsh.count('researcher') > count || (await finals()).length > (prior ? 1 : 0)).toBe(true))
+        expect((await finals()).map(row=>row.id)).toEqual(prior ? [prior.id] : [])
+        expect(f.dsh.count('researcher')).toBe(count+1)
+        expect(f.dsh.last('researcher').call.prompt).toMatch(missing)
+      }
+      const say = async (text:string) => {
+        const post = () => f.say(session,'@研究员 '+text,{requestId:'edit',workOrderId:id})
+        const reply = await post()
+        expect(reply.status).toBe(200)
+        expect((await post()).data.messageId).toBe(reply.data.messageId)
+        await called(2)
+      }
+      const follow = (text:string) => f.route().follow('supplement',text,ws.id,id,undefined,undefined,undefined,undefined,true)
+      return {f,session,id,put,send,finals,latest,retry,say,follow,wait,called,generation:()=>f.order(ws,id).generation}
+    }
+    const pictured = '# 验收结果\n![现场截图](实测.png)'
+    const report = '[报告](报告.md)'
+    const summary = '[摘要](摘要.md)'
+    const progress = '还在处理中，稍后交稿。'
+
+    it('模型从非固定句式识别群内改稿，重放同一条主人消息只产生一个新版', async () => {
+      const edit = '末段挪到开头，整篇交回来。'
+      const agreementReader = vi.fn<AgreementReader>(async ({text}) => text.includes(edit) ? {intent:'revise',quote:edit} : undefined)
+      const t = await start('提供简报正文','简报正文',{agreementReader})
+      t.send('先列出核查明细，再说明结论：所有指标达标。')
+      const first = await t.latest(1)
+      await t.say(edit)
+      expect(agreementReader).toHaveBeenCalledWith(expect.objectContaining({
+        text:expect.stringContaining(edit),phase:'published',generation:1,
+      }),expect.any(AbortSignal))
+      expect(agreementReader.mock.calls.filter(([input])=>input.text.includes(edit))).toHaveLength(1)
+      expect(t.generation()).toBe(2)
+      t.send('所有指标达标。核查明细为三项全部通过。')
+      expect((await t.latest(2)).previous).toBe(first.id)
+      expect(t.f.dsh.count('researcher')).toBe(2)
+    })
+
+    it.each([
+      ['让我听听那篇稿子眼下是个什么光景。','query'],
+      ['修订好了吗？','revise'],
+    ] as const)('接口人追问“%s”不改变交付代次（模型提议 %s）',async (question,intent) => {
+      const agreementReader = vi.fn<AgreementReader>(async ({text}) => text.includes(question)
+        ? {intent,quote:intent === 'revise' ? '修订' : question} : undefined)
+      const t = await start('提供简报正文','简报正文',{agreementReader})
+      t.send('简报正文：现场验收共五项，全部通过。')
+      const first = await t.latest(1)
+      expect((await t.follow(question)).state).toBe('query')
+      if (intent === 'query') expect(agreementReader).toHaveBeenCalledWith(expect.objectContaining({
+        text:question,phase:'published',generation:1,
+      }),expect.any(AbortSignal))
+      expect(t.generation()).toBe(1)
+      expect(t.f.store().pendingGroupStarts(t.session.id)).toEqual([])
+      expect(t.f.dsh.count('researcher')).toBe(1)
+      expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+    })
+
+    it('接口人查询回执跨重启固定首次判读，重复请求不因模型改口而成为修订',async () => {
+      const question = '说说那篇稿子眼下是个什么光景。'
+      let resolutions = 0
+      const agreementReader:AgreementReader = async ({text}) => text === question
+        ? {intent:++resolutions === 1 ? 'query' : 'revise',quote:text} : undefined
+      const t = await start('提供简报正文','简报正文',{agreementReader,sqlite:true})
+      t.send('简报正文：完成五项检查。')
+      const first = await t.latest(1)
+      expect((await t.follow(question)).state).toBe('query')
+      t.f.restart()
+      expect((await t.follow(question)).state).toBe('query')
+      expect(resolutions).toBe(1)
+      expect(t.generation()).toBe(1)
+      expect(t.f.store().pendingGroupStarts(t.session.id)).toEqual([])
+      expect(t.f.dsh.count('researcher')).toBe(1)
+      expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+    })
+
+    it('初次交办从主人原话补出明确文件名，缺件先补交再发布',async () => {
+      const words = '收尾时我要在附件栏看到核验单.md。'
+      const agreementReader = vi.fn<AgreementReader>(async ({phase}) => phase === 'initial'
+        ? {intent:'supplement',quote:words,add:{names:['核验单.md'],minFiles:1,images:0}} : undefined)
+      const t = await start(words,'整理现场情况',{agreementReader})
+      expect(agreementReader).toHaveBeenCalledWith(expect.objectContaining({text:words,phase:'initial',generation:1}),expect.any(AbortSignal))
+      await t.retry('现场情况说明：所有指标均达标。',/核验单\.md/)
+      t.put('核验单.md','现场验收五项，全部达标。')
+      t.send('[核验单](核验单.md)')
+      expect((await t.latest(1)).attachments).toMatchObject([{label:'核验单'}])
+      expect(t.generation()).toBe(1)
+    })
+
+    it('群聊判读尚未返回时接口人已更新工单，迟到的建议不能覆盖新要求或再次派活',async () => {
+      const old = '结论放到最前面，顺序照此调整。'
+      const delayed = Promise.withResolvers<AgreementProposal>()
+      const agreementReader = vi.fn<AgreementReader>(async ({text}) => text.includes(old) ? delayed.promise : undefined)
+      const t = await start('提供简报正文','简报正文',{agreementReader})
+      t.send('首版：查验五项记录，全部达标。')
+      const first = await t.latest(1)
+      const pending = t.f.say(t.session,'@研究员 '+old,{workOrderId:t.id,requestId:'delayed'})
+      try {
+        await t.wait(()=>expect(agreementReader.mock.calls.some(([input])=>input.text.includes(old))).toBe(true))
+        await t.follow('请重新修订，必须提交报告.md。')
+        await t.called(2)
+      } finally {
+        delayed.resolve({intent:'revise',quote:old})
+      }
+      expect((await pending).status).toBe(409)
+      expect(t.generation()).toBe(2)
+      expect(t.f.dsh.count('researcher')).toBe(2)
+      await t.retry('已经纳入新数据，修订版查验结果无误。',/报告\.md/,first)
+      t.put('报告.md','新数据：六项通过。')
+      t.send(report)
+      expect((await t.latest(2)).previous).toBe(first.id)
+    })
+
+    it.each(['必须交付两份文件：报告.md 和 摘要.md','请交付一份带截图的验收报告'])('不能按空交付或部分材料验收原文“%s”',async original => {
+      const t = await start(original,'整理验收材料')
+      const pair = original.includes('两份')
+      await t.retry('已完成验收，现提交终稿。',pair ? /报告\.md/ : /图/)
+      t.put('报告.md','仅有文字的报告')
+      await t.retry(report,pair ? /摘要\.md/ : /图/)
+      if (pair) t.put('摘要.md','摘要正文')
+      else t.put('报告.md',pictured)
+      t.send(pair ? report+' '+summary : report)
+      expect((await t.latest(1)).attachments.map(file=>file.label)).toEqual(pair ? ['报告','摘要'] : ['报告'])
+    })
+
+    it.each(['必须配图','必须提交报告.md'])('接口人追加“%s”后重启，仍须补齐缺项才能交第二版',async text => {
+      const t = await start('提供简报正文','提供简报正文',{sqlite:true})
+      t.send('第一版简报正文，今天完成了三项核对。')
+      const first = await t.latest(1)
+      await t.follow(text)
+      await t.called(2)
+      const call = t.f.dsh.last('researcher').call.callId
+      t.f.dsh.alive.add(call)
+      t.f.restart()
+      await t.wait(()=>expect(t.f.dsh.reattached).toContain(call))
+      await t.follow(text)
+      expect(t.generation()).toBe(2)
+      await t.retry('第二版正文，更新了核对数据。',text === '必须配图' ? /图/ : /报告\.md/,first)
+      t.put('报告.md',text === '必须配图' ? pictured : '修订后的简报')
+      t.send(report)
+      expect((await t.latest(2)).attachments).toMatchObject([{label:'报告'}])
+      expect(t.f.dsh.count('researcher')).toBe(3)
+    })
+
+    it.each(['修订好了吗？','写得怎么样了？','请重新修订并再次交给我'])('“%s”后的进度回复不能成为正式版本',async text => {
+      const t = await start('提供简报正文')
+      t.send('第一版简报正文，今天完成了三项核对。')
+      const first = await t.latest(1)
+      await t.say(text)
+      t.send(progress)
+      await t.wait(async ()=>expect((await t.f.view(t.session)).data.messages.some(row=>row.text.includes(progress))).toBe(true))
+      await t.wait(()=>expect(t.f.store().pendingEngagement()).toEqual([]))
+      expect(t.generation()).toBe(text.endsWith('？') ? 1 : 2)
+      expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+    })
+
+    it.each(['这版还有点长，请精简后再发给我一版。','请重新修订并再次交给我'])('群聊“%s”只重开一次，实际修订后交付新版',async text => {
+      const t = await start('提供简报正文')
+      t.send('第一版简报：今天完成了两项调研和三项验收，原定交付目标均已达成。')
+      const first = await t.latest(1)
+      await t.say(text)
+      expect(t.generation()).toBe(2)
+      t.send('精简版：五项任务均已完成。')
+      expect((await t.latest(2)).previous).toBe(first.id)
+      expect(t.f.dsh.count('researcher')).toBe(2)
+    })
+
+    it.each(['请重新修订，把报告.md换成摘要.md，其余要求不变。','请重新修订，取消配图要求，仍须提交报告.md。','请改用新数据，其他要求不变。'])('修订“%s”只变更指定要求',async text => {
+      const keep = text.startsWith('请改用')
+      const replace = text.includes('换成')
+      const original = '必须提交报告.md，必须配图。'
+      const t = await start(original,keep ? '整理验收材料' : original)
+      t.put('报告.md',pictured)
+      t.send(report)
+      const first = await t.latest(1)
+      if (keep) { await t.follow(text); await t.called(2) }
+      else await t.say(text)
+      expect(t.generation()).toBe(2)
+      t.put('报告.md',replace ? pictured+'\n仍用旧文件名' : '更正数字后的报告')
+      await t.retry(replace || keep ? report : '已按要求重新整理。',replace ? /摘要\.md/ : keep ? /图/ : /报告\.md/,first)
+      if (replace || keep) t.put(replace ? '摘要.md' : '报告.md',pictured+'\n新数据')
+      t.send(replace ? summary : report)
+      expect((await t.latest(2)).attachments.map(file=>file.label)).toEqual([replace ? '摘要' : '报告'])
+    })
+
+    it('成果页局部修订只继承未改文件，指定修改的正文需满足新增要求', async () => {
+      const t = await start('必须交付两份文件：报告.md 和 摘要.md','整理验收材料')
+      t.put('报告.md','第一版报告')
+      t.put('摘要.md','原摘要')
+      t.send(report+' '+summary)
+      const first = await t.latest(1)
+      const revise = () => t.f.call('/notices/'+first.id+'/revise',{requestId:'partial',text:'只修改报告.md，其余附件沿用。必须配图。'},true)
+      expect((await revise()).status).toBe(200)
+      expect((await revise()).status).toBe(200)
+      await t.called(2)
+      expect(t.generation()).toBe(2)
+      t.put('报告.md','新报告但尚缺截图')
+      await t.retry(report,/图/,first)
+      t.put('报告.md',pictured)
+      t.send(report)
+      const second = await t.latest(2)
+      expect(second.attachments).toHaveLength(2)
+      expect(second.attachments[0]!.version).not.toBe(first.attachments[0]!.version)
+      expect(second.attachments[1]).toEqual(first.attachments[1])
+    })
+  })
+
   // #58: exercise the same order through the liaison, group ledger, notice reader and order action API.
   // Only member output and the delivery verdict are scripted. The host must validate and archive the files.
   it.each(['json','sqlite'])('总览 #58（%s）：先问再点名，收窄后补齐漏图，群内改稿跨重启后只有新版能收单', async storage => {
@@ -2643,6 +2876,13 @@ describe('额度、暂停、叫停、档位与审批', () => {
     expect((await choose()).status).toBe(200)
     expect(policy()).toBeUndefined()
     expect(f.order(ws,id).accessHistory?.at(-2)?.revokedAt).toBeTruthy()
+    expect((await choose(view().projectAccess!.token)).status).toBe(200)
+    const order = view()
+    const text = '@研究员 请给新项目写一篇文章'
+    f.store().recordGroupSay(mutationKey(['say'],{requestId:f.id(),text}),f.store().session(ws.id,order.sessionId),id,undefined,
+      {text,reading:{token:f.store().agreementContext(order).token,proposal:{intent:'query',quote:text}}})
+    expect(policy()).toBeUndefined()
+    expect(view().generation).toBe(order.generation)
     expect((await choose(view().projectAccess!.token)).status).toBe(200)
     f.store().groupFollow(f.id(),'改为准备上线发布',ws.id,id)
     expect(policy()).toBeUndefined()

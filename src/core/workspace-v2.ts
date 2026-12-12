@@ -60,7 +60,16 @@ export interface V2DirectorySuggestions { parent: string; home: string; entries:
 /** A coding turn waits for another turn using the same project directory (`title` names that order or conversation). */
 export interface V2DirectoryWait { workOrderId?: string; sessionId: string; title: string }
 
+export interface DeliveryAgreementView {
+  version: number
+  minFiles: number
+  names: string[]
+  images: number
+}
+
 export interface V2Delegation {
+  /** View only. The material requirements in effect on the current branch. */
+  agreement?: DeliveryAgreementView
   /** Stable identity of a staff member entrusted with this order. */
   staffId?: string
   id: string
