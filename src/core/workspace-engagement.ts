@@ -66,6 +66,15 @@ export interface ResultExcerpt {
   quote: string
 }
 
+// Only host-computed fingerprints cross handoffs. Sections retain their
+// ordered ancestry, so identical statements under siblings stay independent.
+interface ClaimLocation {
+  origin:string
+  section:string
+  // Absent for a heading on the claim's own path.
+  contextSection?:string
+}
+
 // Host-grounded, content-addressed relations inside a single contribution.
 export interface ClaimLink {
   seq:number
@@ -73,10 +82,12 @@ export interface ClaimLink {
   kind:'withdrawn'|'requires'|'historical'
   claim:string
   context:string
+  /** Added when restoring a verified relation. Not a model field. */
+  location?:ClaimLocation
 }
 
 /** A verified relationship tied to the speaker and complete source, not its path. */
-export type ClaimConstraint = Pick<ClaimLink,'kind'|'claim'|'context'> & {basis:string}
+export type ClaimConstraint = Pick<ClaimLink,'kind'|'claim'|'context'|'location'> & {basis:string}
 
 export interface EngagementDecision {
   kind: 'none' | 'continue' | 'ask' | 'deliver' | 'wait'

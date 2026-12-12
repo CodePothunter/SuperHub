@@ -147,3 +147,56 @@ it('相同结论无署名时按已核实的引文归属，未选择来源时仍�
   expect(check(3,5)).not.toEqual([])
   expect(check()).not.toEqual([])
 })
+
+describe('补交按原句归属重定位',()=>{
+  const scope='样本边界止于封闭试验场。'
+  function mark(text:string,kind:'withdrawn'|'requires'|'historical',qualifier=scope,file?:string) {
+    const message={...source,text,...file && {attachments:[{label:file,excerpt:text}]}}
+    const relation=read({...link,kind,context:qualifier,...file && {file}}, {...input,source:message})!.claimLinks!
+    const row=(value:string,seq:number,author:string)=>({...message,seq,text:file?'文件':value,speakerId:author})
+    const files=(content:string,seq:number,name=file)=>name ? [{seq,content,name:name+'.md',label:name}] : []
+    const outcome=checkClaimLinks(relation,[row(text,3,'reader')],files(text,3),claim,'测试')
+    expect(outcome.constraints).toHaveLength(1)
+    const prior=JSON.parse(JSON.stringify(outcome.constraints))
+    expect(JSON.stringify(prior)).not.toContain('南区')
+    return (next:string,shown:string,actor='reader',name=file)=>{
+      const sources=[row(next,7,actor)],documents=files(next,7,name)
+      const links=reapplyClaimLinks([],prior,sources,documents)
+      return checkClaimLinks(links,sources,documents,shown,'测试')
+    }
+  }
+  it.each(['\n','\n\n','\r\n',''])('换行或追加不解除限制 %j',eol=>{
+    const retry=mark(claim+scope,'requires')
+    const next=claim+eol+scope+other
+    expect(retry(next,claim).issues).not.toEqual([])
+    expect(retry(next,claim+scope).issues).toEqual([])
+    expect(retry(next,other).issues).toEqual([])
+    expect(retry(next,claim,'separate').issues).toEqual([])
+  })
+  it('撤回后的同文在旧对象被拦，另一对象可单独交付',()=>{
+    const label='那行判定请划掉。'
+    const section='- 甲方案\n  - '
+    const retry=mark(section+claim+label,'withdrawn',label)
+    const next=section+claim+'\n  - '+label+'\n- 乙方案\n  - '+claim
+    expect(retry(next,section+claim).issues).not.toEqual([])
+    expect(retry(next,'- 乙方案\n  - '+claim).issues).toEqual([])
+    expect(retry(next,'- 乙方案\n  - '+claim).excluded).toHaveLength(1)
+    expect(retry('- 乙方案\n  - '+claim+label, '- 乙方案\n  - '+claim).excluded).toHaveLength(0)
+  })
+  it('同一主体的定位冲突不能放行原句，不要求独立结论一起返工',()=>{
+    const retry=mark(claim+scope,'requires')
+    for (const next of [claim+claim+scope+other,claim+scope+scope+other,claim+other]) {
+      expect(retry(next,claim).issues).not.toEqual([])
+      expect(retry(next,other).issues).toEqual([])
+    }
+  })
+  it('历史数据与本期数据字面相同时仅剔除原章节，不污染另一个文件',()=>{
+    const prior='## 首批试车\n'
+    const retry=mark(prior+claim,'historical','首批试车','现场')
+    const next=prior+'\n'+claim+'\n## 本期\n'+claim
+    const result=retry(next,'详见报告。')
+    expect(result.issues).toEqual([])
+    expect(withoutClaims(next,result.excluded)).toBe(prior+'\n\n\n## 本期\n'+claim)
+    expect(retry(next,'详见报告。','reader','另一个').excluded).toHaveLength(0)
+  })
+})

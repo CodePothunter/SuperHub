@@ -35,7 +35,7 @@ const unavailable='结论所依赖的原句无法在本轮授权材料中唯一�
 
 // An archive can be relinked under a new label and a message can be sent
 // again. Neither gives the coordinator permission to drop known limitations.
-// A different contributor, document body or generation starts afresh.
+// A different contributor or generation starts afresh.
 function basis(row:Source,file?:Document) {
   // Retain indentation (list ownership) while ignoring a final newline
   // or a change in line-ending convention.
@@ -43,22 +43,62 @@ function basis(row:Source,file?:Document) {
   return digest([row.speakerId ?? row.author,file ? 'file' : 'message',content])
 }
 
+function origin(row:Source,file?:Document) {
+  return digest([row.speakerId ?? row.author,file ? ['file',file.name] : ['message']])
+}
+
+const sectionOf=(span:EvidenceSpan)=>digest(span.section)
+
+// Index the full, authorized document once. Neither the model excerpt nor
+// arbitrary whitespace collapsing can establish ownership of a statement.
+function indexSource(value:string) {
+  const spans=evidenceSpans(value)
+  const entries=new Map<string,EvidenceSpan[]>()
+  for (const span of spans) {
+    const id=anchor(span.text)
+    if (!entries.has(id)) entries.set(id,[])
+    entries.get(id)!.push(span)
+  }
+  const find=(id:string,section?:string)=>(entries.get(id) ?? [])
+    .filter(span=>section===undefined || sectionOf(span)===section)
+  return {spans,find}
+}
+
 export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly ClaimConstraint[],
   sources:readonly Source[],files:readonly Document[]) {
   if (!prior.length) return proposed
-  const bySource=new Map<string,ClaimConstraint[]>()
+  const byVersion=new Map<string,ClaimConstraint[]>()
+  const byOrigin=new Map<string,ClaimConstraint[]>()
   for (const item of prior) {
-    if (!bySource.has(item.basis)) bySource.set(item.basis,[])
-    bySource.get(item.basis)!.push(item)
+    if (!byVersion.has(item.basis)) byVersion.set(item.basis,[])
+    byVersion.get(item.basis)!.push(item)
+    const id=item.location?.origin
+    if (!id) continue // Older receipts prove the exact version only.
+    if (!byOrigin.has(id)) byOrigin.set(id,[])
+    byOrigin.get(id)!.push(item)
   }
   const result=[...proposed]
   const key=({seq,kind,file,claim,context}:ClaimLink)=>JSON.stringify([seq,kind,file,claim,context])
   const seen=new Set(result.map(key))
   function add(row:Source,file?:Document) {
-    for (const {kind,claim,context} of bySource.get(basis(row,file)) ?? []) {
-      const link={seq:row.seq,kind,claim,context,...file && {file:digest(file.label)}}
+    const exact=byVersion.get(basis(row,file)) ?? []
+    const carried=byOrigin.get(origin(row,file)) ?? []
+    let indexed:ReturnType<typeof indexSource>|undefined
+    const attached=file && {file:digest(file.label)}
+    for (const {kind,claim,context} of exact) {
+      const link={seq:row.seq,kind,claim,context,...attached}
       const id=key(link)
       if (!seen.has(id)) { result.push(link); seen.add(id) }
+    }
+    const restored=new Set<string>()
+    for (const {kind,claim,context,location} of carried) {
+      const link={seq:row.seq,kind,claim,context,...attached,location}
+      if (!location || seen.has(key(link))) continue
+      const id=digest(link)
+      if (restored.has(id)) continue
+      restored.add(id)
+      indexed ??= indexSource(file ? publicationDocument(file) : row.text)
+      if (indexed.find(claim,location.section).length) result.push(link)
     }
   }
   for (const row of sources) add(row)
@@ -80,7 +120,7 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
   const output=evidenceSpans(text,true)
   const attribution={title,authors:sources.map(s=>s.author)}
   const key=(s:EvidenceSpan)=>claimKey(s,attribution)
-  const cache=new Map<string,EvidenceSpan[]>()
+  const cache=new Map<string,ReturnType<typeof indexSource>>()
   for (const link of links) {
     const {seq,kind}=link
     const row=sources.find(s=>s.seq===seq)
@@ -88,21 +128,33 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
     const file=matching.length===1 ? matching[0] : undefined
     const source=link.file ? file===undefined ? undefined : publicationDocument(files[file]!) : row?.text
     if (!row || !source) { issues.add(unavailable); continue }
-    const spans=cache.get(source) ?? evidenceSpans(source)
-    cache.set(source,spans)
-    const claims=spans.filter(s=>anchor(s.text)===link.claim)
+    const indexed=cache.get(source) ?? indexSource(source)
+    cache.set(source,indexed)
+    const {spans,find}=indexed
+    const {location}=link
+    const claims=find(link.claim,location?.section)
     const claim=claims[0]
-    if (!claim || claims.length!==1) { issues.add(unavailable); continue }
-    const heading=claim.section.some(h=>anchor(h)===link.context)
-    const details=spans.filter(s=>anchor(s.text)===link.context)
+    const heading=!location?.contextSection && claim?.section.some(h=>anchor(h)===link.context)
+    const details=heading ? [] : find(link.context,location?.contextSection)
     const context=details[0]
-    if (!heading && (!context || details.length!==1)) { issues.add(unavailable); continue }
-    constraints.push({basis:basis(row,file===undefined ? undefined : files[file]),kind,claim:link.claim,context:link.context})
+    const quoted=file!==undefined || !quotedSources || quotedSources.has(seq)
+    if (!claim || claims.length!==1 || (!heading && details.length!==1)) {
+      // A changed document may still support other results. Never let
+      // ambiguity stand in for evidence of a current metric.
+      if (!location || quoted && claims.some(candidate=>output.some(part=>key(part)===key(candidate)))) issues.add(unavailable)
+      if (location) for (const span of claims) excluded.push({seq,file,span})
+      continue
+    }
+    if (!location) {
+      const doc=file===undefined ? undefined : files[file]
+      constraints.push({basis:basis(row,doc),kind,claim:link.claim,context:link.context,
+        location:{origin:origin(row,doc),section:sectionOf(claim),...context && {contextSection:sectionOf(context)}}})
+    }
     if (kind==='withdrawn' || kind==='historical') excluded.push({seq,file,span:claim})
     // Publication binds an explicit excerpt to its actual message. An
     // unquoted contributor cannot revoke another member’s identical words.
     // Still retain the constraint and exclude invalid data from value proof.
-    if (file===undefined && quotedSources && !quotedSources.has(seq)) continue
+    if (!quoted) continue
     // A heading is already bound by sectionKey, except for presentation
     // labels. Preserve even those if the model says they carry meaning.
     const id=key(claim)
