@@ -2568,7 +2568,7 @@ export class WorkspaceV2Store {
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
         if (owner) narrowAccess(order, owner.text)
-        if (owner?.allowRevision && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
+        if (owner && owner.allowRevision !== false && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
           revision = order.generation
           ;(board.groupStarts ??= []).push({kind:'revision', requestId:mutation.id, workspaceId:session.workspaceId,
             sessionId:session.id, orderId:order.id, generation:revision, handoff:owner.text, inputAttachments:owner.refs, replySource})

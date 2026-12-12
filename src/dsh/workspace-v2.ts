@@ -1618,7 +1618,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const seq = lineSeq(command.ownerMessageId)
     if (seq === undefined) return workspaceError(409, '这句话还没进群，请稍后再试')
     if (store.receipt({id: requestId, key: 'req-' + requestId, hash: command.hash})) return
-    store.recordGroupSay({id: requestId, key: 'req-' + requestId, hash: command.hash}, session, command.orderId, undefined, command.text)
+    store.recordGroupSay({id: requestId, key: 'req-' + requestId, hash: command.hash}, session, command.orderId, undefined, {text:command.text, allowRevision:false})
     engine.callOwnerLine(seq)
   }
   /** Execution record of a group (or one of its orders): the gate's decisions and commands of its members. */
