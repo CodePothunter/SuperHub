@@ -23,59 +23,91 @@ export function sourceKey(grant:ConnectorScheduleGrant, kind:string, entryId:str
   return workspaceFingerprint([grant.scope,grant.connectorId,grant.connection,grant.tool,workspaceId,kind,entryId,item])
 }
 
-/** Only a sibling service ID can attest to a quotation. Never infer identity from a person's name or a page index. */
-export function sourceEntry(text:string, quote:string, requested:unknown, timeZone:string, event = false) {
-  const matches = new Map<string,{entryId:string; field:string; revision?:number; day?:string; sourceAt?:string;
-    supplierId?:string; sender?:string; requiredAttachment?:string; attachments?:CommitmentSource['attachments']}>()
-  const ambiguous = new Set<string>()
-  function visit(value:unknown) {
+type ServiceRow = Record<string,unknown>
+type Candidate = {row:ServiceRow; revision?:number; fingerprint:string; pages:Set<string>; conflict?:true}
+
+/** Build the version index before consulting a model quotation. A correction
+ * or withdrawal often no longer contains the earlier text. All pages in this
+ * authorized read participate, including pages the planner didn't cite. */
+export function sourceCatalog(pages:readonly string[]) {
+  const catalog = new Map<string,Candidate>()
+  function visit(value:unknown,page:string) {
     if (!value || typeof value !== 'object') return
-    if (Array.isArray(value)) return value.forEach(visit)
-    const row = value as Record<string,unknown>
+    if (Array.isArray(value)) return value.forEach(v=>visit(v,page))
+    const row = value as ServiceRow
     const id = row.id ?? row.entryId ?? row.entry_id
-    const field = Object.values(row).find(value => typeof value === 'string' && value.includes(quote))
-    if ((typeof id === 'string' && id.trim() && id.length <= 256 || Number.isSafeInteger(id)) && typeof field === 'string') {
-      // A quoted substring must not detach an instruction from its condition or negation.
-      const prefix = field.slice(0,field.indexOf(quote)).split(/[。！？\n]/).at(-1)!
-      if (/未|不要|不必|不应|也许|如果|取消|收到后|收到再|拿到后|到齐后/.test(prefix)) return
-      // A planner may select a verbatim substring but cannot remove a question,
-      // a qualification or a negation from either side of an event.
-      if (event) {
-        const end = field.indexOf(quote) + quote.length
-        if (prefix.trim() || field.indexOf(quote, end) >= 0 ||
-            (!/[。！.\n]$/.test(quote) && !/^\s*(?:[。！.\n]|$)/.test(field.slice(end)))) return
+    if (typeof id === 'string' && id.trim() && id.length <= 256 || Number.isSafeInteger(id)) {
+      const key = String(id), version = row.revision ?? row.version
+      const revision = typeof version === 'number' && Number.isSafeInteger(version) && version >= 0 ? version : undefined
+      const prior = catalog.get(key), fingerprint = workspaceFingerprint(row)
+      if (!prior || revision !== undefined && prior.revision !== undefined && revision > prior.revision) {
+        catalog.set(key,{row,revision,fingerprint,pages:new Set([page])})
+      } else if (prior.fingerprint === fingerprint) prior.pages.add(page)
+      else if (revision === undefined || prior.revision === undefined || prior.revision === revision) {
+        prior.conflict = true
+        if (revision === undefined) prior.revision = undefined
       }
-      const version = row.revision ?? row.version
-      const stamp = row.created_at ?? row.createdAt ?? row.date
-      const day = calendarDate(stamp) ? stamp : typeof stamp === 'string' && /^\d{4}-\d\d-\d\dT/.test(stamp) && Number.isFinite(Date.parse(stamp))
-        ? slotKey(new Date(stamp),timeZone).slice(0,10) : undefined
-      const supplierId = row.supplier_id ?? row.supplierId ?? row.sender_id ?? row.senderId
-      const sender = row.sender ?? row.supplier
-      const requiredAttachment = row.required_attachment ?? row.requiredAttachment
-      const tag = (v:unknown):v is string => typeof v === 'string' && !!v.trim() && v.length <= 256
-      if (supplierId !== undefined && !tag(supplierId) || sender !== undefined && !tag(sender) ||
-          requiredAttachment !== undefined && !tag(requiredAttachment)) return
-      const attachments = Array.isArray(row.attachments) ? row.attachments.flatMap(file => {
-        if (!file || !tag(file.id) || !tag(file.name) || typeof file.content !== 'string' || !file.content.trim() ||
-            file.deleted || file.revoked || file.readable === false) return []
-        // Only an inline readable artifact in this authorized result is evidence.
-        // Do not follow an external URL or trust a model-provided file name.
-        return [{id:file.id,name:file.name,version:workspaceFingerprint([file.version,file.content])}]
-      }) : undefined
-      const origin = {entryId:String(id),field,day,...(day && typeof stamp === 'string' && {sourceAt:stamp}),
-        supplierId,sender,requiredAttachment,attachments,
-        ...(typeof version === 'number' && Number.isSafeInteger(version) && version >= 0 && {revision:version})}
-      if (matches.has(String(id)) && workspaceFingerprint(matches.get(String(id))) !== workspaceFingerprint(origin)) ambiguous.add(String(id))
-      matches.set(String(id),origin)
     }
-    Object.values(row).forEach(visit)
+    // Attached documents may have IDs and free text of their own. They
+    // cannot impersonate the service record that authorizes a handoff.
+    for (const [key,child] of Object.entries(row)) if (key !== 'attachments') visit(child,page)
   }
-  for (const block of [text,...text.split(/\n\s*\n/)]) {
-    try { visit(JSON.parse(block)) } catch { /* unstructured MCP text has no verifiable ID */ }
+  for (const page of pages) for (const block of new Set([page,...page.split(/\n\s*\n/)])) {
+    let value:unknown
+    try { value=JSON.parse(block) } catch { continue }
+    visit(value,page)
   }
-  for (const id of ambiguous) matches.delete(id)
-  if (requested !== undefined) return matches.get(String(requested))
-  return matches.size === 1 ? [...matches.values()][0] : undefined
+  return catalog
+}
+
+const unavailable = (record:Candidate) => record.conflict || record.row.deleted || record.row.revoked || record.row.readable===false
+
+/** Only a sibling service ID can attest to a quotation. Never infer identity from a person's name or a page index. */
+export function sourceEntry(text:string, quote:string, requested:unknown, timeZone:string, event = false,
+  catalog=sourceCatalog([text])) {
+  const matches = []
+  for (const [entryId,record] of catalog) {
+    if (requested !== undefined && String(requested)!==entryId || !record.pages.has(text) || unavailable(record)) continue
+    const {row,revision} = record
+    const field = Object.values(row).find(value => typeof value === 'string' && value.includes(quote))
+    if (typeof field !== 'string') continue
+    // A quoted substring must not detach an instruction from its condition or negation.
+    const prefix = field.slice(0,field.indexOf(quote)).split(/[。！？\n]/).at(-1)!
+    if (/未|不要|不必|不应|也许|如果|取消|收到后|收到再|拿到后|到齐后/.test(prefix)) continue
+    if (event) {
+      const end = field.indexOf(quote) + quote.length
+      if (prefix.trim() || field.indexOf(quote, end) >= 0 ||
+          (!/[。！.\n]$/.test(quote) && !/^\s*(?:[。！.\n]|$)/.test(field.slice(end)))) continue
+    }
+    const stamp = row.created_at ?? row.createdAt ?? row.date
+    const day = calendarDate(stamp) ? stamp : typeof stamp === 'string' && calendarDate(stamp.slice(0,10)) &&
+      /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(stamp) && Number.isFinite(Date.parse(stamp))
+      ? slotKey(new Date(stamp),timeZone).slice(0,10) : undefined
+    const supplierId = row.supplier_id ?? row.supplierId ?? row.sender_id ?? row.senderId
+    const sender = row.sender ?? row.supplier
+    const requiredAttachment = row.required_attachment ?? row.requiredAttachment
+    const tag = (v:unknown):v is string => typeof v === 'string' && !!v.trim() && v.length <= 256
+    if (supplierId !== undefined && !tag(supplierId) || sender !== undefined && !tag(sender) ||
+        requiredAttachment !== undefined && !tag(requiredAttachment)) continue
+    const attachments = Array.isArray(row.attachments) ? row.attachments.flatMap(file => {
+      if (!file || !tag(file.id) || !tag(file.name) || typeof file.content !== 'string' || !file.content.trim() ||
+          file.deleted || file.revoked || file.readable === false) return []
+      return [{id:file.id,name:file.name,version:workspaceFingerprint([file.version,file.content])}]
+    }) : undefined
+    matches.push({entryId,field,day,...(day && typeof stamp === 'string' && {sourceAt:stamp}),
+      supplierId,sender,requiredAttachment,attachments,revision})
+  }
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+// A date is compared as a civil day, never as midnight UTC. For an
+// independent entry its source date must be known, even if observed today.
+function timelyArrival(request:CommitmentSource,arrival:CommitmentSource,zone:string) {
+  const day = (value:string) => calendarDate(value) ? value : slotKey(new Date(value),zone).slice(0,10)
+  const before = (left:string,right:string) => calendarDate(left) || calendarDate(right)
+    ? day(left) < day(right) : Date.parse(left) < Date.parse(right)
+  if (!arrival.sourceAt || !request.sourceAt) return arrival.messageId === request.messageId
+  return !before(arrival.sourceAt,request.sourceAt) && !before(arrival.at,arrival.sourceAt)
 }
 
 const directive = /请|交办|待办|委托|务必|\b(?:please|todo|assign)\b/i
@@ -173,10 +205,15 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
       ({workspaceId,entryId:record.row.source.messageId,item:record.condition.item,person:record.row.person,
         material:record.condition.material,target:token(record)})))
   }
-  function target(event:Event,known:readonly {target:string}[]) {
+  function target(event:Event,known:readonly {target:string}[],catalog:ReturnType<typeof sourceCatalog>) {
     const matches = records(event.workspaceId).filter(record=>record.row.source.messageId===event.forEntry &&
       record.condition.item.includes(clean(event.item)) && active(record))
-    return matches.length === 1 && known.some(r=>r.target===token(matches[0]!)) ? token(matches[0]!) : undefined
+    const match = matches.length === 1 && matches[0]
+    if (!match || !known.some(r=>r.target===token(match))) return
+    const original = catalog.get(event.forEntry)
+    if (original && event.entryId!==event.forEntry && (unavailable(original) || original.revision===undefined ||
+      original.revision!==match.row.source.revision)) return
+    return token(match)
   }
   function update({row,order}:RecordRow, event:string, change:(saved:StoredCommitment,current:RecordRow['order'],cancel:(reason:string)=>void)=>void) {
     const mutation = mutationKey(['scheduled-commitment'],{requestId:'condition-'+workspaceFingerprint([row.id,event])})
@@ -211,20 +248,25 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     if (row.source.revision !== undefined && (revision === undefined || revision <= row.source.revision)) return
     if (revision === undefined && (row.quote === quote || condition.history.some(change => change.quote === quote))) return
     if (row.person !== wait.person || condition.material !== wait.material || order.owner !== wait.owner || row.source.supplierId !== source.supplierId) throw Error('原委托的人物或资料有变，请核对原工单。')
-    update(previous,'revise-'+workspaceFingerprint([revision,quote]),saved => {
-      if (saved.quote !== quote) saved.condition!.history.push({event:'revised',quote:saved.quote,dueAt:saved.dueAt,source:saved.source})
-      if (!saved.condition!.tracking || saved.dueAt !== wait.dueAt || saved.quote !== quote) {
+    // An explicit new artifact changes the condition even if the journal
+    // wording has not changed. Omitted metadata never removes an obligation.
+    const prior = condition.tracking
+    const requiredAttachment = wait.requiredAttachment && wait.requiredAttachment!=='*' ? wait.requiredAttachment
+      : prior?.requiredAttachment ?? wait.requiredAttachment
+    const changedFile = prior?.requiredAttachment !== requiredAttachment
+    update(previous,'revise-'+workspaceFingerprint([revision,quote,requiredAttachment]),saved => {
+      if (saved.quote !== quote || changedFile) saved.condition!.history.push({event:'revised',quote:saved.quote,dueAt:saved.dueAt,source:saved.source})
+      if (!prior || saved.dueAt !== wait.dueAt || saved.quote !== quote || changedFile) {
         delete saved.condition!.notified
-        const prior = saved.condition!.tracking
         saved.condition!.tracking = {version:(prior?.version ?? 0)+1,traceId:board.assertActiveTrace(board.session(workspaceId,order.sessionId)),
-          owner:wait.owner,zone,schedule,checkAt:wait.checkAt!,requiredAttachment:prior?.requiredAttachment ?? wait.requiredAttachment,
+          owner:wait.owner,zone,schedule,checkAt:prior && saved.dueAt===wait.dueAt ? prior.checkAt : wait.checkAt!,requiredAttachment,
           ownerDeadline:prior?.ownerDeadline}
       }
       saved.dueAt = wait.dueAt
       saved.quote = quote
       saved.source = source
     })
-    if (row.quote !== quote) return reference(order)
+    if (row.quote !== quote || changedFile) return reference(order)
   }
   async function event(action:Event, source:CommitmentSource) {
     const identity = {...action,entryId:action.forEntry}
@@ -249,7 +291,7 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
       // similar name does not give the runner permission to fetch other sources.
       const track = condition.tracking
       if (!track || !row.person || /尚待|收到后|延期|推迟|延迟|将于|稍后|改为|改到|待补/.test(quote) ||
-          source.supplierId !== row.source.supplierId || source.revision === undefined ||
+          source.supplierId !== row.source.supplierId || source.revision === undefined || !timelyArrival(row.source,source,track.zone) ||
           source.messageId === row.source.messageId && (row.source.revision === undefined || source.revision <= row.source.revision) ||
           track.requiredAttachment && source.attachments?.filter(f=>track.requiredAttachment==='*' || f.name===track.requiredAttachment).length !== 1) return 'review' as const
       const received = /^(?:我(?:们)?)?(?:已收到|收到了|已经收到|已收悉|已拿到)\s*(.*)/.exec(quote)?.[1]

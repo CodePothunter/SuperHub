@@ -14,7 +14,7 @@ import { connectorResultText, type LiaisonConnectors } from './liaison-connector
 import type { Llm, ModelSelection } from './ports.ts'
 import { profileDirectory, readProfileFile, writeProfileFile } from './profile-import-files.ts'
 import { workspaceFingerprint } from './superhub-goals.ts'
-import { promisedCheck, sourceInstruction, scheduledCommitments, sourceEntry, sourceKey, type Event, type Identity, type ScheduledBoard, type Waiting, type WorkspaceRef } from './scheduled-commitments.ts'
+import { promisedCheck, sourceInstruction, scheduledCommitments, sourceCatalog, sourceEntry, sourceKey, type Event, type Identity, type ScheduledBoard, type Waiting, type WorkspaceRef } from './scheduled-commitments.ts'
 import type { workspaceV2Routes } from './workspace-v2.ts'
 import { checkedOrderBrief } from './workspace-order-brief.ts'
 
@@ -75,7 +75,7 @@ function sourced(page: Page, quote: string): boolean {
     try { return contains(JSON.parse(part)) } catch { return false }
   })
 }
-function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, places: string[], timeZone:string): Action[] {
+function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, places: string[], timeZone:string, catalog:ReturnType<typeof sourceCatalog>): Action[] {
   if (!Array.isArray(value) || !pages.length || value.length > 50) return failure(invalidPlan)
   const actions: Action[] = []
   const seen = new Set<string>()
@@ -85,7 +85,7 @@ function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, plac
     const output = kind === 'received' || kind === 'cancel' ? 'order' : kind
     if (!page || !quote || quote.length > 4_000 || !sourced(page,quote)
       || (output !== 'profile' && output !== 'order' && output !== 'session') || !grant.outputs.includes(output)) return failure(invalidPlan)
-    const origin = sourceEntry(page.text,quote,item.entryId,timeZone,kind === 'received' || kind === 'cancel')
+    const origin = sourceEntry(page.text,quote,item.entryId,timeZone,kind === 'received' || kind === 'cancel',catalog)
     const entryId = origin?.entryId
     let action: Action
     if (kind === 'profile') action = {kind,page:item.page,quote,entryId}
@@ -118,7 +118,7 @@ function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, plac
           if (!timing || waiting.person === waiting.owner) instruction = undefined
           else {
             const requiredAttachment = origin.requiredAttachment ?? (instruction.quote.includes('附件') ?
-              /([\p{L}\d_.-]+\.(?:pdf|docx?|xlsx?|csv|txt|png|jpg))\b/iu.exec(instruction.quote)?.[1] ?? '*' : undefined)
+              /([\p{L}\d_.-]+\.(?:pdf|docx?|xlsx?|csv|txt|png|jpg))\b/iu.exec(instruction.quote.replace(/附件(?:名为|为)?/g,' '))?.[1] ?? '*' : undefined)
             waiting = {...waiting,...timing,requiredAttachment}
           }
         }
@@ -234,14 +234,15 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
           const next = await connectorAbortable(choose(deps,{...context,pages:state.pages,...(correction && {correction})},signal),signal)
           await sensitive(next)
           if (next.read === undefined) {
-            try { state.actions = plan(next.actions,state.pages,grant,workspaces.map(row => row.id),deps.timeZone) }
+            const catalog = sourceCatalog(state.pages.map(page=>page.text))
+            try { state.actions = plan(next.actions,state.pages,grant,workspaces.map(row => row.id),deps.timeZone,catalog) }
             catch (error) {
               if (correction || !(error instanceof Error)) throw error
               correction = error.message + ' 请核对返回结构：先读取；page 从 1 开始；quote 从同一条结果逐字复制（可只选一句），保留其标点；kind 和 workspaceId 须由提供的目录选择。'
               continue
             }
             for (const action of state.actions) if ('forEntry' in action) {
-              action.target = commitments.target(action,state.targets)
+              action.target = commitments.target(action,state.targets,catalog)
             }
             if (next.summary !== undefined) {
               if (typeof next.summary !== 'string' || next.summary.length > 8_000) return failure(invalidPlan)
@@ -299,7 +300,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
             sourceAt:action.sourceAt,supplierId:action.supplierId,attachments:action.attachments}
           let destination: WorkspaceRef | undefined
           if ('forEntry' in action) {
-            const outcome = action.sender !== undefined && !commitments.pending([action.workspaceId]).some(r=>
+            const outcome = !action.target || action.sender !== undefined && !commitments.pending([action.workspaceId]).some(r=>
               r.target===action.target && r.person===action.sender) ? 'review' : await commitments.event(action,source)
             if (outcome === 'review') {
               state.reviews = (state.reviews ?? 0)+1

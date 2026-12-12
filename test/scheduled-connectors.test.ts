@@ -313,15 +313,16 @@ async function daily(rosterGroups = false) {
   })
   vi.useFakeTimers({toFake:['Date']})
   cleanups.push(()=>vi.useRealTimers())
-  const run = async (day:number, action?:Record<string,unknown>,source:Record<string,unknown>={}) => {
+  const run = async (day:number, action?:Record<string,unknown>,source:Record<string,unknown>={}, pages?:Record<string,unknown>[][]) => {
     const date = '2027-01-' + String(day).padStart(2,'0')
     vi.setSystemTime(new Date(date+'T02:00:00Z'))
+    let page = 0
     f.invoke.mockImplementation(async call => {
       call.beforeDispatch()
-      return {data:{structuredContent:{notes:action ? [{id:action.entryId,created_at:'2027-01-04',text:action.sourceText ?? action.quote,revision:action.revision ?? day,...source}] : []}},sensitive:[]}
+      return {data:{structuredContent:{notes:pages?.[page++] ?? (action ? [{id:action.entryId,created_at:'2027-01-04',text:action.sourceText ?? action.quote,revision:action.revision ?? day,...source}] : [])}},sensitive:[]}
     })
-    f.decide.mockImplementation(input => !input.pages.length ? {read:{}} :
-      {actions:action ? [{workspaceId,...action,page:1}] : []})
+    f.decide.mockImplementation(input => input.pages.length < (pages?.length ?? 1) ? {read:{page:input.pages.length+1}} :
+      {actions:action ? [{workspaceId,page:1,...action}] : []})
     const runner = createScheduledConnectors({...f.deps,workspaces:board,routes:{...f.deps.routes,follow} as Deps['routes']})
     return runner.runConnector(f.current,date+'T10:00',signal)
   }
@@ -638,4 +639,67 @@ it('rechecks current connector access before a recovered model can claim queued 
   expect(d.board().chargeGroupCall(d.workspaceId,order.sessionId,order.id,start.requestId,'研究员')).toContain('授权')
   expect(d.records()[0]!.commitments[0]!.condition!.tracking!.arrival!.acceptedAt).toBeUndefined()
   expect(d.board().delegation(d.workspaceId,order.id).remainingTurns).toBe(order.remainingTurns)
+})
+
+it('keeps an attachment requirement through revisions and verifies the latest named artifact after restart',async()=>{
+  const d=await daily(true)
+  const file=(name:string)=>({attachments:[{id:'artifact',name,content:'真实内容'}]})
+  await d.run(4,d.wait)
+  await d.run(5,d.wait,{required_attachment:'报价.pdf'})
+  await d.run(6,d.arrived)
+  expect(d.follow).not.toHaveBeenCalled()
+  expect(d.records()[0]!.commitments[0]!.condition?.tracking).toMatchObject({version:2,requiredAttachment:'报价.pdf'})
+  await d.run(7,d.wait,{required_attachment:'核对表.pdf'})
+  await d.run(8,d.wait) // omitted metadata must not silently lift the requirement
+  d.restart()
+  await d.run(9,d.arrived,file('报价.pdf'))
+  expect(d.follow).not.toHaveBeenCalled()
+  expect(d.records()[0]!.commitments[0]!.condition?.tracking).toMatchObject({version:3,requiredAttachment:'核对表.pdf'})
+  await d.run(10,d.arrived,file('核对表.pdf'))
+  expect(d.follow).toHaveBeenCalledOnce()
+})
+
+it('recognizes an adjacent named attachment without including the Chinese instruction in the filename',async()=>{
+  const d=await daily()
+  await d.run(4,{...d.wait,quote:promised.replace('索引资料。','索引资料，需附件报价.pdf。')})
+  await d.run(5,d.arrived,{attachments:[{id:'a',name:'其他.pdf',content:'不符'}]})
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(6,d.arrived,{attachments:[{id:'a',name:'报价.pdf',content:'报价'}]})
+  expect(d.follow).toHaveBeenCalledOnce()
+})
+
+it.each([false,true])('checks all versions of the service entry even when only a stale quote matches (split pages: %s)',async split=>{
+  const d=await daily()
+  const row={id:d.arrived.entryId,revision:1,created_at:'2027-01-05',text:evidence}
+  const pages=(updated:Record<string,unknown>)=>split ? [[row],[updated]] : [[row,updated]]
+  await d.run(4,d.wait)
+  await d.run(5,d.arrived,{},pages({...row,revision:2,text:'订正：没有收到索引资料。'}))
+  await d.run(6,d.arrived,{},pages({...row,text:'同版本内容矛盾。'}))
+  await d.run(7,d.arrived,{},pages({...row,revision:undefined,text:'无法比较的版本。'}))
+  await d.run(8,d.arrived,{},pages({...row,revision:3,deleted:true}))
+  expect(d.follow).not.toHaveBeenCalled()
+  const fresh={...row,revision:4,text:'已收到小舟的索引资料，原文：甲对应 C。'}
+  await d.run(9,{...d.arrived,page:split ? 2 : 1,quote:fresh.text},{},pages(fresh))
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.follow.mock.calls[0]![1]).toContain('甲对应 C')
+})
+
+it('blocks a stale target when a later page revised the original instruction but the planner omitted it',async()=>{
+  const d=await daily()
+  await d.run(4,d.wait)
+  await d.run(5,d.arrived,{},[[{id:d.arrived.entryId,revision:1,created_at:'2027-01-05',text:evidence}],
+    [{id:d.wait.entryId,revision:5,created_at:'2027-01-04',text:promised,required_attachment:'报价.pdf'}]])
+  expect(d.follow).not.toHaveBeenCalled()
+})
+
+it('does not release a new wait on old or future evidence, compares instants and preserves local date precision',async()=>{
+  const d=await daily()
+  await d.run(4,d.wait,{created_at:'2027-01-04T00:30:00+08:00'})
+  await d.run(5,d.arrived,{created_at:'2026-01-01'})
+  await d.run(6,d.arrived,{created_at:'2027-01-04T00:29:59+08:00'})
+  await d.run(7,d.arrived,{created_at:'2027-02-01'})
+  await d.run(8,d.arrived,{created_at:'invalid-date'})
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(9,d.arrived,{created_at:'2027-01-03T16:31:00Z'})
+  expect(d.follow).toHaveBeenCalledOnce()
 })
