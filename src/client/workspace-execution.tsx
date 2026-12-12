@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { READ_ONLY_SCOPE, REPORT_SCOPE } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS, codingPermission, orderEnded, type V2CodingPermission, type V2CommandDecision, type V2CommandRecord, type V2Delegation, type V2PendingApproval,
   type V2PermissionChange, type V2RunRecord, type V2Session } from '../core/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
@@ -13,11 +13,12 @@ type Entry = { kind: 'command'; at: string; row: V2CommandRecord } | { kind: 'ru
 const LONG_COMMAND = 160
 const APPROVALS = '/v2/approvals'
 
-export const TIER_LABEL: Record<V2CodingPermission, string> = { 'read-only': '只读', ask: '请求批准', 'approve-for-me': '代为批准', 'full-access': '完全访问' }
+export const TIER_LABEL: Record<V2CodingPermission, string> = { 'read-only': '只读', 'report-only': '仅写报告', ask: '请求批准', 'approve-for-me': '代为批准', 'full-access': '完全访问' }
 const TIER_NOTE: Record<V2CodingPermission, string> = {
   'read-only': READ_ONLY_SCOPE,
-  ask: '删除、推送、安装、提权、云资源写操作等高危命令逐条等你批准，其余命令直接执行。',
-  'approve-for-me': '高危命令由自动审查按工单目标判断；审查不可用时转为请你批准。',
+  'report-only': REPORT_SCOPE,
+  ask: '删除、推送、安装、提权、云资源写操作等高危命令逐条等你批准，MCP 外部动作单独确认，其余命令直接执行。',
+  'approve-for-me': '高危命令由自动审查按工单目标判断；审查不可用时转为请你批准。MCP 外部动作单独请你确认。',
   'full-access': '所有命令直接执行，事后留痕。',
 }
 export const DECISION_LABEL: Record<V2CommandDecision, string> = {
@@ -52,6 +53,8 @@ export function usePendingApprovals(enabled = true) {
 export function OrderPermission({ base, job, changed, archived = false }: { base: string; job: V2Delegation; changed: () => Promise<void>; archived?: boolean }) {
   const write = useV2Write()
   const current = codingPermission(job)
+  const access = job.accessHistory?.at(-1)
+  const origin = access && {owner:'主人选择',order:'工单创建',instruction:'本轮要求',directory:'项目已换绑',purpose:'结果约定已变化'}[access.source]
   const closed = orderEnded(job) || archived
   async function choose(permission: V2CodingPermission) {
     if (permission === current || closed) return
@@ -65,6 +68,9 @@ export function OrderPermission({ base, job, changed, archived = false }: { base
         aria-pressed={tier === current} disabled={closed || write.busy} onClick={() => void choose(tier)}>{TIER_LABEL[tier]}</button>)}
     </div>
     <p className="v2-exec-note">{TIER_NOTE[current]}{job.permissionChangedAt && ' 上次调整：' + readableTime(job.permissionChangedAt) + '。'}</p>
+    <p className="v2-exec-note">{access ? origin + ' · 仅本单有效，至撤回或工单结束' : '沿用原有档位，可在此重新选择'}{access?.project && <code>{access.project}</code>}</p>
+    {current === 'report-only' && job.lastReportPath && <p className="v2-exec-note">最近保存的报告 <code>{job.lastReportPath}</code></p>}
+    {current === 'report-only' && job.reportWriteFailed && <p role="alert">另存报告失败，正文仍在工单回报中。</p>}
     <Issue text={write.error}/>
   </section>
 }

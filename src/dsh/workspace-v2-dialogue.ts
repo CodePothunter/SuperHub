@@ -1,3 +1,4 @@
+import { restrictedTools } from '../core/workspace-access.ts'
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -621,7 +622,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
             save(location.journal, journal)
           }
           const body = prompt(!resume)
-          const readOnly = job?.permission === 'read-only' || lease?.readOnly
+          const readOnly = restrictedTools(job?.permission) || lease?.readOnly
           return codingTurn(subprocess!, tool, binary!, workDir, selection ? experiencePrompt(selection, sent) + '\n\n' + body : body, signal, {
             launch: {readOnly, model: tool === 'codex' ? options.codex?.model : undefined, ...(resume && {resume}), ...(lease && {extraArgs: lease.args}),
               name: nativeSessionName(input.context?.workspace.name, session.title)},

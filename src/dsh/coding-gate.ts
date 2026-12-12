@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { classifyToolCall, commandBody, type CodingRisk } from '../core/coding-risk.ts'
 import { redactSecrets } from '../core/redact.ts'
-import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { externalTool, READ_ONLY_SCOPE, REPORT_SCOPE, restrictedTools } from '../core/workspace-access.ts'
 import { codingPermission, type V2CodingPermission, type V2CommandDecision, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { PendingCommand } from './approvals.ts'
 import type { ApprovalOutcome, Llm, Logger, ModelSelection } from './ports.ts'
@@ -64,7 +64,7 @@ export interface GateObserver { approval?(waiting: boolean): void }
 /** What the hook sends: the tool's PreToolUse input plus the turn token. */
 export interface GateRequest { token?: unknown; tool_name?: unknown; tool_input?: unknown; cwd?: unknown; session_id?: unknown; tool_use_id?: unknown }
 export interface GateAnswer { decision: 'allow' | 'deny'; reason: string }
-export interface GateOrder { permission?: V2CodingPermission; title: string; promise: string; original?: string }
+export interface GateOrder { project?: string; revision?: number; permission?: V2CodingPermission; title: string; promise: string; original?: string }
 export interface ReviewInput { title: string; promise: string; original: string; command: string; cwd: string; tool: GateTool; risk: string }
 export interface ReviewVerdict { decision: 'allow' | 'deny'; reason: string }
 export type Reviewer = (input: ReviewInput, signal: AbortSignal) => Promise<ReviewVerdict>
@@ -243,7 +243,10 @@ export class CodingGate {
     const entry: OpenTurn = {restricted:false, turn, record: write, controller: new AbortController(), asked: [], asks: 0, ...(observer && {observer})}
     const restricted = () => {
       if (!turn.orderId) return false
-      try { return entry.restricted ||= codingPermission(this.options.order(turn.workspaceId, turn.orderId)) === 'read-only' }
+      try {
+        const order = this.options.order(turn.workspaceId, turn.orderId)
+        return entry.restricted ||= restrictedTools(order.permission) || (!!order.project && order.project !== turn.cwd)
+      }
       catch { return entry.restricted = true }
     }
     restricted()
@@ -273,13 +276,17 @@ export class CodingGate {
     const started = Date.now()
     const toolName = str(request.tool_name, 200) ?? 'Bash'
     const input = record(request.tool_input)
-    const text = toolUseText(toolName, input)
+    const external = !!turn.orderId && externalTool(toolName)
+    // MCP parameters can include a field named command. The owner must see the destination and payload too.
+    const text = external ? toolName + ' ' + JSON.stringify(input ?? {}) : toolUseText(toolName, input)
     // Remembered before any decision: the tool reports a run only after the hook answered.
     // Asks no run consumes (denied commands, file edits, MCP calls) pile up; the oldest make way.
     entry.asks++
     if (entry.asked.push({text: spaced(text), body: bodyOf(text)}) > ASKED_LIMIT) entry.asked.shift()
     // The record keeps a capped copy; whoever decides sees the whole (redacted) command, so nothing hides past a cut.
-    const command = commandText(text), shown = redactSecrets(text)
+    // Approval cards need the entire redacted payload. Keep only the name and digest in durable history.
+    const command = external ? toolName + ' ' + createHash('sha256').update(text).digest('hex') : commandText(text)
+    const shown = redactSecrets(text)
     const hookCwd = str(request.cwd)
     const cwd = hookCwd && isAbsolute(hookCwd) ? hookCwd : turn.cwd
     const toolUseId = str(request.tool_use_id, 200)
@@ -290,6 +297,7 @@ export class CodingGate {
       try { order = this.options.order(turn.workspaceId, turn.orderId); tier = codingPermission(order) }
       catch { orderIssue = '读不到工单的当前档位' }
     }
+    if (external && tier !== 'full-access') risk = {risk:'high',reason:'MCP 外部动作，需逐次确认接收方和参数'}
     const finish = (decision: V2CommandDecision, by: string, reason: string, toTool: string): GateAnswer => {
       const allow = decision === 'auto' || decision === 'allowed' || decision === 'reviewer-allowed'
       try {
@@ -306,13 +314,15 @@ export class CodingGate {
       if (orderIssue) return finish('gate-unavailable', 'gate', orderIssue, 'SuperHub 把关服务' + orderIssue + '，本次工具调用没有执行。' + carryOn)
       if (turn.orderId) {
         try {
-          const current = recheck ? codingPermission(this.options.order(turn.workspaceId, turn.orderId)) : tier
-          if (current === 'read-only') entry.restricted = true
+          const latest = recheck ? this.options.order(turn.workspaceId, turn.orderId) : order
+          const current = codingPermission(latest)
+          if (restrictedTools(current) || latest?.project && latest.project !== turn.cwd) entry.restricted = true
           if (entry.restricted) {
-            tier = 'read-only'
+            tier = current === 'report-only' ? current : 'read-only'
+            const note = tier === 'report-only' ? REPORT_SCOPE : READ_ONLY_SCOPE
             const reader = turn.tool === 'claude-code' ? ['Read','Glob','Grep'] : ['read_file','list_dir','grep_files']
-            if (!reader.includes(toolName)) return finish('rejected', 'policy', READ_ONLY_SCOPE, READ_ONLY_SCOPE)
-          } else if (current !== tier) return finish('rejected','policy','审批期间命令档位已变化','工单权限已变化，请按当前权限重新提交。')
+            if (!reader.includes(toolName)) return finish('rejected', 'policy', note, note)
+          } else if (current !== tier || latest?.revision !== order?.revision) return finish('rejected','policy','审批期间命令档位已变化','工单权限已变化，请按当前权限重新提交。')
         } catch { return finish('gate-unavailable','gate','工单不可用','工单不可用，工具未执行。') }
       }
     }
@@ -326,7 +336,7 @@ export class CodingGate {
     }
     const deadline = started + this.approvalMs
     let fallback: string | undefined
-    if (tier === 'approve-for-me') {
+    if (!external && tier === 'approve-for-me') {
       if (!this.options.review) fallback = '自动审查不可用，转请主人批准'
       else {
         const reviewWindow = Math.min(this.options.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS, Math.max(0, deadline - Date.now()))

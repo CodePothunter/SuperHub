@@ -5,3 +5,8 @@ export function requestsReadOnly(text: string): boolean {
 }
 
 export const READ_ONLY_SCOPE = '本单只读，可查阅材料，报告以正文交回。禁止改动项目、运行写入命令和对外操作。'
+
+/** A report is copied from the delivered answer by the host. The member never receives a file writer. */
+export const REPORT_SCOPE = '可读取材料，报告正文由宿主另存到本单的成果目录。禁止修改项目和对外操作。'
+export const restrictedTools = (tier?: string) => tier === 'read-only' || tier === 'report-only'
+export const externalTool = (name: string) => name.startsWith('mcp__')

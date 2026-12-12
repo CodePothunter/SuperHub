@@ -119,7 +119,8 @@ describe('编程成员收到的聊天材料', () => {
 })
 
 describe('只读范围', () => {
-  it.each(['codex','claude-code'] as const)('%s 以只读参数启动并拒绝写入，保留正文回报', async tool => {
+  it.each([['codex','read-only'],['claude-code','read-only'],['codex','report-only'],['claude-code','report-only']] as const)(
+    '%s 在 %s 下拒绝写入，保留正文回报', async (tool, tier) => {
     const t = setup(async (spec, _prompt, {say}) => {
       const decision = await t.gate.decide({token:spec.env![GATE_TOKEN_ENV],tool_name:'Write',tool_input:{file_path:'input.md'}})
       if (decision.decision === 'allow') writeFileSync(join(t.dir,'input.md'), '已改')
@@ -128,7 +129,7 @@ describe('只读范围', () => {
         say({type:'turn.completed'})
       } else say({type:'result',subtype:'success',num_turns:1,session_id:'native-1',result:'核查报告'})
       return 0
-    }, {tier:'read-only', tool})
+    }, {tier, tool})
     writeFileSync(join(t.dir,'input.md'), '原件')
     const s = sinkLog()
     await t.runner.run(t.call('review'), s.sink)

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -510,8 +510,10 @@ describe('DSH 成员的命令把关（tools/pre-execute）', () => {
     return { ...t, ...s, bash, lines }
   }
 
-  it('只读范围：DSH 原生沙箱和工具守卫都生效，含文件工具、扩展工具和命令', async () => {
-    const t = await running({tier:'read-only'})
+  it.each(['read-only','report-only'] as const)('只读范围：DSH %s 沙箱和工具守卫阻止改动，允许交回报告', async tier => {
+    const t = await running({tier})
+    const input = join(t.dir,'input.md')
+    writeFileSync(input, '原件')
     const agent = t.host.agents.get(t.sessionId)!
     expect(agent.appended).toEqual([{type:'sandbox/mode',data:{mode:'read-only'}}])
     for (const name of ['write','edit','bash','pwsh','mcp_send','unknown']) {
@@ -520,6 +522,24 @@ describe('DSH 成员的命令把关（tools/pre-execute）', () => {
     }
     await expect(t.host.preExecute({agent,name:'read'}).result).resolves.toMatchObject({kind:'allow'})
     expect(t.host.prompts[0]!.text).toContain('只读')
+    const result = await t.host.preExecute({agent,name:'write',arguments:{path:input, content:'已改'}}).result
+    if (result.kind === 'allow') writeFileSync(input,'已改')
+    t.host.emit(t.sessionId, 'assistant/message', {message:{content:[{type:'text',text:'核查报告'}]}})
+    t.host.emit(t.sessionId, 'turn/end', {turn:1, reason:{kind:'completed'}})
+    expect(t.finished[0]?.text).toBe('核查报告')
+    expect(readFileSync(input,'utf8')).toBe('原件')
+  })
+
+  it('执行范围：DSH 的模拟 MCP 动作也需要一次性批准，自动审查不能替主人授权外发', async () => {
+    const review = vi.fn(async () => ({decision:'allow' as const, reason:'模拟'}))
+    const t = await running({tier:'approve-for-me',review})
+    const call = t.host.preExecute({agent:t.host.agents.get(t.sessionId)!,name:'mcp__synthetic__post',arguments:{to:'synthetic-only'}})
+    await vi.waitFor(() => expect(t.asked).toHaveLength(1))
+    expect(review).not.toHaveBeenCalled()
+    expect(call.next).not.toHaveBeenCalled()
+    t.gate.answer(t.asked[0]!.id,false,{workspaceId:'w1',orderId:'d1'})
+    await expect(call.result).resolves.toMatchObject({kind:'deny'})
+    expect(call.next).not.toHaveBeenCalled()
   })
 
   it('普通命令三档都放行；完全访问档高危命令放行并留痕', async () => {

@@ -1,4 +1,4 @@
-import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { READ_ONLY_SCOPE, REPORT_SCOPE } from '../core/workspace-access.ts'
 /**
  * 聊天里的工具（手机上用 dsh-go 聊天也能用）：
  *   chief_inbox   投递一件事给幕僚团
@@ -1157,7 +1157,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               workspaceActionOrigin, ...(tier && {permission:tier}),
               ...(place?.path && {directory:{source:place.source,path:place.path}}),
               message:'已在工作区群聊「' + session.title + '」登记工单。' + (named ? '交办将指定 @' + named.name + '。' : '接口人会在群里按分工 @ 幕僚。')
-                + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
+                + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'report-only' ? REPORT_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
                 + (place?.path ? '群里的成员在' + DIRECTORY_SOURCE_LABEL[place.source] + '目录 ' + place.path + ' 干活。' : '') + '可打开工单查看群聊、进展与成果。'
                 + '主人接着对这张单补充或改要求时（中间又交办了别的事也一样），用 follow_order，work_order_id 为本回执的 order.id。'
                 + memoryRedraftMessage(memoryRedraft) }
@@ -1168,7 +1168,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             : '本单在 SuperHub 工作目录运行；工作区未绑定项目目录。'
           return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, workspaceActionOrigin,
             executor:session.executor, ...(tier && {permission:tier}), ...(place?.path && {directory:{source:place.source,path:place.path}}),
-            message:'接口人已接手。' + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
+            message:'接口人已接手。' + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'report-only' ? REPORT_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
               + memoryRedraftMessage(memoryRedraft) }
         }
         if (args.action !== 'create') throw new Error('请选择查询工作区或工单、创建工作区、绑定项目目录或接手工单。')
