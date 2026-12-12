@@ -132,6 +132,21 @@ describe('长对话换段', () => {
       yield {type:'text-delta',text:'new because the message is short'}
     }},selected,recent,'就按刚才那样')).toEqual({decision:'continue',readOnly:false})
   })
+  it('只读范围：模型失败、超时、误判续聊或另开均不能抵消本轮明确限制', async () => {
+    const quick = {provider:'test',model:'fast'}
+    const recent = [{role:'you' as const,text:'上次允许修改'}]
+    const text = '请只读检查，不要改'
+    for (const answer of ['continue', 'new', 'invalid', 'error']) {
+      const choice = await judgeLiaisonSession({async *stream() {
+        if (answer === 'error') throw new Error('offline')
+        yield {type:'text-delta',text:answer}
+      }},quick,recent,text)
+      expect(choice).toEqual({decision:answer === 'new' ? 'new' : 'continue', readOnly:true})
+    }
+    expect((await judgeLiaisonSession(undefined,undefined,recent,text,undefined,AbortSignal.abort())).readOnly).toBe(true)
+    expect((await judgeLiaisonSession(undefined,undefined,[{role:'you',text}], '修改这份报告',text)).readOnly).toBe(false)
+  })
+
   it('段号递增', () => {
     expect(nextPartId('chief-liaison-abc')).toBe('chief-liaison-abc-p2')
     expect(nextPartId('chief-liaison-abc-p2')).toBe('chief-liaison-abc-p3')

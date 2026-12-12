@@ -1,3 +1,4 @@
+import { requestsReadOnly } from '../core/workspace-access.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative } from 'node:path'
@@ -658,7 +659,9 @@ export class SuperhubIntake {
           intent: 'conversation', state: 'conversation', restrictions: [], reason: PENDING, goalIds, goalDisposition: goalIds.length ? 'associated' : 'unassigned' }],
         ...choices ? { ownerChoices: choices } : {},
       }
-      this.update({ receipt, commands: [], pending: [], cancelled: [] }, { key, fingerprint })
+      // Persist an explicit chat restriction before queueing, steering or replay can skip quick judgement.
+      const limited = origin.channel === 'chat' && requestsReadOnly(text)
+      this.update({ receipt, commands: [], pending: [], cancelled: [], ...limited && {liaisonReadOnly:true} }, { key, fingerprint })
       return structuredClone(receipt)
     })
   }

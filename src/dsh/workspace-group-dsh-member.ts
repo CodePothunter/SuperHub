@@ -3,7 +3,7 @@
  * 做法按任务 design §2 与 research/probe-dsh-member-session.md（2026-11-24 实测）：
  *
  * - `sessionController.create({sessionId, cwd})`，cwd = 群的工作目录；会话 id 由（群、成员、目录）定，目录换了就是新会话。
- * - 建好（以及每次被叫）时把会话钉在 `sandbox/mode = danger-full-access`：默认 workspace-write 下家目录只读，
+ * - 只读工单使用原生只读沙箱和读取工具白名单。其他工单沿用 danger-full-access：默认 workspace-write 下家目录只读，
  *   arkcli 这类要写 `~` 的命令连 `--help` 都跑不了。把关交给 SuperHub 的命令档位，而不是文件沙箱。
  * - 模型用 `agent.model.select`（只改这个会话），绝不用 `sessionController.selectModel`（会改全局默认）。
  * - 身份与群规则经 `systemPrompt.section` 注入；收掉 `ask_user_question`、会派子会话的工具（子会话不经按会话的把关）、
@@ -15,6 +15,7 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
+import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -114,6 +115,7 @@ export interface DshMemberRunnerOptions {
 
 export class DshMemberRunner implements MemberRunner {
   private readonly prefix: string
+  private readonly scoped = new Set<string>()
   private readonly bySession = new Map<string, Tracker>()
   private readonly byCall = new Map<string, Tracker>()
   /** 结束了、还可能被续推一次的回合。 */
@@ -137,6 +139,7 @@ export class DshMemberRunner implements MemberRunner {
       if (touchesMemoryStore(execution.arguments)) return MEMORY_STORE_REFUSAL
       if (touchesHostRecords(execution.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return HOST_RECORDS_REFUSAL
       const tracker = this.bySession.get(id)
+      if (this.readDenied(id, tracker, execution.name)) return READ_ONLY_SCOPE
       if (tracker) {
         try { this.assertExperience(tracker) }
         catch { return '群成员的经验授权已变化，操作未执行。' }
@@ -173,7 +176,6 @@ export class DshMemberRunner implements MemberRunner {
     this.identities.set(sessionId, call.identity)
     const { agent, created } = await this.ensure(call, sessionId)
     if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
-    this.prepare(agent, call)
     call.group.sessions.setMember(call.member.id, {
       kind: 'dsh', cwd: call.group.workDir, session: sessionId, workOrderId: call.workOrderId,
       ...ownerReplayOnly && {ownerReplayOnly:true},
@@ -186,7 +188,7 @@ export class DshMemberRunner implements MemberRunner {
     // A new session has none of the group's earlier lines: it reads the recent ones instead of only what is new.
     const recap = (created || revoked) && !!latest
     await this.deliver(tracker, recap ? call.recap?.(ownerReplayOnly) ?? call.prompt : call.prompt,
-      recap ? ownerReplayOnly ? call.ownerRecapInputs ?? {} : call.recapInputs ?? call : call)
+      recap ? ownerReplayOnly ? call.ownerRecapInputs ?? {} : call.recapInputs ?? call : call, agent)
   }
 
   async continue(callId: string, text: string, group: GroupIdentity): Promise<void> {
@@ -219,7 +221,7 @@ export class DshMemberRunner implements MemberRunner {
       try { tracker.call.memory!.port.assertCurrent(prepared); memoryText = prepared.text }
       catch { this.options.logger?.warn('群成员 %s 的个人记忆已失效，本轮不带记忆', tracker.call.member.name) }
     }
-    const body = [mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
+    const body = [this.restricted(tracker) ? READ_ONLY_SCOPE : '', mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
     const content: NativePromptPart[] = [{type: 'text', text: body}]
     const refs = memberInputs(materials)
     if (refs.length) {
@@ -275,13 +277,14 @@ export class DshMemberRunner implements MemberRunner {
     }
   }
 
-  private async deliver(tracker: Tracker, text: string, materials: MemberInputs = {}) {
+  private async deliver(tracker: Tracker, text: string, materials: MemberInputs = {}, agent?: Agent) {
     const { call } = tracker
     const refs = memberInputs(materials)
     tracker.push += 1
     delete tracker.experienceRecorded
     tracker.request = `chief-grp-${call.callId}-${tracker.push}-${randomUUID().slice(0, 8)}`
     tracker.lease = this.lease(tracker)
+    this.prepare(agent ?? this.ctx.agents.get(tracker.sessionId) as Agent | undefined, tracker)
     this.bySession.set(tracker.sessionId, tracker)
     this.byCall.set(tracker.key, tracker)
     call.group.sessions.setLive(call.callId, { memberId: call.member.id, session: tracker.sessionId, request: tracker.request, push: tracker.push, eventSeq: tracker.eventSeq,
@@ -416,6 +419,7 @@ export class DshMemberRunner implements MemberRunner {
     if (!alive) { call.group.sessions.clearLive(call.callId); return false }
     this.attach(agent)
     tracker.lease = this.lease(tracker)
+    this.prepare(agent, tracker)
     this.bySession.set(tracker.sessionId, tracker)
     this.byCall.set(key, tracker)
     // Catch up with what happened while nobody listened; what was already reported is skipped.
@@ -496,15 +500,27 @@ export class DshMemberRunner implements MemberRunner {
     return { agent, created }
   }
 
-  /** 每次被叫：模型按名册（只改本会话），沙箱钉在完全访问（会话日志里记一笔，重启回放仍在）。 */
-  private prepare(agent: Agent, call: MemberCall) {
+  private restricted(tracker: Tracker) {
+    return tracker.lease?.readOnly ?? (!!tracker.call.workOrderId && !tracker.lease)
+  }
+
+  private readDenied(id: string, tracker: Tracker | undefined, tool: string) {
+    return (tracker ? this.restricted(tracker) : this.scoped.has(id)) && !['read','glob','grep','chief_read_attachment'].includes(tool)
+  }
+
+  /** Every push and recovery uses the order's current scope before any tool can be run. */
+  private prepare(agent: Agent | undefined, tracker: Tracker) {
+    const {call} = tracker
+    if (call.workOrderId) this.scoped.add(tracker.sessionId)
+    if (!agent) return
     if (call.member.model && agent.model) {
       try { applySelection(agent.model, call.member.model) }
       catch (error) { this.options.logger?.warn('群成员 %s 没能换到模型 %s/%s：%s', call.member.name, call.member.model.provider, call.member.model.model, String(error)) }
     }
     const policy = this.ctx.get('sandboxPolicy')
     const session = agent.session
-    if (policy && session?.append && policy.resolve({ session }).mode !== 'danger-full-access') session.append('sandbox/mode', { mode: 'danger-full-access' })
+    const mode = this.restricted(tracker) ? 'read-only' : 'danger-full-access'
+    if (policy && session?.append && policy.resolve({ session }).mode !== mode) session.append('sandbox/mode', { mode })
   }
 
   /** 遮住不能用的工具、注入身份。挂在 agent 实例上：重建的 agent 由 `agent/created` 再装一次。 */
@@ -692,9 +708,10 @@ export class DshMemberRunner implements MemberRunner {
     if (!this.isMemberSession(id)) return next()
     if (touchesMemoryStore(call.arguments)) return { kind: 'deny', reason: MEMORY_STORE_REFUSAL }
     if (touchesHostRecords(call.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return { kind: 'deny', reason: HOST_RECORDS_REFUSAL }
+    const tracker = this.bySession.get(id!)
+    if (this.readDenied(id!, tracker, call.name)) return {kind:'deny', reason:READ_ONLY_SCOPE}
     if (!(GATED_TOOLS as readonly string[]).includes(call.name)) return next()
     const args = obj(call.arguments)
-    const tracker = this.bySession.get(id!)
     const lease = tracker?.lease
     if (!lease) {
       // No call of ours is running in this session (or the gate is unavailable): only normal commands run.

@@ -510,6 +510,18 @@ describe('DSH 成员的命令把关（tools/pre-execute）', () => {
     return { ...t, ...s, bash, lines }
   }
 
+  it('只读范围：DSH 原生沙箱和工具守卫都生效，含文件工具、扩展工具和命令', async () => {
+    const t = await running({tier:'read-only'})
+    const agent = t.host.agents.get(t.sessionId)!
+    expect(agent.appended).toEqual([{type:'sandbox/mode',data:{mode:'read-only'}}])
+    for (const name of ['write','edit','bash','pwsh','mcp_send','unknown']) {
+      expect(t.host.guards[0]!({agent,name})).toContain('只读')
+      await expect(t.host.preExecute({agent,name}).result).resolves.toMatchObject({kind:'deny'})
+    }
+    await expect(t.host.preExecute({agent,name:'read'}).result).resolves.toMatchObject({kind:'allow'})
+    expect(t.host.prompts[0]!.text).toContain('只读')
+  })
+
   it('普通命令三档都放行；完全访问档高危命令放行并留痕', async () => {
     const t = await running({ tier: 'full-access' })
     const ls = t.bash('ls')
@@ -561,15 +573,15 @@ describe('DSH 成员的命令把关（tools/pre-execute）', () => {
     await expect(t.bash('rm -rf build').result).resolves.toEqual({ kind: 'deny', reason: expect.stringContaining('越出工单目标') })
   })
 
-  it('没有进行中的回合、或把关服务不可用：只放行普通命令；非成员会话与非命令工具不经把关', async () => {
+  it('无法核对工单时收窄至只读范围，非成员会话不受影响', async () => {
     const t = setup({ gate: false })
     const idle = (command: string, id = t.sessionId) => t.host.preExecute({ name: 'bash', agent: { id } as Agent, arguments: { command } }).result
     await expect(idle('rm -rf build')).resolves.toMatchObject({ kind: 'deny', reason: expect.stringContaining('没有交给你的回合') })
     await expect(idle('ls')).resolves.toEqual({ kind: 'allow' })
     await t.runner.run(t.call('c1'), sinkLog().sink)
-    await expect(idle('rm -rf build')).resolves.toMatchObject({ kind: 'deny', reason: expect.stringContaining('把关不可用') })
+    await expect(idle('rm -rf build')).resolves.toMatchObject({ kind: 'deny', reason: expect.stringContaining('只读') })
     await expect(idle('rm -rf build', 'liaison-main')).resolves.toEqual({ kind: 'allow' })
-    await expect(t.host.preExecute({ name: 'write', agent: { id: t.sessionId } as Agent, arguments: { path: 'x' } }).result).resolves.toEqual({ kind: 'allow' })
+    await expect(t.host.preExecute({ name: 'write', agent: { id: t.sessionId } as Agent, arguments: { path: 'x' } }).result).resolves.toMatchObject({ kind: 'deny' })
   })
 
   it('回合结束后把关租约作废：迟到的命令拒绝', async () => {
@@ -732,7 +744,7 @@ describe('DSH 成员与个人记忆', () => {
   })
 
   it('成员不读宿主内部记录：大脑 ops/、DSH 会话日志与配置；项目自己的 ops/ 目录照常', async () => {
-    const t = setup({ gate: false, hostRecords: ['/brain/ops', '/dsh-home/sessions', '/dsh-home/profiles'], hostRoots: ['/brain'] })
+    const t = setup({ hostRecords: ['/brain/ops', '/dsh-home/sessions', '/dsh-home/profiles'], hostRoots: ['/brain'] })
     await t.runner.run(t.call('c1'), sinkLog().sink)
     for (const args of [{ command: 'cat /brain/ops/events/2026-12.jsonl' }, { command: 'cd /dsh-home/sessions && find . -name "*.zstd"' },
       { command: 'grep -rn 字帖 ../../../../ops/superhub-v2-dialogues' }, { path: '/DSH-HOME/profiles/web/cordis.yml' }]) {

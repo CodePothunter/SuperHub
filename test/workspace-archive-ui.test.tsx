@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { pagedReadsFromV2Read } from './paged-read-mock.ts'
 import type { StaffView } from '../src/core/workspace-staff.ts'
+import { CODING_PERMISSIONS } from '../src/core/workspace-v2.ts'
 import type { V2Delegation, V2Message, V2Session, V2Workspace, V2WorkspaceView } from '../src/core/workspace-v2.ts'
 import type { Scoped } from '../src/client/superhub-api.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
@@ -80,8 +81,10 @@ describe('已归档工作区页', () => {
       expect(buttons(html)).not.toContain(label)
     expect(html).not.toMatch(send)
     expect(html).not.toContain('<textarea')
-    // The tier it had stays visible; none of the three can be chosen.
-    expect(html.match(/<button type="button" class="v2-tier-option"[^>]*disabled=""/g)).toHaveLength(3)
+    // Every tier stays visible, but archival disables every choice.
+    const tiers = html.match(/<button type="button" class="v2-tier-option"[^>]*>/g) ?? []
+    expect(tiers).toHaveLength(CODING_PERMISSIONS.length)
+    for (const tier of tiers) expect(tier).toContain('disabled=""')
   })
 
   it('offers no new session in the conversation list', () => {

@@ -30,10 +30,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.8.8.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.8.9.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.8.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.9.tgz
 dsh web
 ```
 
@@ -121,6 +121,12 @@ npm pack
 日常配置也可以从接口人聊天发起。例如「把产品研发的目标改成每周复盘发布质量」「把刚才那个工作区改名为发布保障」。还可以绑定、更换或解除项目目录，以及查询、创建和调整本区专属幕僚。接口人会说明实际改了哪个工作区和哪些字段。归档、恢复和删除在对应页面操作。
 
 ![产品研发工单的原对话、报告附件与工单信息](screenshots/superhub/workspace.png)
+
+### 只读评审
+
+在工单的「命令档位」选「只读」，成员可使用读取工具，报告以正文交回。不能使用的工具包括命令行、文件编辑和对外操作。收窄从下一次工具调用起生效，正在等待批准的命令也要重新核对。放宽只读限制后，请在下一轮继续办理。已经执行的操作不会回滚。
+
+说「请只读检查，不要改」也能限制当前交办。只读聊天由接口人就地答复，不能借此创建工单或转交其他成员。需要成员办理时，可在工单中选择档位。旧工单保留现有配置，未设置时为「完全访问」。「请求批准」和「代为批准」只把关高危命令，普通写操作仍然可以执行。
 
 ### 你的团队，由你来组
 

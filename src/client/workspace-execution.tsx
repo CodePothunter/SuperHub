@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { codingPermission, orderEnded, type V2CodingPermission, type V2CommandDecision, type V2CommandRecord, type V2Delegation, type V2PendingApproval,
+import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { CODING_PERMISSIONS, codingPermission, orderEnded, type V2CodingPermission, type V2CommandDecision, type V2CommandRecord, type V2Delegation, type V2PendingApproval,
   type V2PermissionChange, type V2RunRecord, type V2Session } from '../core/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
@@ -12,8 +13,9 @@ type Entry = { kind: 'command'; at: string; row: V2CommandRecord } | { kind: 'ru
 const LONG_COMMAND = 160
 const APPROVALS = '/v2/approvals'
 
-export const TIER_LABEL: Record<V2CodingPermission, string> = { ask: '请求批准', 'approve-for-me': '代为批准', 'full-access': '完全访问' }
+export const TIER_LABEL: Record<V2CodingPermission, string> = { 'read-only': '只读', ask: '请求批准', 'approve-for-me': '代为批准', 'full-access': '完全访问' }
 const TIER_NOTE: Record<V2CodingPermission, string> = {
+  'read-only': READ_ONLY_SCOPE,
   ask: '删除、推送、安装、提权、云资源写操作等高危命令逐条等你批准，其余命令直接执行。',
   'approve-for-me': '高危命令由自动审查按工单目标判断；审查不可用时转为请你批准。',
   'full-access': '所有命令直接执行，事后留痕。',
@@ -57,9 +59,9 @@ export function OrderPermission({ base, job, changed, archived = false }: { base
     await changed()
   }
   return <section className="v2-tier" aria-label="命令档位">
-    <div className="v2-tier-head"><h2>命令档位</h2><small>下一条命令起生效</small></div>
+    <div className="v2-tier-head"><h2>命令档位</h2><small>下一条命令起生效，解除只读需新一轮</small></div>
     <div className="v2-tier-options" role="group" aria-label="选择命令档位">
-      {(['ask', 'approve-for-me', 'full-access'] as const).map(tier => <button key={tier} type="button" className="v2-tier-option"
+      {CODING_PERMISSIONS.map(tier => <button key={tier} type="button" className="v2-tier-option"
         aria-pressed={tier === current} disabled={closed || write.busy} onClick={() => void choose(tier)}>{TIER_LABEL[tier]}</button>)}
     </div>
     <p className="v2-exec-note">{TIER_NOTE[current]}{job.permissionChangedAt && ' 上次调整：' + readableTime(job.permissionChangedAt) + '。'}</p>

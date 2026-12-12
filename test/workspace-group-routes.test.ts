@@ -2364,6 +2364,22 @@ describe('额度、暂停、叫停、档位与审批', () => {
     expect((await f.call<{ stopped: boolean }>(path, { requestId: f.id() })).data.stopped).toBe(false)
   })
 
+  it('只读范围：原话优先于模型填报，重启、收窄、同群新任务不共享权限', async () => {
+    const f = fixture()
+    const ws = await f.workspace()
+    const first = f.route().assign('scope-a','先评审项目，把报告给我，实际改动等我确认',undefined,ws.id,undefined,
+      {title:'检查',promise:'交付评审报告'},'researcher','full-access')
+    expect(f.order(ws,first.delegation.id).permission).toBe('read-only')
+    f.restart()
+    expect(f.order(ws,first.delegation.id).permission).toBe('read-only')
+    const second = f.route().assign('scope-b','在这个项目修改实现',undefined,ws.id,first.session.id,
+      {title:'实施',promise:'项目变更'},'engineer','ask')
+    expect(f.order(ws, second.delegation.id).permission).toBe('ask')
+    await f.say(second.session, '@工程师 先别改，只读检查', {workOrderId:second.delegation.id})
+    expect(f.order(ws, second.delegation.id).permission).toBe('read-only')
+    expect(f.order(ws, first.delegation.id).permission).toBe('read-only')
+  })
+
   it('群聊的工单可以设命令档位；本群审批卡（含 DSH 成员）出现在会话视图、执行记录与「等你决定」，可按群答复', async () => {
     const f = fixture()
     const ws = await f.workspace()

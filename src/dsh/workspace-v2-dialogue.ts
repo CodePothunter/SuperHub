@@ -621,14 +621,16 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
             save(location.journal, journal)
           }
           const body = prompt(!resume)
+          const readOnly = job?.permission === 'read-only' || lease?.readOnly
           return codingTurn(subprocess!, tool, binary!, workDir, selection ? experiencePrompt(selection, sent) + '\n\n' + body : body, signal, {
-            launch: {model: tool === 'codex' ? options.codex?.model : undefined, ...(resume && {resume}), ...(lease && {extraArgs: lease.args}),
+            launch: {readOnly, model: tool === 'codex' ? options.codex?.model : undefined, ...(resume && {resume}), ...(lease && {extraArgs: lease.args}),
               name: nativeSessionName(input.context?.workspace.name, session.title)},
             ...(lease && {env: lease.env}),
             ...(lease && tool === 'codex' && {gate: lease, ...(options.codexTrustWaitMs !== undefined && {trustWaitMs: options.codexTrustWaitMs})}),
             onSteerable: handle => { steer = handle },
             beforeInput: () => {
               stillCurrent()
+              if (!readOnly && lease?.readOnly) throw beforeDispatch('工单已收窄为只读，请按新范围重启本轮。')
               current()
               submitting = true
               if (nativeSession && selection) saveBinding(nativeSession)

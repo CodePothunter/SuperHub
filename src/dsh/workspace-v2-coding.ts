@@ -1,3 +1,4 @@
+import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { constants, accessSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -45,6 +46,7 @@ export function executable(name: string): string | undefined {
 }
 
 export interface CodingLaunch {
+  readOnly?: boolean
   /** Host-configured model. Absent: the tool's own configuration decides. */
   model?: string
   /** Native session to continue (Codex thread id or Claude Code session id). */
@@ -59,8 +61,8 @@ export interface CodingLaunch {
 }
 
 /**
- * Run as the owner: full access, no sandbox, the owner's own tool configuration, MCP servers, skills and model,
- * network on, and a persistent native session that can be continued. Gating happens in hooks, not in a sandbox.
+ * Read-only work orders use the tool's restrictive native configuration alongside SuperHub's gate.
+ * Legacy work orders retain the owner's own tools, MCP servers, skills, model and network access.
  * Both tools keep their input open for the whole turn, so the owner's words can reach a running turn.
  *
  * Codex runs as `codex app-server --stdio`: full access, the host model and the continued thread are thread parameters
@@ -69,7 +71,8 @@ export interface CodingLaunch {
 export function codingArguments(tool: CodingTool, launch: CodingLaunch = {}): string[] {
   const extra = launch.extraArgs ?? []
   if (tool === 'claude-code') return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages',
-    '--permission-mode', 'bypassPermissions', ...(launch.name ? ['--name', launch.name] : []),
+    ...launch.readOnly ? ['--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
+      : ['--permission-mode', 'bypassPermissions'], ...(launch.name ? ['--name', launch.name] : []),
     ...(launch.resume ? ['--resume', launch.resume] : []), ...extra]
   return [...extra, 'app-server', '--stdio']
 }
@@ -80,8 +83,8 @@ export function codingArguments(tool: CodingTool, launch: CodingLaunch = {}): st
  * PreToolUse hook silently never runs (2026-11-22 spike).
  */
 export function codexThreadParams(cwd: string, launch: CodingLaunch = {}): Record<string, unknown> {
-  return {...(launch.resume && {threadId: launch.resume}), cwd, sandbox: 'danger-full-access', approvalPolicy: 'never',
-    config: {bypass_hook_trust: true}, ...(launch.model && {model: launch.model}), ...(launch.resume && {excludeTurns: true})}
+  return {...(launch.resume && {threadId: launch.resume}), cwd, sandbox: launch.readOnly ? 'read-only' : 'danger-full-access', approvalPolicy: 'never',
+    config: {bypass_hook_trust: true, ...launch.readOnly && {web_search:'disabled', mcp_servers:{}}}, ...(launch.model && {model: launch.model}), ...(launch.resume && {excludeTurns: true})}
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -222,6 +225,7 @@ export async function codingTurn(subprocess: Subprocess, tool: CodingTool, comma
   signal.throwIfAborted()
   // A malformed stream stops this turn's process without waiting for it to finish on its own.
   const local = new AbortController()
+  if (options.launch?.readOnly) prompt = READ_ONLY_SCOPE + '\n\n' + prompt
   const child = subprocess.spawn({ argv: [command, ...codingArguments(tool, options.launch)], cwd, signal: AbortSignal.any([signal, local.signal]),
     env: ownerEnvironment(options.env),
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }, graceMs: 1200 })
