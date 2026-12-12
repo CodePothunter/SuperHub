@@ -13,6 +13,7 @@ import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-member
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
+import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
 import { HOST_ID, OWNER_ID, type GroupEffect } from './workspace-group-scheduler.ts'
@@ -224,7 +225,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
 
   function learnResult(result: StoredResult, deferred = false) {
     // 用到个人记忆的回报不进经验整理：经验会发给别的成员，私事不能借此流出去（④）。
-    if (!learning || result.memoryRefs?.length || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' ||
+    if (!learning || result.memoryRefs?.length || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' || result.incomplete ||
       store.deletedReason(result.workspaceId, result.sessionId, result.orderId)) return
     const evidence: ExperienceEvidence = {kind: 'delivery', id: result.id, workspaceId: result.workspaceId,
       sessionId: result.sessionId, traceId: result.traceId, orderId: result.orderId, messageId: result.messageId, version: result.version}
@@ -755,7 +756,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     const outcomes = lines.flatMap(line => {
       const delivery = formal.get(lineId(line.seq))
       const isDelivery = !!delivery && delivery.workspaceId === workspaceId && delivery.sessionId === sessionId && delivery.orderId === line.workOrderId
-      if (line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
+      if (line.deliveryIssues?.length || delivery?.incomplete || line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
         || line.seq <= from && !isDelivery || [LIAISON_MEMBER_ID, OWNER_ID, HOST_ID].includes(line.speakerId)) return []
       const id = memberCompletionEvidenceId(sessionId, line, isDelivery)
       return id ? [{line, id, callId: line.memberCallId}] : []
@@ -839,13 +840,15 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       return
     }
     const since = saved === undefined && scanned === undefined ? (now?.() ?? new Date()).getTime() - GROUP_RESULTS_SINCE_MS : undefined
-    const orders = new Set(store.view(session.workspaceId).orders.filter(order => order.sessionId === session.id).map(order => order.id))
+    const orders = new Map(store.view(session.workspaceId).orders.filter(order => order.sessionId === session.id).map(order => [order.id, order]))
     let oldVersions: Map<string, string> | undefined
     let base: string | undefined
     try { base = realpathSync(groups!.workDir(session)) } catch { base = undefined }
     const rows: GroupResultLine[] = lines.flatMap(line => line.seq > from && (since === undefined || Date.parse(line.at) >= since)
       && (line.kind === 'message' || line.kind === 'progress') && line.ref === undefined && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID
-      && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId, deliveryIssues: line.deliveryIssues,
+      && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId,
+        deliveryIssues: line.attachments?.length || /^(?:#{1,3}\s+)?工单回报/.test(line.text.trim()) || line.text.includes('```chief-report')
+          ? checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(orders.get(line.workOrderId)!), [line]).issues : line.deliveryIssues,
         ...line.memoryRefs?.length && {memoryRefs: line.memoryRefs},
         files: (line.attachments ?? []).flatMap((file, index) => {
           const id = lineId(line.seq) + '-' + index
@@ -1160,7 +1163,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   function engagementMessage(session: V2Session, line: GroupLine, evidence: ReadonlyMap<string, StoredResult>, full = true): EngagementMessage {
     const saved = evidence.get(lineId(line.seq))
     const files = full ? (saved ? saved.attachments.flatMap(ref => groupResultFile(saved, ref.id) ?? []) :
-      line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: file.content.slice(0, 600)})) :
+      line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: deliveryPreview(file.content, Math.max(600, Math.floor(RESULTS_LIMIT / (line.attachments?.length || 1))))})) :
       saved?.attachments.map(file => ({label: file.label})) ?? []
     const text = [line.text, line.quote && '〔主人原话〕' + line.quote.text, deliveryIssuesText(line.deliveryIssues)].filter(Boolean).join('\n')
     const replyContext = full && messageReplyContext(line.replySource)
@@ -1168,6 +1171,26 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       replyTo: line.replyTo, workOrderId: line.workOrderId, ownerActionId: line.engagement?.answerTo,
       ...replyContext && {replyContext},
       ...files.length && {attachments: files}}
+  }
+
+  function deliveryWords(order: V2Delegation) {
+    const original = order.hasOriginal && order.generation === 1 ? store.orderOriginal(order.workspaceId, order.id).text : ''
+    return original + '\n' + order.promise
+  }
+
+  function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision) {
+    const cited = new Set(decision.evidenceSeqs)
+    const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
+    const candidates = visible.filter(item => item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
+      item.speakerId !== OWNER_ID && item.speakerId !== HOST_ID &&
+      (item.engagement?.generation === undefined || item.engagement.generation === order.generation))
+    // Older coordinators omit citations. Keep other members' contributions, but not a failed attempt replaced by a resubmission.
+    const latest = new Map(candidates.filter(row => row.attachments?.length || row.deliveryIssues?.length).map(row => [row.speakerId, row.seq]))
+    const refs = candidates.filter(row => cited.size ? cited.has(row.seq) :
+      row.attachments?.length || row.deliveryIssues?.length ? latest.get(row.speakerId) === row.seq : !!row.engagement)
+    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), refs)
+    if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
+    return {refs, ...checked}
   }
 
   async function processEngagement(job: EngagementJob) {
@@ -1247,6 +1270,29 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       const modelAsk = decision.kind === 'ask' ? decision : undefined
       const selected = new Set(engine.members().map(member => member.id))
       const busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
+      if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && !pending.length) {
+        const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+        if (!issues.length && files.length && review) {
+          const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
+          for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
+          try {
+            const verdict = await review({title:order.title, promise:order.promise, original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
+              results:deliveryPreview(material.join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+            if (verdict.verdict === 'gap') issues.push(...verdict.gaps)
+          } catch {
+            decision = {kind:'ask', text:'已收到文件，但内容核查未完成。请决定是否重试或自行核对。'}
+          }
+          if (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq() ||
+            !engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) || !memoryReadable(readRefs, liaisonReader(session.workspaceId))) return
+        }
+        if (issues.length) {
+          const text = '交付待补齐：' + issues.slice(0, 8).join('；')
+          const member = refs.find(row => row.deliveryIssues?.length)?.speakerId ?? line.speakerId
+          decision = selected.has(member) && order.remainingTurns
+            ? {kind:'continue', memberIds:[member], text:text + ' 只补上述缺项，重交时附上完整成果。'}
+            : {kind:'ask', text:text + ' 目前无法自动补交，请决定是否调整范围或重新安排。'}
+        }
+      }
       const memberIds = [...new Set(decision.memberIds ?? [])].filter(id => selected.has(id) && !busy.some(member => member.id === id))
       if (decision.kind === 'continue') {
         if (!memberIds.length && busy.length) decision = {kind: 'wait', reason: '等待仍在处理的成员交回结果。', resolved: decision.resolved}
@@ -1332,17 +1378,20 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     if (publication) {
       const traceId = engine.traceId ?? INITIAL_WORKSPACE_TRACE
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
-      const cited = new Set(decision.evidenceSeqs ?? [])
-      const visible = engine.projectLiaisonHistory(engine.ledger.all(), triggerSeq, order.id)
-      const refs = visible.filter(item => item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
-        item.speakerId !== OWNER_ID && item.speakerId !== HOST_ID && (cited.size ? cited.has(item.seq) : final && !!item.engagement))
+      const {refs, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+      // A durable decision may be replayed after a restart or after access to the evidence was revoked.
+      if (final && issues.length) {
+        const reason = '交付待补齐：' + issues.slice(0, 8).join('；')
+        stalled(session.workspaceId, order.id, job.id, reason)
+        store.closeEngagement(job.id, undefined, undefined, undefined, reason)
+        return
+      }
       const index = refs.slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
-      const text = index.length ? report + '\n\n**核对记录**\n' + index.join('\n') : report
+      const summary = final && files.length && !review ? '〔仅核对文件，未独立审查内容〕\n' + report : report
+      const text = index.length ? summary + '\n\n**核对记录**\n' + index.join('\n') : summary
       const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...refs.map(item => item.memoryRefs))
       const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs, memoryRefs: deliveredRefs})
-      const allowed = new Set(visible.map(item=>lineId(item.seq)))
-      const attachments = [...new Map(store.groupEvidence(order.id).filter(row => row.messageId && allowed.has(row.messageId) &&
-        (!cited.size || cited.has(lineSeq(row.messageId) ?? 0))).flatMap(row => row.attachments).map(file => [file.version,file])).values()]
+      const attachments = files.map(({id, label, version}) => ({id, label, version}))
       result = {id, workspaceId: session.workspaceId, sessionId: session.id, traceId, orderId: order.id, messageId: lineId(delivered.seq),
         title: final ? '工单回报' : '阶段回报', at: delivered.at, read: false, kind: final ? 'report' : 'partial',
         requestId: 'checkpoint:' + order.generation + ':' + checkpoint, version: workspaceFingerprint([text,attachments]), text, attachments,
@@ -1421,11 +1470,18 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           && line.speakerId !== OWNER_ID && line.speakerId !== LIAISON_MEMBER_ID && line.speakerId !== HOST_ID), trigger, row.orderId)
         const before = history.map(line => line.author + '：' + line.text.trim().slice(0, 600)).join('\n---\n')
         const earlier = before.length > ORIGINAL_LIMIT ? before.slice(-ORIGINAL_LIMIT) : before
-        const evidence = {messages: results.map(line => ({id: lineId(line.seq), role: 'agent' as const, author: line.author, at: line.at, text: line.author + '：' + line.text})),
-          attachments: groupFiles(session, results)}
+        const verify = () => checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), results)
+        const {files, issues} = verify()
+        const evidence = {messages: results.map(line => ({id: lineId(line.seq), role: 'agent' as const, author: line.author, at: line.at,
+          text: line.author + '：' + line.text, deliveryIssues:line.deliveryIssues})), attachments: files}
         if (disposed) return
-        const verdict = await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
-          results: resultSummary(evidence)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+        const gap = (gaps: string[]) => ({verdict:'gap' as const, message:'交付待补齐。', gaps})
+        let verdict = issues.length ? gap(issues) : await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
+          results: deliveryPreview(resultSummary(evidence, Infinity), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+        if (verdict.verdict === 'pass') {
+          const current = verify()
+          if (current.issues.length) verdict = gap(current.issues)
+        }
         const refs = [...history,...results].flatMap(line=>line.experienceRefs ?? [])
         const memoryRefs = mergeMemoryRefs(...[...history, ...results].map(line => line.memoryRefs))
         outcome = !engine.canUseLiaisonExperience(refs,trigger,row.orderId) ? {kind:'skipped',reason:'本批成果的经验授权已变更'}
@@ -1469,7 +1525,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         {workspaceId: order.workspaceId, orderId: order.id}) }
       catch { /* the order page and 「今天」 still show it */ }
     }
-    if (row.pass) tell('done', order, turnId, '「' + order.title + '」已完成，接口人验收通过。打开工单查看成果。')
+    if (row.pass) tell('done', order, turnId, '「' + order.title + '」已核对，待主人收单。打开工单查看成果。')
     const originalRows = engine.ledger.all().filter(line => line.workOrderId === row.orderId && line.seq <= Math.max(...row.group?.results ?? []))
     const trigger = originalRows.find(line => line.seq === row.group?.results[0])?.replyTo ?? row.group?.results[0] ?? 0
     const readable = engine.projectLiaisonHistory(originalRows, trigger, row.orderId)

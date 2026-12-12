@@ -1386,7 +1386,6 @@ export class WorkspaceV2Store {
         }
         if (decision.kind === 'ask') order.reason = '等待主人回应'
         if (decision.kind === 'wait') order.reason = decision.reason ?? decision.text ?? '等待后续材料'
-        if (decision.kind === 'deliver' && decision.final !== false) order.reason = '接口人已核对并交付成果'
         if (decision.kind === 'continue') order.reason = '接口人已安排下一步'
       }
       if (decision.kind === 'ask' && decision.text && question) {
@@ -1399,7 +1398,7 @@ export class WorkspaceV2Store {
     })
   }
 
-  closeEngagement(id: string, result?: StoredResult, waitUntil?: string, waitForMember?: string) {
+  closeEngagement(id: string, result?: StoredResult, waitUntil?: string, waitForMember?: string, blocked?: string) {
     this.current()
     const saved = this.board.engagementJobs?.[id]
     if (!saved || saved.done) return
@@ -1407,6 +1406,9 @@ export class WorkspaceV2Store {
       const row = board.engagementJobs![id]!
       if (deletedReason(board, row.workspaceId, row.sessionId, row.orderId)) { row.done = true; return }
       if (result) (board.resultNotices ??= {})[result.id] ??= result
+      if (row.orderId && (blocked || result?.kind === 'report')) {
+        findDelegation(board, row.workspaceId, row.orderId).reason = blocked ?? '交付材料已核对，待主人收单'
+      }
       if (waitUntil && (row.attempts ?? 0) < 2) {
         delete row.decision
         row.until = waitUntil
