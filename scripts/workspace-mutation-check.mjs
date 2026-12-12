@@ -13,7 +13,7 @@ const regressions = [
     'current[key] = Math.max(current[key], names.length ? fresh.length : count)','agreement-ops'],
   ['version','revision-proof','before.get(name)?.version === after.get(name)?.version','false','revision-proof'],
   ['source','result-evidence','&& (!previous || e.seq === settledSeq)','','result-evidence'],
-  ['publication','publication','const unsupported=output.some(span=>{','return []\n  const unsupported=output.some(span=>{','publication'],
+  ['publication','publication','const unsupported=output.some((span,index)=>{','return []\n  const unsupported=output.some((span,index)=>{','publication'],
   ['deadline','wording','withinDeadline(signal,()=>review(pair,signal))','review(pair,signal)','evidence-context'],
   ['correction','evidence-context',"if (withdrawn) withdrawn.inactive='withdrawn'",'','evidence-context'],
   ['withdrawal','claim-links',"if (kind==='withdrawn') {",'if (false) {','claim-links'],
