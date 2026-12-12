@@ -1,6 +1,6 @@
 import {requestedValues, publicationValueIssues} from '../src/dsh/workspace-revision-values.ts'
 import {describe,expect,it,vi} from 'vitest'
-import {effectiveText, evidenceSpans} from '../src/dsh/workspace-evidence-context.ts'
+import {effectiveText, evidenceSpans, revisedSources} from '../src/dsh/workspace-evidence-context.ts'
 import {publicationIssues} from '../src/dsh/workspace-publication.ts'
 import {resultEvidence} from '../src/dsh/workspace-result-evidence.ts'
 import {comparableWording,llmWordingReviewer,reviewWording} from '../src/dsh/workspace-wording.ts'
@@ -94,6 +94,13 @@ describe('原文语境',()=>{
       expect(supports(passed+'\n'+update,passed,passed)).toBe(false)
     }
     expect(supports(first+'\n'+second+'\n#### 更正\n上一句作废。',first,passed)).toBe(true)
+  })
+  it('同一代后续消息明确推翻前句，不能只选旧消息绕过撤回',()=>{
+    const source={seq:12,speakerId:'reader',text:rate+passed}
+    const correction={...source,seq:14,text:'更正：上一句作废，最终验收未通过。'}
+    expect(revisedSources([source,correction]).get(12)?.trim()).toBe(rate)
+    expect(revisedSources([source,{...correction,speakerId:'reviewer'}]).size).toBe(0)
+    expect(revisedSources([source,{...correction,text:'本次审查已完毕。'}]).size).toBe(0)
   })
   it('同一数值的不同形式也必须保留对象、单位和时期',()=>{
     for (const proposed of ['响应率为8.0%。','超时率为8.0‰。','上期超时率为8.0%。','超时率为80%。']) {

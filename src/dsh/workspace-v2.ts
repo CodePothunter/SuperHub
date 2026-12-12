@@ -18,6 +18,7 @@ import { reportMode, requestedReview } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
 import {groundedProposal, type AgreementReader} from './workspace-agreement-model.ts'
 import {comparableWording, reviewWording, type WordingReviewer} from './workspace-wording.ts'
+import {revisedSources} from './workspace-evidence-context.ts'
 import {resultEvidence} from './workspace-result-evidence.ts'
 import {reducedFiles, revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
 import {publicationValueIssues} from './workspace-revision-values.ts'
@@ -1346,7 +1347,9 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     // every file it does show must be backed by this authorized submission.
     const checked = checkDelivery(store.root,dir,partial ? '' : deliveryWords(order),proofRows,selected,partial ? [] : deliveryChecks(order))
     if (report && !checked.issues.length) {
+      const amendments = revisedSources(candidates)
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
+        .map(row=>amendments.has(row.seq) ? {...row,text:amendments.get(row.seq)!} : row)
       const body = resultEvidence(draft,contributors,settled,prior?.text,revision?.shorten)
       const member = contributors.find(row=>row.seq === settled)?.text ?? ''
       const final = report

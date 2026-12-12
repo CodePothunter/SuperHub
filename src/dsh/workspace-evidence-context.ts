@@ -154,3 +154,29 @@ export function effectiveText(value:string,currentOnly=false) {
   }
   return parts.length ? parts.join('')+value.slice(from) : value
 }
+
+interface Submission {seq:number; speakerId:string; text:string}
+
+/** Enforce a later, explicit correction even if a coordinator cites only the
+ * earlier message. Callers supply visible messages of one order, generation
+ * and branch. Never link statements belonging to two different authors. */
+export function revisedSources(rows:readonly Submission[]) {
+  const prior=new Map<string,Submission>()
+  const amended=new Map<number,string>()
+  for (const row of rows) {
+    const last=prior.get(row.speakerId)
+    const start=words(row.text).replace(/^工单回报\s+/,'')
+    if (last && (correction.test(start) || reference.test(start) && invalid.test(start) || limit.test(start))) {
+      const merged=last.text+'\n'+start
+      const invalidated=evidenceSpans(merged).filter(span=>span.start<last.text.length &&
+        (span.inactive==='withdrawn' || span.limits.some(note=>start.includes(note))))
+      if (invalidated.length) {
+        let text=last.text
+        for (const span of invalidated.reverse()) text=text.slice(0,span.start)+'\n'+text.slice(span.end)
+        amended.set(last.seq,text)
+      }
+    }
+    prior.set(row.speakerId,row)
+  }
+  return amended
+}
