@@ -313,12 +313,12 @@ async function daily(rosterGroups = false) {
   })
   vi.useFakeTimers({toFake:['Date']})
   cleanups.push(()=>vi.useRealTimers())
-  const run = async (day:number, action?:Record<string,unknown>) => {
+  const run = async (day:number, action?:Record<string,unknown>,source:Record<string,unknown>={}) => {
     const date = '2027-01-' + String(day).padStart(2,'0')
     vi.setSystemTime(new Date(date+'T02:00:00Z'))
     f.invoke.mockImplementation(async call => {
       call.beforeDispatch()
-      return {data:{structuredContent:{notes:action ? [{id:action.entryId,created_at:'2027-01-04',text:action.sourceText ?? action.quote,revision:action.revision ?? day}] : []}},sensitive:[]}
+      return {data:{structuredContent:{notes:action ? [{id:action.entryId,created_at:'2027-01-04',text:action.sourceText ?? action.quote,revision:action.revision ?? day,...source}] : []}},sensitive:[]}
     })
     f.decide.mockImplementation(input => !input.pages.length ? {read:{}} :
       {actions:action ? [{workspaceId,...action,page:1}] : []})
@@ -598,4 +598,44 @@ it('到件回执不会授权定时委托修改已经绑定的项目', async () =
   await d.run(7,d.arrived)
   expect(d.board().pendingGroupStarts()).toHaveLength(1)
   expect(d.records()[0]!.order.permission).toBe('read-only')
+})
+
+it('binds supplier, readable attachment, source revision and independent clocks to the actual MCP entry',async()=>{
+  const d = await daily(true)
+  const requires = {supplier_id:'vendor-01',required_attachment:'报价.pdf'}
+  const attachment = {id:'file-1',name:'报价.pdf',version:3,content:'合成附件'}
+  const arrived = {supplier_id:'vendor-01',attachments:[attachment]}
+  await d.run(4,{...d.wait,quote:promised.replace('周五','周五下午三点')},requires)
+  expect(d.records()[0]!.commitments[0]).toMatchObject({dueAt:'2027-01-08T07:00:00.000Z',
+    condition:{tracking:{checkAt:'2027-01-08T07:00:00.000Z',zone:'Asia/Shanghai',requiredAttachment:'报价.pdf'}}})
+  await d.run(5,d.arrived,{...arrived,supplier_id:'vendor-02'})
+  await d.run(6,d.arrived,{...arrived,sender:'阿明'})
+  await d.run(7,d.arrived,{supplier_id:'vendor-01'})
+  await d.run(8,d.arrived,{...arrived,attachments:[{...attachment,content:'',url:'https://example.invalid'}]})
+  await d.run(9,d.arrived,{...arrived,revision:undefined})
+  await d.run(10,{...d.arrived,quote:'已收到小舟的索引资料，实际只是延期说明。'},arrived)
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(11,d.arrived,{...arrived,created_at:'2027-01-10T15:09:00+08:00'})
+  d.restart()
+  await d.run(12,d.arrived,arrived)
+  expect(d.follow).toHaveBeenCalledOnce()
+  const row = d.records()[0]!.commitments[0]!
+  expect(row.condition!.history[0]!.source).toMatchObject({supplierId:'vendor-01',sourceAt:'2027-01-10T15:09:00+08:00',
+    attachments:[{id:'file-1',name:'报价.pdf',version:expect.any(String)}]})
+  expect(row.condition!.tracking!.arrival).toMatchObject({observedAt:'2027-01-11T02:00:00.000Z',queuedAt:'2027-01-11T02:00:00.000Z'})
+  expect(JSON.stringify(row)).not.toContain('合成附件')
+})
+
+it('rechecks current connector access before a recovered model can claim queued material',async()=>{
+  const d = await daily(true)
+  await d.run(4,d.wait)
+  await d.run(5,d.arrived)
+  d.restart()
+  const order = d.records()[0]!.order
+  const start = d.board().pendingGroupStarts()[0]!
+  d.board().waitAccess = ()=>false
+  expect(d.board().mayTakeWait(order,start.requestId)).toBe(false)
+  expect(d.board().chargeGroupCall(d.workspaceId,order.sessionId,order.id,start.requestId,'研究员')).toContain('授权')
+  expect(d.records()[0]!.commitments[0]!.condition!.tracking!.arrival!.acceptedAt).toBeUndefined()
+  expect(d.board().delegation(d.workspaceId,order.id).remainingTurns).toBe(order.remainingTurns)
 })

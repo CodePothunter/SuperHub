@@ -104,7 +104,7 @@ import { CustomStore } from './custom-store.ts'
 import { ensureDevStaff, ensureTemplateFiles, migrateStaffNames } from './scaffold.ts'
 import type { SettingsStore } from './settings.ts'
 import { nativeIntakeSource, SuperhubIntake } from './superhub.ts'
-import { SuperhubGoals } from './superhub-goals.ts'
+import { SuperhubGoals, workspaceFingerprint } from './superhub-goals.ts'
 import { SuperhubSaa } from './superhub-saa.ts'
 import { createSuperhubTrace } from './superhub-trace.ts'
 import { superhubWorkspaceRoutes } from './superhub-workspace.ts'
@@ -609,6 +609,16 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const hq = () => openLiaison(hqSession(), !traces.binding)
     releases.push(() => { liaisonActive = false })
     let studioStore: ConnectorStudioStore | undefined
+    let needsWait = (_key:string,_workspaceId:string,_orderId:string)=>true
+    workspaceStore.waitAccess = (grant,binding)=>{
+      const saved = schedules.get(binding.id), connector = saved?.connector
+      if (!studioStore || !saved?.enabled || saved.by !== 'owner' || saved.since !== binding.since ||
+        saved.content !== 'connector' || !connector || connector.scope !== brainScope || workspaceFingerprint(connector) !== grant) return false
+      try {
+        const tool = studioStore.scheduledTool(connector.connectorId,connector.tool)
+        return tool.connection===connector.connection && tool.toolFingerprint===connector.toolFingerprint
+      } catch { return false }
+    }
     const ownerNotices = new LiaisonNotices(outbox, roomNotices, () => liaisonSeen.get(), ownerNoticeState, projectNotice)
     const chat = new LiaisonChat(ctx.sessionController, parts, hq,
       ownerNotices,
@@ -1023,6 +1033,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         if (current.at && current.lastRun?.slot === current.at) return { status: '一次性安排，已完成' }
         return current.enabled ? {} : { status: '已停用' }
       }
+      if (key.startsWith('workspace-wait:') && order) return needsWait(key,order.workspaceId,order.orderId)
+        ? {status:'待跟进'} : {status:'已解决',done:true}
       if (key.startsWith('workspace-approval:')) {
         const status = workspaceApproval(key.split(':')[2] ?? '')
         return status === 'pending' ? {} : { status: status ? WORKSPACE_APPROVAL_LABEL[status] ?? '已处理' : '已结束', done: true }
@@ -1431,6 +1443,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       judge: llmCommandJudge(() => ctx.get('llm'), backgroundModel('quick')),
       retireReminders: () => { outbox.retire(orderRemoved) },
       remind: (key, text, order, options) => { outbox.enqueue(key, text, new Date(), undefined, { ...order && { order }, ...options?.localOnly && { localOnly: true } }) } })
+    needsWait = (key,ws,id)=>v2Routes.followup.waitNeeded(key,ws,id)
     releases.push(() => v2Routes.dispose())
     v2Routes.recover()
     // 运行时接好了：开始处理待抽取的原话（含重启前登记、尚未处理完的）。
@@ -1459,7 +1472,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     materials.refresh()
     const scheduledConnectors = studioStore && liaisonConnectors ? createScheduledConnectors({
       root,scope:brainScope,timeZone,store:studioStore,bridge:liaisonConnectors,schedule:id => schedules.get(id),
-      workspaces:workspaceStore,routes:v2Routes,submit:profileImports.submitConnector,llm:() => ctx.get('llm'),model:liaisonModel,
+      workspaces:workspaceStore,routes:v2Routes,orderReminders:true,submit:profileImports.submitConnector,llm:() => ctx.get('llm'),model:liaisonModel,
     }) : undefined
     releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone, bindConnector:scheduledConnectors?.bindConnector }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
       activeLiaison: id => liaisonActive && id === hqSession(),
@@ -1619,7 +1632,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
 
     const tick = () => {
       void scheduleRunner.tick().catch(e => ctx.logger.warn('定时安排检查失败：%s', String(e)))
-      void v2Routes.followup.tick().catch(e => ctx.logger.warn('工单周报检查失败：%s', String(e)))
+      void v2Routes.followup.tick().catch(e => ctx.logger.warn('工单跟进检查失败：%s', String(e)))
       try { v2Routes.notices.collect() } catch (error) { ctx.logger.warn('工单交付提醒待重试：%s', String(error)) }
       void engine.sweepRemote().catch(e => ctx.logger.warn('工作电脑超时检查失败：%s', String(e)))
       void prepMeetings().catch(e => ctx.logger.warn('会议准备检查失败：%s', String(e)))

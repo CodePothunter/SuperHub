@@ -233,7 +233,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
   const followup = new WorkspaceFollowup(store, read, current, timeZone, now, order => {
     const token = activeMember(order.workspaceId,order.staffId).token
     return source.staffSources?.(store.traceBinding(store.session(order.workspaceId,order.sessionId)),order.id,token) ?? new Set<string>()
-  })
+  },{follow,remind})
   const notices = new WorkspaceResultNotices(store, source, current, now, () => runAcceptances(),
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
     result => learnResult(result))
@@ -762,7 +762,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
    * (its `StaffContext` token), and a call on an order uses one turn of the order's budget (refused when it is used up,
    * or the order is finished, cancelled or paused).
    */
-  function admitCall(session: V2Session, call: {member: {id: string; name: string; token?: string}; workOrderId?: string}): string | undefined {
+  function admitCall(session: V2Session, call: {member: {id: string; name: string; token?: string}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
     if (disposed) return '工作区运行环境已切换'
     const deleted = store.deletedReason(session.workspaceId, session.id, call.workOrderId)
     if (deleted) return deleted
@@ -773,7 +773,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       try { context = staff.context(session.workspaceId, call.member.id) } catch { return call.member.name + ' 已不在本工作区' }
       try { staff.assertCurrent({...context, token: call.member.token ?? context.token}) } catch { return call.member.name + ' 可见的资料刚刚变了，这一次没有叫它，请再叫一次' }
     }
-    if (call.workOrderId) return store.chargeGroupCall(session.workspaceId, session.id, call.workOrderId)
+    if (call.workOrderId) return store.chargeGroupCall(session.workspaceId, session.id, call.workOrderId,call.requestId,call.callId)
   }
   /** What a group's scheduler did: hold the liaison's order batches for review; tell the owner about calls that stopped short. */
   function groupEffects(session: V2Session, effects: readonly GroupEffect[], engine: GroupEngine) {
@@ -1145,6 +1145,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       } catch { return undefined }
     }}),
     admit: (session, call) => admitCall(session, call),
+    pickedUp: (...args)=>store.acceptHandoff(...args),
     onEffects: (session, effects, engine) => groupEffects(session, effects, engine),
     onChange: (session, engine) => groupChanged(session, engine),
   })
@@ -1172,7 +1173,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       if (reading && reading.token === store.agreementContext(order).token) store.interpretInitial(order,reading)
     }
     const coordinated = !!coordinate && !!order.reporting
-    if ((coordinated || !engine.ledger.byRef(start.requestId)) && !orderEnded(order) && !order.paused &&
+    if (store.mayTakeWait(order,start.requestId) && (coordinated || !engine.ledger.byRef(start.requestId)) && !orderEnded(order) && !order.paused &&
       (start.generation === undefined || start.generation === order.generation)) {
       grantGroupFiles(session, order.id, start.inputAttachments)
       engine.refreshMembers()
@@ -2040,7 +2041,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     if (!signal.aborted) {
       try {
         const canStart = () => {
-          try { store.assertActiveTrace(session, session.traceId); return !store.deletedReason(session.workspaceId, session.id, workOrderId) }
+          try { store.assertActiveTrace(session, session.traceId); return !store.deletedReason(session.workspaceId, session.id, workOrderId) &&
+            (!workOrderId || store.mayTakeWait(store.delegation(session.workspaceId,workOrderId),mutation.id)) }
           catch { return false }
         }
         if (!canStart()) throw Object.assign(new Error('对话版本已更新'), {dispatched: false})

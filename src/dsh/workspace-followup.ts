@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { civilTime } from './workspace-civil-time.ts'
+import { continueWait, currentWait, nextAction, receiveWait, waitDue, wakeKey, type WaitFollow } from './workspace-wait.ts'
 import { latestSlot } from '../core/clock.ts'
 import { selectableCalendarDate } from '../core/workspace-calendar.ts'
 import type { CommitmentKind, CommitmentSource, FollowupView, OrderCommitment, WeeklyReport, WeeklySchedule } from '../core/workspace-followup.ts'
-import { messageWorkOrder, orderEnded, type V2Delegation, type V2Message, type V2Session, type V2Transcript } from '../core/workspace-v2.ts'
+import { messageWorkOrder, orderEnded, workspaceArchived, type V2Delegation, type V2Message, type V2Session, type V2Transcript } from '../core/workspace-v2.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { composeWeeklyReport, dueState, localWeek } from './workspace-followup-report.ts'
 import { mutationKey, type Mutation, type WorkspaceV2Store } from './workspace-v2-store.ts'
@@ -39,13 +41,21 @@ function deadline(value: unknown): string | undefined {
   }
   return new Date(value).toISOString()
 }
+function localDeadline(value:unknown, zone:string) {
+  if (typeof value === 'string') {
+    const local = /^(\d{4}-\d\d-\d\d)T(\d\d):(\d\d)$/.exec(value)
+    if (local) return civilTime(local[1]!,Number(local[2]),Number(local[3]),zone) ??
+      workspaceError(400,'此时刻有歧义或不存在，请检查时区和夏令时。')
+  }
+  return deadline(value)
+}
 function checkOrder(order: V2Delegation, disable = false) {
   if (!disable && (order.paused || orderEnded(order))) return workspaceError(409, order.status === 'done' ? '这张工单已完成，现有约定和周报仍可查看' : '这张工单已暂停或关闭，现有约定和周报仍可查看')
 }
 
 function present(row: StoredCommitment, now: Date, timeZone: string): OrderCommitment {
   const {recordedAt, resolvedAt, ...facts} = row
-  return {...facts, resolved: !!resolvedAt, dueState: dueState(row, now, timeZone)}
+  return {...facts, resolved: !!resolvedAt, dueState: dueState(row, now, row.condition?.tracking?.zone ?? timeZone)}
 }
 
 function weeklySchedule(body: Body, previous: StoredSchedule | undefined, now: Date): StoredSchedule | undefined {
@@ -91,7 +101,8 @@ export class WorkspaceFollowup {
   private readonly runs = new Map<string, Promise<void>>()
 
   constructor(private readonly store: WorkspaceV2Store, private readonly read: Read, private readonly current: () => void,
-    private readonly timeZone: string, private readonly now: () => Date = () => new Date(), private readonly allowedSources?: (order:V2Delegation)=>Set<string>) {}
+    private readonly timeZone: string, private readonly now: () => Date = () => new Date(), private readonly allowedSources?: (order:V2Delegation)=>Set<string>,
+    private readonly waits?: {follow:WaitFollow; remind?:(key:string,text:string,order:{workspaceId:string;orderId:string},options:{localOnly:true})=>void}) {}
 
   private sourceView(workspaceId: string, source: CommitmentSource): CommitmentSource {
     const sessionDeletedAt = source.kind === 'session' ? this.store.reference(workspaceId, 'session', source.sessionId)?.deletedAt : undefined
@@ -105,8 +116,13 @@ export class WorkspaceFollowup {
     const state = this.store.followupState(workspaceId, orderId)
     const at = this.now()
     const schedule = state.schedule
+    const blocked = state.commitments.some(row=>row.condition?.tracking && !row.condition.tracking.needsReview &&
+      !row.condition.tracking.stoppedAt && (!row.resolvedAt || row.condition.tracking.arrival && !row.condition.tracking.arrival.acceptedAt) &&
+      !currentWait(this.store,order,row,this.store.waitAccess))
     return { scope: this.store.scope, workspaceId, orderId, timeZone: this.timeZone, currentWeek: localWeek(at, this.timeZone),
       ...(sessionDeletedAt && {sessionDeletedAt}),
+      nextAction: blocked && !order.paused && !orderEnded(order) ?
+        {owner:order.owner,text:'待决定：原会话、分支或授权不可用，已停止自动跟进。请核对后在原会话继续。'} : nextAction(order,state.commitments),
       commitments: state.commitments.map(row => ({...present(row, at, this.timeZone), source: this.sourceView(workspaceId, row.source)})),
       schedule: schedule ? { enabled: schedule.enabled, weekday: schedule.weekday, time: schedule.time } : null,
       reports: [...state.reports].sort((a, b) => b.week.localeCompare(a.week))
@@ -183,6 +199,57 @@ export class WorkspaceFollowup {
             }
           }
           break
+        case 'track':
+        case 'receive':
+        case 'retry': {
+          if (owner || body.expectedGeneration !== currentOrder.generation) return workspaceError(409,'请在工单中核对当前交接')
+          const row = state.commitments.find(saved => saved.id === body.id)
+          const prior = row?.condition?.tracking
+          if (!row || row.kind !== 'theirs' || !row.person || body.version !== (prior?.version ?? 0) ||
+            prior?.stoppedAt || (row.resolvedAt && body.action !== 'retry')) return workspaceError(409,'等待条件已变更，请重新核对')
+          const session = this.store.session(workspaceId,currentOrder.sessionId)
+          if (session.closed) return workspaceError(409,'请先重新打开原会话')
+          const traceId = this.store.assertActiveTrace(session)
+          if (body.action === 'track') {
+            if (!prior && row.source.kind === 'connector') return workspaceError(409,'旧记录缺少当前授权绑定，请重新核对链接器')
+            const zone = prior?.zone ?? this.timeZone
+            const checkAt = localDeadline(body.checkAt,zone)
+            if (!checkAt || checkAt.length === 10 || Date.parse(checkAt) <= at.getTime()) return workspaceError(400,'请选择未来的检查时刻')
+            const material = row.condition?.material ?? requireText(body.material,'资料名称',160)
+            if (!row.condition && (!row.quote.includes(material) || row.person === currentOrder.owner)) return workspaceError(409,'请核对原话中的资料和等待对象')
+            if (!row.condition) row.condition = {grant:'manual',item:row.quote,material,history:[]}
+            if (prior && (prior.traceId !== traceId || prior.schedule && !this.store.waitAccess?.(row.condition.grant,prior.schedule)))
+              return workspaceError(409,'原分支或授权已变更，请核对原单')
+            if (body.dueAt !== undefined && row.condition.grant === 'manual') {
+              const dueAt = localDeadline(body.dueAt,zone)
+              if (dueAt && dueAt !== row.dueAt) {
+                row.condition.history.push({event:'revised',source:row.source,quote:row.quote,dueAt:row.dueAt})
+                row.dueAt = dueAt
+              }
+            }
+            row.condition.tracking = {...prior,traceId,zone,owner:prior?.owner ?? currentOrder.owner,checkAt,
+              version:(prior?.version ?? 0)+1,ownerDeadline:body.ownerDeadline ? localDeadline(body.ownerDeadline,zone) : prior?.ownerDeadline,
+              notice:undefined,needsReview:undefined}
+          } else {
+            if (!prior || !currentWait(this.store,currentOrder,row,this.store.waitAccess)) return workspaceError(409,'原分支或授权已变更，暂不交接')
+            if (body.action === 'receive') {
+              if (row.condition!.grant !== 'manual' || body.person !== row.person || body.material !== row.condition!.material)
+                return workspaceError(409,'请核对供应商及约定资料')
+              const contents = requireText(body.contents,'已收到的资料内容',3500)
+              receiveWait(currentOrder,row,{kind:'manual',sessionId:session.id,traceId,messageId:mutation.id,author:'我',at:at.toISOString()},
+                '已收到' + row.person + '的' + row.condition!.material + '：' + contents,at.toISOString())
+            } else {
+              const arrival = prior.arrival
+              if (!arrival || arrival.queuedAt) return workspaceError(409,'交接已排队或未登记到件，请核对原会话')
+              arrival.generation = currentOrder.generation
+              arrival.recovery = (arrival.recovery ?? 0)+1
+              arrival.attempts = 0
+              prior.version++
+              delete prior.notice
+            }
+          }
+          break
+        }
         case 'resolve': {
           const id = requireText(body.id, '约定标识', 160)
           const row = state.commitments.find(saved => saved.id === id)
@@ -198,7 +265,52 @@ export class WorkspaceFollowup {
       }
       return undefined
     })
+    if (body.action === 'receive' || body.action === 'retry') await this.checkWaits(orderId)
     return this.view(workspaceId, orderId)
+  }
+
+  /** Re-read the active generation for displayed notices as well as before enqueue. */
+  waitNeeded(key:string, workspaceId:string, orderId:string) {
+    try {
+      const order = this.store.delegation(workspaceId,orderId)
+      if (workspaceArchived(this.store.workspace(workspaceId))) return false
+      return this.store.followupState(workspaceId,orderId).commitments.some(row=>
+        waitDue(order,row,this.now()) && wakeKey(order,row)===key && currentWait(this.store,order,row,this.store.waitAccess))
+    } catch { return false }
+  }
+
+  private async checkWaits(orderId?:string) {
+    if (!this.waits) return
+    this.current()
+    const now = this.now()
+    const jobs:Promise<void>[] = []
+    for (const {order,commitments} of this.store.waitingOrders(orderId)) {
+      for (const row of commitments) {
+        const track = row.condition?.tracking
+        if (!track || track.arrival?.acceptedAt || row.resolvedAt && !track.arrival ||
+            !currentWait(this.store,order,row,this.store.waitAccess)) continue
+        const arrival = track.arrival
+        if (arrival && !arrival.queuedAt && arrival.attempts < 3 && arrival.generation === order.generation) {
+          jobs.push(continueWait(this.store,order,row,this.waits.follow,this.store.waitAccess).catch(()=>{}))
+          continue
+        }
+        if (!this.waits.remind || !waitDue(order,row,now)) continue
+        const key = wakeKey(order,row)
+        if (track.notice?.key === key || !this.waitNeeded(key,order.workspaceId,order.id)) continue
+        const text = '「' + order.title + '」' + track.owner + (arrival ?
+          ' 仍负责跟进。资料已收到，尚无接手回执，请在原工单核对或恢复。' :
+          ' 正等' + row.person + '的' + row.condition!.material + '，检查时仍未收到，请在工单核对。')
+        // A crash after enqueue replays the same outbox key.
+        this.waits.remind(key,text,{workspaceId:order.workspaceId,orderId:order.id},{localOnly:true})
+        if (!this.waitNeeded(key,order.workspaceId,order.id)) continue
+        this.store.saveFollowup(order.workspaceId,order.id,order.generation,mutationKey(['wait-notice'],{requestId:'wait-'+workspaceFingerprint(key)}),state=>{
+          const saved = state.commitments.find(item=>item.id===row.id)!
+          saved.condition!.tracking!.notice = {key,at:now.toISOString()}
+          return undefined
+        })
+      }
+    }
+    await Promise.all(jobs)
   }
 
   private async draft(order: V2Delegation, mutation: Mutation, asOf: Date, scheduleRevision?: string) {
@@ -226,7 +338,7 @@ export class WorkspaceFollowup {
   async tick() {
     this.current()
     const now = this.now()
-    const jobs: Promise<void>[] = []
+    const jobs: Promise<void>[] = [this.checkWaits()]
     for (const order of this.store.scheduledFollowups()) {
       const state = this.store.followupState(order.workspaceId, order.id)
       const plan = state.schedule!

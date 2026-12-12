@@ -57,6 +57,7 @@ export interface GroupHostOptions {
 
 /** What the routes add: budget and staff checks before a call, acceptance after a batch, order status after a change. */
 export interface GroupHostHandlers {
+  pickedUp?: GroupEngineOptions['pickedUp']
   admit?: (session: V2Session, call: Parameters<NonNullable<GroupEngineOptions['admit']>>[0]) => string | undefined
   onEffects?: (session: V2Session, effects: readonly GroupEffect[], engine: GroupEngine) => void
   onChange?: (session: V2Session, engine: GroupEngine) => void
@@ -245,6 +246,12 @@ export class WorkspaceGroupHost {
       ...this.options.approvals && { approvals: this.options.approvals },
       onEffects: effects => { if (canStart()) this.handlers.onEffects?.(current(), effects, engine) },
       onChange: () => { if (canStart()) this.handlers.onChange?.(current(), engine) },
+      mayDeliver: (orderId,requestId)=>{
+        if (!requestId.startsWith('follow-')) return true
+        try { return canStart() && this.options.store.mayTakeWait(this.options.store.delegation(workspaceId,orderId),requestId) }
+        catch { return false }
+      },
+      pickedUp: (...args)=>{if (canStart()) this.handlers.pickedUp?.(...args)},
       admit: call => canStart() ? this.handlers.admit?.(current(), call) : '对话版本已更新',
       engage: (orderId, memberId) => this.handlers.engage?.(current(), orderId, memberId),
       checkOwnerQuestions: this.handlers.checkOwnerQuestions,

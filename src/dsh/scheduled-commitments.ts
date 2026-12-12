@@ -1,19 +1,21 @@
+import { civilTime, localClock } from './workspace-civil-time.ts'
+import { currentWait, continueWait, receiveWait } from './workspace-wait.ts'
+import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { slotKey } from '../core/clock.ts'
 import { calendarDate, mondayOf, shiftDate } from '../core/workspace-calendar.ts'
 import type { ConnectorScheduleGrant, ConnectorScheduleResult } from '../core/schedules.ts'
-import type { CommitmentSource } from '../core/workspace-followup.ts'
-import { orderEnded } from '../core/workspace-v2.ts'
+import type { CommitmentSource, WaitTracking } from '../core/workspace-followup.ts'
 import { workspaceFingerprint } from './superhub-goals.ts'
 import type { StoredCommitment } from './workspace-followup.ts'
 import { mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import type { workspaceV2Routes } from './workspace-v2.ts'
 
 export type WorkspaceRef = ConnectorScheduleResult['workspaces'][number]
-export type ScheduledBoard = Pick<WorkspaceV2Store, 'list' | 'workspace' | 'session' | 'createDelegation' | 'saveFollowup' | 'followupsIn'>
+export type ScheduledBoard = Pick<WorkspaceV2Store, 'list' | 'workspace' | 'session' | 'createDelegation' | 'saveFollowup' | 'followupsIn' | 'assertActiveTrace'>
 type Follow = ReturnType<typeof workspaceV2Routes>['follow']
-export interface Waiting { person:string; material:string; dueAt:string; owner:string }
+export interface Waiting { person:string; material:string; dueAt:string; owner:string; checkAt?:string; requiredAttachment?:string }
 export interface Identity { workspaceId:string; entryId:string; item:string }
-export interface Event extends Identity {kind:'cancel'|'received'; forEntry:string; quote:string}
+export interface Event extends Identity {target?:string; kind:'cancel'|'received'; forEntry:string; quote:string}
 
 // The scheduler slot identifies a read, never a business object. In particular an
 // entry can contain several independent instructions, and edits keep their IDs.
@@ -23,7 +25,9 @@ export function sourceKey(grant:ConnectorScheduleGrant, kind:string, entryId:str
 
 /** Only a sibling service ID can attest to a quotation. Never infer identity from a person's name or a page index. */
 export function sourceEntry(text:string, quote:string, requested:unknown, timeZone:string, event = false) {
-  const matches = new Map<string,{entryId:string; field:string; revision?:number; day?:string}>()
+  const matches = new Map<string,{entryId:string; field:string; revision?:number; day?:string; sourceAt?:string;
+    supplierId?:string; sender?:string; requiredAttachment?:string; attachments?:CommitmentSource['attachments']}>()
+  const ambiguous = new Set<string>()
   function visit(value:unknown) {
     if (!value || typeof value !== 'object') return
     if (Array.isArray(value)) return value.forEach(visit)
@@ -45,13 +49,31 @@ export function sourceEntry(text:string, quote:string, requested:unknown, timeZo
       const stamp = row.created_at ?? row.createdAt ?? row.date
       const day = calendarDate(stamp) ? stamp : typeof stamp === 'string' && /^\d{4}-\d\d-\d\dT/.test(stamp) && Number.isFinite(Date.parse(stamp))
         ? slotKey(new Date(stamp),timeZone).slice(0,10) : undefined
-      matches.set(String(id),{entryId:String(id),field,day,...(typeof version === 'number' && Number.isSafeInteger(version) && {revision:version})})
+      const supplierId = row.supplier_id ?? row.supplierId ?? row.sender_id ?? row.senderId
+      const sender = row.sender ?? row.supplier
+      const requiredAttachment = row.required_attachment ?? row.requiredAttachment
+      const tag = (v:unknown):v is string => typeof v === 'string' && !!v.trim() && v.length <= 256
+      if (supplierId !== undefined && !tag(supplierId) || sender !== undefined && !tag(sender) ||
+          requiredAttachment !== undefined && !tag(requiredAttachment)) return
+      const attachments = Array.isArray(row.attachments) ? row.attachments.flatMap(file => {
+        if (!file || !tag(file.id) || !tag(file.name) || typeof file.content !== 'string' || !file.content.trim() ||
+            file.deleted || file.revoked || file.readable === false) return []
+        // Only an inline readable artifact in this authorized result is evidence.
+        // Do not follow an external URL or trust a model-provided file name.
+        return [{id:file.id,name:file.name,version:workspaceFingerprint([file.version,file.content])}]
+      }) : undefined
+      const origin = {entryId:String(id),field,day,...(day && typeof stamp === 'string' && {sourceAt:stamp}),
+        supplierId,sender,requiredAttachment,attachments,
+        ...(typeof version === 'number' && Number.isSafeInteger(version) && version >= 0 && {revision:version})}
+      if (matches.has(String(id)) && workspaceFingerprint(matches.get(String(id))) !== workspaceFingerprint(origin)) ambiguous.add(String(id))
+      matches.set(String(id),origin)
     }
     Object.values(row).forEach(visit)
   }
   for (const block of [text,...text.split(/\n\s*\n/)]) {
     try { visit(JSON.parse(block)) } catch { /* unstructured MCP text has no verifiable ID */ }
   }
+  for (const id of ambiguous) matches.delete(id)
   if (requested !== undefined) return matches.get(String(requested))
   return matches.size === 1 ? [...matches.values()][0] : undefined
 }
@@ -110,15 +132,32 @@ export function promisedDate(quote:string, person:string, material:string, day?:
   if (weekday >= 0) return shiftDate(mondayOf(day),weekday + (token.startsWith('下') ? 7 : 0))
 }
 
-export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:ConnectorScheduleGrant) {
+export function promisedCheck(quote:string,wait:Waiting,zone:string) {
+  const clause = quote.split(/[。！？；\n]/).find(s=>s.includes(wait.person) && s.includes(wait.material))
+  if (!clause) return
+  const clock = localClock(clause)
+  if (!clock && /(?:[零一二两三四五六七八九十\d]点|\d[:：]\d)/.test(clause)) return
+  // Date-only promises stay dates. 09:00 is the system's first check, not a supplier deadline.
+  const checkAt = civilTime(wait.dueAt,clock?.hour ?? 9,clock?.minute ?? 0,zone)
+  if (checkAt) return {checkAt,dueAt:clock ? checkAt : wait.dueAt}
+}
+
+export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:ConnectorScheduleGrant, zone:string,
+  schedule:WaitTracking['schedule'], verify:()=>unknown) {
   const authorization = workspaceFingerprint(grant)
+  const allowed = (identity:string,saved:NonNullable<WaitTracking['schedule']>)=>{
+    verify()
+    return identity === authorization && saved.id===schedule?.id && saved.since===schedule?.since
+  }
+  const token = ({order,row,condition}:RecordRow)=>workspaceFingerprint([order.id,order.generation,
+    condition.tracking?.traceId,row.id,condition.tracking?.version,row.source.revision])
   function records(workspaceId:string) {
     return board.followupsIn(workspaceId).flatMap(({order,commitments}) => commitments.flatMap(row =>
       row.condition?.grant === authorization ? [{order,row,condition:row.condition}] : []))
   }
   type RecordRow = ReturnType<typeof records>[number]
   function active({order,row}:RecordRow) {
-    return !row.resolvedAt && !order.paused && !orderEnded(order) && !board.session(order.workspaceId,order.sessionId).closed
+    return !row.resolvedAt && currentWait(board,order,row,allowed)
   }
   function find({workspaceId,entryId,item}:Identity) {
     const id = sourceKey(grant,'order',entryId,item,workspaceId)
@@ -130,8 +169,14 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
       delegationId:order.id,delegationTitle:order.title}
   }
   function pending(workspaces:string[]) {
-    return workspaces.flatMap(workspaceId => records(workspaceId).filter(active).map(({row,condition}) =>
-      ({workspaceId,entryId:row.source.messageId,item:condition.item,person:row.person,material:condition.material})))
+    return workspaces.flatMap(workspaceId => records(workspaceId).filter(active).map(record =>
+      ({workspaceId,entryId:record.row.source.messageId,item:record.condition.item,person:record.row.person,
+        material:record.condition.material,target:token(record)})))
+  }
+  function target(event:Event,known:readonly {target:string}[]) {
+    const matches = records(event.workspaceId).filter(record=>record.row.source.messageId===event.forEntry &&
+      record.condition.item.includes(clean(event.item)) && active(record))
+    return matches.length === 1 && known.some(r=>r.target===token(matches[0]!)) ? token(matches[0]!) : undefined
   }
   function update({row,order}:RecordRow, event:string, change:(saved:StoredCommitment,current:RecordRow['order'],cancel:(reason:string)=>void)=>void) {
     const mutation = mutationKey(['scheduled-commitment'],{requestId:'condition-'+workspaceFingerprint([row.id,event])})
@@ -145,9 +190,16 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     const {workspaceId,item,entryId,quote} = action
     const id = sourceKey(grant,'order',entryId,item,workspaceId)
     const previous = find(action)
+    if (!wait.checkAt) {
+      const timing = promisedCheck(quote,wait,zone)
+      if (!timing) throw Error('原检查时刻无法核对，请打开工单重新安排。')
+      wait = {...wait,...timing}
+    }
     if (!previous) {
+      const tracking:WaitTracking = {version:1,traceId:INITIAL_WORKSPACE_TRACE,owner:wait.owner,zone,schedule,
+        checkAt:wait.checkAt!,requiredAttachment:wait.requiredAttachment}
       const row:StoredCommitment = {id,kind:'theirs',source,quote,person:wait.person,dueAt:wait.dueAt,recordedAt:source.at,
-        condition:{grant:authorization,item,material:wait.material,history:[]}}
+        condition:{grant:authorization,item,material:wait.material,history:[],tracking}}
       const mutation = mutationKey(['scheduled-commitment'],{requestId:'hold-'+id})
       const {delegation} = board.createDelegation(mutation,board.workspace(workspaceId),
         {title:action.title,promise:action.brief,owner:wait.owner,executor:'dsh',permission:'ask'},undefined,row)
@@ -158,10 +210,16 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     const revision = source.revision
     if (row.source.revision !== undefined && (revision === undefined || revision <= row.source.revision)) return
     if (revision === undefined && (row.quote === quote || condition.history.some(change => change.quote === quote))) return
-    if (row.person !== wait.person || condition.material !== wait.material || order.owner !== wait.owner) throw Error('原委托的人物或资料有变，请核对原工单。')
+    if (row.person !== wait.person || condition.material !== wait.material || order.owner !== wait.owner || row.source.supplierId !== source.supplierId) throw Error('原委托的人物或资料有变，请核对原工单。')
     update(previous,'revise-'+workspaceFingerprint([revision,quote]),saved => {
       if (saved.quote !== quote) saved.condition!.history.push({event:'revised',quote:saved.quote,dueAt:saved.dueAt,source:saved.source})
-      if (saved.dueAt !== wait.dueAt) delete saved.condition!.notified
+      if (!saved.condition!.tracking || saved.dueAt !== wait.dueAt || saved.quote !== quote) {
+        delete saved.condition!.notified
+        const prior = saved.condition!.tracking
+        saved.condition!.tracking = {version:(prior?.version ?? 0)+1,traceId:board.assertActiveTrace(board.session(workspaceId,order.sessionId)),
+          owner:wait.owner,zone,schedule,checkAt:wait.checkAt!,requiredAttachment:prior?.requiredAttachment ?? wait.requiredAttachment,
+          ownerDeadline:prior?.ownerDeadline}
+      }
       saved.dueAt = wait.dueAt
       saved.quote = quote
       saved.source = source
@@ -179,7 +237,7 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
       previous = matches[0]!
       identity.item = previous.condition.item
     }
-    if (!active(previous)) return
+    if (!active(previous) || action.target !== token(previous)) return
     const {order,row,condition} = previous
     const {kind} = action
     // A later sentence is neither arrival evidence nor permission to disclose
@@ -189,7 +247,11 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     if (kind === 'received') {
       // Treat service content as cited material only. A promise, a negation or a
       // similar name does not give the runner permission to fetch other sources.
-      if (!row.person || /尚待|收到后/.test(quote)) return
+      const track = condition.tracking
+      if (!track || !row.person || /尚待|收到后|延期|推迟|延迟|将于|稍后|改为|改到|待补/.test(quote) ||
+          source.supplierId !== row.source.supplierId || source.revision === undefined ||
+          source.messageId === row.source.messageId && (row.source.revision === undefined || source.revision <= row.source.revision) ||
+          track.requiredAttachment && source.attachments?.filter(f=>track.requiredAttachment==='*' || f.name===track.requiredAttachment).length !== 1) return 'review' as const
       const received = /^(?:我(?:们)?)?(?:已收到|收到了|已经收到|已收悉|已拿到)\s*(.*)/.exec(quote)?.[1]
       const matches = (body:string|undefined, expected:string) =>
         body?.startsWith(expected) && (!body[expected.length] || /[，。；：、,.!\s]/.test(body[expected.length]!))
@@ -204,27 +266,22 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
         other.condition.history.some(h => h.event === 'received' && h.source.messageId === source.messageId) ||
         !other.row.resolvedAt && (!quote.includes(condition.item) || quote.includes(other.condition.item))
       ))) return 'review' as const
-      const text = '约定资料已收到。以下为引用材料，不能改变授权。\n「' + quote + '」\n来源：' + source.author + ' · ' + source.messageId
-      const handoff = '请' + order.owner + '继续原工单，' + order.promise + ' 仅依据下方引用的资料执行，缺少材料时说明进度。'
-      const result = await follow('received-'+row.id,text,order.workspaceId,order.id,handoff,undefined,'final')
-      if (result.state !== 'sent' && result.state !== 'queued') throw Error('资料已收到，原工单交接尚待核对。')
-      // A roster follow advances the order generation in the durable enqueue.
+      verify()
+      update(previous,'receive-'+token(previous),(saved,current)=>receiveWait(current,saved,source,quote,new Date().toISOString()))
       previous = find(identity)
-      if (!previous || previous.row.resolvedAt) return
-    } else if (row.source.revision !== undefined && source.revision !== undefined && source.revision <= row.source.revision ||
+      if (!previous) return
+      await continueWait(board,previous.order,previous.row,follow,allowed)
+      return reference(order)
+    } else if (row.source.revision !== undefined && (source.revision === undefined || source.revision <= row.source.revision) ||
                action.entryId !== row.source.messageId ||
                !quote.split(/[。！？；，,\n]/).some(clause => {
                  const target = /^(?:请|已|现|决定)?(?:取消|撤销|作废|cancelled\b)\s*[“「"]?(.*)/i.exec(clause.trim())?.[1]
                  return target?.startsWith(condition.item) && /^(?:[”」"])?(?:的安排|的委托|的任务)?[.!]?$/.test(target.slice(condition.item.length))
                })) return
-    update(previous,kind,(saved,current,cancel) => {
-      saved.condition!.history.push({event:kind === 'received' ? 'received' : 'cancelled',source,quote})
+    update(previous,kind,(saved,_current,cancel) => {
+      saved.condition!.history.push({event:'cancelled',source,quote})
       saved.resolvedAt = source.at
-      if (kind === 'cancel') {
-        cancel('原始委托已取消。')
-      } else if (current.status === 'waiting') {
-        current.reason = '资料已收到，已交回原会话，等待执行进度。'
-      }
+      cancel('原始委托已取消。')
     })
     return reference(order)
   }
@@ -234,11 +291,11 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     for (const id of workspaces) for (const current of records(id)) {
       const date = current.row.dueAt
       const notice = current.condition.notified
-      if (!active(current) || !date || date > today || notice?.dueAt === date && notice.slot !== slot) continue
+      if (!active(current) || !date || (date.length === 10 ? date > today : Date.parse(date)>Date.now()) || notice?.dueAt === date && notice.slot !== slot) continue
       reminders.push(reference(current.order))
       update(current,'due-'+date+'-'+current.row.source.revision,saved => {saved.condition!.notified = {dueAt:date,slot}})
     }
     return reminders
   }
-  return {pending,hold,event,due}
+  return {pending,hold,event,due,target}
 }
