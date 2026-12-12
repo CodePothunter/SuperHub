@@ -115,3 +115,20 @@ it('resolves a quoted object independently from the previous actor',()=>{
   expect(receiptEvidence(old+'撤回“小程的索引资料”。',old,wait)).toBe(old)
   expect(receiptEvidence(old+'小舟取消发送这份索引资料。',old,wait)).toBeUndefined()
 })
+
+it.each([
+  ['撤回小舟这份资料。',false],
+  ['撤回小程这份索引资料。',true],
+  ['撤回“小舟那份索引资料”。',false],
+  ['撤回“小程那份资料”。',true],
+  ['撤回小舟这一份索引资料。',false],
+  ['撤回小程那一份索引资料。',true],
+  ['撤回小舟这份报价单。',true],
+  ['小舟取消发送这份索引资料。',false],
+  ['小程取消发送这份索引资料。',true],
+])('binds the supplier of a demonstrative object in %s', (tail,valid)=>{
+  for (const prior of ['',wrong]) {
+    const field=old+prior+tail
+    for (const quote of [old,field]) expect(receiptEvidence(field,quote,wait)).toBe(valid ? old : undefined)
+  }
+})

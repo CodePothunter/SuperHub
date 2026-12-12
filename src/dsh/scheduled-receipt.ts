@@ -63,9 +63,13 @@ function subjectOf(clause:string, prior:Scope, target:Subject, task?:string):Sco
   const text=clause.replace(lead,'').replace(correction,'').replace(lead,'').replace(/^(?:只是|仅仅是|只有)/,'').replace(/[。！.!；;]+$/,'').trim()
   const verb=predicate.exec(text)
   const left=beforeVerb(verb ? text.slice(0,verb.index) : text)
-  const right=verb ? text.slice(verb.index+verb[0].length).replace(/^(?:了|的是指|的是一份|的是|的只是|的仅是)/,'') : ''
-  const possessive = /^(.{1,160}?)(?:发来|寄来|提供|提交|送来)?(?:的|那份|这份)(.*)/
-  const pair=possessive.exec(left) ?? (right.includes('的') ? possessive.exec(right) : null)
+  // In “取消发送这份资料”, 发送 belongs to the predicate. In “撤回小舟
+  // 这份资料”, 小舟 names the supplier even without the possessive 的.
+  const right=verb ? text.slice(verb.index+verb[0].length)
+    .replace(/^(?:了|的是指|的是一份|的是|的只是|的仅是)/,'')
+    .replace(/^(?:发送|寄送|提交|提供|转发|交付)(?=[这那]一?份)/,'') : ''
+  const possessive = /^(.{1,160}?)(?:发来|寄来|提供|提交|送来)?(?:的|[这那]一?份)(.*)/
+  const pair=possessive.exec(left) ?? possessive.exec(right)
   let person:boolean|undefined, material:boolean|undefined
   if (pair) {
     person=refers(pair[1]!,target.person) ?? (left && right ? refers(left,target.person) : undefined)
