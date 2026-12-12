@@ -69,6 +69,7 @@ try {
     run('smoke', 50, ['--tarball',env.CHIEF_ACCEPTANCE_PACKAGE])
     run('workspace-engagement-acceptance', 4)
     run('workspace-revision-acceptance', 1)
+    run('workspace-native-report-acceptance', 1)
     run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)
     console.log('跳过 发布前扩展套件 rooms memory connectors')

@@ -22,7 +22,8 @@ import type { CommandIntent } from '../src/dsh/workspace-order-command.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
 import { workspaceV2Routes, type GroupMessage, type GroupMemberState, type GroupPauseState, type WorkspaceApprovals } from '../src/dsh/workspace-v2.ts'
 import { appendCommandLog } from '../src/dsh/workspace-command-log.ts'
-import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
+import { workspaceStorage } from '../src/dsh/workspace-board-migration.ts'
+import { mutationKey, workspaceScope, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import type { OrderResultNotice, ResultNoticeList } from '../src/core/workspace-notices.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementInput, OwnerAction } from '../src/core/workspace-engagement.ts'
 import type { ExperienceEvidence } from '../src/core/workspace-experience.ts'
@@ -31,6 +32,7 @@ import type { Llm } from '../src/dsh/ports.ts'
 import type { MemoryOwnerSource } from '../src/core/personal-memory.ts'
 
 const scope = 'brain-g'
+const fixtureScope = scope
 const cleanup: (() => void)[] = []
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn() })
 
@@ -81,9 +83,10 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
+  const scope = options.sqlite ? workspaceScope(root) : fixtureScope
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const dsh = new FakeRunner(), codex = new FakeRunner()
   const reminders: { key: string; text: string; localOnly?: boolean }[] = []
@@ -121,7 +124,7 @@ function fixture(options: { now?: () => Date; turnLimit?: number; review?: Accep
     route.recover()
   }
   mount()
-  const dispose = () => { route.dispose(); host.dispose(); learning?.dispose() }
+  const dispose = () => { route.dispose(); host.dispose(); learning?.dispose(); if (options.sqlite) store.dispose() }
   cleanup.push(dispose)
   const restart = () => { dispose(); mount() }
   async function call<T = { error: string }>(path: string, body?: Record<string, unknown>, outsideWorkspace = false) {
@@ -141,6 +144,12 @@ function fixture(options: { now?: () => Date; turnLimit?: number; review?: Accep
   const workspace = async () => {
     const r = await call<{ workspace: V2Workspace }>('', { requestId: id(), name: '方舟评测', goal: '评测方舟模型服务' })
     const ws = r.data.workspace
+    if (options.sqlite) {
+      dispose()
+      const {digest} = workspaceStorage(root)
+      expect(workspaceStorage(root,'apply',digest)).toMatchObject({digest,format:'sqlite'})
+      mount()
+    }
     staff.apply(ws.id, { action: 'join', staffId: 'engineer', duty: '效果评测', requestId: id() })
     staff.apply(ws.id, { action: 'join', staffId: 'researcher', duty: '调研', requestId: id() })
     return ws
@@ -1604,8 +1613,8 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   // #58: exercise the same order through the liaison, group ledger, notice reader and order action API.
   // Only member output and the delivery verdict are scripted. The host must validate and archive the files.
-  it('总览 #58：先问再点名，收窄后补齐漏图，群内改稿跨重启后只有新版能收单', async () => {
-    const f = fixture({coordinate: async ({turn, order, source}) => turn === 'member' && order
+  it.each(['json','sqlite'])('总览 #58（%s）：先问再点名，收窄后补齐漏图，群内改稿跨重启后只有新版能收单', async storage => {
+    const f = fixture({sqlite:storage === 'sqlite', coordinate: async ({turn, order, source}) => turn === 'member' && order
       ? {kind:'deliver', final:true, text:source.text} : {kind:'none'}})
     const ws = await f.workspace()
     const question = {requestId:f.id(), messageId:f.id(), text:'先问一下，图文分析需要几张图？'}
