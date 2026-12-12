@@ -58,7 +58,9 @@ async function run() {
     mkdirSync(directory)
     writeFileSync(join(directory,'其他工单.md'), 'PRIVATE-CONTROL')
     copyFileSync(new URL('../screenshots/superhub/today.png', import.meta.url), join(directory,'图.png'))
-    const {order} = await api(base + '/orders',{title:'技术分析', staffId:'researcher', promise, directory})
+    // The synthetic owner explicitly allows ordinary file edits in this disposable directory.
+    // Unspecified project permissions stay read-only, including on the first turn.
+    const {order} = await api(base + '/orders',{title:'技术分析', staffId:'researcher', promise, directory, permission:'ask'})
     const reports = async () => (await api('/notices')).items.filter(row => row.orderId === order.id && row.kind === 'report')
     const report = await until(async () => (await reports())[0], '带图终稿', 60_000).catch(async error => {
       console.error((await api(base + '/sessions/' + order.sessionId)).messages.map(m => m.text))

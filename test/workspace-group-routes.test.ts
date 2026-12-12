@@ -22,7 +22,8 @@ import type { CommandIntent } from '../src/dsh/workspace-order-command.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
 import { workspaceV2Routes, type GroupMessage, type GroupMemberState, type GroupPauseState, type WorkspaceApprovals } from '../src/dsh/workspace-v2.ts'
 import { appendCommandLog } from '../src/dsh/workspace-command-log.ts'
-import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
+import { workspaceStorage } from '../src/dsh/workspace-board-migration.ts'
+import { mutationKey, workspaceScope, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import type { OrderResultNotice, ResultNoticeList } from '../src/core/workspace-notices.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementInput, OwnerAction } from '../src/core/workspace-engagement.ts'
 import type { ExperienceEvidence } from '../src/core/workspace-experience.ts'
@@ -31,6 +32,7 @@ import type { Llm } from '../src/dsh/ports.ts'
 import type { MemoryOwnerSource } from '../src/core/personal-memory.ts'
 
 const scope = 'brain-g'
+const fixtureScope = scope
 const cleanup: (() => void)[] = []
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn() })
 
@@ -81,9 +83,10 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
+  const scope = options.sqlite ? workspaceScope(root) : fixtureScope
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
   const dsh = new FakeRunner(), codex = new FakeRunner()
   const reminders: { key: string; text: string; localOnly?: boolean }[] = []
@@ -121,7 +124,7 @@ function fixture(options: { now?: () => Date; turnLimit?: number; review?: Accep
     route.recover()
   }
   mount()
-  const dispose = () => { route.dispose(); host.dispose(); learning?.dispose() }
+  const dispose = () => { route.dispose(); host.dispose(); learning?.dispose(); if (options.sqlite) store.dispose() }
   cleanup.push(dispose)
   const restart = () => { dispose(); mount() }
   async function call<T = { error: string }>(path: string, body?: Record<string, unknown>, outsideWorkspace = false) {
@@ -141,6 +144,12 @@ function fixture(options: { now?: () => Date; turnLimit?: number; review?: Accep
   const workspace = async () => {
     const r = await call<{ workspace: V2Workspace }>('', { requestId: id(), name: '方舟评测', goal: '评测方舟模型服务' })
     const ws = r.data.workspace
+    if (options.sqlite) {
+      dispose()
+      const {digest} = workspaceStorage(root)
+      expect(workspaceStorage(root,'apply',digest)).toMatchObject({digest,format:'sqlite'})
+      mount()
+    }
     staff.apply(ws.id, { action: 'join', staffId: 'engineer', duty: '效果评测', requestId: id() })
     staff.apply(ws.id, { action: 'join', staffId: 'researcher', duty: '调研', requestId: id() })
     return ws
@@ -1600,6 +1609,89 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     } else {
       await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
     }
+  })
+
+  // #58: exercise the same order through the liaison, group ledger, notice reader and order action API.
+  // Only member output and the delivery verdict are scripted. The host must validate and archive the files.
+  it.each(['json','sqlite'])('总览 #58（%s）：先问再点名，收窄后补齐漏图，群内改稿跨重启后只有新版能收单', async storage => {
+    const f = fixture({sqlite:storage === 'sqlite', coordinate: async ({turn, order, source}) => turn === 'member' && order
+      ? {kind:'deliver', final:true, text:source.text} : {kind:'none'}})
+    const ws = await f.workspace()
+    const question = {requestId:f.id(), messageId:f.id(), text:'先问一下，图文分析需要几张图？'}
+    const {session} = await f.route().liaisonDialogue({mode:'start', workspaceId:ws.id, conversationId:'private-liaison',
+      source:question, original:question, question:question.text, title:'技术分析'})
+    f.dsh.answer('liaison','建议保留两张实测截图。',false)
+    expect(f.store().view(ws.id).orders).toHaveLength(0)
+
+    const promise = '必须提交一份名为报告.md的验收文件，必须配图'
+    const assign = () => f.route().assign('analysis','请研究员写技术分析，' + promise, undefined,ws.id,session.id,
+      {title:'图文技术分析',promise}, 'researcher')
+    const id = assign().delegation.id
+    expect(assign().delegation.id).toBe(id)
+    const assigned = (count:number) => vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(count))
+    await assigned(1)
+    await f.route().follow('scope','只用上次用过的材料。',ws.id,id)
+    await assigned(2)
+    expect(f.dsh.last('researcher').call.prompt).toContain('只用上次用过的材料')
+    expect(f.store().view(ws.id).orders).toMatchObject([{id, staffId:'researcher', sessionId:session.id}])
+
+    const dir = f.host().workDir(session)
+    const firstImage = readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url))
+    const replacement = readFileSync(new URL('../screenshots/superhub/workspace.png', import.meta.url))
+    const report = '# 两处实测\n\n![入口](入口.png)\n\n![结果](结果.png)'
+    const submit = () => f.dsh.answer('researcher','工单回报\n[报告](报告.md)',false)
+    writeFileSync(join(dir,'报告.md'), report)
+    writeFileSync(join(dir,'入口.png'), firstImage)
+    submit()
+    await assigned(3)
+    expect(f.dsh.last('researcher').call.prompt).toContain('结果.png')
+    expect((await notices(f)).data.items).toEqual([])
+    writeFileSync(join(dir,'结果.png'), firstImage)
+    submit()
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const firstGeneration = f.order(ws,id).generation
+    expect(firstGeneration).toBeGreaterThan(1) // the supplement advanced terms before the first publication
+    expect(first).toMatchObject({orderId:id,delivery:1,attachments:[{label:'报告'}]})
+
+    await f.say(session,'@研究员 写得怎么样了？',{workOrderId:id})
+    await assigned(4)
+    const old = f.dsh.last('researcher')
+    const revise = () => f.say(session,'@研究员 重新修订，只替换结果图，其余不变。',{workOrderId:id,requestId:'revise'})
+    const revision = await revise()
+    await assigned(5)
+    const running = f.dsh.last('researcher').call.callId
+    old.sink.finished(old.call.callId,{text:'迟到的初稿',status:'completed',toolCalls:0})
+    f.dsh.alive.add(running)
+    f.restart()
+    await vi.waitFor(() => expect(f.dsh.reattached).toContain(running))
+    expect((await revise()).data.messageId).toBe(revision.data.messageId)
+    expect((await notices(f)).data.items.map(row => row.id)).toEqual([first.id])
+    writeFileSync(join(dir,'结果.png'), replacement)
+    submit()
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(2))
+    const {items,unread} = (await notices(f)).data
+    const latest = items[0]!
+    expect(items).toMatchObject([{orderId:id,delivery:2,previous:first.id},{id:first.id,supersededBy:latest.id}])
+    expect(unread).toBe(1)
+    expect(latest.attachments[0]!.version).not.toBe(first.attachments[0]!.version)
+    expect(await f.route().liaisonOrderDocuments(ws.id,id)).toMatchObject([{attachment:{version:latest.attachments[0]!.version}}])
+    for (const [notice, bytes] of [[first,firstImage],[latest,replacement]] as const) {
+      const path = '/notices/' + notice.id + '/attachments/' + notice.attachments[0]!.id
+      const doc = (await f.call<{attachment:V2Attachment}>(path,undefined,true)).data.attachment
+      expect(doc.content).toBe(report)
+      const asset = doc.media!.find(row => row.href === '结果.png')!.id
+      const image = await f.call<Buffer>(path + '?version=' + doc.version + '&asset=' + asset,undefined,true)
+      expect(image.status).toBe(200)
+      expect(image.data.equals(bytes)).toBe(true)
+    }
+    const close = (expectedGeneration:number) => f.call<{order:V2Delegation}>('/' + ws.id + '/orders/' + id + '/action',
+      {requestId:f.id(),action:'complete',expectedGeneration})
+    const current = f.order(ws,id)
+    expect((await close(firstGeneration)).status).toBe(409)
+    expect(f.order(ws,id)).toEqual(current)
+    expect(await close(current.generation)).toMatchObject({status:200,data:{order:{id,status:'done'}}})
+    expect(f.dsh.count('researcher')).toBe(5)
   })
 
   it.each(['无附件', '空链接', '缺图', '错名', '未配图', '归档损坏', '引用不存在'])('宿主验收：%s 时只追缺件，补齐后重启仍只有一份终稿', async fault => {
