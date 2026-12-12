@@ -1,3 +1,4 @@
+import {quoteDateSource} from './workspace-observation-date.ts'
 import {checkApplies, matchesCheckType, ownerCheckTask, type ExperienceMemory, type ExperienceEvidence} from './workspace-experience.ts'
 
 export const assessments = ['executed','skipped','corrected','misapplied','changed','unknown'] as const
@@ -75,15 +76,27 @@ function concreteValue(value:string) {
 
 /** Positive evidence is narrowly typed. A title, a mention, or an unsupported instruction proves nothing. */
 export function checkObservation(rule:string, content:string):string|undefined {
-  const text = content.replace(/^\s*>.*$/gm,'').replace(/\*\*/g,'')
+  return observationEvidence(rule,[content])?.finding
+}
+
+export function observationEvidence(rule:string, documents:Iterable<string|undefined>, current:(text:string)=>string=text=>text) {
   if (/报价日期/.test(rule)) {
-    const date = /(?:^|\n)\s*报价日期\s*[：:]\s*(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?(?:\s|$|[。；;])/u.exec(text)
-    if (date) {
-      const stamp = new Date(Date.UTC(Number(date[1]),Number(date[2])-1,Number(date[3])))
-      if (stamp.getUTCMonth()===Number(date[2])-1 && stamp.getUTCDate()===Number(date[3])) return '列出了报价日期'
-    }
+    const source=quoteDateSource(documents)
+    if (source!==undefined) return {source,finding:'列出了报价日期'}
+    return
   }
   if (!/复现|反例/.test(rule)) return
+  let source=0
+  for (const document of documents) {
+    if (document===undefined) continue
+    const finding=experiment(rule,current(document))
+    if (finding) return {source,finding}
+    source++
+  }
+}
+
+function experiment(rule:string, content:string) {
+  const text = content.replace(/^\s*>.*$/gm,'').replace(/\*\*/g,'')
   const fields = new Set<string>()
   for (const row of text.split('\n')) {
     const match = /^\s*(?:[-#]\s*)?(复现步骤|实验步骤|复现命令|实验命令|测试结果|观察结果|实验结果|实际结果|根因)[：:]\s*(.+)$/u.exec(row)

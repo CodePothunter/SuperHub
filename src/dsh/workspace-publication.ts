@@ -1,3 +1,4 @@
+import {offers,type QuoteProof} from './workspace-quote-proof.ts'
 import {PublicationSources,type ClaimSource} from './workspace-publication-sources.ts'
 import {claimEnvelope} from './workspace-claim-language.ts'
 import {canonicalFacts, evidenceSpans, sectionKey, type EvidenceSpan} from './workspace-evidence-context.ts'
@@ -21,6 +22,7 @@ interface Attribution {
   settled?:number
   fileSeqs?:readonly number[]
   proof?:ClaimSource[]
+  pricing?:QuoteProof
 }
 
 export function authorOf(value:string, attribution?:Attribution) {
@@ -98,6 +100,8 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   if (!text || text.includes('**核对记录**') || text.includes(fileOnlyNote)) return ['请提交有效终稿正文，核对记录由宿主生成。']
   if (decision.resultEvidence?.length && !evidence) return ['终稿引用缺少本轮可核对的成果原句。']
   const output = evidenceSpans(text,true)
+  const pricing=attribution?.pricing
+  const displayed=pricing && offers(output)
   const key = (s:EvidenceSpan) => claimKey(s,attribution)
   const claims = new PublicationSources(output.map(key))
   const proof:ClaimSource[]=[]
@@ -114,7 +118,9 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   const verified = new Set(statements(evidence ?? '',attribution))
   function include(value:string, restrict:boolean, seq?:number,file?:number) {
     const author=seq === undefined ? undefined : sources.get(seq)?.author
-    for (const span of evidenceSpans(value)) {
+    const spans=evidenceSpans(value)
+    const prices=pricing?.source(spans,seq,file)
+    for (const span of spans) {
       if (span.inactive || span.qualifies) continue
       const parts=statements(span.text,attribution)
       if (restrict && !parts.every(part=>verified.has(part))) continue
@@ -124,7 +130,7 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
       if (signedBy && signedBy!==author) continue
       const id=key(span)
       const limits=span.limits.map(text=>key({...span,text}))
-      claims.add(id,{seq,file,author,limits})
+      claims.add(id,{seq,file,author,limits,offer:prices?.get(span)})
       if (sectionKey(span.section)==='[]' && !span.limits.length) for (const part of parts) plain.add(part)
       for (const scopeKey of limits) {
         qualifiers.add(JSON.stringify([id,scopeKey]))
@@ -152,6 +158,7 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
     const resolved=claims.resolve(id,author,new Set(span.limits.map(text=>key({...span,text}))))
     if (resolved) {
       if (!resolved.verified) return true
+      pricing?.check(displayed?.get(span),resolved.choices.map(row=>row.offer))
       if (!cover.test(part)) {
         hasClaim=true
         for (const {seq,file} of resolved.choices) {

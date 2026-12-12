@@ -28,7 +28,7 @@ async function fixed({messages,sessionId,tools,system}) {
   const home=process.env.DSH_HOME
   if (!existsSync(join(home,probe))) return '{}'
   const state=()=>read(join(home,probe))
-  const {phase,checks}=state()
+  const {phase,checks,price}=state()
   process.env.CHIEF_WORKSPACE_CHECKS=checks ?? ''
   const prompts=messages.flatMap(message=>(message.content ?? []).map(part=>part.text ?? ''))
   const text=prompts.join('\n')
@@ -54,6 +54,14 @@ async function fixed({messages,sessionId,tools,system}) {
       return JSON.stringify({kind:'continue',text:'请按主人刚确认的要求交回报告。',memberIds:['researcher'],resolved:pending.map(row=>row.id)})
     }
     if (turn!=='member') { record('other-turn'); return JSON.stringify({kind:'none'}) }
+    if (price) {
+      const {original,text,evidence,historical}=price
+      const seq=source.seq
+      record('coordinate',{sourceMatch:source.text===original,generation:order?.generation})
+      return JSON.stringify({kind:'deliver',final:true,text,
+        ...evidence && {resultEvidence:evidence.map(quote=>({seq,kind:'conclusion',quote}))},
+        ...historical && {claimLinks:[{seq,kind:'historical',claim:text,context:historical}]}})
+    }
     const bad=phase==='wrong-price' && !audit(home).some(row=>row.phase===phase && row.role==='coordinate')
     record('coordinate',{generation:order?.generation,wrong:bad,hasQuote:source.text.includes(amount),
       stale:!!source.attachments?.some(f=>f.excerpt?.includes('## D') && f.excerpt?.includes('(C.png)'))})
@@ -79,6 +87,7 @@ async function fixed({messages,sessionId,tools,system}) {
   if (text.includes('你（研究员）')) {
     const retry=audit(home).some(row=>row.phase===phase && row.role==='member')
     record('member',{rule:whole.includes(rule),retry})
+    if (price) return price.original
     if (phase==='seed') return seed
     if (phase==='arrival' || phase==='wrong-price') return amount
     if (phase.startsWith('practice')) return whole.includes(rule) ? '核对完成。\n报价日期：2026-11-01' : '已核对交付清单。'
@@ -111,13 +120,21 @@ async function run() {
   assert.ok(process.env.CHIEF_ACCEPTANCE_PACKAGE,'请用 CHIEF_ACCEPTANCE_PACKAGE 指定待测的本地 tgz')
   const candidate=resolve(process.env.CHIEF_ACCEPTANCE_PACKAGE)
   const sha256=createHash('sha256').update(readFileSync(candidate)).digest('hex')
+  const only=process.argv.slice(2)
+  const review=only[0]==='review' && (await import('./workspace-fact-acceptance.mjs')).prepareReview(only.slice(1))
+  if (review) {
+    // The fixed probe needs no owner's credentials, debug dumps or workspace settings.
+    for (const key of Object.keys(process.env)) {
+      if (key!=='CHIEF_ACCEPTANCE_BASE' && /^(?:CHIEF_|CODEX_|CLAUDE|ANTHROPIC_|DSH_HOME$|GH_TOKEN$|GITHUB_TOKEN$|.*_API_KEY$)/.test(key)) delete process.env[key]
+    }
+  }
   const host=await acceptanceHost({candidate,probe:'workspace-integrated-acceptance.mjs',startupTimeout:120_000})
   const rows=[], calls=()=>audit(host.home)
   const seen=(phase,role)=>calls().filter(c=>c.phase===phase && c.role===role)
   let checks='',scope,base,current,lastOrder
-  function stage(phase) {
+  function stage(phase,price) {
     const file=join(host.home,probe)
-    writeFileSync(file+'.tmp',JSON.stringify({phase,checks}),{mode:0o600})
+    writeFileSync(file+'.tmp',JSON.stringify({phase,checks,price}),{mode:0o600})
     renameSync(file+'.tmp',file)
   }
   const api=(path,data)=>host.api('/v2'+path+(path.includes('?')?'&':'?')+new URLSearchParams({scope}),
@@ -154,13 +171,14 @@ async function run() {
     await host.stop(true)
     await host.start()
     assert.equal((await host.api('/v2/bootstrap')).scope,scope)
-    current.restarts++
+    return ++current.restarts
   }
   async function space(title,enabled=false) {
     const {workspace}=await api('/workspaces',{name:title,goal:'仅使用本地合成资料'})
     base='/workspaces/'+workspace.id
     checks=enabled ? workspace.id : ''
     await api(base+'/staff',{action:'join',staffId:'researcher',duty:'研究产品并核对结果'})
+    return base
   }
   async function create(title,promise,directory) {
     const {order}=await api(base+'/orders',{title,promise,staffId:'researcher',directory})
@@ -378,11 +396,14 @@ async function run() {
   }
 
   const cases={scope:scopeChange,arrival,price,timeout,practice}
-  const only=process.argv.slice(2)
-  assert.ok(only.every(key=>Object.hasOwn(cases,key)), '可选流程 '+Object.keys(cases).join(' '))
   try {
+    if (!review) assert.ok(only.every(key=>Object.hasOwn(cases,key)), '可选流程 '+Object.keys(cases).join(' '))
     await host.start()
     scope=(await host.api('/v2/bootstrap')).scope
+    if (review) {
+      current={restarts:0}
+      return await review({rule,sha256,api,seen,stage,space,folder,create,action,reports,detail,document,until,reboot})
+    }
     const selected=only.length ? [...new Set(only)] : Object.keys(cases)
     for (const name of selected) {
       const execute=cases[name]
@@ -417,4 +438,11 @@ async function run() {
       liveModelScenarios:0,longitudinalSamples:0,rows}))
   } finally {await host.dispose()}
 }
-if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) await run()
+if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+  try { await run() }
+  catch (error) {
+    if (process.argv[2]!=='review') throw error
+    console.error('INCOMPLETE review host-or-setup')
+    process.exitCode=2
+  }
+}

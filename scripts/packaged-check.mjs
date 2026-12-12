@@ -103,6 +103,8 @@ try {
     run('workspace-native-report-acceptance', 1)
     run('workspace-execution-acceptance', 1)
     run('workspace-integrated-acceptance', 5)
+    run('workspace-integrated-acceptance', 20, ['review','--sample','all','--seed','82'])
+    run('connector-arrival-acceptance', 5)
     run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)
     console.log('跳过 发布前扩展套件 rooms memory connectors')

@@ -1,4 +1,4 @@
-import {mkdtempSync, rmSync} from 'node:fs'
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'vitest'
@@ -6,7 +6,7 @@ import {requestsReadOnly} from '../src/core/workspace-access.ts'
 import {workspaceFingerprint} from '../src/dsh/superhub-goals.ts'
 import {actionable, evolve, excludedFiles, unsupportedRemoval, type Reading} from '../src/dsh/workspace-agreement.ts'
 import {workspaceStorage} from '../src/dsh/workspace-board-migration.ts'
-import {mutationKey, WorkspaceV2Store, workspaceScope} from '../src/dsh/workspace-v2-store.ts'
+import {mutationKey, WorkspaceV2Store, workspaceBoardFile, workspaceScope} from '../src/dsh/workspace-v2-store.ts'
 
 const original = {names:['报告.md','附录.txt'], minFiles:2, images:2}
 const add = {names:['摘要.html'], minFiles:1, images:0}
@@ -93,6 +93,62 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
         store.session(workspace.id,delegation.sessionId),delegation.id,undefined,{text,reading}),
     }
   }
+
+  it('没有报价约定时，简短的费用说明不能单独开启修订',({onTestFinished})=>{
+    const f=fixture(onTestFinished)
+    const generation=f.current().generation
+    f.say('cancel-fee','取消运费说明。')
+    f.say('add-fee','请补充运费说明。')
+    expect(f.current().generation).toBe(generation)
+    expect(f.active().pricing).toBeUndefined()
+  })
+
+  it('旧约定补回可追溯的报价条件，补充和取消均跨重启保留',({onTestFinished})=>{
+    const root=mkdtempSync(join(tmpdir(),'legacy-quote-'))
+    const scope=workspaceScope(root)
+    const file=join(root,workspaceBoardFile(scope))
+    const open=()=>new WorkspaceV2Store(root,scope,10,{rosterGroups:true})
+    let store=open()
+    onTestFinished(()=>{store.dispose();rmSync(root,{recursive:true,force:true})})
+    const {workspace}=store.createWorkspace(request('team'),{name:'合成工作区'})
+    const {delegation:{id,sessionId}}=store.createDelegation(request('terms'),workspace,
+      {title:'核实报价',promise:'请写出本月供应商报价。',boundary:'限合成资料',reporting:'final',permission:'ask'},
+      {id:'staff-a',name:'甲',token:'synthetic'})
+    store.dispose()
+    const legacy=JSON.parse(readFileSync(file,'utf8'))
+    delete legacy.agreements[id][0].pricing
+    writeFileSync(file,JSON.stringify(legacy))
+    store=open()
+    const terms=()=>store.agreement(store.delegation(workspace.id,id)).pricing
+    const change=(name:string,text:string)=>{
+      store.recordGroupSay(request(name),store.session(workspace.id,sessionId),id,undefined,{text})
+      store.dispose()
+      store=open()
+    }
+    expect(terms()).toMatchObject({period:'本月',amount:true})
+    expect(JSON.parse(readFileSync(file,'utf8')).agreements[id][0].pricing).toBeUndefined()
+    if (format==='sqlite') {
+      store.dispose()
+      workspaceStorage(root,'apply',workspaceStorage(root).digest)
+      store=open()
+    }
+    change('shipping','请补充运费说明。')
+    expect(terms()).toMatchObject({period:'本月',amount:true,charges:['运费']})
+    change('switch','改为本周报价。')
+    expect(terms()).toMatchObject({period:'本周',amount:true,charges:['运费']})
+    const before=store.delegation(workspace.id,id).generation
+    change('query','取消运费说明了吗？')
+    change('quoted','上次说的是“取消运费说明”。')
+    change('other','取消税费说明。')
+    expect(store.delegation(workspace.id,id).generation).toBe(before)
+    expect(terms()).toMatchObject({period:'本周',amount:true,charges:['运费']})
+    change('release','取消运费说明。')
+    change('again','取消运费说明。')
+    expect(store.delegation(workspace.id,id).generation).toBe(before+1)
+    expect(terms()).toMatchObject({period:'本周',amount:true,charges:[]})
+    change('cancel','取消报价要求。')
+    expect(terms()).toMatchObject({cancelled:true})
+  })
 
   for (const entry of ['group','follow','legacy','edit']) it(`withdraws access on the last running turn without dispatch or replay via ${entry}`, ({onTestFinished}) => {
     const f = fixture(onTestFinished)

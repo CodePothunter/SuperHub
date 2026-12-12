@@ -25,7 +25,7 @@ jobs:
           version: '11.25.0'
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
-      - name: Check that delivery safeguards catch all eight regressions
+      - name: Check that delivery safeguards catch all eleven regressions
         timeout-minutes: 4
         run: node scripts/workspace-mutation-check.mjs
       - name: Verify private and standard file permissions

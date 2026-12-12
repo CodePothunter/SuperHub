@@ -1,3 +1,4 @@
+import {unconfirmed} from './workspace-claim-language.ts'
 import {canonicalFacts,effectiveText} from './workspace-evidence-context.ts'
 import {reportBody} from './workspace-publication.ts'
 import type {EngagementDecision} from '../core/workspace-engagement.ts'
@@ -21,7 +22,6 @@ const titled = /^(?:第[一二三四五六七八九十\d]+|首|初|新|正式|�
 // A count of records awaiting a second review describes the queue. In contrast,
 // “the conclusion awaits review” qualifies the assertion in the whole sentence.
 const pendingRecords = /[一二两三四五六七八九十百\d]{1,8}\s*(?:项|条|笔|份|件)\s*待复核/g
-const unconfirmed = /有待|待(?:进一步)?(?:查证|复核|核对|确认|验证|核验|核查)|(?:未|需|要|等|正)(?:经|再|进一步|最终|继续|重新|再次|在)*(?:确认|核实|核验|查证|复核|验证)|推测|猜测|未经证实|\b(?:unverified|unconfirmed|tentative|pending (?:verification|confirmation|review)|not (?:verified|confirmed))\b/i
 const planned = /下一步|接下来|打算|(?:^|[，,：:]\s*)(?:我(?:们)?)?计划(?!完成率|达成率)|计划(?:在|于|明|今|本|下|先|再|将|把|做|交|写|核|收集|提交)|(?:^|[，,：:]\s*)(?:我(?:们)?|本人)?(?:将|会|拟|准备)(?:再|先|把|提交|核|复|查|写|整理|收集|完成|修改|检查|公布)|\b(?:plan(?:ning)? to|intend to|next step|i['’]ll|we['’]ll)\b/i
 
 // Separate the subject from the predicate. A member's writing progress is a
@@ -63,7 +63,15 @@ const normalize = (s:string) => canonicalFacts(s).replace(/(?:为|是|:)(?=\s*[+
  * at publication, including when replaying a previously persisted decision. */
 export function resultEvidence(decision:EngagementDecision, sources:readonly Contribution[], settledSeq:number,
   previous?:string, shorten = false,currentOnly=false): string | undefined {
-  if (!decision.text || !sentences(decision.text).some(s => findings(s).length)) return
+  // A checkpoint may explicitly contrast a known historical amount with
+  // a still missing current value. Keep the pair intact and do not use it
+  // for a final, a current amount or an excerpt of just the historical price.
+  const partial=decision.final===false || decision.kind==='continue'
+  const read=(sentence:string)=>{
+    if (partial && /^上(?:个)?(月|周|期|季度)\s*(?:供应商)?(?:报价|价格)?\s*[为是:]?\s*\d+(?:\.\d+)?\s*元[，,]\s*本\1(?:报价|价格)?(?:待确认|尚未收到|尚未报价)$/.test(sentence)) return [sentence]
+    return findings(sentence)
+  }
+  if (!decision.text || !sentences(decision.text).some(s => read(s).length)) return
   const bySeq = new Map(sources.map(row => [row.seq,row]))
   const original = reportBody(previous ?? '')
   const old = normalize(original)
@@ -75,7 +83,7 @@ export function resultEvidence(decision:EngagementDecision, sources:readonly Con
   if (shorten && current && old && normalize(current.text) === normalize(decision.text)) {
     const before = sentences(original).map(normalize)
     const after = sentences(current.text)
-    if (after.length < before.length && after.every(s => findings(s)[0] === s && before.includes(normalize(s)))) {
+    if (after.length < before.length && after.every(s => read(s)[0] === s && before.includes(normalize(s)))) {
       for (const sentence of after) extract.add(normalize(sentence))
     }
   }
@@ -98,7 +106,7 @@ export function resultEvidence(decision:EngagementDecision, sources:readonly Con
       if (!context.length) return
       for (const sentence of context) {
         const whole = selected === sentence
-        const matching = findings(sentence).filter(piece => whole || piece.includes(selected))
+        const matching = read(sentence).filter(piece => whole || piece.includes(selected))
         if (!matching.length) return
         // An identical fragment may occur in both progress and a finding. A
         // citation has no offsets, so every occurrence must be attributable.
@@ -118,7 +126,7 @@ export function resultEvidence(decision:EngagementDecision, sources:readonly Con
   const row = bySeq.get(settledSeq) ?? (previous === undefined ?
     sources.findLast(item => /^工单回报\s*\n/.test(item.text.trim())) : undefined)
   if (!row) return
-  const pieces = sentences(effectiveText(row.text,currentOnly)).flatMap(findings).filter(changed)
+  const pieces = sentences(effectiveText(row.text,currentOnly)).flatMap(read).filter(changed)
   if (!pieces.length) return
   if (previous !== undefined && !pieces.some(s => (extract.has(normalize(s)) || marker.test(s) || fact.test(s) || titled.test(s) ||
     /^(?:[+-]?\d+(?:\.\d+)?|通过|不通过|符合|不符合|是|否|未发现异常)$/i.test(s)) &&

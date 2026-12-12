@@ -53,6 +53,25 @@ node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACK
 
 `SUMMARY` 的 `inputs` 为该入口去重后的输入数，`total` 为实际场景数，`byFamily` 按组和补交模式拆分。误放分母是应拦截数，误拦分母是应放行数。代次异常、重启变化、产生待办的场景、超时、未完成和多余重试以各组场景数为分母。待办可能是拒绝后的必要澄清。脚本强制停机并覆盖工作文件，再启动同一 DSH，核对归档内容、正文、约定及版本关系。超时或缺少真实补交记录均不能算作成功拦截。
 
+## 报价、到件和执行观察的 25 项对照
+
+同一安装包上可单独复跑 [#82](https://github.com/CodePothunter/SuperHub/issues/82) 和 [#83](https://github.com/CodePothunter/SuperHub/issues/83) 的合成反例。使用 Node 24、DSH Web 0.2.2-rc.5 和 OpenSSL。设好 `CHIEF_ACCEPTANCE_PACKAGE` 后执行以下命令。
+
+```sh
+node scripts/workspace-integrated-acceptance.mjs review --sample all --seed 82
+node --experimental-transform-types scripts/connector-arrival-acceptance.mjs
+```
+
+| 样本 | 0.8.26 基线 | 应观察到的结果 |
+| --- | --- | --- |
+| [Q1–Q10](../scripts/workspace-fact-acceptance.mjs) | 6/10 | 7 项保留缺口及下一步，3 项直接交付。首句摘录、无摘录、提供历史关系、费用保留及误改价格均有对照 |
+| [五份只读 MCP 到件记录](../scripts/connector-arrival-acceptance.mjs) | 2/5 | 三份仍在等待，两份各接手一次。每份分别使用首句和整段，重启后回放，按来源计一次 |
+| [D1–D10](../scripts/workspace-fact-acceptance.mjs) | 8/10 | 收单 10 次，执行 3 次，首稿通过 3 次，未知 7 次。覆盖工作文件并重启后从归档读回相同记录 |
+
+Q、D 还可以通过 `--sample Q`、`--sample D` 或 `--sample Q1,Q5,D3` 选择。检查原始文字、正式交付及等待原因，缺行、模型故障或超时不能作为正确拦截。只读 MCP 使用本地模拟服务，测试没有联系真实供应商。原题的两种派工方式、两种摘录范围和五份记录另用 `pnpm exec vitest run test/scheduled-connectors.test.ts -t receipt26` 跑 20 组，它们不重复计入 25 项。
+
+以上两条打包命令已加入 PR 检查。连同原来的 359 项共 384 项。五个[联合流程](workspace-integrated-acceptance.md)沿用原计数。另有三项变异检查会分别禁用报价约束、只读被摘录的到件前缀、截掉日期括注。每项都要求有对应断言失败，单纯执行出错不能通过。
+
 ## 重启和变异检查
 
 运行 `pnpm test test/workspace-group-routes.test.ts -t '#82 补交与报告指代'`。接口人跟进使用真实路由、替身执行器和独立的 JSON、SQLite 存储，在首次退回与补交之间重启，验证复用原请求不会重复发布。12 个样本、两种标注模式和两种存储共 48 次。另核对四组报告指令及仅上期反例。

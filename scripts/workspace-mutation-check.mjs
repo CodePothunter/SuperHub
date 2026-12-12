@@ -9,6 +9,10 @@ import {fileURLToPath} from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const regressions = [
+  ['quote-scope','quote-proof','return [...this.gaps]','return []','quote-proof'],
+  ['receipt-context','scheduled-receipt','inspect(field,target,{from,to:from+quote.length})',
+    'inspect(field.slice(0,from+quote.length),target,{from,to:from+quote.length})','scheduled-receipt'],
+  ['date-context','observation-date','const line=row.replace', "const line=row.split('(')[0]!.replace",'experience-observation'],
   ['append','agreement','current[key] += names.length ? fresh.length : count',
     'current[key] = Math.max(current[key], names.length ? fresh.length : count)','agreement-ops'],
   ['version','revision-proof','before.get(name)?.version === after.get(name)?.version','false','revision-proof'],
@@ -22,13 +26,16 @@ const regressions = [
 ]
 // Require a failure in the relevant expectation, not just an arbitrary failing test in the file.
 const targets = {
+  'quote-scope':'没有本月有效证据','receipt-context':'the original claim no longer holds after',
+  'date-context':'无真实且无冲突的同对象日期时保留未知',
   append:'同一条追加只增加一次',version:'点名修改时验证每份正文',source:'requires actual outcome text',
   publication:'不能借正确引文夹带无依据的内容',deadline:'模型忽略取消',correction:'更正只影响相关主体',
   withdrawal:'去掉撤回内容后',
 }
 const routeCases = ['R02','R03','S02','S03','H02','H03'].flatMap(id => [false,true].map(sqlite =>
   id + ' links=once sqlite=' + sqlite + ' 首次退回后重启再交'))
-const testFile = test => 'workspace-' + test + '.test.ts'
+const suiteName = test => test==='scheduled-receipt' ? test : 'workspace-' + test
+const testFile = test => suiteName(test) + '.test.ts'
 const work = mkdtempSync(join(tmpdir(),'superhub-mutation-'))
 const tests = [...new Set(regressions.map(row => row[4]))]
 const env = {HOME:work,TMPDIR:work,PATH:process.env.PATH,CI:'1',NO_COLOR:'1'}
@@ -77,7 +84,7 @@ function verify() {
   console.log('Baseline',unit.rows.length,'unit',routes.rows.length,'retry routes')
   let caught = 0
   for (const [id,source,needle,replacement,test] of regressions) {
-    const path = join(work,'src/dsh/workspace-' + source + '.ts')
+    const path = join(work,'src',source==='observation-date' ? 'core' : 'dsh',suiteName(source) + '.ts')
     const original = readFileSync(path,'utf8')
     if (original.split(needle).length !== 2) {
       console.log('FAIL',id,'missing or ambiguous mutation location')

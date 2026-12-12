@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer } from 'node:https'
+import { connectorTls, serveManagedMcp } from './connector-notes-fixture.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -18,9 +18,7 @@ assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),'0.2.2-r
 const fixture = mkdtempSync(join(tmpdir(),'chief-studio-fixture-'))
 const tasks = 'tasks.superhub-demo.net', stations = 'stations.superhub-demo.net', managed = 'mcp.superhub-demo.net'
 const key = 'studio-fixture-' + randomUUID(), rotated = 'studio-rotated-' + randomUUID()
-const tlsKey = join(fixture,'key.pem'), cert = join(fixture,'cert.pem'), trace = join(fixture,'trace.jsonl')
-execFileSync('openssl',['req','-x509','-nodes','-newkey','rsa:2048','-days','1','-subj',`/CN=${tasks}`,
-  '-addext',`subjectAltName=DNS:${tasks},DNS:${stations},DNS:${managed}`,'-keyout',tlsKey,'-out',cert],{stdio:'ignore'})
+const trace = join(fixture,'trace.jsonl')
 const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
 const weekStart = new Date(Date.parse(today+'T00:00:00Z')-6*86_400_000).toISOString().slice(0,10)
 const liaisonRequest = '从最近一周的flomo链接器中获取人际信息，更新到你对我的了解中。'
@@ -36,24 +34,8 @@ const observed = []
 const managedRequests = []
 let extraTask = false
 let host, browser
-async function serveManagedMcp(req,res) {
-  if (req.headers.authorization !== `Bearer ${key}`) { res.writeHead(401).end(); return }
-  if (req.method === 'DELETE') { res.writeHead(204).end(); return }
-  if (req.method !== 'POST') { res.writeHead(405).end(); return }
-  let raw = ''
-  for await (const part of req) raw += part
-  const message = JSON.parse(raw)
-  managedRequests.push({method:message.method, tool:message.params?.name, arguments:message.params?.arguments})
-  if (message.id === undefined) { res.writeHead(202).end(); return }
+function search(message) {
   let result
-  if (message.method === 'initialize') {
-    result = {protocolVersion:'2025-11-25',serverInfo:{name:'Private Notes Fixture',version:'1.0.0'},capabilities:{tools:{}}}
-  }
-  if (message.method === 'tools/list') {
-    result = {tools:[{name:'memo_search',description:'只读搜索笔记正文。日期包含起止日期，格式 YYYY-MM-DD。整个日期范围可以直接查询，关键词可省略。',
-      inputSchema:{type:'object',properties:{query:{type:'string'},start_date:{type:'string'},end_date:{type:'string'},
-        limit:{type:'integer',minimum:1,maximum:50}}}}]}
-  }
   if (message.method === 'tools/call' && message.params?.name === 'memo_search' && message.params.arguments?.query === '验收样本') {
     result = {structuredContent:{memos:[{id:'trial-note',content:`合成笔记正文 ${key}`,token:'普通业务字段'}]},
       content:[{type:'text',text:'找到一条合成笔记。'}]}
@@ -77,21 +59,14 @@ async function serveManagedMcp(req,res) {
     const memos = [{id:batch.key, content:batch.body}]
     result = {structuredContent:{memos,has_more:false,total:1},content:[{type:'text',text:batch.body}]}
   }
-  const reply = JSON.stringify({jsonrpc:'2.0',id:message.id,...result ? {result} : {error:{code:-32601,message:'Method not found'}}})
-  if (message.method === 'tools/call' && result) {
-    res.writeHead(200,{'content-type':'text/event-stream'})
-    res.end(`event: message\ndata: ${reply}\n\n`)
-  } else {
-    res.writeHead(200,{'content-type':'application/json'})
-    res.end(reply)
-  }
+  return result
 }
-const fixtureServer = createServer({key:readFileSync(tlsKey),cert:readFileSync(cert)},(req,res) => {
+const {fixtureServer,startHook,cert} = await connectorTls(fixture,[tasks,stations,managed],(req,res) => {
   const service = req.headers.host, path = req.url, auth = req.headers.authorization
   observed.push({service,path,method:req.method,hasOriginal:auth === `Bearer ${key}`,hasRotated:auth === `Bearer ${rotated}`,hasAuth:!!auth})
   const send = (body,status = 200) => { res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body)) }
   if (service === managed && path === '/mcp') {
-    void serveManagedMcp(req,res).catch(() => {
+    void serveManagedMcp(req,res,key,managedRequests,search).catch(() => {
       if (!res.headersSent) res.writeHead(500)
       res.end()
     })
@@ -117,7 +92,6 @@ const fixtureServer = createServer({key:readFileSync(tlsKey),cert:readFileSync(c
   }
   return send({problem:'unknown fixture operation'},404)
 })
-await new Promise(resolve => fixtureServer.listen(0,'127.0.0.1',resolve))
 const publicMcp = createHttpServer(async (req,res) => {
   if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
   let data = ''
@@ -137,19 +111,6 @@ const publicMcp = createHttpServer(async (req,res) => {
   res.end(JSON.stringify({jsonrpc:'2.0',id:message.id,...result ? {result} : {error:{code:-32601,message:'Method not found'}}}))
 })
 await new Promise(resolve => publicMcp.listen(0,'127.0.0.1',resolve))
-const startHook = join(fixture,'tls-fixture.mjs')
-writeFileSync(startHook,`import https from 'node:https'
-import dns from 'node:dns/promises'
-import { syncBuiltinESMExports } from 'node:module'
-const fixture = new Set(${JSON.stringify([tasks,stations,managed])})
-const originalLookup = dns.lookup
-const originalRequest = https.request
-dns.lookup = (host, options) => fixture.has(host.replace(/\\.$/,'')) ? Promise.resolve([{address:'93.184.216.34',family:4}]) : originalLookup(host,options)
-https.request = (options, ...rest) => options && typeof options === 'object' && fixture.has(options.servername)
-  ? originalRequest({...options,hostname:'127.0.0.1',port:${fixtureServer.address().port}},...rest) : originalRequest(options,...rest)
-syncBuiltinESMExports()
-`)
-
 const proof = (text) => console.log('PASS',text)
 const assertNoKey = (data,label) => assert.ok(![key,rotated].some(value => JSON.stringify(data).includes(value)),label)
 const named = name => `${name}-${randomUUID()}`

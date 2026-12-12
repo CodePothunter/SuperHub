@@ -1,3 +1,4 @@
+import {changesQuoteFees,quoteScope} from './workspace-quote-proof.ts'
 import type {ComparisonClock} from '../core/workspace-comparison.ts'
 import {gapIdentity, reserveReview, verification, type ReviewMeter} from './workspace-verification.ts'
 import {BoardDatabase, databasePath, draftBoard} from './workspace-board-database.ts'
@@ -384,10 +385,31 @@ function initialAgreement(board:Board, order:V2Delegation, requestId:string, leg
   return snapshot(order,agreementTrace(board,order),'initial',requestId,
     legacy ? [...new Set([text,order.promise])].filter(Boolean).join('\n') : text || order.promise,undefined,undefined,legacy ? undefined : stamp)
 }
+function ownerWords(board:Board,order:V2Delegation) {
+  const original = board.originals?.[order.id]
+  if (original?.complete) return original.text
+  const key = board.ownerForms?.[order.id]
+  const form = key && board.receipts[key]
+  if (form && form.kind === 'mutation' && 'delegation' in form.result && form.result.delegation.id === order.id) {
+    return form.result.delegation.promise
+  }
+  return ''
+}
+
+// Earlier boards have no price fields. Recover only the original owner
+// receipt, not the liaison's summary. An explicit cancellation is a snapshot
+// in its own right. Never rewrite older versions during a read or branch edit.
+function withOwnerTerms(board:Board,order:V2Delegation,prior:Agreement) {
+  if (prior.pricing) return prior
+  const pricing=quoteScope(ownerWords(board,order))
+  return pricing ? {...prior,pricing} : prior
+}
+
 function agreementOf(board:Board, order:V2Delegation) {
   const trace = agreementTrace(board,order)
   const history = board.agreements?.[order.id]
-  return history?.findLast(row => row.traceId === trace) ?? history?.at(-1) ?? initialAgreement(board,order,order.id,true)
+  const prior=history?.findLast(row => row.traceId === trace) ?? history?.at(-1)
+  return prior ? withOwnerTerms(board,order,prior) : initialAgreement(board,order,order.id,true)
 }
 function saveAgreement(board:Board, order:V2Delegation, source:AgreementOrigin, id:string, text='', reading?:Reading, stamp?:ComparisonClock) {
   const history = (board.agreements ??= {})[order.id] ??= []
@@ -431,7 +453,8 @@ function revisionBase(board:Board, order:V2Delegation, expected?:string) {
 
 /** Commit the new generation with the request receipt and the recoverable dispatch. */
 function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string, reading?:Reading, stamp?:ComparisonClock) {
-  if ((text && isQuery(text,reading)) || (entry === 'group' && !actionable(text,reading?.proposal))) return false
+  if (text && isQuery(text,reading)) return false
+  if (entry === 'group' && !actionable(text,reading?.proposal) && !changesQuoteFees(text,agreementOf(board,order).pricing)) return false
   const prior = revisionBase(board,order,entry === 'result' ? expected ?? '' : undefined)
   if (!order.remainingTurns) return workspaceError(409, BUDGET_USED)
   advance(board, order)
@@ -1240,7 +1263,7 @@ export class WorkspaceV2Store {
         const history = board.agreements![id]!
         const targeted = id === edit.workOrderId
         if (targeted) narrowAccess(board,order,edit.text)
-        const next = snapshot(order,edit.traceId,targeted ? 'edit' : 'access',mutation.id,targeted ? edit.text : '',base,undefined,this.stamp(),history.length+1)
+        const next = snapshot(order,edit.traceId,targeted ? 'edit' : 'access',mutation.id,targeted ? edit.text : '',withOwnerTerms(board,order,base),undefined,this.stamp(),history.length+1)
         history.push({...next,version:history.length + 1})
       }
       if (edit.workOrderId && !bases.has(edit.workOrderId)) {
@@ -1403,14 +1426,7 @@ export class WorkspaceV2Store {
 
   ownerReportWords(order: V2Delegation) {
     this.current()
-    const original = this.board.originals?.[order.id]
-    if (original?.complete) return original.text
-    const key = this.board.ownerForms?.[order.id]
-    const form = key && this.board.receipts[key]
-    if (form && form.kind === 'mutation' && 'delegation' in form.result && form.result.delegation.id === order.id) {
-      return form.result.delegation.promise
-    }
-    return ''
+    return ownerWords(this.board,order)
   }
 
   groupQuery(requestId:string) {

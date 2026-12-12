@@ -1,6 +1,8 @@
+import { receiptEvidence } from './scheduled-receipt.ts'
 import { civilTime, localClock } from './workspace-civil-time.ts'
 import { currentWait, continueWait, receiveWait } from './workspace-wait.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
+import { orderEnded } from '../core/workspace-v2.ts'
 import { slotKey } from '../core/clock.ts'
 import { calendarDate, mondayOf, shiftDate } from '../core/workspace-calendar.ts'
 import type { ConnectorScheduleGrant, ConnectorScheduleResult } from '../core/schedules.ts'
@@ -15,6 +17,7 @@ export type ScheduledBoard = Pick<WorkspaceV2Store, 'list' | 'workspace' | 'sess
 type Follow = ReturnType<typeof workspaceV2Routes>['follow']
 export interface Waiting { person:string; material:string; dueAt:string; owner:string; checkAt?:string; requiredAttachment?:string }
 export interface Identity { workspaceId:string; entryId:string; item:string }
+type Receipt = {field:string; otherFields:string[]; original?:{unchangedSince:number;fingerprint?:string}}
 export interface Event extends Identity {target?:string; kind:'cancel'|'received'; forEntry:string; quote:string}
 
 // The scheduler slot identifies a read, never a business object. In particular an
@@ -69,8 +72,11 @@ export function sourceEntry(text:string, quote:string, requested:unknown, timeZo
   for (const [entryId,record] of catalog) {
     if (requested !== undefined && String(requested)!==entryId || !record.pages.has(text) || unavailable(record)) continue
     const {row,revision} = record
-    const field = Object.values(row).find(value => typeof value === 'string' && value.includes(quote))
-    if (typeof field !== 'string') continue
+    const fields=Object.entries(row).flatMap(([name,value]) =>
+      typeof value==='string' && !/^(?:id|entry_?id|supplier_?id|sender_?id|sender|supplier|required_?attachment|attachments|created_?at|date)$/i.test(name)
+        ? [value] : [])
+    const field=fields.find(value=>value.includes(quote))
+    if (!field) continue
     // A quoted substring must not detach an instruction from its condition or negation.
     const prefix = field.slice(0,field.indexOf(quote)).split(/[。！？\n]/).at(-1)!
     if (/未|不要|不必|不应|也许|如果|取消|收到后|收到再|拿到后|到齐后/.test(prefix)) continue
@@ -94,7 +100,8 @@ export function sourceEntry(text:string, quote:string, requested:unknown, timeZo
           file.deleted || file.revoked || file.readable === false) return []
       return [{id:file.id,name:file.name,version:workspaceFingerprint([file.version,file.content])}]
     }) : undefined
-    matches.push({entryId,field,day,...(day && typeof stamp === 'string' && {sourceAt:stamp}),
+    const otherFields=fields.filter(other=>other!==field)
+    matches.push({entryId,field,otherFields,day,...(day && typeof stamp === 'string' && {sourceAt:stamp}),
       supplierId,sender,requiredAttachment,attachments,revision})
   }
   return matches.length === 1 ? matches[0] : undefined
@@ -200,6 +207,17 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     return {id,name,sessionId:order.sessionId,sessionTitle:board.session(id,order.sessionId).title,
       delegationId:order.id,delegationTitle:order.title}
   }
+  function oldestWait(workspaces:string[]) {
+    // A pause must not forget a correction.
+    let oldest=Infinity
+    for (const id of workspaces) for (const {row,order,condition} of records(id)) {
+      const saved=condition.tracking?.schedule
+      if (!row.resolvedAt && !orderEnded(order) && saved && saved.id===schedule?.id && saved.since===schedule?.since) {
+        oldest=Math.min(oldest,Date.parse(row.recordedAt))
+      }
+    }
+    return oldest
+  }
   function pending(workspaces:string[]) {
     return workspaces.flatMap(workspaceId => records(workspaceId).filter(active).map(record =>
       ({workspaceId,entryId:record.row.source.messageId,item:record.condition.item,person:record.row.person,
@@ -268,7 +286,7 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     })
     if (row.quote !== quote || changedFile) return reference(order)
   }
-  async function event(action:Event, source:CommitmentSource) {
+  async function event(action:Event, source:CommitmentSource, entry?:Receipt) {
     const identity = {...action,entryId:action.forEntry}
     let previous = find(identity)
     if (!previous) {
@@ -282,23 +300,17 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     if (!active(previous) || action.target !== token(previous)) return
     const {order,row,condition} = previous
     const {kind} = action
-    // A later sentence is neither arrival evidence nor permission to disclose
-    // more of a private journal. Only this sentence can disambiguate the target.
-    const quote = kind === 'received' ? action.quote.split(/(?<=[。！？；!;\n])|(?<=\.)(?=\s)/,1)[0]!.trim() : action.quote
-    if (/不|未|没|若|如果|可能|也许|假[如设]|是否|[?？]|\b(?:if|not|maybe|never)\b/i.test(quote)) return
     if (kind === 'received') {
-      // Treat service content as cited material only. A promise, a negation or a
-      // similar name does not give the runner permission to fetch other sources.
       const track = condition.tracking
-      if (!track || !row.person || /尚待|收到后|延期|推迟|延迟|将于|稍后|改为|改到|待补/.test(quote) ||
+      const original=entry?.original
+      if (!entry || !track || !row.person ||
+          source.messageId !== row.source.messageId && original &&
+            (!original.fingerprint || row.source.revision===undefined || original.unchangedSince>row.source.revision) ||
           source.supplierId !== row.source.supplierId || source.revision === undefined || !timelyArrival(row.source,source,track.zone) ||
           source.messageId === row.source.messageId && (row.source.revision === undefined || source.revision <= row.source.revision) ||
           track.requiredAttachment && source.attachments?.filter(f=>track.requiredAttachment==='*' || f.name===track.requiredAttachment).length !== 1) return 'review' as const
-      const received = /^(?:我(?:们)?)?(?:已收到|收到了|已经收到|已收悉|已拿到)\s*(.*)/.exec(quote)?.[1]
-      const matches = (body:string|undefined, expected:string) =>
-        body?.startsWith(expected) && (!body[expected.length] || /[，。；：、,.!\s]/.test(body[expected.length]!))
-      const addressed = ['的','发来的','提供的','寄来的','提交的','送来的'].some(link => matches(received,row.person + link + condition.material))
-      if (!addressed && !matches(/^(?:(?:we|I) )?received\s+(.+)/i.exec(quote)?.[1],condition.material+' from '+row.person)) return
+      const quote = receiptEvidence(entry.field,action.quote,{person:row.person,material:condition.material,item:condition.item},entry.otherFields)
+      if (!quote) return
       // The planner's forEntry is a hint. Never let it choose among
       // indistinguishable orders or reuse the same arrival after a restart.
       const candidates = board.list().filter(w => !grant.workspaceId || w.id === grant.workspaceId)
@@ -314,7 +326,10 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
       if (!previous) return
       await continueWait(board,previous.order,previous.row,follow,allowed)
       return reference(order)
-    } else if (row.source.revision !== undefined && (source.revision === undefined || source.revision <= row.source.revision) ||
+    }
+    const quote=action.quote
+    if (/不|未|没|若|如果|可能|也许|假[如设]|是否|[?？]|\b(?:if|not|maybe|never)\b/i.test(quote)) return
+    if (row.source.revision !== undefined && (source.revision === undefined || source.revision <= row.source.revision) ||
                action.entryId !== row.source.messageId ||
                !quote.split(/[。！？；，,\n]/).some(clause => {
                  const target = /^(?:请|已|现|决定)?(?:取消|撤销|作废|cancelled\b)\s*[“「"]?(.*)/i.exec(clause.trim())?.[1]
@@ -339,5 +354,5 @@ export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:
     }
     return reminders
   }
-  return {pending,hold,event,due,target}
+  return {pending,oldestWait,hold,event,due,target}
 }

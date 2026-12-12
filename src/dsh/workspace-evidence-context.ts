@@ -1,3 +1,4 @@
+import {OfferBook,type QuoteScope} from './workspace-quote-proof.ts'
 import {claimLanguage, claimTarget, headingRole, isClaimHeading, isCorrectionHeading, isLimitHeading} from './workspace-claim-language.ts'
 import {historicalHeading, historicalLabel, layout, type Heading} from './workspace-evidence-structure.ts'
 
@@ -44,6 +45,7 @@ interface SectionState {
 interface Discourse {
   previous?:EvidenceSpan
   sections:Map<string,SectionState>
+  prices?:OfferBook
 }
 
 /** Track heading ancestry, non-factual sections, corrections and the scope of
@@ -159,27 +161,32 @@ interface Submission {seq:number; speakerId:string; text:string}
 /** Enforce a later, explicit correction even if a coordinator cites only the
  * earlier message. Callers supply visible messages of one order, generation
  * and branch. Never link statements belonging to two different authors. */
-export function revisedSources(rows:readonly Submission[]) {
+export function revisedSources(rows:readonly Submission[],pricing?:QuoteScope) {
   const authors=new Map<string,Discourse>()
   const originals=rows.map(row=>{
     let context=authors.get(row.speakerId)
     if (!context) {
-      context={sections:new Map()}
+      context={sections:new Map(),...pricing && !pricing.cancelled && {prices:new OfferBook()}}
       authors.set(row.speakerId,context)
     }
     // Carry references, never formatting or offsets, across messages.
     // Keep the initial state so a local correction remains in its own
     // source and only a later message can remove an earlier selection.
     const spans=evidenceSpans(row.text,false,context)
-    const initial=spans.filter(span=>!span.inactive).map(span=>({span,count:span.limits.length}))
+    const prices=context.prices?.read(spans)
+    const initial=spans.filter(span=>!span.inactive).map(span=>{
+      const offer=prices?.get(span)
+      return {span,count:span.limits.length,offer,terms:offer?.restrictions.size,disputed:offer?.uncertain || offer?.superseded}
+    })
     return {row,initial}
   })
   const amended=new Map<number,string>()
   for (const {row,initial} of originals) {
     let from=0
     const parts:string[]=[]
-    for (const {span,count} of initial) {
-      if (!span.inactive && count===span.limits.length) continue
+    for (const {span,count,offer,terms,disputed} of initial) {
+      if (!span.inactive && count===span.limits.length && (!offer || disputed ||
+        !offer.superseded && !offer.uncertain && terms===offer.restrictions.size)) continue
       parts.push(row.text.slice(from,span.start),'\n')
       from=span.end
     }
