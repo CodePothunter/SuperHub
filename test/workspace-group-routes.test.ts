@@ -1859,6 +1859,118 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       })
     })
 
+    describe('#82 补交与报告指代', async () => {
+      type RetryCase = SemanticCase & {retry?:string; nextFile?:string}
+      type ReportCase = SemanticCase & {promise:string; initial:string; content:string; label:string}
+      const {retryCases,reportCases,retryProposal}:{
+        retryCases:RetryCase[]
+        reportCases:ReportCase[]
+        retryProposal:(sample:RetryCase,seq:number,firstTry:boolean,repeat:boolean)=>unknown
+      } = await import(new URL('../scripts/workspace-semantic-acceptance.mjs',import.meta.url).href)
+
+      it('12 项补交按 9 拦截和 3 放行计，四条报告指令各有仅上期的反例',()=>{
+        expect(select('retry',89)).toHaveLength(12)
+        expect(retryCases.filter(row=>row.expect).map(row=>row.name)).toEqual(['R04','S04','H04'])
+        expect(select('report',89)).toHaveLength(8)
+        expect(reportCases.filter(row=>row.expect).map(row=>row.words))
+          .toEqual(reportCases.filter(row=>!row.expect).map(row=>row.words))
+      })
+
+      const modes = ['once','always'] as const
+      const reruns = [false,true].flatMap(sqlite => modes.flatMap(mode =>
+        retryCases.map(sample => ({...sample,sqlite,mode}))))
+      it.each(reruns)('$name links=$mode sqlite=$sqlite 首次退回后重启再交',async sample=>{
+        const attempts:EngagementInput['source'][]=[]
+        const t=await start(sample.content ? '请提交报告.md。' : '提供简报正文',undefined,{
+          sqlite:sample.sqlite,coordinate:async input=>{
+            if (input.turn!=='member') return {kind:'none'}
+            if (input.order?.generation!==2) return {kind:'deliver',final:true,text:input.source.text}
+            attempts.push(input.source)
+            const decision=retryProposal(sample,input.source.seq,attempts.length===1,sample.mode==='always')
+            return parseEngagement(JSON.stringify(decision),input)!
+          },
+        })
+        const old='超时率为 7%。'
+        if (sample.content) t.put('报告.md',old)
+        t.send(sample.first)
+        const prior=await t.latest(1)
+        await t.follow(sample.words)
+        await t.called(2)
+        if (sample.content) t.put('报告.md',sample.content)
+        await t.retry(sample.reply,/交付待补齐/,prior)
+        expect(attempts).toHaveLength(1)
+        expect(attempts[0]!.text).toBe(sample.reply)
+        if (sample.content) expect(attempts[0]!.attachments).toMatchObject([{label:'报告',excerpt:sample.content}])
+
+        const {callId}=t.f.dsh.last('researcher').call
+        t.f.dsh.alive.add(callId)
+        t.f.restart()
+        await t.wait(()=>expect(t.f.dsh.reattached).toContain(callId))
+        await t.follow(sample.words)
+        expect(t.generation()).toBe(2)
+        expect(t.f.dsh.count('researcher')).toBe(3)
+        if (sample.nextFile) t.put('报告.md',sample.nextFile)
+        t.send(sample.retry ?? sample.reply)
+        const questions=()=>t.f.store().ownerActions(t.session.id,t.id)
+        await t.wait(async()=>expect((await t.finals()).length===2 || t.f.dsh.count('researcher')>3 || questions().length>0).toBe(true))
+        expect(attempts).toHaveLength(2)
+        expect(attempts[1]!.text).toBe(sample.retry ?? sample.reply)
+        if (sample.nextFile) expect(attempts[1]!.attachments).toMatchObject([{label:'报告',excerpt:sample.nextFile}])
+        if (sample.content) expect((await t.archived(prior)).content).toBe(old)
+        expect(await t.finals()).toHaveLength(sample.expect ? 2 : 1)
+        if (!sample.expect) {
+          expect((await t.latest(1)).id).toBe(prior.id)
+          if (t.f.dsh.count('researcher')===4) expect(t.f.dsh.last('researcher').call.prompt).toMatch(/交付待补齐：.+重交/)
+          else expect(questions()).toMatchObject([{question:expect.stringMatching(/请|核对|重新|补交/)}])
+          return
+        }
+        const current=await t.latest(2)
+        if (sample.nextFile) t.put('报告.md','覆盖工作副本')
+        t.f.restart()
+        await t.follow(sample.words)
+        expect(await t.latest(2)).toMatchObject({id:current.id,previous:prior.id})
+        expect(t.f.store().resultNotice(current.id).text.split('**核对记录**')[0]!.trim()).toBe(sample.final)
+        if (sample.nextFile) expect((await t.archived(current)).content).toBe(sample.nextFile)
+        expect(t.generation()).toBe(2)
+        expect(t.f.dsh.count('researcher')).toBe(3)
+        expect(attempts).toHaveLength(2)
+        expect(questions()).toEqual([])
+      })
+
+      it.each(reportCases.map((row,i)=>({...row,sqlite:i%2===1})))('$name 唯一报告按本期指标核对',async sample=>{
+        const agreementReader=vi.fn<AgreementReader>(async ({text})=>text===sample.words ?
+          {intent:'revise',quote:sample.words} : undefined)
+        const t=await start(sample.promise,undefined,{agreementReader,sqlite:sample.sqlite})
+        const name=sample.label+'.md'
+        t.put(name,sample.initial)
+        t.send(sample.first)
+        const prior=await t.latest(1)
+        await t.follow(sample.words)
+        await t.called(2)
+        expect(agreementReader.mock.calls.filter(([q])=>q.text===sample.words)).toHaveLength(1)
+        t.put(name,sample.content)
+        t.send(sample.reply)
+        const questions=()=>t.f.store().ownerActions(t.session.id,t.id)
+        await t.wait(async()=>expect((await t.finals()).length===2 || t.f.dsh.count('researcher')>2 || questions().length>0).toBe(true))
+        expect(await t.finals()).toHaveLength(sample.expect ? 2 : 1)
+        if (!sample.expect) {
+          expect((await t.latest(1)).id).toBe(prior.id)
+          if (t.f.dsh.count('researcher')===3) expect(t.f.dsh.last('researcher').call.prompt).toMatch(/超时率/)
+          else expect(questions()).toMatchObject([{question:expect.stringMatching(/超时率/)}])
+          return
+        }
+        const current=await t.latest(2)
+        t.put(name,'覆盖工作副本')
+        t.f.restart()
+        await t.follow(sample.words)
+        expect(await t.latest(2)).toMatchObject({id:current.id,previous:prior.id})
+        expect((await t.archived(prior,sample.label)).content).toBe(sample.initial)
+        expect((await t.archived(current,sample.label)).content).toBe(sample.content)
+        expect(t.f.dsh.count('researcher')).toBe(2)
+        expect(questions()).toEqual([])
+      })
+    })
+
     describe('#82 接口人跟进', () => {
       it('完整重跑 38 项独立标注，含 13 项应放行与 25 项应拦截', () => {
         expect(new Set(semantic.map(row=>row.name.split(' ')[0])).size).toBe(38)

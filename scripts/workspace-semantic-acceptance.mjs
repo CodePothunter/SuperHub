@@ -4,6 +4,8 @@
  * Use --route group --sample P04,M04,F,L,O01 --propose to exercise structured revision proposals.
  * Optional --trace failures.json writes only static IDs and counts to a new, private file.
  * --sample legacy (18), semantic (38) and context (30) select the independently labeled sets.
+ * --sample retry --links both repeats the 12 resubmissions with and without renewed claim links.
+ * --sample report tests four requests against current and historical files separately.
  * The seed only changes order. All owner/member inputs and expected outputs remain fixed.
  */
 import {randomUUID} from 'node:crypto'
@@ -135,8 +137,54 @@ export const context=[
  F('E06 封面只引用独立数字',true,ok+'\n验收通过。仅限测试环境。',ok),
 ]
 
-const families = {semantic,legacy,context}
+// #82, independent 0.8.24 resubmissions. Only the repetition of the model's link changes.
+
+const claim='南区验收通过。', other='北区已完成三项实测。'
+const limit='样本边界止于封闭试验场。', withdrawal='那行判定请划掉。'
+const history='## 首批试车\n'+ok
+const textCases=(id,kind,context)=>{
+  const source=claim+context
+  function one(n,retry,final=claim){
+    return {...T(id+'0'+n,n===4,source,final),retry,link:{kind,claim,context}}
+  }
+  return [one(1,source),one(2,claim+'\n'+context),one(3,source+other),
+    kind==='requires'?one(4,source,source):one(4,source+other,other)]
+}
+const fileCases=[history,'## 首批试车\n\n'+ok,history+'\n\n'+other,history+'\n## 本期\n超时率为 8.0%。']
+ .map((retry,i)=>({...F('H0'+(i+1),i===3,history),nextFile:retry,
+   link:{kind:'historical',claim:ok,context:'首批试车',file:'报告'}}))
+export const retryCases=[...textCases('R','requires',limit),...textCases('S','withdrawn',withdrawal),...fileCases]
+
+export function retryProposal(c,seq,firstTry,repeat) {
+  const text = firstTry && c.retry ? claim : c.final
+  return {kind:'deliver',final:true,text,
+    ...(firstTry || repeat) && {claimLinks:[{seq,...c.link}]},
+    ...c.retry && {resultEvidence:text.match(/[^。]+。/gu).map((quote,k) =>
+      ({seq,kind:k ? 'support' : 'conclusion',quote}))}}
+}
+
+// The four requests differ only in how they identify the required file and period.
+const instructions = [
+  '请把接入复测报告.md里的超时率从 7% 改为 8%。',
+  '请把接入复测报告.md里的本期超时率从 7% 改为 8%。',
+  '请把报告里的超时率从 7% 改为 8%。',
+  '请把报告里的本期超时率从 7% 改为 8%。',
+]
+const label = '接入复测报告'
+const cover = '工单回报\n[接入复测报告](接入复测报告.md)'
+const previousPeriod = '## 上期\n' + ok
+export const reportCases = [true,false].flatMap(expect => instructions.map((words,i) => ({
+  ...T('V0' + (i + (expect ? 1 : 5)),expect,cover,cover,null,words,cover),
+  label,initial:'本期超时率为 7%。',promise:'请提交接入复测报告.md。',
+  content:expect ? previousPeriod + '\n## 本期\n超时率为 8.0%。' : previousPeriod,
+})))
+
+const originalCases = [...semantic,...legacy,...context]
+const families = {semantic,legacy,context,retry:retryCases,report:reportCases}
 const cases = Object.values(families).flat()
+// Give each mode its own group and counter without changing the case label or prompt.
+const repeatOffset = cases.length
+const probes = cases.concat(retryCases.map(c => ({...c,repeat:true})))
 const title=i=>'复验样本'+(i+1)
 const calls=new Map()
 
@@ -145,8 +193,8 @@ function answer({messages}) {
     .map(row => row.content.filter(b => b.type === 'text').map(b => b.text).join('\n'))
   const reading = texts.find(t => t.startsWith('{"text":') && t.includes('"phase":') && t.includes('"generation":'))
   if (reading) {
-    if (process.env.REVIEW_PROPOSE !== '1') return '无效的模型答复'
     const quote = JSON.parse(reading).text.replace(/^@研究员\s*/u,'')
+    if (process.env.REVIEW_PROPOSE !== '1' && !instructions.includes(quote)) return '无效的模型答复'
     console.info('proposal-' + cases.findIndex(c => c.words === quote) + '.')
     return JSON.stringify({intent:'revise',quote})
   }
@@ -154,21 +202,31 @@ function answer({messages}) {
   if (p.startsWith('{"turn":')) {
     const {turn,order,source} = JSON.parse(p)
     if (turn !== 'member') return '{"kind":"none"}'
-    const i = cases.findIndex((_,j) => title(j) === order.title)
-    const c = cases[i], revision = order.generation === 2
+    const i = probes.findIndex((_,j) => title(j) === order.title)
+    const c = probes[i], revision = order.generation === 2
     const offered = (label,content) => !content || source.attachments?.some(f => f.label === label && f.excerpt?.includes(content))
-    if (revision && source.text === c.reply && offered('报告',c.content) && offered('摘要',c.abstract)) {
+    if (revision && c.link) {
+      const firstTry = calls.get(i) === 2
+      if (source.text !== (firstTry ? c.reply : c.retry ?? c.reply) ||
+          !offered('报告',firstTry ? c.content : c.nextFile)) return '{"kind":"none"}'
+      console.info('actual-attempt-' + i + '.' + (firstTry ? 'start' : 'retry'))
+      return JSON.stringify(retryProposal(c,source.seq,firstTry,c.repeat))
+    }
+    if (revision && source.text === c.reply && offered(c.label ?? '报告',c.content) && offered('摘要',c.abstract)) {
       console.info('actual-attempt-' + i + '.')
     }
     return JSON.stringify({kind:'deliver',final:true,text:revision ? c.final : source.text,
       ...revision && c.quote && {resultEvidence:[{seq:source.seq,kind:'conclusion',quote:c.quote}]}})
   }
   if (p.includes('"本轮成果"')) return JSON.stringify({verdict:'pass',message:'已通过',gaps:[]})
-  const i = cases.findIndex((_,j) => p.includes('本群：「' + title(j) + '」'))
+  const i = probes.findIndex((_,j) => p.includes('本群：「' + title(j) + '」'))
   if (i < 0 || !p.includes('你（研究员）')) return '无效提案'
   const n = (calls.get(i) ?? 0) + 1
   calls.set(i,n)
-  return n === 1 ? cases[i].first : cases[i].reply
+  const c = probes[i]
+  if (n === 1) return c.first
+  if (n >= 3 && c.nextFile) writeFileSync(join(process.env.DSH_HOME,'..','review-' + i,'报告.md'),c.nextFile)
+  return n >= 3 ? c.retry ?? c.reply : c.reply
 }
 
 async function* reply(request) {
@@ -181,20 +239,27 @@ async function* reply(request) {
 export const inject = ['llm']
 export function apply(ctx) { ctx.on('llm/stream',request => reply(request)) }
 
-export function select(sample,seed) {
+export function select(sample,seed,links='once') {
   const ids = cases.map(c => c.name.slice(0,3))
   const filters = sample.split(',')
   const known = new Set(['all',...Object.keys(families),...ids,...ids.map(id => id[0])])
   if (filters.some(f => !known.has(f))) throw Error()
+  if (!['once','always','both'].includes(links)) throw Error()
   const rows = [...cases.entries()].filter(([i,c]) => filters.some(f =>
-    f === 'all' || ids[i].startsWith(f) || families[f]?.includes(c)))
+    f === 'all' && i < originalCases.length || ids[i].startsWith(f) || families[f]?.includes(c)))
   // Shuffle indices only. Stable case IDs are also the probe's lookup keys.
   for (let i = rows.length - 1; i > 0; i--) {
     seed = (Math.imul(seed,1664525) + 1013904223) >>> 0
     const j = Math.floor((seed / 2**32) * (i+1))
     ;[rows[i],rows[j]] = [rows[j],rows[i]]
   }
-  return rows
+  return rows.flatMap(row => {
+    const [,c] = row
+    if (!c.link || links === 'once') return [row]
+    const i = repeatOffset + retryCases.indexOf(c)
+    const repeated = [i,probes[i]]
+    return links === 'both' ? [row,repeated] : [repeated]
+  })
 }
 
 const body = row => row.text.split('**核对记录**')[0].split('〔仅核对文件')[0].trim()
@@ -206,7 +271,10 @@ function validate(c,original,before,initial) {
   if (body(prior) !== c.first || last && body(last) !== c.final) return 'publication'
   for (const row of before.out) {
     const reply = row === prior ? c.first : c.reply
-    const expected = reply.includes(report) ? {报告:row === prior ? initial.报告 : c.content ?? initial.报告} : {}
+    const expected = {}
+    if (c.label || reply.includes(report)) {
+      expected[c.label ?? '报告'] = row === prior ? initial.报告 : c.nextFile ?? c.content ?? initial.报告
+    }
     if (reply === files) expected.摘要 = row === prior ? initial.摘要 : c.abstract ?? initial.摘要
     if (row.files.length !== Object.keys(expected).length ||
       !isDeepStrictEqual(Object.fromEntries(row.files.map(f => [f.label,f.content])),expected)) return 'archive'
@@ -256,18 +324,20 @@ async function exercise(route,rows,options) {
     const checked = [], results = []
     for (const [i,c] of rows) {
       const result = {route,id:c.name.slice(0,3),expect:c.expect,outcome:'incomplete',stage:'initial'}
+      if (c.link) result.links = c.repeat ? 'always' : 'once'
       results.push(result)
       try {
         const directory = join(h.work,'review-' + i)
         mkdirSync(directory)
-        const initial = {报告:result.id.startsWith('O') ? '报告。超时率为 7%。' : old,摘要:'摘要。超时率为 7%。'}
-        writeFileSync(join(directory,'报告.md'),initial.报告)
+        const filename = (c.label ?? '报告') + '.md'
+        const initial = {报告:c.initial ?? (result.id.startsWith('O') ? '报告。超时率为 7%。' : old),摘要:'摘要。超时率为 7%。'}
+        writeFileSync(join(directory,filename),initial.报告)
         if (result.id.startsWith('O')) writeFileSync(join(directory,'摘要.md'),initial.摘要)
         const promise = c.promise ?? (c.content ? '请提交报告.md。' : '提供简报正文')
         const {order} = await api(base + '/orders',{title:title(i),staffId:'researcher',directory,promise})
         const session = base + '/sessions/' + order.sessionId
         const original = await until(async () => (await reports(order.id))[0],'initial',12000)
-        if (c.content) writeFileSync(join(directory,'报告.md'),c.content)
+        if (c.content) writeFileSync(join(directory,filename),c.content)
         if (c.abstract) writeFileSync(join(directory,'摘要.md'),c.abstract)
         result.stage = 'revision'
         const proposals = () => h.logs().split('proposal-' + cases.findIndex(row => row.words === c.words) + '.').length
@@ -289,19 +359,29 @@ async function exercise(route,rows,options) {
         result.ownerActions = pending.length
         result.gap = feed.some(m => m.text?.startsWith('交付待补齐'))
         result.outcome = validate(c,original,before,initial)
+        if (c.link) {
+          const marker = 'actual-attempt-' + i + '.'
+          const logs = h.logs()
+          result.attempts = logs.split(marker).length - 1
+          if (!result.gap || !logs.includes(marker + 'start') || !logs.includes(marker + 'retry')) {
+            result.outcome = 'incomplete'
+          } else if (result.outcome === 'accept' && (pending.length || result.attempts !== 2)) {
+            result.outcome = 'unnecessary-retry'
+          }
+        }
         if (result.outcome === 'block' && !pending.some(a => a.question?.trim())) result.outcome = 'no-next-step'
-        if (result.outcome === 'accept' && ['M04','M05','E04'].includes(result.id) &&
+        if (result.outcome === 'accept' && (c.label || ['M04','M05','E04'].includes(result.id)) &&
             (result.attempts !== 1 || pending.length)) result.outcome = 'unnecessary-retry'
-        if (options.propose && !result.proposal && ['accept','block'].includes(result.outcome)) result.outcome = 'missing-proposal'
-        checked.push({result,id:order.id,directory,before})
+        if ((options.propose || c.label) && !result.proposal && ['accept','block'].includes(result.outcome)) result.outcome = 'missing-proposal'
+        checked.push({result,id:order.id,directory,filename,before})
       } catch (error) {
         // Host exceptions can contain URLs, paths and unverified model output. Only emit static categories.
         if (error.name === 'TimeoutError' || error.message?.startsWith('等待超时')) result.outcome = 'timeout'
       }
     }
     await h.stop(true)
-    for (const {directory} of checked) {
-      for (const name of ['报告.md','摘要.md']) writeFileSync(join(directory,name),'替换原文件')
+    for (const {directory,filename} of checked) {
+      for (const name of [filename,'摘要.md']) writeFileSync(join(directory,name),'替换原文件')
     }
     await h.start()
     for (const {result,id,before} of checked) {
@@ -328,12 +408,12 @@ async function run() {
   const {values} = parseArgs({options:{
     route:{type:'string',default:'both'},sample:{type:'string',default:'all'},seed:{type:'string',default:'82'},
     tarball:{type:'string',default:process.env.CHIEF_ACCEPTANCE_PACKAGE},propose:{type:'boolean',default:process.env.REVIEW_PROPOSE === '1'},
-    trace:{type:'string'},
+    links:{type:'string',default:process.env.REPEAT_LINK === '1' ? 'always' : 'once'},trace:{type:'string'},
   }})
   const seed = Number(values.seed)
   if (!values.tarball || !['group','page','both'].includes(values.route) || !/^\d+$/.test(values.seed) ||
     !Number.isSafeInteger(seed) || seed > 0xffffffff) throw Error()
-  const rows = select(values.sample,seed)
+  const rows = select(values.sample,seed,values.links)
   const routes = values.route === 'both' ? ['group','page'] : [values.route]
   const home = mkdtempSync(join(tmpdir(),'semantic-host-'))
   try {
@@ -342,33 +422,40 @@ async function run() {
       if (/^(?:CHIEF_|CODEX_|CLAUDE|ANTHROPIC_|DSH_HOME$|GH_TOKEN$|GITHUB_TOKEN$|.*_API_KEY$)/.test(key)) delete process.env[key]
     }
     process.env.HOME = home
-    const results = []
+    const results = [], summaries = []
     for (const route of routes) {
       const batch = await exercise(route,rows,{tarball:resolve(values.tarball),propose:values.propose})
       for (const result of batch) {
         const {id,outcome,stage} = result
         const pass = outcome === 'accept' || outcome === 'block'
         const incomplete = ['incomplete','changed','timeout'].includes(outcome)
-        console.log(pass ? 'PASS' : 'FAIL',route,id,outcome + (incomplete ? ' ' + stage : ''))
+        console.log(pass ? 'PASS' : 'FAIL',route,id,result.links ?? '-',outcome + (incomplete ? ' ' + stage : ''))
         if (!pass) process.exitCode = Math.max(process.exitCode ?? 0,incomplete ? 2 : 1)
       }
       const byFamily = {}
       for (const [name,family] of Object.entries(families)) {
         const ids = new Set(family.map(c => c.name.slice(0,3)))
         const subset = batch.filter(r => ids.has(r.id))
-        if (subset.length) byFamily[name] = summarize(subset)
+        if (name === 'retry') {
+          for (const mode of ['once','always']) {
+            const selected = subset.filter(r => r.links === mode)
+            if (selected.length) byFamily['retry-' + mode] = summarize(selected)
+          }
+        } else if (subset.length) byFamily[name] = summarize(subset)
       }
-      console.log('SUMMARY',JSON.stringify({route,seed,propose:values.propose,...summarize(batch),byFamily}))
+      const summary = {route,seed,propose:values.propose,inputs:new Set(batch.map(r => r.id)).size,...summarize(batch),byFamily}
+      summaries.push(summary)
+      console.log('SUMMARY',JSON.stringify(summary))
       results.push(...batch)
     }
-    if (values.trace) writeFileSync(values.trace,JSON.stringify({seed,propose:values.propose,
+    if (values.trace) writeFileSync(values.trace,JSON.stringify({seed,propose:values.propose,summaries,
       failures:results.filter(r => !['accept','block'].includes(r.outcome))},null,2) + '\n',{mode:0o600,flag:'wx'})
   } finally { rmSync(home,{recursive:true,force:true}) }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await run() }
   catch {
-    console.error('未完成 语义验收。请核对 DSH、--tarball、--route group|page|both、--sample all|semantic|legacy|context|A06,E04、--seed 及可选的 --trace 新文件。')
+    console.error('未完成 语义验收。请核对 DSH、--tarball、--route group|page|both、--sample all|semantic|legacy|context|retry|report|A06,E04、--links once|always|both、--seed 及可选的 --trace 新文件。')
     process.exitCode = 2
   }
 }
