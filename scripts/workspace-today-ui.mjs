@@ -46,7 +46,7 @@ async function exercise(width,height,baseline) {
       case '/v2/notices': return send({orders:[{...place,status:'waiting',traceId:'initial'}],items:[latest,...progress,old],total:12,unread:latest.read ? 10 : 11})
       case '/v2/notices/first': return send({notice:old,text:before})
       case '/v2/notices/second': return send({notice:latest,text:after})
-      case '/v2/notices/second/changes': return send({incomplete:false,changes:[{type:'段落',label:'交付摘要',paragraph:1,before,after}]})
+      case '/v2/notices/second/changes': return send({incomplete:false,changes:[{type:'段落',label:'成员填写的文档标题',documentIndex:1,paragraph:1,before,after}]})
       case '/v2/notices/second/read': latest.read=true; return send({notice:latest})
       case '/v2/notices/second/revise':
         if (stale) {
@@ -91,6 +91,7 @@ async function exercise(width,height,baseline) {
     assert.deepEqual(posts.map(row=>row.path),['/v2/notices/second/read','/v2/notices/second/revise'])
     assert.ok(posts[1].body.requestId && posts[1].body.text.includes('第 1 段') && posts[1].body.text.endsWith(request))
     if (!baseline) {
+      assert.ok(posts[1].body.text.includes('第 1 个附件') && !posts[1].body.text.includes('成员填写'))
       await page.locator('.v2-document-back').click()
       await card.waitFor()
       assert.equal(await card.count(),1)
@@ -115,6 +116,8 @@ async function exercise(width,height,baseline) {
       await page.getByText('已有更新版本，请刷新').waitFor()
       await button(/重试|重新读取/).click()
       await button('查看下一版').waitFor()
+      assert.equal(await page.getByRole('textbox',{name:'未发送的修改草稿'}).inputValue(),'草稿')
+      assert.equal(await page.getByRole('region',{name:'版本变化'}).count(),0)
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
       if (width === 1440) {
         await page.locator('.v2-document-back').click()

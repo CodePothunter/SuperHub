@@ -59,7 +59,8 @@ export function todayItems(view:TodayView, questions:readonly OwnerAction[], app
   })
 }
 
-export interface DeliveryChange {label:string; type:'段落'|'图片'|'文件'; paragraph?:number; before?:string; after?:string}
+/** Position in the delivery, with zero reserved for the summary. Removed items refer to the previous version. */
+export interface DeliveryChange {documentIndex:number; image?:number; label:string; type:'段落'|'图片'|'文件'; paragraph?:number; before?:string; after?:string}
 export interface DeliveryComparison {changes:DeliveryChange[]; incomplete:boolean}
 type Document = {label:string; format:string; content:string; media?:readonly {href:string;id:string}[]}
 
@@ -67,10 +68,12 @@ type Document = {label:string; format:string; content:string; media?:readonly {h
 export function compareDelivery(before:Document[], after:Document[]):DeliveryComparison {
   const changes:DeliveryChange[] = []
   let incomplete = false
-  function add(change:DeliveryChange) {
+  function add(change:Omit<DeliveryChange,'documentIndex'>) {
+    const documents = change.after === undefined ? before : after
+    const documentIndex = documents.findIndex(doc => doc.label === change.label)
     if (changes.length >= 80) {incomplete = true; return}
     if ((change.before?.length ?? 0) > 1200 || (change.after?.length ?? 0) > 1200) incomplete = true
-    changes.push({...change,before:change.before?.slice(0,1200),after:change.after?.slice(0,1200)})
+    changes.push({...change,documentIndex,before:change.before?.slice(0,1200),after:change.after?.slice(0,1200)})
   }
   const old = new Map(before.map(doc => [doc.label,doc]))
   const current = new Map(after.map(doc => [doc.label,doc]))
@@ -95,7 +98,7 @@ export function compareDelivery(before:Document[], after:Document[]):DeliveryCom
             if (j>=y.length || i<x.length && lcs[i+1]![j]! >= lcs[i]![j+1]!) i++
             else j++
           }
-          for (let k=0;k<Math.max(i-startI,j-startJ);k++) add({label,type:'段落',paragraph:startJ+k+1,
+          for (let k=0;k<Math.max(i-startI,j-startJ);k++) add({label,type:'段落',paragraph:(startJ+k<j ? startJ : startI)+k+1,
             before:startI+k<i ? x[startI+k] : undefined, after:startJ+k<j ? y[startJ+k] : undefined})
         }
       }
@@ -103,7 +106,9 @@ export function compareDelivery(before:Document[], after:Document[]):DeliveryCom
     const prior = new Map(a?.media?.map(row => [row.href,row.id]))
     const next = new Map(b?.media?.map(row => [row.href,row.id]))
     for (const href of new Set([...prior.keys(),...next.keys()])) {
-      if (prior.get(href) !== next.get(href)) add({label,type:'图片',before:prior.has(href) ? href : undefined,after:next.has(href) ? href : undefined})
+      if (prior.get(href) === next.get(href)) continue
+      const image = [...(next.has(href) ? next : prior).keys()].indexOf(href) + 1
+      add({label,type:'图片',image,before:prior.has(href) ? href : undefined,after:next.has(href) ? href : undefined})
     }
   }
   return {changes,incomplete}

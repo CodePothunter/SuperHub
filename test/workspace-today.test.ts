@@ -34,6 +34,16 @@ describe('归档版本对照', () => {
     expect(result.changes.map(change=>[change.type,change.before,change.after])).toEqual([
       ['段落',undefined,'前言'],['段落','乙','乙改'],['图片','a.png','a.png'],['图片','b.png',undefined],['图片',undefined,'c.png']])
   })
+  it('删除项定位上版文件与原段号，替换图片定位本版序号', () => {
+    const draft = {label:'标签由成员填写',format:'markdown',content:'甲\n\n乙\n\n丙',media:[{href:'图.png',id:'1'}]}
+    const summary = {label:'交付摘要',format:'markdown',content:'摘要'}
+    const next = {...draft,content:'前言\n\n甲\n\n丙',media:[{href:'图.png',id:'2'}]}
+    const result = compareDelivery([summary,draft],[summary,next])
+    expect(result.changes).toMatchObject([
+      {documentIndex:1,paragraph:1,after:'前言'},
+      {documentIndex:1,paragraph:2,before:'乙'},
+      {documentIndex:1,image:1,type:'图片'}])
+  })
   it('内容过长时明确说明比较不完整', () => {
     const before = {id:'a',label:'文章',format:'markdown' as const,content:'a\n\n'.repeat(2000)}
     expect(compareDelivery([before],[{...before,content:'b\n\n'.repeat(2000)}]).incomplete).toBe(true)

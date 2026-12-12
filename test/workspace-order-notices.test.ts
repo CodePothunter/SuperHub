@@ -82,6 +82,10 @@ describe('SuperHub 工作区站内交付回执',()=>{
     expect(today.items[0]?.id).toBe('current')
     expect(today.items.slice(1).every(row=>row.id.startsWith('progress-') || row.id.startsWith('weekly-'))).toBe(true)
     expect(f.today().today(today.nextOffset,[job.id]).items).toHaveLength(3)
+    reports.mockReturnValue([
+      {...history[0]!, id:'stale', requestId:'checkpoint:'+(job.generation+1)+':draft'},
+      {...history[1]!, id:'fresh', requestId:'checkpoint:'+job.generation+':draft'}])
+    expect(f.today().today().items.map(row=>row.id)).toEqual(['fresh'])
     reports.mockReturnValue([current])
     expect(f.today().today().items).toHaveLength(0)
     expect(f.today().today(0,[job.id]).items).toHaveLength(1)

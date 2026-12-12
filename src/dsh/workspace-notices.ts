@@ -177,9 +177,10 @@ export class WorkspaceResultNotices {
         if (!row.read) entries.push({rows:[row],priority:2})
         continue
       }
-      const generation = finalGeneration(row)
-      if ((row.traceId ?? INITIAL_WORKSPACE_TRACE) !== order.traceId || generation && generation !== order.generation ||
-        row.read && !generation) continue
+      // Partial checkpoints belong to the same instruction generation as the final delivery.
+      const checkpoint = /^checkpoint:(\d+):/.exec(row.requestId ?? '')
+      if ((row.traceId ?? INITIAL_WORKSPACE_TRACE) !== order.traceId || checkpoint && Number(checkpoint[1]) !== order.generation ||
+        row.read && !finalGeneration(row)) continue
       const rows = reports.get(order.orderId) ?? []
       rows.push(row)
       reports.set(order.orderId,rows)

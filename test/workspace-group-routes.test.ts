@@ -1638,7 +1638,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     const latest = list.items[0]!
     const changes = () => f.call('/notices/' + latest.id + '/changes',undefined,true)
     expect((await changes()).data).toMatchObject({incomplete:false,changes:expect.arrayContaining([
-      {type:'段落',label:'报告',paragraph:1,before:'第一稿',after:'第二稿'}])})
+      {type:'段落',label:'报告',documentIndex:1,paragraph:1,before:'第一稿',after:'第二稿'}])})
     const today = () => f.call<{items:OrderResultNotice[]}>('/notices?today=1',undefined,true)
     expect((await today()).data.items.map(item => item.id)).toEqual([latest.id])
     const restricted = f.store().resultNotice(first.id)
@@ -1695,7 +1695,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect(latest.attachments[1]).toEqual(first.attachments[1])
     const changes = await f.call('/notices/' + latest.id + '/changes',undefined,true)
     expect(changes.data).toMatchObject({incomplete:false,changes:expect.arrayContaining([
-      {label:'报告',type:'图片',before:'结果.png',after:'结果.png'}])})
+      {label:'报告',type:'图片',documentIndex:1,image:1,before:'结果.png',after:'结果.png'}])})
     expect((await notices(f)).data.unread).toBe(1)
     const history = await f.call<{latest:OrderResultNotice}>('/' + ws.id + '/orders/' + id + '/outputs')
     expect(history.data.latest).toMatchObject({id:latest.id, delivery:2, canRevise:true})

@@ -1,4 +1,4 @@
-import type {DeliveryComparison} from '../core/workspace-today.ts'
+import type {DeliveryChange, DeliveryComparison} from '../core/workspace-today.ts'
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { OrderResultNotice, ResultNoticeList } from '../core/workspace-notices.ts'
 import { Markdown } from './markdown.tsx'
@@ -70,12 +70,22 @@ function validChanges(value:Scoped):value is DeliveryComparison & Scoped {
   const data = value as Partial<DeliveryComparison>
   return typeof data.incomplete === 'boolean' && Array.isArray(data.changes) && data.changes.every(row =>
     row && typeof row.label === 'string' && ['段落','图片','文件'].includes(row.type)
+    && Number.isSafeInteger(row.documentIndex) && row.documentIndex >= 0
+    && (row.type !== '段落' || Number.isSafeInteger(row.paragraph) && (row.paragraph ?? 0) > 0)
+    && (row.type !== '图片' || Number.isSafeInteger(row.image) && (row.image ?? 0) > 0)
     && [row.before,row.after].every(text => text === undefined || typeof text === 'string'))
+}
+
+// Labels and image hrefs are member-supplied display data. Never quote them as an owner instruction.
+function changePosition(row: DeliveryChange) {
+  const document = row.documentIndex ? '第 ' + row.documentIndex + ' 个附件' : '交付摘要'
+  const part = row.type === '段落' ? ' · 第 ' + row.paragraph + ' 段' : row.type === '图片' ? ' · 第 ' + row.image + ' 张图片' : ''
+  return (row.after === undefined ? '从上一版移除的' : '') + document + part
 }
 
 function Changes({record,changed,refresh,show}:{record:OrderResultNotice; changed:()=>void; refresh:()=>void; show?:boolean}) {
   const [visible,setVisible] = useState(!!show)
-  const query = useV2Read(visible ? path + '/' + segment(record.id) + '/changes' : undefined,validChanges)
+  const query = useV2Read(visible ? path + '/' + segment(record.id) + '/changes' : undefined,validChanges,undefined,undefined,record.canRevise ? 1 : 0)
   return <section aria-label="版本变化">
     <button className="v2-link" aria-expanded={visible} onClick={() => setVisible(!visible)}>{visible ? '收起修改' : '查看修改'}</button>
     {visible && <>
@@ -85,12 +95,12 @@ function Changes({record,changed,refresh,show}:{record:OrderResultNotice; change
         <p>{query.data.incomplete ? '对照不完整，部分内容过长、不可用或受限。仍可阅读本版。' : '与上一版相比有 ' + query.data.changes.length + ' 处变化。'}</p>
         {query.data.changes.map((row,i) => {
           const action = row.before === undefined ? '新增' : row.after === undefined ? '移除' : '修改'
-          const target = row.label + ' · ' + (row.type === '段落' ? '第 ' + row.paragraph + ' 段' : row.type === '图片' ? '图片 ' + (row.after ?? row.before) : '文件')
+          const target = changePosition(row)
           return <div className="v2-compare-change" key={i}>
-            <strong>{action} · {target}</strong>
+            <strong>{action} · {row.label} · {target}</strong>
             {row.before !== undefined && <p className="before">上一版　{row.before}</p>}
             {row.after !== undefined && <p>本版　{row.after}</p>}
-            <ReviseDelivery record={record} changed={changed} refresh={refresh} focus={{id:String(i),label:target}}/>
+            <ReviseDelivery record={record} changed={changed} refresh={() => { refresh(); void query.refresh() }} focus={{id:String(i),label:target}}/>
           </div>
         })}
       </>}
@@ -98,10 +108,30 @@ function Changes({record,changed,refresh,show}:{record:OrderResultNotice; change
   </section>
 }
 
+const revisionDraftPrefix = (scope:string, id:string) => 'superhub-v2:draft:' + scope + ':revise:' + id + ':'
+
+/** A stale version can no longer be submitted. Keep only the owner's unsent text available for copying. */
+function UnsentRevisions({id}:{id:string}) {
+  const {scope} = useContext(V2Client)
+  const prefix = revisionDraftPrefix(scope,id)
+  const drafts:string[] = []
+  try {
+    for (let i=0; i<sessionStorage.length; i++) {
+      const key = sessionStorage.key(i)
+      const text = key?.startsWith(prefix) && sessionStorage.getItem(key)
+      if (text) drafts.push(text)
+    }
+  } catch { /* Storage is optional. */ }
+  if (!drafts.length) return null
+  return <div className="v2-field"><p>本版不能继续修改。可复制未发送的草稿，核对新版后再提交。</p>
+    {drafts.map((text,i) => <label key={i}>未发送的修改草稿<textarea readOnly rows={3} value={text}/></label>)}
+  </div>
+}
+
 export function ReviseDelivery({record, changed, refresh, focus}: {record:OrderResultNotice; changed:()=>void; refresh?:()=>void; focus?:{id:string;label:string}}) {
   const [editing, setEditing] = useState(false)
   const {scope} = useContext(V2Client)
-  const draftKey = 'superhub-v2:draft:' + scope + ':revise:' + record.id + ':' + (focus?.id ?? 'all')
+  const draftKey = revisionDraftPrefix(scope, record.id) + (focus?.id ?? 'all')
   const [text, setText] = useState(() => {
     try { return sessionStorage.getItem(draftKey) ?? '' } catch { return '' }
   })
@@ -169,7 +199,8 @@ export function NoticeDocumentBody({request,openOrder,openSource,changed,childre
     {!query.error && !record && <p role="status">正在读取报告…</p>}
     {record && !matched && <p role="status">此交付版本当前不可读。</p>}
     {record && matched && <><p className="v2-document-meta">{status[record.kind]}{deliveryLabel(record)} · {readableTime(record.at)}</p>
-      {record.previous && <Changes key={record.id} record={record} changed={changed} refresh={query.refresh} show={request.showChanges}/>}
+      {!record.canRevise && <UnsentRevisions id={record.id}/>}
+      {record.previous && !record.supersededBy && <Changes key={record.id} record={record} changed={changed} refresh={query.refresh} show={request.showChanges}/>}
       {target?.attachmentId ? <DocumentBody request={request}>{children && (item => children(item,record))}</DocumentBody>
         : <><h1 data-document-title>{record.title}</h1>{children?.(undefined,record)}<Markdown text={query.data!.text} className="v2-markdown"/></>}
       {!request.versions && record.attachments.length > (target?.attachmentId ? 1 : 0) && <div className="v2-actions">{record.attachments.map(ref =>
