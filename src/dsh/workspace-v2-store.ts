@@ -2487,8 +2487,7 @@ export class WorkspaceV2Store {
       if (waiting) {
         // An arrival authorizes resuming the order, never editing a bound project.
         const current = board.workspaces.find(row => row.id === workspace.id)!
-        const project = session.directory ?? current.projectDirectory
-        const delegation = makeDelegation(current,session.id,{...body,permission:project ? 'read-only' : 'ask'},this.turnLimit,session.directory)
+        const delegation = makeDelegation(current,session.id,{...body,permission:'ask'},this.turnLimit,session.directory,'relay')
         delegation.status = 'waiting'
         delegation.reason = '等待约定资料，收到后继续。'
         ;(board.followups ??= {})[delegation.id] = {commitments:[waiting],reports:[]}
