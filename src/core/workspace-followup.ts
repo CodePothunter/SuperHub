@@ -2,7 +2,10 @@ export type CommitmentKind = 'mine' | 'theirs' | 'request'
 export type DueState = 'unscheduled' | 'upcoming' | 'today' | 'overdue' | 'resolved'
 
 export interface CommitmentSource {
-  kind: 'session' | 'liaison'
+  /** For connectors the locator is connector ID / receipt ID / entry ID. */
+  kind: 'session' | 'liaison' | 'connector'
+  tool?: string
+  revision?: number
   sessionId: string
   traceId?: string
   messageId: string
@@ -21,6 +24,13 @@ export interface OrderCommitment {
   resolved: boolean
   dueState: DueState
   source: CommitmentSource
+  condition?: {
+    grant: string
+    item: string
+    material: string
+    notified?: { dueAt: string; slot: string }
+    history: { event: 'revised' | 'cancelled' | 'received'; source: CommitmentSource; quote: string; dueAt?: string }[]
+  }
 }
 
 export interface WeeklySchedule {

@@ -52,3 +52,11 @@ describe('工单中的约定与周报', () => {
     expect(html).not.toMatch(/从会话记录|标记已处理|生成本周周报|设置周期/)
   })
 })
+
+it('shows the connector locator and material history without linking to an unrelated session', () => {
+  const source = {...commitment.source,kind:'connector' as const,author:'日志',tool:'read',traceId:'run-42',messageId:'note-17'}
+  const html = render({...view,commitments:[{...commitment,source,
+    condition:{grant:'hash',material:'索引资料',item:'整理对照表',history:[{event:'received',source:{...source,traceId:'run-43'},quote:'甲对应 A'}]}}]})
+  for (const text of ['日志','note-17','run-42','run-43','已收到','甲对应 A']) expect(html).toContain(text)
+  expect(html).not.toContain('定位原话')
+})

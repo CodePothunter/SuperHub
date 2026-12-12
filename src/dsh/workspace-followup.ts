@@ -215,7 +215,7 @@ export class WorkspaceFollowup {
       if (existing) return existing.id
       const allowed = currentOrder.staffId ? this.allowedSources?.(currentOrder) ?? new Set<string>() : undefined
       const currentMessages = allowed ? messages.filter(m=>allowed.has(m.id)) : messages
-      const commitments = allowed ? state.commitments.filter(c=>c.source.kind==='liaison' || allowed.has(c.source.messageId)) : state.commitments
+      const commitments = allowed ? state.commitments.filter(c=>c.source.kind!=='session' || allowed.has(c.source.messageId)) : state.commitments
       const report = composeWeeklyReport(currentOrder, currentMessages, commitments, asOf, this.now(), this.timeZone, randomUUID())
       state.reports.push(report)
       return report.id

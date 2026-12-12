@@ -247,14 +247,15 @@ export function isFollowupView(value: unknown, resource: string): value is Follo
   if (!record(value) || typeof value.scope !== 'string' || typeof value.workspaceId !== 'string' || typeof value.orderId !== 'string'
     || !sameOrderPath(resource, value.workspaceId, value.orderId, '/followup')
     || typeof value.timeZone !== 'string' || !value.timeZone || typeof value.currentWeek !== 'string') return false
-  const source = (row: unknown) => record(row) && (row.kind === 'session' || row.kind === 'liaison') && strings(row, 'sessionId', 'messageId', 'author', 'at')
-    && optionalText(row.sessionDeletedAt) && optionalText(row.traceId)
+  const source = (row: unknown) => record(row) && (row.kind === 'session' || row.kind === 'liaison' || row.kind === 'connector') && strings(row, 'sessionId', 'messageId', 'author', 'at')
+    && optionalText(row.sessionDeletedAt) && optionalText(row.traceId) && optionalText(row.tool)
   const { commitments, reports, schedule } = value
   return optionalText(value.sessionDeletedAt) && Array.isArray(commitments) && commitments.every(row => record(row) && strings(row, 'id', 'kind', 'quote', 'dueState')
     && ['mine', 'theirs', 'request'].includes(String(row.kind))
     && ['unscheduled', 'upcoming', 'today', 'overdue', 'resolved'].includes(String(row.dueState))
     && typeof row.resolved === 'boolean' && optionalText(row.person) && optionalText(row.dueAt)
-    && source(row.source))
+    && source(row.source) && (row.condition === undefined || record(row.condition) && strings(row.condition,'grant','item','material')
+      && Array.isArray(row.condition.history) && row.condition.history.every(change => record(change) && strings(change,'event','quote') && optionalText(change.dueAt) && source(change.source))))
     && (schedule === null || record(schedule) && typeof schedule.enabled === 'boolean'
       && typeof schedule.weekday === 'number' && Number.isInteger(schedule.weekday) && schedule.weekday >= 0 && schedule.weekday <= 6
       && typeof schedule.time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schedule.time))

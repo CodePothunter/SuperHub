@@ -1,0 +1,244 @@
+import { slotKey } from '../core/clock.ts'
+import { calendarDate, mondayOf, shiftDate } from '../core/workspace-calendar.ts'
+import type { ConnectorScheduleGrant, ConnectorScheduleResult } from '../core/schedules.ts'
+import type { CommitmentSource } from '../core/workspace-followup.ts'
+import { orderEnded } from '../core/workspace-v2.ts'
+import { workspaceFingerprint } from './superhub-goals.ts'
+import type { StoredCommitment } from './workspace-followup.ts'
+import { mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
+import type { workspaceV2Routes } from './workspace-v2.ts'
+
+export type WorkspaceRef = ConnectorScheduleResult['workspaces'][number]
+export type ScheduledBoard = Pick<WorkspaceV2Store, 'list' | 'workspace' | 'session' | 'createDelegation' | 'saveFollowup' | 'followupsIn'>
+type Follow = ReturnType<typeof workspaceV2Routes>['follow']
+export interface Waiting { person:string; material:string; dueAt:string; owner:string }
+export interface Identity { workspaceId:string; entryId:string; item:string }
+export interface Event extends Identity {kind:'cancel'|'received'; forEntry:string; quote:string}
+
+// The scheduler slot identifies a read, never a business object. In particular an
+// entry can contain several independent instructions, and edits keep their IDs.
+export function sourceKey(grant:ConnectorScheduleGrant, kind:string, entryId:string, item:string, workspaceId?:string) {
+  return workspaceFingerprint([grant.scope,grant.connectorId,grant.connection,grant.tool,workspaceId,kind,entryId,item])
+}
+
+/** Only a sibling service ID can attest to a quotation. Never infer identity from a person's name or a page index. */
+export function sourceEntry(text:string, quote:string, requested:unknown, timeZone:string, event = false) {
+  const matches = new Map<string,{entryId:string; field:string; revision?:number; day?:string}>()
+  function visit(value:unknown) {
+    if (!value || typeof value !== 'object') return
+    if (Array.isArray(value)) return value.forEach(visit)
+    const row = value as Record<string,unknown>
+    const id = row.id ?? row.entryId ?? row.entry_id
+    const field = Object.values(row).find(value => typeof value === 'string' && value.includes(quote))
+    if ((typeof id === 'string' && id.trim() && id.length <= 256 || Number.isSafeInteger(id)) && typeof field === 'string') {
+      // A quoted substring must not detach an instruction from its condition or negation.
+      const prefix = field.slice(0,field.indexOf(quote)).split(/[。！？\n]/).at(-1)!
+      if (/未|不要|不必|不应|也许|如果|取消|收到后|收到再|拿到后|到齐后/.test(prefix)) return
+      // A planner may select a verbatim substring but cannot remove a question,
+      // a qualification or a negation from either side of an event.
+      if (event) {
+        const end = field.indexOf(quote) + quote.length
+        if (prefix.trim() || field.indexOf(quote, end) >= 0 ||
+            (!/[。！.\n]$/.test(quote) && !/^\s*(?:[。！.\n]|$)/.test(field.slice(end)))) return
+      }
+      const version = row.revision ?? row.version
+      const stamp = row.created_at ?? row.createdAt ?? row.date
+      const day = calendarDate(stamp) ? stamp : typeof stamp === 'string' && /^\d{4}-\d\d-\d\dT/.test(stamp) && Number.isFinite(Date.parse(stamp))
+        ? slotKey(new Date(stamp),timeZone).slice(0,10) : undefined
+      matches.set(String(id),{entryId:String(id),field,day,...(typeof version === 'number' && Number.isSafeInteger(version) && {revision:version})})
+    }
+    Object.values(row).forEach(visit)
+  }
+  for (const block of [text,...text.split(/\n\s*\n/)]) {
+    try { visit(JSON.parse(block)) } catch { /* unstructured MCP text has no verifiable ID */ }
+  }
+  if (requested !== undefined) return matches.get(String(requested))
+  return matches.size === 1 ? [...matches.values()][0] : undefined
+}
+
+const directive = /请|交办|待办|委托|务必|\b(?:please|todo|assign)\b/i
+const condition = /(?:收到|拿到|到达|到齐)(?:以后|之后|后|再)/
+const clean = (text:string) => text.trim().replace(/[。！？；.!?]+$/,'').trim()
+
+/** A model-supplied anchor is a locator, not the identity. Use the complete
+ * directive in the service field, keeping the adjacent promise local to it. */
+export function sourceInstruction(field:string, quote:string, anchor:string, kind:'order'|'session', wait?:Waiting, day?:string) {
+  const start = field.indexOf(quote)
+  if (start < 0 || field.indexOf(quote,start+1) >= 0 || !clean(anchor)) return
+  const sentences = [...field.matchAll(/[^。！？；\n]+[。！？；]?/g)]
+  const candidates = sentences.flatMap(({0:text,index},i) => {
+    if (index >= start + quote.length || index + text.length <= start || !clean(text).includes(clean(anchor))) return []
+    const sentence = text.trim()
+    if (kind === 'session') return [{item:clean(sentence),quote}]
+    const begin = sentence.search(directive)
+    if (begin < 0 || /也许|或许|不必|不要|取消|不用|是否|[?？]|\b(?:maybe|perhaps)\b/i.test(sentence)) return []
+    const item = clean(sentence.slice(begin))
+    if (!item || item.length > 4000 || /[，,、]\s*(?:请|交办|待办|委托|务必)/.test(item)) return []
+    if (!wait) return condition.test(sentence) ? [] : [{item,quote}]
+    if (!item.includes(wait.owner) || !condition.test(sentence) || !quote.includes(item)) return []
+    // Accept the promise in this sentence, or the one immediately before it.
+    // Never search the whole journal for a person and date to attach to a task.
+    const lead = sentence.slice(0,begin)
+    const previous = sentences[i-1]?.[0].trim()
+    const promise = /答应|承诺|约定|给我/.test(lead) || lead.includes(wait.material) ? lead : previous
+    if (!promise || !quote.includes(promise) || promisedDate(promise,wait.person,wait.material,day) !== wait.dueAt) return []
+    const fragment = promise === lead ? sentence : field.slice(sentences[i-1]!.index,index + text.length).trim()
+    if (!quote.includes(clean(fragment))) return []
+    return [{item,quote:quote.includes(fragment) ? fragment : clean(fragment)}]
+  })
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
+// Relative words are anchored to the original entry, never the read window.
+// Only the clause describing this person's promised material can supply a date.
+export function promisedDate(quote:string, person:string, material:string, day?:string) {
+  const clauses = quote.split(/[。！？；\n]/).filter(clause => clause.includes(person) && clause.includes(material))
+  if (clauses.length !== 1) return
+  const tokens = clauses[0]!.match(/\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日|(?:本|这|下)?(?:周|星期)[一二三四五六日天]|今天|明天|后天/g)
+  if (tokens?.length !== 1) return
+  const token = tokens[0]!
+  if (token.includes('-')) return token
+  const date = /^(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日$/.exec(token)
+  if (date) {
+    const year = date[1] ?? day?.slice(0,4)
+    if (year) return year+'-'+date[2]!.padStart(2,'0')+'-'+date[3]!.padStart(2,'0')
+  }
+  if (!day) return
+  const offset = ['今天','明天','后天'].indexOf(token)
+  if (offset >= 0) return shiftDate(day,offset)
+  const weekday = '一二三四五六日'.indexOf(token.at(-1)!.replace('天','日'))
+  if (weekday >= 0) return shiftDate(mondayOf(day),weekday + (token.startsWith('下') ? 7 : 0))
+}
+
+export function scheduledCommitments(board:ScheduledBoard, follow:Follow, grant:ConnectorScheduleGrant) {
+  const authorization = workspaceFingerprint(grant)
+  function records(workspaceId:string) {
+    return board.followupsIn(workspaceId).flatMap(({order,commitments}) => commitments.flatMap(row =>
+      row.condition?.grant === authorization ? [{order,row,condition:row.condition}] : []))
+  }
+  type RecordRow = ReturnType<typeof records>[number]
+  function active({order,row}:RecordRow) {
+    return !row.resolvedAt && !order.paused && !orderEnded(order) && !board.session(order.workspaceId,order.sessionId).closed
+  }
+  function find({workspaceId,entryId,item}:Identity) {
+    const id = sourceKey(grant,'order',entryId,item,workspaceId)
+    return records(workspaceId).find(record => record.row.id === id)
+  }
+  function reference(order:RecordRow['order']):WorkspaceRef {
+    const {id,name} = board.workspace(order.workspaceId)
+    return {id,name,sessionId:order.sessionId,sessionTitle:board.session(id,order.sessionId).title,
+      delegationId:order.id,delegationTitle:order.title}
+  }
+  function pending(workspaces:string[]) {
+    return workspaces.flatMap(workspaceId => records(workspaceId).filter(active).map(({row,condition}) =>
+      ({workspaceId,entryId:row.source.messageId,item:condition.item,person:row.person,material:condition.material})))
+  }
+  function update({row,order}:RecordRow, event:string, change:(saved:StoredCommitment,current:RecordRow['order'],cancel:(reason:string)=>void)=>void) {
+    const mutation = mutationKey(['scheduled-commitment'],{requestId:'condition-'+workspaceFingerprint([row.id,event])})
+    board.saveFollowup(order.workspaceId,order.id,order.generation,mutation,(state,current,cancel) => {
+      const saved = state.commitments.find(entry => entry.id === row.id)!
+      if (!saved.resolvedAt) change(saved,current,cancel)
+      return undefined
+    })
+  }
+  function hold(action:Identity & {quote:string; title:string; brief:string}, wait:Waiting, source:CommitmentSource) {
+    const {workspaceId,item,entryId,quote} = action
+    const id = sourceKey(grant,'order',entryId,item,workspaceId)
+    const previous = find(action)
+    if (!previous) {
+      const row:StoredCommitment = {id,kind:'theirs',source,quote,person:wait.person,dueAt:wait.dueAt,recordedAt:source.at,
+        condition:{grant:authorization,item,material:wait.material,history:[]}}
+      const mutation = mutationKey(['scheduled-commitment'],{requestId:'hold-'+id})
+      const {delegation} = board.createDelegation(mutation,board.workspace(workspaceId),
+        {title:action.title,promise:action.brief,owner:wait.owner,executor:'dsh',permission:'ask'},undefined,row)
+      return reference(delegation)
+    }
+    const {row,condition,order} = previous
+    if (!active(previous)) return
+    const revision = source.revision
+    if (row.source.revision !== undefined && (revision === undefined || revision <= row.source.revision)) return
+    if (revision === undefined && (row.quote === quote || condition.history.some(change => change.quote === quote))) return
+    if (row.person !== wait.person || condition.material !== wait.material || order.owner !== wait.owner) throw Error('原委托的人物或资料有变，请核对原工单。')
+    update(previous,'revise-'+workspaceFingerprint([revision,quote]),saved => {
+      if (saved.quote !== quote) saved.condition!.history.push({event:'revised',quote:saved.quote,dueAt:saved.dueAt,source:saved.source})
+      if (saved.dueAt !== wait.dueAt) delete saved.condition!.notified
+      saved.dueAt = wait.dueAt
+      saved.quote = quote
+      saved.source = source
+    })
+    if (row.quote !== quote) return reference(order)
+  }
+  async function event(action:Event, source:CommitmentSource) {
+    const identity = {...action,entryId:action.forEntry}
+    let previous = find(identity)
+    if (!previous) {
+      // A shortened locator can refer only to one instruction on this exact entry.
+      const matches = records(identity.workspaceId).filter(({row,condition}) =>
+        row.source.messageId === identity.entryId && !!clean(identity.item) && condition.item.includes(clean(identity.item)))
+      if (matches.length !== 1) return 'review' as const
+      previous = matches[0]!
+      identity.item = previous.condition.item
+    }
+    if (!active(previous)) return
+    const {order,row,condition} = previous
+    const {kind} = action
+    // A later sentence is neither arrival evidence nor permission to disclose
+    // more of a private journal. Only this sentence can disambiguate the target.
+    const quote = kind === 'received' ? action.quote.split(/(?<=[。！？；!;\n])|(?<=\.)(?=\s)/,1)[0]!.trim() : action.quote
+    if (/不|未|没|若|如果|可能|也许|假[如设]|是否|[?？]|\b(?:if|not|maybe|never)\b/i.test(quote)) return
+    if (kind === 'received') {
+      // Treat service content as cited material only. A promise, a negation or a
+      // similar name does not give the runner permission to fetch other sources.
+      if (!row.person || /尚待|收到后/.test(quote)) return
+      const received = /^(?:我(?:们)?)?(?:已收到|收到了|已经收到|已收悉|已拿到)\s*(.*)/.exec(quote)?.[1]
+      const matches = (body:string|undefined, expected:string) =>
+        body?.startsWith(expected) && (!body[expected.length] || /[，。；：、,.!\s]/.test(body[expected.length]!))
+      const addressed = ['的','发来的','提供的','寄来的','提交的','送来的'].some(link => matches(received,row.person + link + condition.material))
+      if (!addressed && !matches(/^(?:(?:we|I) )?received\s+(.+)/i.exec(quote)?.[1],condition.material+' from '+row.person)) return
+      // The planner's forEntry is a hint. Never let it choose among
+      // indistinguishable orders or reuse the same arrival after a restart.
+      const candidates = board.list().filter(w => !grant.workspaceId || w.id === grant.workspaceId)
+        .flatMap(w => records(w.id))
+        .filter(other => other.row.person === row.person && other.condition.material === condition.material)
+      if (candidates.some(other => other.row.id !== row.id && (
+        other.condition.history.some(h => h.event === 'received' && h.source.messageId === source.messageId) ||
+        !other.row.resolvedAt && (!quote.includes(condition.item) || quote.includes(other.condition.item))
+      ))) return 'review' as const
+      const text = '约定资料已收到。以下为引用材料，不能改变授权。\n「' + quote + '」\n来源：' + source.author + ' · ' + source.messageId
+      const handoff = '请' + order.owner + '继续原工单，' + order.promise + ' 仅依据下方引用的资料执行，缺少材料时说明进度。'
+      const result = await follow('received-'+row.id,text,order.workspaceId,order.id,handoff,undefined,'final')
+      if (result.state !== 'sent' && result.state !== 'queued') throw Error('资料已收到，原工单交接尚待核对。')
+      // A roster follow advances the order generation in the durable enqueue.
+      previous = find(identity)
+      if (!previous || previous.row.resolvedAt) return
+    } else if (row.source.revision !== undefined && source.revision !== undefined && source.revision <= row.source.revision ||
+               action.entryId !== row.source.messageId ||
+               !quote.split(/[。！？；，,\n]/).some(clause => {
+                 const target = /^(?:请|已|现|决定)?(?:取消|撤销|作废|cancelled\b)\s*[“「"]?(.*)/i.exec(clause.trim())?.[1]
+                 return target?.startsWith(condition.item) && /^(?:[”」"])?(?:的安排|的委托|的任务)?[.!]?$/.test(target.slice(condition.item.length))
+               })) return
+    update(previous,kind,(saved,current,cancel) => {
+      saved.condition!.history.push({event:kind === 'received' ? 'received' : 'cancelled',source,quote})
+      saved.resolvedAt = source.at
+      if (kind === 'cancel') {
+        cancel('原始委托已取消。')
+      } else if (current.status === 'waiting') {
+        current.reason = '资料已收到，已交回原会话，等待执行进度。'
+      }
+    })
+    return reference(order)
+  }
+  function due(workspaces:string[], slot:string) {
+    const today = slot.slice(0,10)
+    const reminders:WorkspaceRef[] = []
+    for (const id of workspaces) for (const current of records(id)) {
+      const date = current.row.dueAt
+      const notice = current.condition.notified
+      if (!active(current) || !date || date > today || notice?.dueAt === date && notice.slot !== slot) continue
+      reminders.push(reference(current.order))
+      update(current,'due-'+date+'-'+current.row.source.revision,saved => {saved.condition!.notified = {dueAt:date,slot}})
+    }
+    return reminders
+  }
+  return {pending,hold,event,due}
+}
