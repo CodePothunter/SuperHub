@@ -45,21 +45,31 @@ function obligations(requested:readonly string[],materials:readonly string[]) {
       if (span.inactive || span.qualifies) continue
       let subject=executionNames(span.section.join(' '))
       if (subject.length>32) return new Set(subject)
+      const operands=new Set<string>()
+      let prior:Action[]=[]
       for (const raw of span.text.split(clauseBreak)) {
         const local=executionNames(raw)
         if (local.length>32) return new Set(local)
-        if (local.length) subject=local
         // Keep file IDs as operands only. For example, the "test" in
         // "test.js" does not assert that a test has been run.
         const clause=local.reduce((text,name)=>text.replaceAll(name,' '),raw).trim()
-        for (const kind of Object.keys(topic) as Action[]) {
-          if (!asserted(clause,kind)) continue
+        // "A, B and C were built" has a single predicate. Only start a
+        // new subject after a real clause, never after a bare file list.
+        for (const name of local) operands.add(name)
+        if (operands.size>32) return operands
+        if (!clause.replace(/[\s、与和及`"'“”‘’。.!！]/gu,'')) continue
+        if (operands.size) subject=[...operands]
+        operands.clear()
+        prior=(Object.keys(topic) as Action[]).filter(kind=>asserted(clause,kind))
+        for (const kind of prior) {
           const targets=subject.filter(name=>inputType(name)===kind)
           // Naming A locally cannot discharge an owner requirement for B.
           // A file-specific claim must have evidence for its own input too.
           for (const name of [...targets,...requested.filter(name=>inputType(name)===kind)]) required.add(name)
         }
       }
+      // English can put the verb before the list as well.
+      for (const name of operands) if (prior.includes(inputType(name))) required.add(name)
     }
   }
   return required

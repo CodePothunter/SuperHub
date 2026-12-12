@@ -164,3 +164,18 @@ describe('动作和否定只影响各自的对象',()=>{
     expect(harness().check([],text).issues.size).toBe(0)
   })
 })
+
+it.each(['A.json and tsconfig.json were both built successfully.','A.json，tsconfig.json 均已构建成功。','A.json、tsconfig.json 构建通过。','A.json, B.json and tsconfig.json were built.'])('共用谓词需要每个对象的依据 %s',text=>{
+  const {check,capture,line}=harness()
+  expect(check([line(capture('tsc --build tsconfig.json'))],text,'请构建 tsconfig.json').issues.size).toBe(1)
+})
+it('同一句有两个独立动作时，各自受自己的否定与回执约束',()=>{
+  const {check,capture,line}=harness()
+  const ok=line(capture('tsc --build tsconfig.json'))
+  expect(check([ok],'A.json 尚未构建，tsconfig.json 构建通过。','请构建 tsconfig.json').issues.size).toBe(0)
+})
+
+it('动词前置时也要核对后面的所有具名对象',()=>{
+  const {check,capture,line}=harness()
+  expect(check([line(capture('tsc --build tsconfig.json'))],'Built tsconfig.json and A.json.','请构建 tsconfig.json').issues.size).toBe(1)
+})
