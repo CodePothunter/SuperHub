@@ -49,12 +49,13 @@ function revisionClause(clause: string) {
   if (!words) return false
   // Discard a direct address, polite introduction or object before the action.
   const action = words.replace(/^(?:请问|请你|请|麻烦你?|能否|能不能|可不可以|是否可以|可否|可以|方便|帮我|给我|你|务必|必须|需要|继续|只|再|重新|再一次|再次|\s)+/, '')
-    .replace(/^(?:按(?:照)?|根据|把|将|用|基于).{1,60}?(?=修订|修改|重做|重写|改成|改为|替换|换成|精简|压缩|重交|补充)/,'')
+    .replace(/^(?:按(?:照)?|根据|把|将|用|基于).{1,60}?(?=修订|修改|重做|重写|改成|改为|替换|换成|精简|压缩|缩短|扩写|扩充|展开|控制在|限制在|写短|重交|补充)/,'')
   if (/^(?:把|将)?(?:文件|附件|截图|配图|图片|插图)(?:数量|总数)?(?:从.{1,12}?)?(?:改为|改成|调整为|设置为|设为|总共|共计|一共)/.test(action)) return true
   if (/^(?:总共|共计|一共|合计|额外|另外|另附|补|加|删除|移除|去掉).{0,20}(?:张|份|幅)(?:截图|配图|图片|文件|附件)/.test(action)) return true
   if (/^(?:把|将)?[^\s/\\:：<>]{1,240}\.(?:md|txt|html?)\s*(?:改为|改成|更名为|重命名为|替换为|换成)/i.test(action)) return true
-  if (/^(?:修订|修改|重写|重做|精简|改写|配图)(?:稿|得|的|后|版|已经?|完成|中|好|了)/.test(action) && !/(?:再发|重交|提交|交给|交付)/.test(action)) return false
-  if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
+  if (/^(?:修订|修改|重写|重做|精简|扩写|扩充|展开|改写|配图)(?:稿|得|的|后|版|已经?|完成|中|好|了)/.test(action) && !/(?:再发|重交|提交|交给|交付)/.test(action)) return false
+  if (/^(?:正文|全文|字数|篇幅)?(?:控制在|限制在|限制为|最多|不超过|至少|不低于|少于|多于|不多于|不少于)\s*[\d一二两三四五六七八九十百千万]+\s*(?:个)?字/.test(action)) return true
+  if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|扩写|扩充|展开|写短一点|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
   if (/^(?:改|换)(?:第?[一二三四五六七八九十0-9]+[张幅份个]?)?(?:图片?|附件|文件)/.test(action)) return true
   if (/^(?:追加|补充|补上|补入|补交|补齐|补一|补个|增加|加上|添加|附上|附加|更新|提交|提供|上传|交付).{0,48}(?:图|表|附件|文件|数据|资料|报告|来源|引用|证据|材料|\.[a-z0-9]{1,8}\b)/i.test(action)) return true
   if (/^(?:撤销|取消|去掉|删除|移除|撤回).{0,32}(?:要求|条件|限制|约定)/.test(action)) return true
@@ -63,7 +64,7 @@ function revisionClause(clause: string) {
     .replace(/^(?:you|(?:the |this )?(?:report|draft|revision)) must /, '')
     .replace(/^(?:(?:(?:can|could|would|will) you|please|kindly|only|just|also|then)\s+)+/, '')
   if (/^mind (?:rewriting|revising|resubmitting|shortening|adding|replacing)\b/.test(en)) return true
-  return /^(?:revise|rewrite|redo|rework|shorten|condense|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
+  return /^(?:revise|rewrite|redo|rework|shorten|condense|expand|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
     /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|screenshot|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
     /^(?:remove|drop|revoke|withdraw|cancel)\b.{0,30}\b(?:requirement|constraint|restriction)s?\b/.test(en)
 }
@@ -86,7 +87,7 @@ export function revisionIntent(text: string) {
       blocked = true
       return false
     }
-    if (cancellationTarget(clause)) return true
+    if (cancellationTarget(clause) || /^(?:请)?(?:取消|撤销|不再要求)(?:精简|缩短|压缩|扩写|扩充|字数|篇幅)(?:要求|限制)?$/.test(clause)) return true
     if (negative.test(clause)) {
       blocked = true
       return false

@@ -124,6 +124,8 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
     return [{kind:'remove',target:'files',names:[renamed[1]!],forbidden:true},
       {kind:'append',target:'files',names:[renamed[2]!],count:1}]
   }
+  const effect = /^([^\s/\\:：<>]{1,240}?\.(?:md|txt|html?))(?:的正文)?\s*(?:精简|压缩|缩短|扩写|扩充|写短|控制在|限制在)/i.exec(lhs)
+  if (effect) return [{kind:'replace',target:'files',names:[effect[1]!]}]
   const total = /^(配图|图片|截图|插图|文件|附件)(?:数量|总数)?(?:从.{1,12}?)?(?:改为|改成|调整为|设置为|设为|只要|只需|总共|共计|一共|为)\s*(.+)$/.exec(lhs)
   const set = /^(?:总共|共计|一共|合计|总数(?:设)?为|只要|只需)(?:需要|保留|提交|提供|交付|有)?\s*/.exec(lhs)
   if (total || set) {
@@ -137,9 +139,9 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
   }
 
   const keep = /^(?:沿用|保留|继承|keep\b|retain\b|reuse\b)\s*/i.exec(words)
-  const suffix = /(?:沿用|保留|保持不变|不变|不动|照旧)$/.exec(words)
+  const suffix = /(?:沿用|保留|保持原样|保持不变|不变|不动|照旧)$/.exec(words)
   const append = /^(?:再(?:多)?(?:补充?|加上?|附上?|提交|提供|增加|添加)|(?:额外|另外|另)(?:附上?|提交|提供|增加|添加|加上?)|增加|追加|新增|添加|加上|append\b|add\b)\s*/i.exec(words)
-  const replace = /^(?:修改|更新|改写|修订|重做|重写|精简|压缩|缩短|润色|更换|替换|改|换|edit\b|revise\b|rewrite\b|update\b|replace\b)\s*/i.exec(words)
+  const replace = /^(?:修改|更新|改写|修订|重做|重写|精简|压缩|缩短|扩写|扩充|展开|润色|更换|替换|改|换|edit\b|revise\b|rewrite\b|shorten\b|condense\b|expand\b|update\b|replace\b)\s*/i.exec(words)
   const remove = /^(?:移除|删除|去掉|remove\b)\s*/i.exec(words)
   const kind = keep || suffix ? 'keep' : append ? 'append' : replace ? 'replace' : remove ? 'remove' : undefined
   if (!kind) return []
@@ -252,7 +254,8 @@ export function excludedFiles(agreement:Agreement, text:string) {
     ? agreement.operations : revisionOperations(text,agreement.criteria)
   const changed = new Set<string>()
   for (const op of ops) {
-    if (op.kind === 'keep' || op.kind === 'remove' && !op.forbidden) continue
+    // A withdrawn file may be resubmitted voluntarily, but should not be silently inherited.
+    if (op.kind === 'keep') continue
     for (const name of op.names ?? []) changed.add(name)
     if (op.kind === 'remove' && op.target === 'files' && !op.names) {
       for (const name of agreement.change.removed) changed.add(name)

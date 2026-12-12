@@ -1,6 +1,6 @@
 import {excludedFiles, type Agreement, type RevisionOperation} from './workspace-agreement.ts'
 import {requestedValues, type ValueChange} from './workspace-revision-values.ts'
-import {requestsShortening} from './workspace-owner-grounding.ts'
+import {revisionEffects, type RevisionEffect} from './workspace-revision-effect.ts'
 import {revisionIntent} from './workspace-revision.ts'
 import type {StoredResult} from './workspace-notices.ts'
 
@@ -13,6 +13,7 @@ export interface RevisionPlan {
   requestId: string
   inherit: boolean
   shorten?: boolean
+  effects?: RevisionEffect[]
   exclude?: string[]
   operations?: RevisionOperation[]
   values?: ValueChange[]
@@ -44,18 +45,23 @@ export function planRevision(prior:StoredResult, agreement:Agreement, text:strin
   const keep = agreement.operations?.flatMap(op => op.target === 'files' && op.kind === 'keep' ? op.names ?? [] : []) ?? []
   const values = [...pending?.values ?? []].filter(change => !change.name || !agreement.change.removed.includes(change.name) && !keep.includes(change.name))
   for (const change of requestedValues(text)) {
-    const matching = values.filter(item => item.metric === change.metric && (!change.name || item.name === change.name))
+    const matching = values.filter(item => item.metric === change.metric && (change.body ? !item.name : !change.name || item.name === change.name))
     if (matching.length === 1) values.splice(values.indexOf(matching[0]!),1,{...matching[0],...change})
     else values.push(change)
   }
+  const carried = pending?.effects ?? (pending?.shorten ? [{direction:'shorten' as const}] : [])
+  const effects = revisionEffects(text,carried).filter(effect => !effect.name ||
+    !agreement.change.removed.includes(effect.name) && !keep.includes(effect.name))
   const exclude = new Set([...(pending?.exclude ?? []), ...excludedFiles(agreement,text)])
+  for (const effect of effects) if (effect.name) exclude.add(effect.name)
   for (const op of agreement.operations ?? []) {
     if (op.kind === 'keep') for (const name of op.names ?? []) exclude.delete(name)
   }
   return {
     previous:prior.id, previousVersion:prior.version, generation:agreement.generation, requestId:agreement.requestId,
     inherit:!!pending?.inherit || revisionIntent(text).inherit || operations.some(op => op.kind === 'keep'),
-    ...(pending?.shorten || requestsShortening(text)) && {shorten:true},
+    ...effects.some(effect=>!effect.name && effect.direction === 'shorten') && {shorten:true},
+    effects,
     operations, values, exclude:[...exclude],
   }
 }

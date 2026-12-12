@@ -244,7 +244,8 @@ describe('交接协调、派单和交付并排带上标记', () => {
     const inputs: EngagementInput[] = []
     const script: EngagementDecision[] = [
       {kind: 'continue', memberIds: ['engineer'], text: '@工程师 按主人' + MARK + '的近况写个提醒脚本'},
-      {kind: 'deliver', text: '汇总：按' + MARK + '的近况已排好并写了脚本', final: true},
+      // Keep both source statements so the host can verify the actual text as well as its permissions.
+      {kind: 'deliver', text: '按' + MARK + '的近况，每周二四练字。脚本写好了。', final: true},
     ]
     const f = fixture({ coordinate: async input => { inputs.push(input); return script.shift() ?? {kind: 'none'} } })
     const health = await f.workspace('健康', ['doctor', 'engineer'])
@@ -265,6 +266,7 @@ describe('交接协调、派单和交付并排带上标记', () => {
     f.codex.sinks.get(engineer.callId)!.finished(engineer.callId, { text: '脚本写好了', toolCalls: 1, status: 'completed' })
     await vi.waitFor(() => expect(ledger().some(line => line.ref?.startsWith('delivery-'))).toBe(true), { timeout: 3000 })
     const delivery = ledger().find(line => line.ref?.startsWith('delivery-'))!
+    expect(delivery.text).toContain('按' + MARK + '的近况，每周二四练字。脚本写好了。')
     expect(delivery.memoryRefs).toEqual(f.fake.refs)
     const report = f.store().resultNotices().find(row => row.messageId === 'g-' + delivery.seq)!
     expect(report.memoryRefs).toEqual(f.fake.refs)

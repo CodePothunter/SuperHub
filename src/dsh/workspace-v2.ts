@@ -18,8 +18,10 @@ import { reportMode, requestedReview } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
 import {groundedProposal, type AgreementReader} from './workspace-agreement-model.ts'
 import {resultEvidence} from './workspace-result-evidence.ts'
-import {revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
-import {valueIssues} from './workspace-revision-values.ts'
+import {reducedFiles, revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
+import {publicationValueIssues} from './workspace-revision-values.ts'
+import {effectIssues} from './workspace-revision-effect.ts'
+import {fileOnlyNote, publicationIssues, reportBody} from './workspace-publication.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
@@ -1289,10 +1291,6 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     return words.join('\n')
   }
 
-  function reviewVersion(order: V2Delegation, engine: GroupEngine, files: {id:string; version:string}[]) {
-    return workspaceFingerprint([order.id, order.generation, engine.traceId ?? INITIAL_WORKSPACE_TRACE, files.map(f => [f.id,f.version])])
-  }
-
   function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision, settled:number) {
     const cited = new Set(decision.evidenceSeqs)
     const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
@@ -1332,10 +1330,13 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     }
     const selected = new Set([...currentFiles.values(), ...inherited])
     const proofRows = [...refs, ...inheritedRows.values()]
+    const presentation: string[] = []
     const checked = checkDelivery(store.root,dir,deliveryWords(order),proofRows,selected,deliveryChecks(order))
     if (decision.kind === 'deliver' && decision.final !== false && !checked.issues.length) {
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
       const body = resultEvidence(decision,contributors,settled,prior?.text,revision?.shorten)
+      const member = contributors.find(row=>row.seq === settled)?.text ?? ''
+      const final = decision.text ?? ''
       const submitted:ProofFile[] = checked.files.map(file => ({
         name:basename(artifactLine(proofRows,{orderId:order.id},file.id)!.path),
         version:file.version,content:file.content,images:file.media?.map(asset => asset.id) ?? [],
@@ -1351,19 +1352,33 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
           checked.issues.push('上版或本版有同名文件，无法唯一确定修改对象，请明确文件名。')
         } else {
           checked.issues.push(...revisionIssues(operations,previous,submitted))
-          checked.issues.push(...valueIssues(revision.values ?? [],submitted,body ?? ''))
+          checked.issues.push(...publicationValueIssues(revision.values ?? [],submitted,body ?? '',final))
+          checked.issues.push(...effectIssues(revision,prior.text,member,final,previous,submitted))
         }
       }
       const renamed = operations.some(op => op.kind === 'remove' && op.forbidden && op.target === 'files') &&
         operations.some(op => op.kind === 'append' && op.target === 'files' && op.names?.length)
-      const reduced = operations.some(op => op.kind === 'remove' && op.forbidden || op.kind === 'set') &&
-        submitted.length < previous.length && submitted.length > 0
+      const reduced = reducedFiles(operations,previous,submitted)
       if (!changed && !renamed && !reduced && !body && !checked.issues.length) {
         checked.issues.push('缺少本轮实际成果，请提交可核对的新正文、结论或修订文件，不能只报进度或重链旧稿。')
       }
+      if (!checked.issues.length) {
+        presentation.push(...publicationIssues(decision,body,member,submitted,
+          !revision && !decision.resultEvidence ? contributors.map(row=>row.text) : [],
+          {title:order.title,authors:contributors.map(row=>row.author)}))
+      }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
-    return {refs, inheritedRows:[...inheritedRows.values()], ...checked}
+    // Commit the exact proposed text, the selected statements and their source versions.
+    // Never let review annotations become evidence for a claim in that proposal.
+    // A plain answer to an open question may create a receipt without
+    // changing any obligation. Bind the effective values, not that receipt.
+    const {criteria,permission,boundaryHash,accessVersion,owner,staffId} = store.agreement(order)
+    const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
+      criteria,permission,boundaryHash,accessVersion,owner,staffId,
+      revision && {...revision,requestId:undefined},settled,decision.text,decision.resultEvidence,
+      refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
+    return {refs, inheritedRows:[...inheritedRows.values()], presentation, binding, ...checked}
   }
 
   /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
@@ -1468,19 +1483,22 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
         return
       }
       // Only the liaison's own question can repeat an unreadable-result obstacle; the host's quota and loop questions stand.
+      decision = structuredClone(decision)
       const modelAsk = decision.kind === 'ask' ? decision : undefined
       const selected = new Set(engine.members().map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       delete decision.nativeReview
+      delete decision.publication
       if (order && decision.kind === 'deliver' && decision.final !== false &&
         store.engagementCheckpoints(order.id,order.generation,job.traceId).includes('final')) decision = {kind:'none'}
       if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && pending.every(row => row.id === answered?.id)) {
-        const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
+        const {issues, refs, files, presentation, binding} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
         const words = reportWords(order,engine)
         const required = requestedReview(words)
-        if (!issues.length && required && (!files.length || !review || !reportChecks)) {
+        let record: string | undefined
+        if (required && (!files.length || !review || !reportChecks)) {
           decision = {kind:'ask', text: !files.length ? '缺少可独立核查的归档文件，请补交文件或人工核对。' :
             '独立核查不可用，已保留原始交付。请人工核对或重新安排。'}
         } else if (!issues.length && files.length && review) {
@@ -1495,19 +1513,25 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
           else try {
             if (proof) {
               material.unshift(deliveryPreview(proof.record, 2200))
-              decision.text = [decision.text, proof.record].filter(Boolean).join('\n\n')
+              record = proof.record
             }
             const verdict = await review({title:order.title, promise:order.promise, original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
-              results:deliveryPreview(material.join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+              results:deliveryPreview(['【待发布的终稿正文】',decision.text,'【核对依据】',...material].join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
             if (verdict.verdict === 'gap') issues.push(...verdict.gaps)
-            else if (required && proof) decision.nativeReview = reviewVersion(order,engine,files)
+            else if (required && proof) decision.nativeReview = binding
           } catch {
             decision = {kind:'ask', text:'已收到文件，但内容核查未完成。请决定是否重试或自行核对。'}
           }
           if (!current()) return
           busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
         }
-        if (issues.length) {
+        // Review all readable materials even when the proposed cover text
+        // needs a correction, then report both sets of gaps together.
+        if (decision.kind === 'deliver') issues.push(...presentation)
+        if (!issues.length && decision.kind === 'deliver') {
+          decision.publication = {digest:workspaceFingerprint([binding,record]), ...record && {record}}
+        }
+        if (issues.length && decision.kind === 'deliver') {
           const text = '交付待补齐：' + issues.slice(0, 8).join('；')
           const member = refs.find(row => row.deliveryIssues?.length)?.speakerId ?? line.speakerId
           const legacy = store.revisionBase(order,engine.traceId ?? INITIAL_WORKSPACE_TRACE)
@@ -1610,9 +1634,13 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     if (publication) {
       const traceId = engine.traceId ?? INITIAL_WORKSPACE_TRACE
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
-      const {refs, inheritedRows, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
+      const {refs, inheritedRows, files, issues, presentation, binding} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
+      issues.push(...presentation)
       // A durable decision may be replayed after a restart or after access to the evidence was revoked.
-      if (final && requestedReview(reportWords(order,engine)) && decision.nativeReview !== reviewVersion(order,engine,files)) {
+      if (final && decision.publication?.digest !== workspaceFingerprint([binding,decision.publication?.record])) {
+        issues.push('终稿正文、约定或来源与核对时不一致，请重新提交核对。')
+      }
+      if (final && requestedReview(reportWords(order,engine)) && decision.nativeReview !== binding) {
         issues.push('当前版本缺少独立核查依据，请重新核查或人工确认。')
       }
       if (final && issues.length) {
@@ -1621,9 +1649,20 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
         store.closeEngagement(job.id, undefined, undefined, undefined, reason)
         return
       }
-      const index = [...refs, ...inheritedRows].slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
-      const summary = final && files.length && !review ? report + '\n〔仅核对文件，未独立审查内容〕' : report
-      const text = index.length ? summary + '\n\n**核对记录**\n' + index.join('\n') : summary
+      const citations = new Set(decision.resultEvidence?.map(item=>item.seq))
+      const rows = [...refs, ...inheritedRows]
+      const index = [...rows.filter(item=>citations.has(item.seq)), ...rows.filter(item=>!citations.has(item.seq)).slice(-30)]
+        .map(item => '- 群消息 #' + item.seq + ' · ' + item.author + (citations.has(item.seq) ? '（终稿引文）' : ''))
+      if (final && decision.publication?.record) index.push(decision.publication.record)
+      if (final && files.length && !review) index.unshift(fileOnlyNote)
+      const text = index.length ? report + '\n\n**核对记录**\n' + index.join('\n') : report
+      const existing = engine.ledger.byRef('delivery-' + id)
+      if (final && existing && existing.text !== text) {
+        const reason = '已写入群聊的正文和当前核对版本不符，请重新核对。'
+        stalled(session.workspaceId,order.id,job.id,reason)
+        store.closeEngagement(job.id,undefined,undefined,undefined,reason)
+        return
+      }
       const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...[...refs,...inheritedRows].map(item => item.memoryRefs))
       const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs, memoryRefs: deliveredRefs})
       const attachments = files.map(({id, label, version}) => ({id, label, version}))
@@ -2611,7 +2650,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
       if (!readable(prior) || !readable(row)) return unavailable
       const documents = (result:StoredResult) => {
         const files = result.attachments.map(file => notices.attachment(result.id,file.id))
-        const report = result.text.split('**核对记录**')[0]!.trim()
+        const report = reportBody(result.text)
         return [{label:'交付摘要', format:'markdown', content:report}, ...files]
       }
       return compareDelivery(documents(prior),documents(row))

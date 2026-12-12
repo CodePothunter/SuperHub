@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {requestedValues, valueIssues} from '../src/dsh/workspace-revision-values.ts'
+import {publicationValueIssues, requestedValues, valueIssues} from '../src/dsh/workspace-revision-values.ts'
 
 const change = {name:'报告.md', metric:'超时率', value:'8%'}
 const report = (content:string) => ({name:'报告.md',content})
@@ -92,5 +92,76 @@ describe('evidence for a numeric correction', () => {
       '# 假设情景\n超时率为8%。', '## 摘要\n超时率为8%。\n## 正文\n未提供。', '<blockquote>\n超时率为8%。\n</blockquote>',
       '已把超时率修改为8%。', '摘要：超时率为8%。', '<!-- 超时率为8%。 -->',
     ]) expect(check(content),content).toHaveLength(1)
+  })
+})
+
+describe('published corrections', () => {
+  const body = requestedValues('请修改正文，把超时率从7%改为8%。')
+  const current = '抽查 100 个请求，超时率为 8%。'
+  const old = '抽查 100 个请求，超时率为 7%。'
+  const document = requestedValues('修改报告.md 把超时率改为8%')
+  const fileIssue = (final:string) => publicationValueIssues(document,[report(current)],'',final)
+
+  it('keeps the requested body separate from any file, including when both are edited', () => {
+    expect(body).toEqual([{body:true,metric:'超时率',value:'8%'}])
+    expect(requestedValues('把正文中的超时率从7%改为8%')).toEqual(body)
+    expect(document).toEqual([change])
+    expect(requestedValues('请把报告.md中的超时率改为 8%')).toEqual(document)
+    expect(requestedValues('请修改报告.md，把超时率改为8%。请修改正文，把超时率改为8%。')).toEqual([...document,...body])
+    expect(valueIssues(body,[report(current)],old)).toHaveLength(1)
+    expect(valueIssues(body,[report(old)],current)).toEqual([])
+  })
+
+  it('requires both evidence and the published body to state the corrected value', () => {
+    for (const incorrect of [old,'','已附上核查报告。','成功率为 8%。','超时率为18%。','假设超时率为8%。','原超时率为8%。']) {
+      expect(publicationValueIssues(body,[],current,incorrect),incorrect).not.toEqual([])
+      expect(publicationValueIssues(body,[],incorrect,current),incorrect).not.toEqual([])
+    }
+    expect(publicationValueIssues(document,[report(old)],current,current)).not.toEqual([])
+    expect(publicationValueIssues([],[],old,current)).toEqual([])
+  })
+
+  it('permits a file-only summary but blocks a contradictory final, even with valid file evidence', () => {
+    for (const final of ['详见报告.md。','已附报告。错误率为7%。','抽查 7 个请求，报告已附。','原超时率为7%，更新结果详见附件。']) {
+      expect(fileIssue(final),final).toEqual([])
+    }
+    for (const final of [old,'超时率7%。','终稿：7%。','7%','超时率仍是 7%。','报告显示超时率为 7%。',
+      '超时率为 8%。实际超时率为 7%。','摘要：超时率为7%。','# 摘要\n超时率：7%。',
+      '本轮超时率为 7%。','结论是超时率依然为7%。','超时率为7%，如果继续升高需排查。',
+      '超时率更新为7%。','超时率仍然是 7%。','报告.md 中的超时率为 7%。','‘超时率’为 7%。',
+      '超时率已从8%修正为7%。','超时率为7%，目标为8%。','超时率 8% → 7%。','超时率为18%。',
+    ]) expect(fileIssue(final),final).not.toEqual([])
+  })
+
+  it('checks the owner-facing number even when the member agrees and the corrected file is valid', () => {
+    for (const phrase of ['最终超时率为','经核查超时率为','超时率实际为','超时率仅为']) {
+      for (const rate of [7,8]) {
+        const text = phrase + rate + '%。\n[报告](报告.md)'
+        const issues = publicationValueIssues(document,[report('超时率为8%。')],text,text)
+        expect(issues,text).toHaveLength(rate === 8 ? 0 : 1)
+      }
+    }
+  })
+
+  it('flags unresolved numeric statements about the metric even beside a correct assertion', () => {
+    for (const final of [
+      '超时率据另一路径测定为 7%。','超时率另有口径 8%。','7% 对应的指标是超时率。',
+      '超时率为8%。超时率按临时口径算作7%。','超时率另记为 7。',
+    ]) expect(fileIssue(final),final).toHaveLength(1)
+    for (const final of ['超时率详见所附报告。','另有7项统计。超时率见附件。','[报告](报告.md)']) {
+      expect(fileIssue(final),final).toEqual([])
+    }
+  })
+
+  it('uses the current observation in a before/after comparison and allows unrelated numbers', () => {
+    for (const final of [
+      current,'超时率：８％。','超时率 8%，失败率 7%。','超时率为8%（原为7%）。',
+      '超时率已由 7% 更正为 8%。','超时率 7% → 8%。','超时率原为7%，现为8%。',
+      '超时率：7%（修订前）；修订后超时率：8%。','超时率由 7% 修订为 8%。',
+      '此前超时率为7%，当前超时率为8%。','超时率从7%改为8%。','终稿：超时率8%。',
+    ]) {
+      expect(publicationValueIssues(body,[],current,final),final).toEqual([])
+      expect(fileIssue(final),final).toEqual([])
+    }
   })
 })
