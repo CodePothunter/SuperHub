@@ -1614,9 +1614,9 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   describe('当前交付要求：从主人原话到已归档版本', () => {
     // Even a coordinator that always votes to publish cannot waive an owner's requirements.
-    async function start(original:string, promise = original, options: {sqlite?:boolean; agreementReader?:AgreementReader} = {}) {
-      const f = fixture({...options, coordinate:async ({turn,order,source}) => turn === 'member' && order
-        ? {kind:'deliver',final:true,text:source.text} : {kind:'none'}})
+    async function start(original:string, promise = original, options: {sqlite?:boolean; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
+      const f = fixture({...options, coordinate:options.coordinate ?? (async ({turn,order,source}) => turn === 'member' && order
+        ? {kind:'deliver',final:true,text:source.text} : {kind:'none'})})
       const ws = await f.workspace()
       const assign = () => f.route().assign('original',original,undefined,ws.id,undefined,{title:'简报验收',promise},'researcher')
       const {session,delegation:{id}} = assign()
@@ -1625,8 +1625,8 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       const called = (count:number) => wait(()=>expect(f.dsh.count('researcher')).toBe(count))
       await called(1)
       const dir = f.host().workDir(session)
-      const put = (name:string, content:string) => writeFileSync(join(dir,name),content)
-      writeFileSync(join(dir,'实测.png'),readFileSync(new URL('../screenshots/superhub/today.png',import.meta.url)))
+      const put = (name:string, content:string|Buffer) => writeFileSync(join(dir,name),content)
+      put('实测.png',screenshot('today'))
       const send = (text:string) => f.dsh.answer('researcher',text,false)
       const finals = async () => (await notices(f)).data.items.filter(row=>row.orderId===id && row.kind==='report')
       const latest = async (count:number) => {
@@ -1652,12 +1652,181 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         await called(2)
       }
       const follow = (text:string) => f.route().follow('supplement',text,ws.id,id,undefined,undefined,undefined,undefined,true)
-      return {f,session,id,put,send,finals,latest,retry,say,follow,wait,called,generation:()=>f.order(ws,id).generation}
+      const archived = async (notice:OrderResultNotice,label = '报告') => {
+        const file = notice.attachments.find(row=>row.label===label)!
+        const response = await f.call<{attachment:V2Attachment}>('/notices/'+notice.id+'/attachments/'+file.id,undefined,true)
+        expect(response.status).toBe(200)
+        return response.data.attachment
+      }
+      return {f,session,id,put,send,finals,latest,retry,say,follow,wait,called,archived,generation:()=>f.order(ws,id).generation}
     }
+    const screenshot = (name:string) => readFileSync(new URL('../screenshots/superhub/'+name+'.png',import.meta.url))
     const pictured = '# 验收结果\n![现场截图](实测.png)'
     const report = '[报告](报告.md)'
     const summary = '[摘要](摘要.md)'
     const progress = '还在处理中，稍后交稿。'
+
+    describe('修订凭据', () => {
+      const original = '必须提交报告.md'
+      const pair = '必须交付两份文件：报告.md 和 摘要.md'
+      const edit = '请修改报告.md，把超时率从7%改为8%。'
+      const before = '超时率：7%\n样本量：100'
+      const after = '超时率：8%\n样本量：100'
+
+      it.each([
+        ['原样重链',before],
+        ['仅修改无关字段','超时率：7%\n样本量：120'],
+        ['其他指标出现目标值','超时率：7%\n失败率：8%'],
+      ])('指定数字修改不能用“%s”交差',async (_,wrong) => {
+        const t = await start(original)
+        t.put('报告.md',before)
+        t.send(report)
+        const first = await t.latest(1)
+        await t.say(edit)
+        expect(t.generation()).toBe(2)
+        t.put('报告.md',wrong)
+        await t.retry('已把超时率改为8%。'+report,/报告\.md|超时率/,first)
+        expect((await t.archived(first)).content).toBe(before)
+        t.put('报告.md',after)
+        t.send(report)
+        expect((await t.archived(await t.latest(2))).content).toBe(after)
+      })
+
+      it('指定字段已修改，重启重放同一请求仍只有一份新版，旧版仍可查',async () => {
+        const t = await start(original,original,{sqlite:true})
+        t.put('报告.md',before)
+        t.send(report)
+        const first = await t.latest(1)
+        await t.say(edit)
+        t.put('报告.md',after)
+        t.send(report)
+        const second = await t.latest(2)
+        t.f.restart()
+        await t.say(edit)
+        expect(t.generation()).toBe(2)
+        expect((await t.latest(2)).id).toBe(second.id)
+        expect((await t.archived(first)).content).toBe(before)
+        expect((await t.archived(second)).content).toBe(after)
+      })
+
+      it('旧代迟到的正确文件不能替代当代缺失的报告',async () => {
+        const t = await start(original)
+        t.put('报告.md',before)
+        t.send(report)
+        const first = await t.latest(1)
+        await t.say('写得怎么样了？')
+        const old = t.f.dsh.last('researcher')
+        expect(t.generation()).toBe(1)
+        await t.follow(edit)
+        await t.called(3)
+        expect(t.generation()).toBe(2)
+        t.put('报告.md',after)
+        old.sink.finished(old.call.callId,{text:report,status:'completed',toolCalls:0})
+        await t.retry('已查明超时率为8%。',/报告\.md/,first)
+        t.send(report)
+        expect((await t.archived(await t.latest(2))).content).toBe(after)
+      })
+
+      it('点名修改两份文件，重新提交两份但只改报告仍缺摘要',async () => {
+        const t = await start(pair)
+        t.put('报告.md',before)
+        t.put('摘要.md','原摘要')
+        t.send(report+' '+summary)
+        const first = await t.latest(1)
+        await t.say('请修改报告.md 和 摘要.md。')
+        t.put('报告.md',after)
+        await t.retry(report+' '+summary,/摘要/,first)
+        t.put('摘要.md','新摘要')
+        t.send(report+' '+summary)
+        const second = await t.latest(2)
+        expect((await t.archived(second)).content).toBe(after)
+        expect((await t.archived(second,'摘要')).content).toBe('新摘要')
+      })
+
+      it('只替换截图时不能以修改摘要和沿用旧图冒充换图',async () => {
+        const t = await start(pair)
+        t.put('报告.md',pictured)
+        t.put('摘要.md','原摘要')
+        t.send(report+' '+summary)
+        const first = await t.latest(1)
+        await t.say('只替换截图，其余附件沿用。')
+        t.put('摘要.md','改动的摘要')
+        await t.retry(summary,/图/,first)
+        t.put('实测.png',screenshot('workspace'))
+        t.send(report)
+        const second = await t.latest(2)
+        expect((await t.archived(second,'摘要')).content).toBe('原摘要')
+        const updated = await t.archived(second)
+        expect(updated.media).toHaveLength(1)
+        expect(updated.media![0]!.id).not.toBe((await t.archived(first)).media![0]!.id)
+      })
+
+      it.each(['无提案','模型提议一张','同图换名','两张新图却丢掉旧图'])('再补一张截图并保留已有图片（%s）',async variant => {
+        const extra = '再补一张截图，保留已有图片。'
+        const agreementReader:AgreementReader = async ({text}) => text.includes(extra)
+          ? {intent:'supplement',quote:extra,add:{names:[],minFiles:0,images:1}} : undefined
+        const t = await start(original,original,variant === '模型提议一张' ? {agreementReader} : {})
+        t.put('报告.md',pictured)
+        t.send(report)
+        const first = await t.latest(1)
+        const oldImage = (await t.archived(first)).media![0]!.id
+        await t.say(extra)
+        expect(t.generation()).toBe(2)
+        const both = pictured+'\n![补图](补图.png)'
+        if (variant === '同图换名' || variant === '两张新图却丢掉旧图') {
+          t.put('报告.md',both)
+          t.put('补图.png',screenshot(variant === '同图换名' ? 'today' : 'workspace'))
+          if (variant !== '同图换名') t.put('实测.png',screenshot('team'))
+        }
+        await t.retry(report,/图/,first)
+        t.put('实测.png',screenshot('today'))
+        t.put('补图.png',screenshot('workspace'))
+        t.put('报告.md',both)
+        t.send(report)
+        const media = (await t.archived(await t.latest(2))).media!
+        expect(new Set(media.map(asset=>asset.id)).size).toBe(2)
+        expect(media.map(asset=>asset.id)).toContain(oldImage)
+      })
+
+      it('模型仅截取引号内命令时，转述不能触发改稿',async () => {
+        const quote = '上条写的是“请重新修订”。'
+        const agreementReader:AgreementReader = async ({text}) => text.includes(quote)
+          ? {intent:'revise',quote:'请重新修订'} : undefined
+        const t = await start('提供简报正文',undefined,{agreementReader})
+        t.send('第一版简报：全部通过。')
+        const first = await t.latest(1)
+        await t.say(quote)
+        expect(t.generation()).toBe(1)
+        expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+      })
+
+      it('模型凭空要求五文件六张图，精简正文即可正常交付',async () => {
+        const shorten = '请精简正文。'
+        const agreementReader:AgreementReader = async ({text}) => text.includes(shorten)
+          ? {intent:'revise',quote:shorten,add:{names:[],minFiles:5,images:6}} : undefined
+        const t = await start('提供简报正文',undefined,{agreementReader})
+        t.send('第一版简报：现场完成了五项检查，所有项目均符合验收标准。')
+        const first = await t.latest(1)
+        await t.say(shorten)
+        t.send('五项检查全部达标。')
+        await t.wait(async ()=>expect(t.f.dsh.count('researcher')>2 || (await t.finals()).length===2).toBe(true))
+        expect(t.f.dsh.count('researcher')).toBe(2)
+        expect((await t.latest(2)).previous).toBe(first.id)
+      })
+
+      it.each(['我还在核查数据，完成后会把报告发给你。','尚未开始撰写，明天再交。',progress])('协调器编造验收结论不能把“%s”当成果',async status => {
+        const t = await start('提供简报正文',undefined,{coordinate:async ({turn,order,source}) => turn === 'member' && order
+          ? {kind:'deliver',final:true,text:source.text===status ? '验收结论：五项全部达标。' : source.text} : {kind:'none'}})
+        t.send('第一版简报：四项达标。')
+        const first = await t.latest(1)
+        await t.say('请重新修订并再次交给我')
+        t.send(status)
+        await t.wait(async ()=>expect((await t.f.view(t.session)).data.messages.some(row=>row.text.includes(status))).toBe(true))
+        await t.wait(()=>expect(t.f.store().pendingEngagement()).toEqual([]))
+        expect(t.generation()).toBe(2)
+        expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+      })
+    })
 
     it('模型从非固定句式识别群内改稿，重放同一条主人消息只产生一个新版', async () => {
       const edit = '末段挪到开头，整篇交回来。'
