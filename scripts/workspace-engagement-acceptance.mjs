@@ -19,6 +19,7 @@ const formatReport = '已复核回报格式。'
 const ownerAnswer = '活动从九点到十一点，用第二会议室。'
 const exhibit = ['核对来源甲', '核对来源乙', '核对来源丙']
 const answers = ['甲来源已核对', '乙来源已核对', '丙来源已核对']
+const missingFile = '必须提交一份名为报告.md的验收文件'
 const draft = '请依次核对甲乙丙三份来源，全部核对后给我一个汇总。'
 
 export function apply(ctx) {
@@ -53,6 +54,9 @@ function fixture({messages, sessionId}) {
       return JSON.stringify({kind: 'continue', sourceSeq: original.seq, text: exhibit[0], memberIds: [researcher.id],
         title: '核对三份来源', promise: '提供三份来源的核对结论', reporting: 'final'})
     }
+    if (turn === 'member' && order?.promise === missingFile) {
+      return JSON.stringify({kind:'deliver', final:true, text:'终稿，报告已附上。'})
+    }
     if (turn === 'member' && order) {
       const index = answers.findIndex(answer => source.text.includes(answer))
       if (index >= 0 && index < answers.length - 1) return JSON.stringify({kind: 'continue', text: exhibit[index + 1], memberIds: [researcher.id]})
@@ -60,6 +64,7 @@ function fixture({messages, sessionId}) {
     }
     return '{"kind":"none"}'
   }
+  if (prompt.includes('你（研究员）') && prompt.includes(missingFile)) return '工单回报\n[报告](报告.md)'
   const latest = prompt.split(/\n#\d+ /).at(-1) ?? ''
   if (prompt.includes('你（研究员）') && latest.includes(memberPrompt)) {
     return latest.includes(formatRequest) ? `${memberReport}\n\n@谋士 复核回报格式。` : memberReport
@@ -208,6 +213,15 @@ async function run() {
       assert.deepEqual((await api('/v2/owner-actions')).items, [])
       console.log('PASS 隔离看板回退和重新升级，交付保持唯一')
     }
+
+    const {order} = await api('/v2/workspaces/' + workspace.id + '/orders', {
+      title:'核对文件交付', staffId:'researcher', promise:missingFile,
+    })
+    const check = () => api(groups + '/' + order.sessionId)
+    await until(async () => (await check()).messages.some(row => row.text.includes('交付待补齐')), '宿主拦截零附件终稿')
+    assert.ok((await check()).messages.some(row => row.deliveryIssues?.some(issue => issue.includes('报告.md'))))
+    assert.ok(!(await api('/v2/notices')).items.some(row => row.orderId === order.id && row.kind === 'report'))
+    console.log('PASS 协调模型误报已附文件，宿主拦截空链接并交回补齐')
   } finally {
     await host.dispose()
   }

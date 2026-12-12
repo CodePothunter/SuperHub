@@ -1174,8 +1174,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
   }
 
   function deliveryWords(order: V2Delegation) {
-    const original = order.hasOriginal && order.generation === 1 ? store.orderOriginal(order.workspaceId, order.id).text : ''
-    return original + '\n' + order.promise
+    if (order.hasOriginal && order.generation === 1) {
+      try { return store.orderOriginal(order.workspaceId, order.id).text + '\n' + order.promise }
+      catch { /* older orders may only carry the promise */ }
+    }
+    return order.promise
   }
 
   function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision) {
@@ -1269,9 +1272,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       // Only the liaison's own question can repeat an unreadable-result obstacle; the host's quota and loop questions stand.
       const modelAsk = decision.kind === 'ask' ? decision : undefined
       const selected = new Set(engine.members().map(member => member.id))
-      const busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
+      let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && !pending.length) {
         const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+        // Freeze the selected messages before awaiting review or persisting the decision for replay.
+        decision.evidenceSeqs = refs.map(row => row.seq)
         if (!issues.length && files.length && review) {
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
@@ -1284,6 +1289,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
           }
           if (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq() ||
             !engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) || !memoryReadable(readRefs, liaisonReader(session.workspaceId))) return
+          busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
         }
         if (issues.length) {
           const text = '交付待补齐：' + issues.slice(0, 8).join('；')
@@ -1387,7 +1393,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         return
       }
       const index = refs.slice(-30).map(item => '- 群消息 #' + item.seq + ' · ' + item.author)
-      const summary = final && files.length && !review ? '〔仅核对文件，未独立审查内容〕\n' + report : report
+      const summary = final && files.length && !review ? report + '\n〔仅核对文件，未独立审查内容〕' : report
       const text = index.length ? summary + '\n\n**核对记录**\n' + index.join('\n') : summary
       const deliveredRefs = mergeMemoryRefs(decision.memoryRefs, ...refs.map(item => item.memoryRefs))
       const delivered = engine.note({speaker: 'liaison', text, workOrderId: order.id, ref: 'delivery-' + id, experienceRefs:decision.experienceRefs, memoryRefs: deliveredRefs})
