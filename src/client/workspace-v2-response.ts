@@ -33,8 +33,19 @@ function workspace(value: unknown): value is V2Workspace {
 export function workDirectory(value: unknown): value is V2WorkDirectory {
   return record(value) && Object.hasOwn(DIRECTORY_SOURCE_LABEL, String(value.source)) && optionalText(value.path)
 }
+function agreement(value:unknown) {
+  if (value===undefined) return true
+  if (!record(value) || !Number.isSafeInteger(value.version) || !Number.isSafeInteger(value.minFiles)
+    || !Number.isSafeInteger(value.images) || !Array.isArray(value.names) || !value.names.every(s=>typeof s==='string')) return false
+  const c=value.comparison
+  return c===undefined || record(c) && Array.isArray(c.subjects) && c.subjects.every(row=>record(row) && strings(row,'name','id')) &&
+    Number.isSafeInteger(c.perSubject) && record(c.sources) && Object.values(c.sources).every(row=>record(row) && Number.isSafeInteger(row.version)) &&
+    record(c.pending) && Object.values(c.pending).every(s=>typeof s==='string') && optionalText(c.focus) &&
+    (c.deadline===undefined || record(c.deadline) && strings(c.deadline,'due','local','timeZone','at'))
+}
+
 function delegation(value: unknown): value is V2Delegation {
-  return record(value) && strings(value, 'id', 'workspaceId', 'title', 'owner', 'promise', 'boundary', 'createdAt') && optionalText(value.nextCheckAt)
+  return record(value) && strings(value, 'id', 'workspaceId', 'title', 'owner', 'promise', 'boundary', 'createdAt') && optionalText(value.nextCheckAt) && agreement(value.agreement)
     && typeof value.status === 'string' && ['accepted', 'active', 'waiting', 'closed', 'done'].includes(value.status)
     && optionalText(value.completedAt) && optionalText(value.completedFrom) && optionalText(value.sessionDeletedAt)
     && (value.deletedHistorySessions === undefined || Array.isArray(value.deletedHistorySessions)
@@ -241,6 +252,12 @@ export function isApprovalList(value: Scoped): value is Scoped & {approvals: App
       && strings(row, 'workspaceId', 'workspaceName', 'orderId', 'orderTitle', 'at') && Array.isArray(row.gaps) && row.gaps.every(gap => typeof gap === 'string')))
 }
 
+export function isAgreementSource(value:unknown,resource:string):value is Scoped & {version:number;quotes:Record<string,string>} {
+  return record(value) && typeof value.scope==='string' && typeof value.workspaceId==='string' && typeof value.orderId==='string'
+    && sameOrderPath(resource,value.workspaceId,value.orderId,'/agreement') && Number.isSafeInteger(value.version)
+    && record(value.quotes) && Object.values(value.quotes).every(s=>typeof s==='string')
+}
+
 export function isOrderOriginal(value: unknown, resource: string): value is Scoped & {workspaceId:string;orderId:string;original:V2OrderOriginal} {
   return record(value) && typeof value.scope === 'string' && typeof value.workspaceId === 'string' && typeof value.orderId === 'string'
     && sameOrderPath(resource,value.workspaceId,value.orderId,'/original') && record(value.original)
@@ -282,7 +299,7 @@ export function isResultNotice(value: unknown): value is OrderResultNotice {
     typeof row.orderTitle === 'string' && typeof row.at === 'string' && typeof row.version === 'string' && typeof row.read === 'boolean' &&
     ['report','partial','weekly'].includes(row.kind ?? '') && Array.isArray(row.attachments) && (row.orderDone === undefined || row.orderDone === true) &&
     (row.delivery === undefined || Number.isSafeInteger(row.delivery) && row.delivery > 0) &&
-    (row.canRevise === undefined || row.canRevise === true) &&
+    agreement(row.agreement) && (row.canRevise === undefined || row.canRevise === true) &&
     [row.previous, row.supersededBy, row.traceId, row.orderDeletedAt, row.sessionDeletedAt].every(value => value === undefined || typeof value === 'string') &&
     row.attachments.every(ref => !!ref && typeof ref.id === 'string' && typeof ref.label === 'string' && typeof ref.version === 'string')
 }

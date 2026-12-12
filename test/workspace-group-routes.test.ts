@@ -1660,7 +1660,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   describe('当前交付要求：从主人原话到已归档版本', () => {
     // Even a coordinator that always votes to publish cannot waive an owner's requirements.
-    async function start(original:string, promise = original, options: {sqlite?:boolean; judge?:CommandIntent; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
+    async function start(original:string, promise = original, options: {sqlite?:boolean; now?:()=>Date; judge?:CommandIntent; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
       const f = fixture({...options, coordinate:options.coordinate ?? (async ({turn,order,source}) => turn === 'member' && order
         ? {kind:'deliver',final:true,text:source.text} : {kind:'none'})})
       const ws = await f.workspace()
@@ -1711,6 +1711,91 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     const report = '[报告](报告.md)'
     const summary = '[摘要](摘要.md)'
     const progress = '还在处理中，稍后交稿。'
+
+    describe('比较对象条件', () => {
+      it.each(['group','result','follow'])('替换 C 时仅 D 缺图，三张来自 A 不能交付，旧交付保留原对象 %s', async entry=>{
+        const request='A、B、C 换成 A、B、D。'
+        const t=await start('比较 A、B、C，每家一张实测截图。请提交报告.md。','比较三家',{sqlite:entry==='result',
+          agreementReader:async ({text})=>({intent:'revise',quote:text,add:{names:['臆想.md'],minFiles:20,images:8}})})
+        t.put('b.png',screenshot('team'))
+        t.put('c.png',screenshot('mobile'))
+        const a='## A\n![现场](实测.png)',b='## B\n![现场](b.png)',c='## C\n![现场](c.png)'
+        const original=[a,b,c].join('\n')
+        t.put('报告.md',original)
+        t.send(report)
+        const prior=await t.latest(1)
+        if (entry==='group') await t.say(request)
+        else if (entry==='result') expect((await t.f.call('/notices/'+prior.id+'/revise',{requestId:'edit',text:request},true)).status).toBe(200)
+        else await t.follow(request)
+        await t.called(2)
+        const content=()=>t.f.store().agreement(t.f.store().delegation(t.session.workspaceId,t.id)).criteria
+        const requirements=content()
+        expect(requirements.comparison?.subjects.map(s=>s.name)).toEqual(['A','B','D'])
+        expect(requirements.names).toEqual(['报告.md'])
+        const info=await t.f.call<{quotes:Record<string,string>}>('/'+t.session.workspaceId+'/orders/'+t.id+'/agreement')
+        expect(info.status).toBe(200)
+        expect(info.data.quotes.images).toContain('每家一张')
+        expect(info.data.quotes.subjects).toContain('A、B、D')
+        t.put('报告.md',original.replaceAll('## B','## A').replaceAll('## C','## A'))
+        await t.retry(report,/「D」缺/,prior)
+        t.put('报告.md',original+'\n新的结论。')
+        await t.retry(report,/「D」缺/,prior)
+        t.put('报告.md',original.replace('## C','## D'))
+        t.send(report)
+        await t.latest(2)
+        t.f.restart()
+        expect(content()).toEqual(requirements)
+        expect((await t.finals()).map(n=>n.agreement?.comparison?.subjects.map(s=>s.name))).toEqual([['A','B','D'],['A','B','C']])
+      })
+
+      it('冲突只澄清截图，已撤销的权限不因改期有歧义而恢复', async ()=>{
+        const t=await start('比较三家，每家一张实测截图。')
+        await t.say('撤销授权，改期到明天，合计两张，重点看定价。')
+        const current=()=>t.f.store().agreement(t.f.store().delegation(t.session.workspaceId,t.id))
+        expect(current().permission).toBe('read-only')
+        expect(current().criteria.comparison).toMatchObject({focus:'定价',pending:{images:expect.any(String),deadline:expect.any(String)}})
+        t.send('已收集公开信息。')
+        await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toContain('合计张数'))
+        t.f.restart()
+        expect(current().permission).toBe('read-only')
+        expect(await t.finals()).toEqual([])
+      })
+
+      it.each([false,true])('缺少账号时仅在公开材料不足以核对必要结论时请主人决定 blocked=%s',async blocked=>{
+        const t=await start('比较三家，每家一张实测截图。',undefined,{coordinate:async ({turn})=>turn==='member'
+          ?{kind:'ask',text:'请提供登录账号和密码。'}:{kind:'none'}})
+        t.send(blocked?'第三家必须登录，公开资料无法核实定价。':'第三家需登录，仍可查阅公开材料，不影响必要结论。')
+        if (blocked) {
+          await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toContain('请勿发送'))
+        } else {
+          await t.called(2)
+          expect(t.f.dsh.last('researcher').call.prompt).toContain('先用公开材料继续')
+          expect(t.f.store().ownerActions(t.session.id,t.id)).toEqual([])
+        }
+      })
+
+      it.each([false,true])('明天下午三点以主人交办时为准，改看三家不改变期限或授权 sqlite=%s',async sqlite=>{
+        let at='2026-12-31T15:59:00.000Z'
+        const t=await start('明天下午三点前比较两家，每家一张实测截图。','研究竞品',{sqlite,now:()=>new Date(at)})
+        at='2026-12-31T16:02:00.000Z'
+        const order=()=>t.f.store().delegation(t.session.workspaceId,t.id)
+        const read=()=>t.f.store().agreement(order())
+        const first=read()
+        expect(first.criteria.comparison?.deadline?.due).toBe('2027-01-01T07:00:00.000Z')
+        const request='改看三家，重点看定价，其余不变。'
+        await t.say(request)
+        expect(read().criteria.comparison?.subjects).toHaveLength(3)
+        expect(read().criteria.comparison?.focus).toBe('定价')
+        expect(read().criteria.comparison?.deadline).toEqual(first.criteria.comparison?.deadline)
+        expect(read().permission).toBe(first.permission)
+        const latest=read()
+        t.f.restart()
+        expect(read()).toEqual(latest)
+        const retry=await t.f.say(t.session,'@研究员 改看五家。',{requestId:'edit',workOrderId:t.id})
+        expect(retry.status).toBe(409)
+        expect(read()).toEqual(latest)
+      })
+    })
 
     describe('报告修订定位', () => {
       const name = '接入复测报告.md'
@@ -2257,7 +2342,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect((await t.f.call<{text:string}>('/notices/'+second.id,undefined,true)).data.text).toContain(conclusion)
       })
 
-      it.each(['取消摘要.md，请重新提交报告.md。','取消摘要.md，报告.md保持原样，请重新提交报告.md。',
+      it.each(['取消摘要并要求原报告照旧。','取消摘要.md，请重新提交报告.md。','取消摘要.md，报告.md保持原样，请重新提交报告.md。',
         '删除摘要.md，请重新提交报告.md。'])('仅撤下摘要即可交付上版报告：%s',async text => {
         const t = await start(pair)
         t.put('报告.md',before)

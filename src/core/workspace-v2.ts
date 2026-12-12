@@ -61,6 +61,8 @@ export interface V2DirectorySuggestions { parent: string; home: string; entries:
 export interface V2DirectoryWait { workOrderId?: string; sessionId: string; title: string }
 
 export interface DeliveryAgreementView {
+  comparison?: import('./workspace-comparison.ts').Comparison
+  forbiddenNames?:string[]
   version: number
   minFiles: number
   names: string[]

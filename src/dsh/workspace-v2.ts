@@ -1,3 +1,4 @@
+import {comparisonAccess} from './workspace-comparison.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
@@ -225,6 +226,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
   const flights = new Map<string, InFlight>()
   let disposed = false
   const current = () => { if (disposed) workspaceError(409, '工作区运行环境已切换，请重新打开') }
+  store.configureAgreementClock(timeZone,now)
   const followup = new WorkspaceFollowup(store, read, current, timeZone, now, order => {
     const token = activeMember(order.workspaceId,order.staffId).token
     return source.staffSources?.(store.traceBinding(store.session(order.workspaceId,order.sessionId)),order.id,token) ?? new Set<string>()
@@ -236,6 +238,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
 
   async function readAgreement(order:V2Delegation, text:string, phase?:'initial'|'revision'):Promise<Reading|undefined> {
     if (!agreementReader || phase !== 'initial' && requestsReadOnly(text) || !text.trim() || text.length > 64_000 || orderEnded(order) || order.paused) return
+    const stamp={at:(now?.() ?? new Date()).toISOString(),timeZone}
     const {token,published} = store.agreementContext(order)
     const proposal = groundedProposal(text,await agreementReader({text, generation:order.generation, phase:phase ?? (published ? 'published' : 'active')},
       reviews.signal).catch(() => undefined))
@@ -244,7 +247,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       unsupportedRemoval(store.agreement(order).criteria,text,proposal))) {
       return workspaceError(409,'请说明是查询进展还是修改交付要求，并指出需要变更的内容。')
     }
-    return {token,proposal}
+    return {token,proposal,stamp}
   }
   const reviewing = new Set<string>()
   function submitLearning(signal: Parameters<ExperienceLearning['settle']>[0], deferred: boolean) {
@@ -1538,6 +1541,16 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       }
       // Only the liaison's own question can repeat an unreadable-result obstacle; the host's quota and loop questions stand.
       decision = structuredClone(decision)
+      const comparison=order && store.agreement(order).criteria.comparison
+      if (comparison && order && job.turn==='member') {
+        const pending=Object.values(comparison.pending)
+        if (pending.length && (decision.kind==='ask' || decision.kind==='deliver' && decision.final!==false)) {
+          decision={kind:'ask',text:pending.join(' ')}
+        } else if (decision.kind==='ask') {
+          const access=comparisonAccess(comparison,decision.text??'',sourceLine.text)
+          if (access) decision=access.kind==='ask'?access:{...access,memberIds:[line.speakerId]}
+        }
+      }
       const modelAsk = decision.kind === 'ask' ? decision : undefined
       const selected = new Set(engine.members().map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
@@ -1680,7 +1693,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       // 协调读过带个人记忆的行时，它写的标题和承诺可能转述了私事：改用主人原话起简介（④，简介会成为群公告）。
       const ownerBrief = memoryRefs.length && ownerSource ? interimOrderBrief(ownerSource.text) : undefined
       const intake = !job.orderId && ownerSource && job.turn === 'liaison' && decision.kind === 'continue' &&
-        decision.title && decision.promise ? {source: ownerSource.seq, text: ownerSource.text, title: (ownerBrief?.title ?? decision.title).slice(0, 500),
+        decision.title && decision.promise ? {source: ownerSource.seq, at:ownerSource.at, text: ownerSource.text, title: (ownerBrief?.title ?? decision.title).slice(0, 500),
           promise: (ownerBrief?.promise ?? decision.promise).slice(0, 8000), reporting: decision.reporting ?? 'final' as const} : undefined
       const initial = intake && agreementReader ?
         await agreementReader({text:intake.text, generation:1, phase:'initial'},reviews.signal).catch(() => undefined) : undefined
@@ -1726,7 +1739,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       const revised = order && ownerSource?.requestId && !store.groupQuery(ownerSource.requestId) && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
       if (constraints?.length) decision.claimConstraints=constraints
       const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake && {...intake,initial}, answer, revised,
-        job.turn === 'owner' && line.speakerId === OWNER_ID && line.kind === 'message' ? line.text : undefined)
+        job.turn === 'owner' && line.speakerId === OWNER_ID && line.kind === 'message' ? line.text : undefined,line.at)
       if (!recorded) return
       if (recorded.generation !== job.generation && job.orderId) engine.stopOrder(job.orderId, '主人更新了交办范围，按新约定继续。')
       routed = recorded
@@ -3265,6 +3278,19 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
         }))
         const personalWorkspaceId = store.personalWorkspaceId()
         return ok({...view, directories, ...(personalWorkspaceId && {personalWorkspaceId})})
+      }
+      if (child === 'delegations' && childId && action === 'agreement' && seg.length === 6) {
+        const order=store.delegation(workspaceId,childId)
+        const session=store.session(workspaceId,order.sessionId)
+        const engine=roster(session) && groups ? await groupEngine(session) : undefined
+        store.assertActiveTrace(session,engine?.traceId)
+        const words=engine?.ledger.all().flatMap<{text:string;ref?:string}>(row=>{
+          if (row.workOrderId!==childId || row.kind!=='message') return []
+          if (row.speakerId===OWNER_ID && row.requestId) return [{text:row.text}]
+          if (row.speakerId===LIAISON_MEMBER_ID && row.quote && row.ref) return [{text:row.quote.text,ref:row.ref}]
+          return []
+        })
+        return ok({workspaceId,orderId:childId,...store.comparisonSources(store.delegation(workspaceId,childId),words??[])})
       }
       if (child === 'delegations' && childId && action === 'original' && seg.length === 6) {
         return ok({workspaceId,orderId:childId,original:store.orderOriginal(workspaceId,childId)})

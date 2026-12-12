@@ -14,7 +14,8 @@ export interface StoredResult extends Omit<OrderResultNotice, 'orderTitle' | 'wo
    * ④：这份回报用到的个人记忆版本（从来源群行复制，交付汇总按输入合并）。主人看通知不过滤；被拼进别的回合时按那一轮的读者现查。
    * 只在服务端使用，不进通知视图。
    */
-  memoryRefs?: MemoryRef[] }
+  memoryRefs?: MemoryRef[]
+  agreementVersion?: number }
 
 export const fileVersion = (file: Pick<V2Attachment, 'format' | 'content' | 'media'>) => workspaceFingerprint(file.media?.length
   ? [file.format, file.content, file.media.map(({href, id, type}) => [href, id, type])]
@@ -123,14 +124,16 @@ export class WorkspaceResultNotices {
     private readonly groups?: GroupResultSource,
     private readonly recorded?: (result: StoredResult) => void) {}
 
-  private present({text, requestId, incomplete: _incomplete, memoryRefs: _memory, ...notice}: StoredResult): OrderResultNotice {
+  private present(result: StoredResult): OrderResultNotice {
+    const {text,requestId,incomplete:_incomplete,memoryRefs:_memory,agreementVersion:_version,...notice}=result
     const order = this.store.reference(notice.workspaceId, 'order', notice.orderId)
     const session = this.store.reference(notice.workspaceId, 'session', notice.sessionId)
     const workspaceName = this.store.workspace(notice.workspaceId).name
     const generation = finalGeneration({...notice, text, requestId})
     const canRevise = generation && order && !order.deletedAt && session && !session.deletedAt &&
       this.store.revisable(notice.workspaceId, notice.orderId, notice.sessionId, notice.traceId, generation)
-    return {...notice, ...canRevise && {canRevise:true as const}, orderTitle:order?.title ?? '原工单', workspaceName, ...(order?.status === 'done' && {orderDone: true as const}),
+    const agreement=result.agreementVersion && order && session && !order.deletedAt && !session.deletedAt && this.store.publishedAgreement(result)
+    return {...notice, ...agreement && {agreement}, ...canRevise && {canRevise:true as const}, orderTitle:order?.title ?? '原工单', workspaceName, ...(order?.status === 'done' && {orderDone: true as const}),
       ...(order?.deletedAt && {orderDeletedAt: order.deletedAt}), ...(session?.deletedAt && {sessionDeletedAt: session.deletedAt})}
   }
 

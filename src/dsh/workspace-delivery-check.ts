@@ -1,3 +1,5 @@
+import type {Comparison} from '../core/workspace-comparison.ts'
+import {comparisonIssues} from './workspace-comparison.ts'
 import {basename} from 'node:path'
 import type {GroupAttachment, GroupLine} from './workspace-group-ledger.ts'
 import {readKeptGroupFile} from './workspace-group-files.ts'
@@ -5,6 +7,8 @@ import {readDocumentMedia} from './workspace-document-media.ts'
 import type {V2Attachment} from '../core/workspace-v2.ts'
 
 export interface DeliveryRequirements {
+  comparison?:Comparison
+  forbiddenNames?:string[]
   names: string[]
   minFiles: number
   images: number
@@ -179,6 +183,7 @@ export function checkDelivery(root: string, dir: string, terms: string | Deliver
     names.add(basename(file.path))
     files.push({id, label:file.name, version, ...saved})
   }
+  for (const name of required.forbiddenNames??[]) if (names.has(name)) issues.add('请移除主人已要求删除的「'+name+'」。')
   for (const name of requiredNames) if (!names.has(name)) issues.add('缺少约定文件「' + name + '」，请提交可读文件并链接。')
   if (minFiles > files.length && minFiles > requiredNames.size) {
     issues.add(minFiles === 1 ? '缺少约定的可读文件，请提交文件并链接。'
@@ -186,6 +191,7 @@ export function checkDelivery(root: string, dir: string, terms: string | Deliver
   }
   const images = new Set(files.flatMap(file => file.media?.map(asset => asset.id) ?? []))
   if (minImages > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (minImages - images.size) + ' 张可读的本地图片。')
+  if (required.comparison) for (const issue of comparisonIssues(required.comparison,files)) issues.add(issue)
   if (ownerChecks.some(check => /(?:附上|提供|包含|带上|提交)可复现实验/.test(check))) {
     // This checks the presence of materials only. Never run a command from a document.
     const sources = files.length ? files.map(file => file.content) : lines.map(line => line.text)

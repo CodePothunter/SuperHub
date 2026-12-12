@@ -1,3 +1,4 @@
+import {comparisonSummary,type Comparison,type ComparisonField} from '../core/workspace-comparison.ts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { orderEnded, workspaceArchived, type V2Acceptance, type V2Attachment, type V2Delegation, type V2Session, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
 import { recommendWorkspaceIcon } from '../core/workspace-icons.ts'
@@ -11,7 +12,7 @@ import { CreateSpace, EditSpace, ManageWorkspaces } from './workspace-management
 import hubEmblem from './artwork/hub-fold.webp'
 import { clearV2PrivateCache, resourceQuery, segment, useV2Read, useV2Write, V2Client, V2_ROOT } from './workspace-v2-api.ts'
 import { ArchivedWorkspace, delegationState, Issue, readableTime, sessionKind, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
-import { isOrderOriginal, isWorkspaceIndex, isWorkspaceOrder, isWorkspaceView } from './workspace-v2-response.ts'
+import { isAgreementSource, isOrderOriginal, isWorkspaceIndex, isWorkspaceOrder, isWorkspaceView } from './workspace-v2-response.ts'
 import { ConversationBoard, Transcript } from './workspace-v2-talk.tsx'
 import { HistoryHome, HistoryPanel, TransferDialog } from './workspace-history.tsx'
 import { WorkspaceLiaison } from './workspace-liaison.tsx'
@@ -773,6 +774,23 @@ export function WorkOrderPage({ job, view, base, message, trace, back, open, ope
   </section>
 }
 
+function ComparisonDetails({comparison:c,version,owner,path}:{comparison:Comparison;version:number;owner:string;path:string}) {
+  const [opened,setOpened]=useState(false)
+  const query=useV2Read(opened?path:undefined,isAgreementSource)
+  const labels:Record<ComparisonField,string>={subjects:'比较对象',images:'逐家截图',total:'总张数',deadline:'交付期限',budget:'预算',minimum:'每家最低成本',focus:'重点',access:'材料范围'}
+  return <details className="v2-original v2-order-original" onToggle={event=>setOpened(event.currentTarget.open)}>
+    <summary>{comparisonSummary(c,owner)}{Object.keys(c.pending).length>0 && '有待确认项。'}</summary>
+    {Object.values(c.pending).map(text=><p key={text}>待确认 · {text}</p>)}
+    <p>{c.subjects.map(s=>s.name+(s.exempt?'（免图）':c.perSubject?'（'+c.perSubject+' 张）':'')).join('、')}</p>
+    {Object.entries(c.sources).map(([key,ref])=><p key={key}>
+      {ref.version===version?(version===1?'初始':'变更'):'保留'} · {labels[key as ComparisonField]} · 第 {ref.version} 版
+      {query.data?.version===version && query.data.quotes[key] && <q>{query.data.quotes[key]}</q>}
+    </p>)}
+    <Issue text={query.error} retry={query.refresh}/>
+    <small>核对归档文件中对应标题或列表项下的图片引用、可读性和重复内容。图片是否真实反映该对象仍需人工核实。预算和期限不授予付费或登录权限。</small>
+  </details>
+}
+
 function OrderInfo({ job, view, base, open, openLiaisonSource, popup, changed, deleted }: {
   job: V2Delegation; view: V2WorkspaceView; base: string; open: (id: string, message?: string, trace?: string) => void;
   popup: (value: Popup) => void; changed: () => Promise<void>; deleted: () => void
@@ -789,11 +807,14 @@ function OrderInfo({ job, view, base, open, openLiaisonSource, popup, changed, d
   const directory = gated ? view.directories?.[job.id] : undefined
   return <div className="v2-order-details">
     <section aria-label="工单约定"><h3>工单约定</h3>
+      {job.agreement?.comparison && <ComparisonDetails key={job.agreement.version} comparison={job.agreement.comparison}
+        version={job.agreement.version} owner={job.owner} path={base+'/orders/'+segment(job.id)+'/agreement'}/>}
       <dl className="v2-card v2-ledger">{[['负责人', job.owner], ['承诺结果', job.promise],
         ...(job.agreement ? [['交付材料', '约定第 ' + job.agreement.version + ' 版 · ' + ([
           job.agreement.minFiles && '至少 ' + job.agreement.minFiles + ' 份文件',
           job.agreement.names.length && job.agreement.names.join('、'),
           job.agreement.images && '至少 ' + job.agreement.images + ' 张配图',
+          job.agreement.comparison?.perSubject && '按比较对象核对截图',
         ].filter(Boolean).join('，') || '未指定必交文件或配图')]] : []),
         ['状态', delegationState(job)],
         ...(job.status === 'closed' ? [['关闭原因', job.reason]] : job.status === 'done' ? [['完成时间', (job.completedAt ? readableTime(job.completedAt) : '')
