@@ -64,7 +64,7 @@ export interface GateObserver { approval?(waiting: boolean): void }
 /** What the hook sends: the tool's PreToolUse input plus the turn token. */
 export interface GateRequest { token?: unknown; tool_name?: unknown; tool_input?: unknown; cwd?: unknown; session_id?: unknown; tool_use_id?: unknown }
 export interface GateAnswer { decision: 'allow' | 'deny'; reason: string }
-export interface GateOrder { project?: string; projectWrite?: string; revision?: number; permission?: V2CodingPermission; title: string; promise: string; original?: string }
+export interface GateOrder { generation?: number; project?: string; projectWrite?: string; revision?: number; permission?: V2CodingPermission; title: string; promise: string; original?: string }
 export interface ReviewInput { title: string; promise: string; original: string; command: string; cwd: string; tool: GateTool; risk: string }
 export interface ReviewVerdict { decision: 'allow' | 'deny'; reason: string }
 export type Reviewer = (input: ReviewInput, signal: AbortSignal) => Promise<ReviewVerdict>
@@ -319,6 +319,11 @@ export class CodingGate {
       } catch (error) { this.options.logger?.warn('命令把关记录写入失败：%s', String(error)) }
       return {decision: allow ? 'allow' : 'deny', reason: toTool}
     }
+    // The same decision must still apply to this version of the order both
+    // when a reminder is projected and when the native call resumes.
+    const matches = (latest: GateOrder | undefined) => latest?.generation === order?.generation &&
+      latest?.revision === order?.revision && codingPermission(latest) === tier &&
+      latest?.project === order?.project && latest?.projectWrite === order?.projectWrite
     const refuseExecution = (recheck = true) => {
       const reason = this.options.executionRefusal?.(turn)
       if (reason) return finish('rejected', 'gate', reason, 'SuperHub：' + reason + '，本次工具调用没有执行。' + carryOn)
@@ -334,7 +339,7 @@ export class CodingGate {
             const note = tier === 'report-only' ? REPORT_SCOPE : READ_ONLY_SCOPE
             const reader = turn.tool === 'claude-code' ? ['Read','Glob','Grep'] : ['read_file','list_dir','grep_files']
             if (!reader.includes(toolName)) return finish('rejected', 'policy', note, note)
-          } else if (current !== tier || latest?.revision !== order?.revision) return finish('rejected','policy','审批期间命令档位已变化','工单权限已变化，请按当前权限重新提交。')
+          } else if (!matches(latest)) return finish('rejected','policy','审批期间工单或权限已变化','工单或权限已变化，请按当前权限重新提交。')
         } catch { return finish('gate-unavailable','gate','工单不可用','工单不可用，工具未执行。') }
       }
     }
@@ -371,7 +376,8 @@ export class CodingGate {
     const approvalMinutes = minutes(this.approvalMs)
     if (remaining <= 0) return finish('expired', 'gate', [fallback, '审批窗口已到期'].filter(Boolean).join('；'), 'SuperHub：这条命令的审批已过期。' + carryOn)
     const id = 'a-' + randomUUID()
-    const live = () => this.turns.get(token) === entry && !this.options.executionRefusal?.(turn)
+    const live = () => this.turns.get(token) === entry && !this.options.executionRefusal?.(turn) &&
+      (!turn.orderId || matches(this.options.order(turn.workspaceId,turn.orderId)))
     let outcome: ApprovalOutcome
     const waiting = (on: boolean) => { try { entry.observer?.approval?.(on) } catch (error) { this.options.logger?.warn('命令把关的等待提示出错：%s', String(error)) } }
     waiting(true)

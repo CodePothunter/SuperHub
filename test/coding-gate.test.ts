@@ -30,12 +30,12 @@ function setup(options: {tier?: V2CodingPermission; review?: Reviewer; timeoutMi
   writeFileSync(hookScript, '')
   const asked: PendingCommand[] = []
   const approvals = commandApprovals(host, () => undefined, {timeoutMinutes: options.timeoutMinutes ?? 30, onRequest: row => asked.push(row)})
-  const state = {tier: options.tier as V2CodingPermission | undefined, missing: options.missing ?? false}
+  const state = {tier: options.tier as V2CodingPermission | undefined, missing: options.missing ?? false, generation:1, revision:0}
   const gate = new CodingGate({scope: 'brain', socketDir: join(dir, 'run'), hookScript, approvals, review: options.review,
     reviewTimeoutMs: options.reviewTimeoutMs, node: '/opt/node 24/bin/node', executionRefusal: options.executionRefusal,
     order: () => {
       if (state.missing) throw new Error('gone')
-      return {permission: state.tier, title: '清理探针', promise: '删除工作目录里的 probe.txt', original: '把 probe.txt 删掉'}
+      return {generation:state.generation,revision:state.revision,permission: state.tier, title: '清理探针', promise: '删除工作目录里的 probe.txt', original: '把 probe.txt 删掉'}
     }})
   gates.push(gate)
   const lines: GateLine[] = []
@@ -110,6 +110,27 @@ describe('命令把关：档位 × 风险', () => {
       expect(t.asked).toHaveLength(0)
       expect(t.lines[0]).toMatchObject({risk: 'high', tier: 'full-access', decision: 'auto', reason: '完全访问：删除文件：rm'})
     }
+  })
+
+  it.each(['generation','revision'] as const)('改版或撤权令旧审批和提醒失效，新请求独立决定 %s',async field=>{
+    const t=setup({tier:'ask'})
+    const where={workspaceId:'w1',orderId:'d1'}
+    const request=()=>t.ask('',{tool_name:'mcp__synthetic__post',tool_input:{channel:'mock-only'}})
+    const old=request()
+    await vi.waitFor(()=>expect(t.gate.pending(where)).toHaveLength(1))
+    const id=t.gate.pending(where)[0]!.id
+    t.state[field]++
+    expect(t.gate.status(id)).not.toBe('pending')
+    expect(t.gate.pending(where)).toEqual([])
+    expect(t.gate.answer(id,true,where)).toBe(false)
+    await expect(old).resolves.toMatchObject({decision:'deny'})
+    const fresh=request()
+    await vi.waitFor(()=>expect(t.gate.pending(where)).toHaveLength(1))
+    const next=t.gate.pending(where)[0]!.id
+    expect(next).not.toBe(id)
+    expect(t.gate.answer(id,true,where)).toBe(false)
+    expect(t.gate.answer(next,true,where)).toBe(true)
+    await expect(fresh).resolves.toMatchObject({decision:'allow'})
   })
 
   it('请求批准：高危命令等主人批准，卡片带命令全文、绝对目录、理由和过期时间', async () => {

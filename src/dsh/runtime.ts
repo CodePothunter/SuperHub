@@ -1249,7 +1249,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         if (order.paused || orderEnded(order)) throw new Error('工单已暂停或结束')
         let original: string | undefined
         try { original = order.hasOriginal ? workspaceStore.orderOriginal(workspaceId, orderId).text : undefined } catch { original = undefined }
-        return { permission: order.permission, project: workspaceStore.directoryOf(workspaceId,orderId)?.path,
+        return { generation:order.generation, permission: order.permission, project: workspaceStore.directoryOf(workspaceId,orderId)?.path,
           projectWrite: order.accessHistory?.at(-1)?.projectTrust && workspaceStore.projectWrite(order),
           revision: order.accessHistory?.length, title: order.title, promise: order.promise, ...original ? { original } : {} }
       },
