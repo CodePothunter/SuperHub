@@ -1163,3 +1163,30 @@ it.each(['delivered','revoked','failed'])('group handoff acknowledges only the d
   expect(claims[0]).toContain('follow-wait-')
   expect(receipts.filter(text=>text.includes('follow-wait-'))).toEqual(outcome==='delivered' ? ['order-'+claims[0]+'-研究员'] : [])
 })
+
+it('预留后重启可以恢复，派发后重启不重复外发，同一个持久回执只落一次', async () => {
+  const {planKey} = await import('../src/dsh/workspace-plan-budget.ts')
+  const initial = setup()
+  await initial.engine.start()
+  const line = initial.engine.note({speaker:'liaison',workOrderId:'order',text:'评估现有公开材料'})
+  const limit = {version:1,order:'order',slots:3,hard:{turns:1},reason:'只剩一个回合'}
+  const row = {order:'order',version:1,step:'research',member:'res',attempt:1,input:'v1',kind:'work' as const,reserve:{turns:1}}
+  const current = {member:'res',input:'v1',authorized:true,available:true,guarantees:['turns'] as const}
+  expect(initial.engine.replayPlan({type:'revise',limit})).toBe('revised')
+  expect(initial.engine.replayPlan({type:'reserve',row,current})).toBe('reserved')
+  expect(initial.engine.replayPlan({type:'reserve',row:{...row,step:'other',member:'adv'},current:{...current,member:'adv'}})).toBe('exhausted')
+  expect(initial.dsh.calls).toHaveLength(0)
+  initial.engine.dispose()
+  const resumed = setup({dir:initial.dir})
+  await resumed.engine.start()
+  const event = {type:'dispatch' as const,key:planKey(row),triggerSeq:line.seq,current}
+  expect(resumed.engine.replayPlan(event)).toBe('dispatched')
+  await flush()
+  expect(resumed.dsh.count('res')).toBe(1)
+  resumed.engine.dispose()
+  const reboot = setup({dir:initial.dir})
+  await reboot.engine.start()
+  expect(reboot.engine.replayPlan(event)).toBe('dispatched')
+  await flush()
+  expect(reboot.dsh.count('res')).toBe(0)
+})

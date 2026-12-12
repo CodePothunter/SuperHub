@@ -13,6 +13,8 @@ import type { ChatAttachments } from './chat-attachments.ts'
 import type { V2Attachment, V2DocumentReceipt } from '../core/workspace-v2.ts'
 import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
 import { json, type Route } from './http.ts'
+import { previewPlan, replayDraft, type PlanOptions } from '../core/workspace-plan.ts'
+import { orderPlanContext } from './workspace-plan.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
@@ -3267,6 +3269,21 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
 
     if (workspaceId && child === 'followup' && seg.length === 4 && method === 'GET') {
       return ok(followup.workspaceView(workspaceId, Number(url.searchParams.get('offset') ?? 0), url.searchParams.get('session') ?? undefined))
+    }
+    if (workspaceId && child === 'delegations' && childId && action === 'plan' && seg.length === 6) {
+      // A preview must never boot an executor, initialize a dialogue or consume a turn.
+      const order = shown(store.delegation(workspaceId,childId))
+      const session = store.traceBinding(store.session(workspaceId,order.sessionId))
+      const plan = orderPlanContext(order,session,store.view(workspaceId),roster(session) ? groups : undefined)
+      if (method === 'GET') return ok({plan})
+      if (method !== 'POST' || body.action !== 'preview') return workspaceError(400,'只支持计划预览')
+      try {
+        const draft = replayDraft(plan.input,body.proposal,body.directions,body.performance)
+        const preview = previewPlan(plan,draft,body.options as PlanOptions)
+        return ok({plan,preview})
+      } catch (error) {
+        return workspaceError(400,error instanceof Error ? error.message : '无法读取计划')
+      }
     }
     if (workspaceId && child === 'delegations' && childId && action === 'followup' && seg.length === 6) {
       if (method === 'GET') return ok(followup.view(workspaceId, childId))

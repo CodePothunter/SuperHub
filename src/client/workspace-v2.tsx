@@ -22,6 +22,7 @@ import { WorkspacePeople } from './workspace-people.tsx'
 import { WorkspaceCalendar } from './workspace-calendar.tsx'
 import { OrderOutputs } from './workspace-coding-delivery.tsx'
 import { OutputsBoard, RecentOutputs } from './workspace-outputs.tsx'
+import { OrderPlan } from './workspace-plan.tsx'
 import { OrderFollowup } from './workspace-followup.tsx'
 import { OrderExecution, OrderPermission, PendingCommandApprovals, usePendingApprovals } from './workspace-execution.tsx'
 import { DirectoryDialog, directoryText, ProjectDirectory } from './workspace-directory.tsx'
@@ -844,6 +845,7 @@ function OrderInfo({ job, view, base, open, openLiaisonSource, popup, changed, d
       <small>{readableTime(d.at)}</small><p>{d.text}</p>
       <SaveMaterialButton source={{kind:'decision',workspaceId:d.workspaceId,orderId:d.delegationId,decisionId:d.id,version:d.version}}/>
     </div>)}</section>}
+    {session && <OrderPlan key={job.id} base={base} job={job}/>}
     <OrderFollowup base={base} job={job} session={session} openSource={open} openLiaisonSource={openLiaisonSource}/>
     {history.length + (job.deletedHistorySessions?.length ?? 0) > 0 && <details className="v2-delivery-log"><summary>历史会话（{history.length + (job.deletedHistorySessions?.length ?? 0)}）</summary>
       {history.map(s => <button className="v2-row" key={s.id} onClick={() => open(s.id)}>{s.title}</button>)}

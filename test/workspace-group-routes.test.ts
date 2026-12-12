@@ -4445,3 +4445,40 @@ describe('个人记忆：主人在群里说的话登记为来源', () => {
     expect(spy.recorded.at(-1)).toMatchObject({ text: '@研究员 帮我排一下周日', revision: edit.data.traceId, traceId: edit.data.traceId })
   })
 })
+
+describe('工单计划的只读预览', () => {
+  it.each([false,true])('使用当前名册、不泄漏资料或增加回合，重启可重放（SQLite %s）', async sqlite => {
+    const f = fixture({sqlite})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const created = await f.call<{order:V2Delegation}>('/'+ws.id+'/orders',{
+      sessionId:session.id,requestId:f.id(),title:'评估开源项目',promise:'按公开资料评估风险',
+    })
+    const order = created.data.order
+    expect(created.status).toBe(200)
+    const before = structuredClone(f.order(ws,order.id))
+    const path = '/'+ws.id+'/orders/'+order.id+'/plan'
+    const read = () => f.call<{plan:import('../src/core/workspace-plan.ts').PlanContext}>(path)
+    const first = await read()
+    expect(first.status).toBe(200)
+    expect(first.data.plan.members.map(m => m.id).sort()).toEqual(['engineer','liaison','researcher'])
+    expect(first.data.plan.turns).toBe(before.remainingTurns)
+    const {draftPlan} = await import('../src/core/workspace-plan.ts')
+    const options = {mode:'balanced' as const,reviews:2,slots:3,calls:5,risk:false,stable:false,stopPerformance:false}
+    const directions = ['技术','产品','生态']
+    const proposal = draftPlan(first.data.plan.input,directions,options,true)
+    const replay = () => f.call(path,{action:'preview',proposal,directions,options,performance:true})
+    expect((await replay()).data).toMatchObject({preview:{need:6,shortCalls:1,decision:true}})
+    proposal.steps[0]!.needs = ['summary']
+    expect((await replay()).status).toBe(400)
+    proposal.steps[0]!.needs = []
+    expect(JSON.stringify(first.data.plan)).not.toMatch(/评估开源项目|token|memories|brief|message|prompt/)
+    expect((await read()).data).toEqual(first.data)
+    f.restart()
+    expect((await read()).data).toEqual(first.data)
+    expect((await replay()).data).toMatchObject({preview:{need:6,shortCalls:1,decision:true}})
+    expect(f.order(ws,order.id)).toEqual(before)
+    expect(f.dsh.count('liaison')).toBe(0)
+    expect(f.codex.count('engineer')).toBe(0)
+    expect((await f.call(path,{requestId:f.id(),action:'dispatch'})).status).not.toBe(200)
+  })
+})

@@ -14,6 +14,7 @@
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { guarantees } from '../core/workspace-plan.ts'
 import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
@@ -681,6 +682,23 @@ export class GroupEngine {
 
   forwardEngagementMember(request: string, line: GroupLine) {
     this.handle(s => s.forwardEngagementMember(request, line), true, true)
+  }
+
+  /** Internal, explicit host replay. There is no scheduler policy or HTTP action enabling automatic dispatch. */
+  replayPlan(event: import('./workspace-plan-budget.ts').PlanEvent) {
+    let status = 'unavailable'
+    this.handle(s => {
+      if (event.type === 'reserve' || event.type === 'dispatch') {
+        const {current} = event
+        const member = this.options.roster().find(m => m.id === current.member)
+        event = {...event,current:{...event.current,available:!!member && event.current.available,
+          guarantees:member ? guarantees[member.kind] : []}}
+      }
+      const replay = s.replayPlan(event)
+      status = replay.status
+      return replay.effects
+    },true,true)
+    return status
   }
 
   dispatchEngagement(request: string, members: string[], text: string, workOrderId?: string,
