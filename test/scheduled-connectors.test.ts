@@ -318,10 +318,10 @@ async function daily(rosterGroups = false) {
     vi.setSystemTime(new Date(date+'T02:00:00Z'))
     f.invoke.mockImplementation(async call => {
       call.beforeDispatch()
-      return {data:{structuredContent:{notes:action ? [{id:action.entryId,created_at:'2027-01-04',text:action.quote,revision:day}] : []}},sensitive:[]}
+      return {data:{structuredContent:{notes:action ? [{id:action.entryId,created_at:'2027-01-04',text:action.sourceText ?? action.quote,revision:action.revision ?? day}] : []}},sensitive:[]}
     })
     f.decide.mockImplementation(input => !input.pages.length ? {read:{}} :
-      {actions:action ? [{...action,workspaceId,page:1}] : []})
+      {actions:action ? [{workspaceId,...action,page:1}] : []})
     const runner = createScheduledConnectors({...f.deps,workspaces:board,routes:{...f.deps.routes,follow} as Deps['routes']})
     return runner.runConnector(f.current,date+'T10:00',signal)
   }
@@ -375,7 +375,7 @@ it('edits dates on the same commitment, retains evidence and stops after cancell
   await d.run(4,d.wait)
   const revised = {...d.wait,quote:promised.replace('周五','下周一'),wait:{...d.wait.wait,dueAt:'2027-01-11'}}
   await d.run(5,revised)
-  await d.run(6,d.wait)
+  await d.run(6,{...d.wait,revision:4})
   expect(d.friday().items).toMatchObject([{commitment:{dueAt:'2027-01-11',dueState:'upcoming'}}])
   await d.run(7,{kind:'cancel',entryId:'monday',item,quote:'取消“'+item+'”的安排。'})
   await d.run(8,d.arrived)
@@ -422,6 +422,7 @@ it.each([true,false])('recovers a committed handoff after the sender is interrup
 it('resolves a fresh roster handoff even though posting to the roster advances the order generation', async () => {
   const d = await daily(true)
   await d.run(4,d.wait)
+  expect(d.records()[0]!.order.permission).toBe('ask')
   const result = await d.run(7,d.arrived)
   expect(result.summary).toContain('交回原会话')
   expect(d.friday().total).toBe(0)
@@ -473,4 +474,115 @@ it('rejects the wrong sibling source, an attributed fact and an owner taken from
   const d = await daily()
   await d.run(4,{...d.wait,wait:{...d.wait.wait,owner:'小舟'}})
   expect(d.records()).toHaveLength(0)
+})
+
+it.each([
+  ['cancel', '不要取消“'+item+'”的安排。'],
+  ['cancel', '如果要取消“'+item+'”，先问我。'],
+  ['cancel', '取消另一项安排。继续“'+item+'”。'],
+  ['received', '可能已收到小舟的索引资料。'],
+  ['received', '已收到小舟的索引资料吗？', '已收到小舟的索引资料'],
+  ['received', '假设已收到小舟的索引资料。', '已收到小舟的索引资料。'],
+])('不能把否定、假设、其他事项或断章取义当成 %s 证据 (%s)', async (kind, text, quote?:string) => {
+  const d = await daily()
+  await d.run(4,d.wait)
+  await d.run(5,{...d.arrived,kind,entryId:kind === 'cancel' ? 'monday' : 'thursday',quote:quote ?? text,sourceText:text})
+  expect(d.follow).not.toHaveBeenCalled()
+  expect(d.records()[0]!.order.status).toBe('waiting')
+  expect(d.records()[0]!.commitments[0]!.resolvedAt).toBeUndefined()
+})
+
+it('同人同资料的两张委托不能由模型任选去向，重启后也不复用到件证据', async () => {
+  const d = await daily()
+  const other = '请研究员整理索引'
+  await d.run(4,d.wait)
+  await d.run(5,{...d.wait,entryId:'other',item:other,quote:promised.replace(item,other)})
+  expect(d.records()).toHaveLength(2)
+  expect((await d.run(6,d.arrived)).text).toContain('待核对')
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(7,{...d.arrived,quote:evidence+item+'。'})
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(8,{...d.arrived,quote:evidence.slice(0,-1)+'，用于“'+item+'”。'})
+  expect(d.follow).toHaveBeenCalledOnce()
+  d.restart()
+  expect((await d.run(9,{...d.arrived,forEntry:'other',item:other})).text).toContain('待核对')
+  expect(d.follow).toHaveBeenCalledOnce()
+})
+
+
+it('派发和存档只保留到件原句，不把同行日志里的私事带进工作区', async () => {
+  const d = await daily()
+  await d.run(4,d.wait)
+  await d.run(5,{...d.arrived,quote:evidence+'私事：明天看医生。'})
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.follow.mock.calls[0]![1]).toContain(evidence)
+  expect(d.follow.mock.calls[0]![1]).not.toContain('看医生')
+  expect(d.records()[0]!.commitments[0]!.condition?.history[0]?.quote).toBe(evidence)
+})
+
+it('同条指令的完整和缩短标识共用工单，区分同条来源中另一位负责人的独立任务', async () => {
+  const d = await daily()
+  const other = '请编辑起草报告'
+  const another = '小张答应周五给我客户资料。收到后，'+other+'。'
+  const sourceText = promised + another
+  await d.run(4,{...d.wait,sourceText})
+  d.restart()
+  await d.run(5,{...d.wait,item:'整理对照表',sourceText})
+  expect(d.records()).toHaveLength(1)
+  await d.run(6,{...d.wait,quote:sourceText,item:other,wait:{...d.wait.wait,person:'小张',material:'客户资料',owner:'编辑'}})
+  expect(d.records()).toHaveLength(2)
+  expect(d.records().map(row=>row.commitments[0]?.quote)).toEqual([promised,another])
+  await d.run(7,{...d.arrived,item:'整理对照表'})
+  expect(d.follow.mock.calls[0]?.[3]).toBe(d.records()[0]!.order.id)
+})
+
+it('同条日志中不得串联不同委托的承诺人、资料和接手人', async () => {
+  const d = await daily()
+  const mixed = {...d.wait,quote:promised+'小张答应周五给我客户资料。收到后，请编辑起草报告。',
+    wait:{...d.wait.wait,person:'小张',material:'客户资料'}}
+  expect((await d.run(4,mixed)).text).toContain('待核对')
+  expect(d.records()).toHaveLength(0)
+})
+
+it('较新版本可恢复旧期限，旧版重放或内容相同的新版本不会回滚期限', async () => {
+  const d = await daily()
+  const revised = {...d.wait,quote:promised.replace('周五','下周一'),wait:{...d.wait.wait,dueAt:'2027-01-11'}}
+  await d.run(4,{...d.wait,revision:1})
+  await d.run(5,{...revised,revision:2})
+  await d.run(6,{...d.wait,revision:3})
+  expect(d.records()[0]?.commitments[0]).toMatchObject({dueAt:'2027-01-08',source:{revision:3}})
+  await d.run(7,{...d.wait,revision:5})
+  d.restart()
+  await d.run(8,{...revised,revision:4})
+  expect(d.records()[0]?.commitments[0]).toMatchObject({dueAt:'2027-01-08',source:{revision:5}})
+  expect(d.records()[0]?.commitments[0]?.condition?.history).toHaveLength(2)
+})
+
+it('普通交办以来源中的完整指令为准，跨日选取短标题不会二次派发', async () => {
+  const f = await fixture()
+  let anchor = actualTask
+  f.decide.mockImplementation(input => !input.pages.length ? {read:{}} : {actions:[{...select(input).actions![1],item:anchor}]})
+  await f.run()
+  anchor='补交两份履历'
+  await f.create().runConnector(f.current,'2027-01-02T10:00',signal)
+  expect(f.assign).toHaveBeenCalledOnce()
+})
+
+
+it('同一授权范围内也不能将一份到件任意转给另一工作区或夹带额外记录', async () => {
+  const d = await daily(true)
+  delete d.f.current.connector!.workspaceId
+  const second = d.board().createWorkspace(mutationKey(['workspace'],{requestId:'another'}),{name:'另一个项目'}).workspace
+  const other = '请编辑起草报告'
+  await d.run(4,d.wait)
+  await d.run(5,{...d.wait,workspaceId:second.id,entryId:'other',item:other,quote:promised.replace(item,other),
+    wait:{...d.wait.wait,owner:'编辑'}})
+  const destination = {...d.arrived,workspaceId:second.id,forEntry:'other',item:other}
+  expect((await d.run(6,destination)).text).toContain('待核对')
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(7,{...destination,quote:evidence.slice(0,-1)+'，用于“'+other+'”。另一个项目有私人安排。'})
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.follow.mock.calls[0]![2]).toBe(second.id)
+  expect(d.follow.mock.calls[0]![1]).not.toContain('私人安排')
+  expect(d.records()[0]?.commitments[0]?.resolvedAt).toBeUndefined()
 })
