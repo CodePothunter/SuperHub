@@ -8,6 +8,8 @@ describe('交付硬条件', () => {
       file:false, images:1, names:new Set(['报告.md', '摘要.txt']),
     })
     expect(deliveryTerms('请分析截图并直接回复').images).toBe(0)
+    expect(deliveryTerms('写一份带图的技术分析，请另两位成员独立核实，最后只交一版').images).toBe(1)
+    expect(deliveryTerms('阅读带图的技术分析并回答问题').images).toBe(0)
     expect(deliveryTerms('请附上两张截图').images).toBe(2)
     expect([...deliveryTerms('提交甲.md、乙.txt').names]).toEqual(['甲.md', '乙.txt'])
     expect(deliveryTerms('请交付一份可阅读的文件').file).toBe(true)

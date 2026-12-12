@@ -16,6 +16,7 @@
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
 import { externalTool, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { nativeTurn, reportMode } from './workspace-native-report.ts'
 import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -614,7 +615,11 @@ export class DshMemberRunner implements MemberRunner {
       case 'turn/end': {
         if (tracker.claimed !== undefined && data.turn !== tracker.claimed) break
         const kind = obj(data.reason).kind
-        if (kind === 'completed') this.finish(tracker, 'completed')
+        if (kind === 'completed') {
+          // Some hosts claim the input before sending turn/start. The matching terminal event still carries the turn.
+          if (typeof data.turn === 'number') tracker.claimed = data.turn
+          this.finish(tracker, 'completed')
+        }
         else if (tracker.cancelled) this.finish(tracker, 'cancelled')
         else this.finish(tracker, 'failed', kind === 'aborted' ? '回合被中断了' : `回合没有正常结束（${String(kind ?? '原因不明')}）`)
         break
@@ -681,7 +686,14 @@ export class DshMemberRunner implements MemberRunner {
     this.forget(tracker)
     this.ended.set(tracker.key, tracker)
     if (this.ended.size > 64) this.ended.delete(this.ended.keys().next().value!)
-    tracker.sink.finished(call.callId, { text, status, toolCalls: tracker.toolCalls, ...detail && { detail } })
+    let execution
+    if (status === 'completed' && call.workOrderId && tracker.claimed !== undefined && reportMode(call.group.workspaceId)) {
+      const agent = this.ctx.agents.get(tracker.sessionId) as Agent | undefined
+      let events: readonly SessionEventLike[] = []
+      try { events = agent?.session?.snapshotEvents() ?? [] } catch { /* A released session has no declaration evidence. */ }
+      execution = nativeTurn(tracker.sessionId, call.group.workDir, tracker.claimed, tracker.eventSeq, events)
+    }
+    tracker.sink.finished(call.callId, { text, status, toolCalls: tracker.toolCalls, ...detail && { detail }, ...execution && {nativeTurn:execution} })
   }
 
   private forget(tracker: Tracker) {

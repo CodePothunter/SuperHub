@@ -51,6 +51,7 @@ import { createScheduledConnectors } from './scheduled-connectors.ts'
 import { Discussions } from './discussions.ts'
 import { DshExecutors, ticketDesk, type ParentFor } from './executors.ts'
 import { json, runtimeRoutes, type Route } from './http.ts'
+import { WorkspaceReportChecks } from './workspace-native-report.ts'
 import { workspaceV2Routes } from './workspace-v2.ts'
 import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
@@ -1392,7 +1393,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: brain.staff(), defaults: modelDefaults(),
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())
-    const v2Routes = workspaceV2Routes({ staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+    const reportChecks = new WorkspaceReportChecks(ctx)
+    releases.push(() => reportChecks.dispose())
+    const v2Routes = workspaceV2Routes({ reportChecks, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
       memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),

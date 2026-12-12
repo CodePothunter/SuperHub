@@ -45,7 +45,7 @@ interface Turn {
   /** A restart cut this turn off (it was `pending`); kept until the owner has been reminded (`clearInterrupted`). */
   interrupted?: string
 }
-interface QueuedFollow { kind: 'follow'; hash: string; state: 'queued' | 'stopped' }
+interface QueuedFollow { kind: 'follow'; ownerWords?: true; hash: string; state: 'queued' | 'stopped' }
 /**
  * Owner words sent while a turn of the session ran (`parent`). `steering` while the running turn may still take them;
  * `steered` when it did (no budget used); `queued` as the next turn (a start row, then a `turn` receipt with budget);
@@ -485,6 +485,8 @@ export interface Board {
   decisions: V2Decision[]
   followups?: Record<string, OrderFollowupState>
   originals?: Record<string,V2OrderOriginal>
+  /** Immutable creation receipts for owner-entered forms. A model can later rewrite the public promise. */
+  ownerForms?: Record<string,string>
   resultNotices?: Record<string, StoredResult>
   /** The version the owner chose to revise. Only the current turn can inherit from its predecessor. */
   revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean}>
@@ -665,6 +667,7 @@ function retireLegacyOrders(board: Board, scope: string, activeSessionIds: Reado
     for (const report of board.followups?.[id]?.reports ?? []) reports.add(report.id)
     delete board.followups?.[id]
     delete board.originals?.[id]
+    delete board.ownerForms?.[id]
   }
   for (const id of sessionIds) { delete board.portraits?.[id]; delete board.groupResultsChecked?.[id] }
   for (const [key, row] of Object.entries(board.resultNotices ?? {})) {
@@ -1179,6 +1182,23 @@ export class WorkspaceV2Store {
       const original = receipt.result.delegation
       return this.delegation(original.workspaceId, original.id)
     }
+  }
+
+  ownerReportWords(order: V2Delegation) {
+    this.current()
+    const original = this.board.originals?.[order.id]
+    if (original?.complete) return original.text
+    const key = this.board.ownerForms?.[order.id]
+    const form = key && this.board.receipts[key]
+    if (form && form.kind === 'mutation' && 'delegation' in form.result && form.result.delegation.id === order.id) {
+      return form.result.delegation.promise
+    }
+    return ''
+  }
+
+  ownerSupplement(ref: string) {
+    const entry = this.board.receipts['req-' + ref]
+    return entry?.kind === 'follow' && entry.ownerWords === true
   }
 
   orderOriginal(workspaceId:string, orderId:string) {
@@ -2431,6 +2451,7 @@ export class WorkspaceV2Store {
         }
         session.delegationIds.push(delegation.id)
         board.delegations.push(delegation)
+        ;(board.ownerForms ??= {})[delegation.id] = mutation.key
         // 主人在页面上亲手填的简介不涉及私事（④：群里重新起草时可以按它办）。
         ;(board.orderMemory ??= {})[delegation.id] = []
         return { delegation }
@@ -2624,7 +2645,7 @@ export class WorkspaceV2Store {
    * new follow-up. Replays return the saved state.
    */
   groupFollow(sourceId: string, text: string, workspaceId: string, workOrderId: string, handoffInput?: string, inputAttachments?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[],
-    memoryNote?: GroupStart['memoryNote'], revision?: {from:string; mutation:Mutation}): 'queued' | 'sent' {
+    memoryNote?: GroupStart['memoryNote'], revision?: {from:string; mutation:Mutation}, ownerWords?: true): 'queued' | 'sent' {
     this.current()
     const handoff = handoffOf(handoffInput)
     const job = this.delegation(workspaceId, workOrderId)
@@ -2640,7 +2661,7 @@ export class WorkspaceV2Store {
     if (!job.remainingTurns) return workspaceError(409, BUDGET_USED)
     return this.commit(board => {
       ownerFirst(board, session.id, job.id, true)
-      board.receipts[mutation.key] = {kind: 'follow', hash: mutation.hash, state: 'queued'}
+      board.receipts[mutation.key] = {kind: 'follow', hash: mutation.hash, state: 'queued', ownerWords}
       const said = handoff ?? followHandoff(job.title)
       ;(board.liaisonTurns ??= {})[requestId] = {handoff: said}
       const order = findDelegation(board, workspaceId, job.id)

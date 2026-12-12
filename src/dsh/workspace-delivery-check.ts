@@ -12,7 +12,7 @@ export function deliveryTerms(words: string) {
     if (/无需|不必|不用|不要|不要求|可选|例如|比如|如果|可以不/.test(clause)) continue
     // “请分析截图” describes input, whereas “请附上两张截图” is an output requirement.
     const media = /(?:附上|带上|包含|包括|提供|加入|提交|交付|配上|补上|附带|要有|必须有|必须|务必|需要|请|需|附)\s*(?:至少)?([一二两三四五六七八九十]|[1-9]\d?)?张?(?:实测|本地|页面|界面|必要的|清晰的)?(?:截图|配图|插图)/.exec(clause)
-    if (media || /带图.{0,6}报告/.test(clause)) {
+    if (media || /带图.{0,6}报告|(?:写|撰写|提交|交付|提供|生成|制作|整理|输出)(?:一份|一篇)?带图(?:的)?(?:技术)?分析/.test(clause)) {
       const count = media?.[1] ?? '1'
       images = Math.max(images, Number(count) || '零一二三四五六七八九十'.indexOf(count.replace('两', '二')))
     }

@@ -75,6 +75,8 @@ export interface EngagementDecision {
   report?: string
   sourceSeq?: number
   evidenceSeqs?: number[]
+  /** Host only. A completed native review is bound to the exact publication evidence. */
+  nativeReview?: string
   /** The host stamps versions that informed a durable handoff. */
   experienceRefs?: ExperienceRef[]
   /** ④：协调读到的个人记忆版本，并排盖到它写出的追问、交办和交付上（宿主盖章，不让模型标注）。 */

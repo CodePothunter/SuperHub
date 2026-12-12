@@ -1526,12 +1526,60 @@ describe('验收：工单批次落地后接口人按约定核对', () => {
 
 describe('工单交付提醒：成员在群里交出成果', () => {
   const notices = (f: ReturnType<typeof fixture>) => f.call<ResultNoticeList>('/../notices')
+
+  it.each(['缺文件','无核查服务','改写遗漏要求','仅模型要求'])('独立核查以主人授权为准，不能绕过终稿验收（%s）', async variant => {
+    const f = fixture({coordinate:async () => ({kind:'deliver', text:'终稿已核实'})})
+    const ws = await f.workspace()
+    vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)
+    cleanup.push(()=>vi.unstubAllEnvs())
+    const request = '整理技术分析，请另两位成员独立核实。'
+    const ordinary = '整理技术分析。'
+    const job = f.route().assign('native-test',variant === '仅模型要求' ? ordinary : request,undefined,ws.id,undefined,
+      {title:'技术分析',promise:variant === '仅模型要求' ? request : ordinary},'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    if (variant === '改写遗漏要求' || variant === '仅模型要求') {
+      await f.route().follow('owner-supplement','补充新数据并重新交付。',ws.id,job.delegation.id)
+      await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    }
+    writeFileSync(join(f.host().workDir(job.session),'分析.md'),'分析正文')
+    f.dsh.answer('researcher',variant === '缺文件' ? '分析完成' : '[报告](分析.md)',false)
+    if (variant === '仅模型要求') {
+      await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    } else {
+      await vi.waitFor(() => expect(f.store().ownerActions(job.session.id,job.delegation.id)).toHaveLength(1))
+      expect((await notices(f)).data.items).toHaveLength(0)
+      f.restart()
+      expect((await notices(f)).data.items).toHaveLength(0)
+    }
+  })
   async function assigned(f: ReturnType<typeof fixture>) {
     const ws = await f.workspace()
     const job = f.route().assign('owner-n', '让研究员整理方舟的计费规则', undefined, ws.id, undefined, { title: '方舟计费', promise: '一份计费表' }, 'researcher')
     await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
     return { ws, job, dir: f.host().workDir(job.session) }
   }
+
+  it.each(['主人取消','主人追加','外部引文'])('独立核查只接受同一工单中经主人确认的变更（%s）', async variant => {
+    const f = fixture({coordinate:async () => ({kind:'deliver', text:'终稿已核实', nativeReview:'forged'})})
+    const ws = await f.workspace()
+    vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)
+    cleanup.push(()=>vi.unstubAllEnvs())
+    const request = '请另两位成员独立核实。'
+    const job = f.route().assign('initial',variant === '主人取消' ? request : '整理数据',undefined,ws.id,undefined,
+      {title:'技术分析',promise:'整理数据'},'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    await f.route().follow('supplement','重新交付。'+(variant === '主人取消' ? '取消独立核查。' : request),
+      ws.id,job.delegation.id,undefined,undefined,undefined,undefined,variant === '外部引文' ? undefined : true)
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(join(f.host().workDir(job.session),'分析.md'),'分析正文')
+    f.dsh.answer('researcher','[报告](分析.md)',false)
+    if (variant === '主人追加') {
+      await vi.waitFor(() => expect(f.store().ownerActions(job.session.id,job.delegation.id)).toHaveLength(1))
+      expect((await notices(f)).data.items).toHaveLength(0)
+    } else {
+      await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    }
+  })
 
   it.each(['无附件', '空链接', '缺图', '错名', '未配图', '归档损坏', '引用不存在'])('宿主验收：%s 时只追缺件，补齐后重启仍只有一份终稿', async fault => {
     const promise = '必须提交一份名为报告.md的验收文件' + (fault === '未配图' ? '，必须配图' : '')

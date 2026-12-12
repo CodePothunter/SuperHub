@@ -277,6 +277,10 @@ export interface HostContext {
   readonly webServer: WebServer
   readonly tools: Tools
   readonly logger: Logger
+  get(name: 'workspaceChanges'): {
+    summary(sessionId: string, seq: number): {turn:number; cwd:string; files:{path:string}[]} | undefined
+    diff(sessionId: string, seq: number, index: number, signal: AbortSignal): Promise<{kind:string; path:string; hunks?:unknown} | undefined>
+  } | undefined
   get(name: 'attachments'): NativeAttachmentStore | undefined
   get(name: 'fileUploads'): NativeFileUploads | undefined
   get(name: 'agentPresets'): StudioAgentPresets | undefined

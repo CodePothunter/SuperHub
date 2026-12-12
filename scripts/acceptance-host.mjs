@@ -57,7 +57,7 @@ export async function configureIsolatedCodex(host, credentials = join(homedir(),
  * host temp directory, so a check that a write outside the session workspace is refused needs a base elsewhere.
  */
 export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_PACKAGE, probe, model, mobile = false, extraEnv = {}, directory = tmpdir(),
-  keep = false } = {}) {
+  keep = false, startupTimeout } = {}) {
   assert.ok(candidate, '必须明确指定隔离候选包')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const work = mkdtempSync(join(directory, 'chief-accept-'))
@@ -134,11 +134,11 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
     const token = await until(() => {
       if (child.exitCode !== null) throw Error(`隔离 DSH 启动失败（${child.exitCode}）`)
       return [...log.matchAll(/[?&]token=([A-Za-z0-9_-]+)/g)].at(-1)?.[1]
-    }, '隔离宿主登录地址', 90_000)
+    }, '隔离宿主登录地址', startupTimeout ?? 90_000)
     const response = await fetch(base + '/?token=' + token, { redirect: 'manual' })
     cookie = response.headers.getSetCookie().map(row => row.split(';')[0]).join('; ')
     assert.ok(cookie)
-    await until(() => api('/state').catch(() => undefined), '候选包启动')
+    await until(() => api('/state').catch(() => undefined), '候选包启动', startupTimeout)
   }
   async function stop(crash = false) {
     if (!child || child.exitCode !== null || child.signalCode !== null) return
