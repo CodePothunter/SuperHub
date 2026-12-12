@@ -85,6 +85,16 @@ export function draftBoard(board: Board) {
   return {next, save}
 }
 
+export function assertPrivateStorage(path:string, directory:boolean) {
+  const stat = lstatSync(path)
+  if (realpathSync(path) !== path || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)) {
+    throw new Error('工作区数据库路径不可用')
+  }
+  if (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077))) {
+    throw new Error('请核对工作区存储的属主与权限，目录应为 0700，文件应为 0600')
+  }
+}
+
 export class BoardDatabase {
   private readonly db: DatabaseSync
   private readonly scope: string
@@ -93,9 +103,9 @@ export class BoardDatabase {
 
   constructor(path: string, scope: string, mode: 'create' | 'open' | 'check') {
     this.scope = scope
+    assertPrivateStorage(dirname(path), true)
     if (mode === 'create') writeFileSync(path, '', {flag:'wx', mode:0o600})
-    const stat = lstatSync(path)
-    if (!stat.isFile() || stat.nlink !== 1 || realpathSync(path) !== path) throw new Error('工作区数据库路径不可用')
+    assertPrivateStorage(path, false)
     this.db = new DatabaseSync(path, {readOnly:mode === 'check'})
     try {
       this.db.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL')

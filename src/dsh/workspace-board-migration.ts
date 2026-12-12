@@ -3,7 +3,7 @@ import {closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFi
 import {dirname, join} from 'node:path'
 import {BOARD_STORAGE_FOLDER} from './brain-private.ts'
 import {acquireLock, LEGACY_CLEANUP_PENDING} from './lock.ts'
-import {BoardDatabase, databasePath, recordMaps} from './workspace-board-database.ts'
+import {assertPrivateStorage, BoardDatabase, databasePath, recordMaps} from './workspace-board-database.ts'
 import {isLegacyOrder, validateBoard, workspaceBoardFile, workspaceScope, type Board} from './workspace-v2-store.ts'
 
 function syncDir(path:string) {
@@ -46,7 +46,7 @@ export function workspaceStorage(brain: string, action: 'check'|'apply'|'rollbac
     if (blocker) throw new Error(blocker)
     const dir = join(root, 'ops', BOARD_STORAGE_FOLDER)
     mkdirSync(dir, {recursive:true, mode:0o700})
-    if (realpathSync(dir) !== dir) throw new Error('备份目录不可用')
+    assertPrivateStorage(dir, true)
     syncDir(dirname(dir))
     const id = randomUUID()
     const backup = join(dir, id + '.json')

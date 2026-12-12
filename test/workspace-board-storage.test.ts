@@ -1,7 +1,7 @@
 import {spawnSync} from 'node:child_process'
-import {mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname, join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {afterEach, describe, expect, it} from 'vitest'
 import {acquireLock} from '../src/dsh/lock.ts'
@@ -171,4 +171,16 @@ describe('工作区看板增量存储', () => {
     expect(() => stale.updateWorkspace(request('late'),workspace.id,{goal:'旧数据'})).toThrow('无法保存')
     expect(open().resultNotice(report.id).read).toBe(true)
   })
+})
+
+it.skipIf(!process.getuid)('拒绝从权限过宽的备份继续读写，不自动修改恢复文件', () => {
+  const {root, upgrade} = fixture()
+  const db = upgrade()
+  chmodSync(db, 0o644)
+  expect(() => workspaceStorage(root)).toThrow('权限')
+  chmodSync(db, 0o600)
+  chmodSync(dirname(db), 0o755)
+  expect(() => workspaceStorage(root)).toThrow('权限')
+  chmodSync(dirname(db), 0o700)
+  expect(workspaceStorage(root).format).toBe('sqlite')
 })
