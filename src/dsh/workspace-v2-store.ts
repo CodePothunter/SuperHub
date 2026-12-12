@@ -1373,6 +1373,20 @@ export class WorkspaceV2Store {
     })
   }
 
+  /** Narrow snapshot for Today. Avoid reconstructing all historical workspace views on every poll. */
+  todayOrders() {
+    this.current()
+    const spaces = new Map(this.board.workspaces.filter(space => !workspaceArchived(space)).map(space => [space.id,space.name]))
+    const sessions = new Set(this.board.sessions.filter(row => !row.deletedAt && !row.closed).map(row => row.id))
+    return this.board.delegations.flatMap(order => {
+      const workspaceName = spaces.get(order.workspaceId)
+      if (!workspaceName || order.deletedAt || orderEnded(order) || this.isRetiredOrder(order.id) || !sessions.has(order.sessionId)) return []
+      return [{workspaceId:order.workspaceId, workspaceName, orderId:order.id, orderTitle:order.title,
+        traceId:this.board.dialogueTraces?.[order.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE,
+        sessionId:order.sessionId, generation:order.generation, status:order.status, paused:order.paused, reason:order.reason?.slice(0,240)}]
+    })
+  }
+
   resultNotices(): StoredResult[] { this.current(); return Object.values(this.board.resultNotices ?? {}) }
   revisable(workspaceId: string, orderId: string, sessionId: string, traceId: string | undefined, generation: number) {
     const order = orderRecord(this.board, workspaceId, orderId)

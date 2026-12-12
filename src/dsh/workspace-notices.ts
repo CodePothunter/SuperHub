@@ -1,3 +1,4 @@
+import type { TodayView } from '../core/workspace-today.ts'
 import type { WeeklyReport } from '../core/workspace-followup.ts'
 import type { OrderResultNotice, ResultNoticeList, SavedOrderResults } from '../core/workspace-notices.ts'
 import { reportFromText } from '../core/report.ts'
@@ -156,6 +157,57 @@ export class WorkspaceResultNotices {
     }
     this.checked?.()
     if (failures.length) throw failures[0]
+  }
+
+  /** Page by order, not report. Action feeds stay independent on every page. */
+  today(offset = 0, approvalOrders: readonly string[] = []): TodayView {
+    this.current()
+    if (!Number.isSafeInteger(offset) || offset < 0) return workspaceError(400,'请选择有效的位置')
+    const pending = new Set([...approvalOrders,...this.store.ownerActions().map(row => row.orderId),
+      ...this.store.awaitingAcceptance().map(order => order.id)])
+    const orders = this.store.todayOrders()
+    const active = new Map(orders.map(order => [order.orderId,order]))
+    const reports = new Map<string,StoredResult[]>()
+    type Entry = {order?:typeof orders[number]; rows:StoredResult[]; priority:number}
+    const entries:Entry[] = []
+    for (const row of this.store.resultNotices()) {
+      const order = active.get(row.orderId)
+      if (row.supersededBy || !order || order.workspaceId !== row.workspaceId || order.sessionId !== row.sessionId) continue
+      if (row.kind === 'weekly') {
+        if (!row.read) entries.push({rows:[row],priority:2})
+        continue
+      }
+      // Partial checkpoints belong to the same instruction generation as the final delivery.
+      const checkpoint = /^checkpoint:(\d+):/.exec(row.requestId ?? '')
+      if ((row.traceId ?? INITIAL_WORKSPACE_TRACE) !== order.traceId || checkpoint && Number(checkpoint[1]) !== order.generation ||
+        row.read && !finalGeneration(row)) continue
+      const rows = reports.get(order.orderId) ?? []
+      rows.push(row)
+      reports.set(order.orderId,rows)
+    }
+    for (const order of orders) {
+      const rows = reports.get(order.orderId) ?? []
+      if (rows.length && rows.every(row => row.read && !row.incomplete) && !pending.has(order.orderId) && !order.paused) {
+        if (order.status === 'waiting') continue
+        rows.length = 0
+      }
+      rows.sort((a,b) => (b.delivery ?? 0) - (a.delivery ?? 0) || b.at.localeCompare(a.at))
+      const priority = pending.has(order.orderId) ? 0 : order.paused || rows[0]?.incomplete ? 1 : rows.length ? 2 : 3
+      entries.push({order,rows,priority})
+    }
+    entries.sort((a,b) => a.priority - b.priority || (b.rows[0]?.at ?? '').localeCompare(a.rows[0]?.at ?? ''))
+    const end = offset + 25
+    const page:TodayView = {scope:this.store.scope,orders:[],items:[],...entries.length > end && {nextOffset:end}}
+    let extra = 25
+    for (const {order,rows} of entries.slice(offset,end)) {
+      // Reserve one current delivery for each visible order before spending the shared progress budget.
+      const visible = rows.slice(0,1 + extra)
+      extra -= Math.max(0,visible.length - 1)
+      if (order) page.orders.push({...order,...visible.length < rows.length && {moreReports:true}})
+      for (const row of visible) page.items.push({...this.present(row), ...row.incomplete && {incomplete:true},
+        ...row === rows[0] && !row.memoryRefs?.length && {preview:row.text.slice(0,160).split('**核对记录**')[0]!.trim()}})
+    }
+    return page
   }
 
   list(offset: number): ResultNoticeList {

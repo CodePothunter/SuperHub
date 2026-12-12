@@ -61,11 +61,37 @@ function fixture() {
     writeFileSync(dataPath,JSON.stringify(board))
     restart()
   }
-  return {makeOrder,call,publish,collect,restart,downgrade,at,file,source,evidence,
+  return {makeOrder,call,publish,collect,restart,downgrade,at,file,source,evidence,store,today:()=>routes.notices,
     see:()=>routes.notices.list(0),record:(id:string)=>store.resultNotice(id),service:()=>routes.followup,clock,scope}
 }
 
 describe('SuperHub 工作区站内交付回执',()=>{
+  it('pages by active order, caps progress history and keeps the pending decision’s current delivery',()=>{
+    const f=fixture(), job=f.makeOrder('研究')
+    const old = {id:'old',at:f.at(),workspaceId:job.workspaceId,sessionId:job.sessionId,orderId:job.id,
+      version:'v',title:'研究',text:'研究',attachments:[],kind:'report' as const,read:false,delivery:1}
+    const current = {...old,id:'current',delivery:2,read:true,requestId:'checkpoint:'+job.generation+':final'}
+    const history = Array.from({length:1000}, (_,i)=>({...old,id:'progress-'+i,delivery:undefined,kind:'partial' as const}))
+    const weekly = Array.from({length:27}, (_,i)=>({...old,id:'weekly-'+i,delivery:undefined,kind:'weekly' as const}))
+    const reports = vi.spyOn(f.store,'resultNotices').mockReturnValue([
+      {...old,id:'wrong-generation',requestId:'checkpoint:'+(job.generation+1)+':final'},
+      {...old,id:'wrong-branch',traceId:'other'}, {...old,id:'gone',orderId:'absent'}, ...history,...weekly,current])
+    const today=f.today().today(0,[job.id])
+    expect(today.orders).toMatchObject([{orderId:job.id,moreReports:true}])
+    expect(today.items).toHaveLength(50)
+    expect(today.items[0]?.id).toBe('current')
+    expect(today.items.slice(1).every(row=>row.id.startsWith('progress-') || row.id.startsWith('weekly-'))).toBe(true)
+    expect(f.today().today(today.nextOffset,[job.id]).items).toHaveLength(3)
+    reports.mockReturnValue([
+      {...history[0]!, id:'stale', requestId:'checkpoint:'+(job.generation+1)+':draft'},
+      {...history[1]!, id:'fresh', requestId:'checkpoint:'+job.generation+':draft'}])
+    expect(f.today().today().items.map(row=>row.id)).toEqual(['fresh'])
+    reports.mockReturnValue([current])
+    expect(f.today().today().items).toHaveLength(0)
+    expect(f.today().today(0,[job.id]).items).toHaveLength(1)
+    reports.mockRestore()
+  })
+
   it('surfaces the actual final file once, opens the original version and remembers read state across restarts',async()=>{
     const f=fixture(),job=f.makeOrder('研究'),other=f.makeOrder('私事'), doc=f.file('f1')
     const actual={author:'Codex',role:'agent' as const,at:f.at(),workOrderId:job.id}

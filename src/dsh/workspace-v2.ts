@@ -1,3 +1,4 @@
+import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
@@ -2418,6 +2419,39 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       : new GroupMemberSessions(groups.paths(session,line.traceId ?? INITIAL_WORKSPACE_TRACE).dir).hasLegacyExperience()
   }
 
+  /** Compare only an authenticated, consecutive pair. A missing or restricted source never yields a partial disclosure. */
+  function deliveryChanges(id:string) {
+    const unavailable = {changes:[],incomplete:true}
+    const row = store.resultNotice(id)
+    if (!row.previous || row.supersededBy || !groups || archived(row.workspaceId)) return unavailable
+    try {
+      const prior = store.resultNotice(row.previous)
+      const source = store.resultSource(row)
+      const trace = row.traceId ?? INITIAL_WORKSPACE_TRACE
+      if (!source || source.order.deletedAt || source.session.deletedAt || store.traceState(source.session).active !== trace ||
+        prior.supersededBy !== row.id || prior.orderId !== row.orderId || prior.sessionId !== row.sessionId ||
+        prior.workspaceId !== row.workspaceId || (prior.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace ||
+        !row.delivery || row.delivery !== (prior.delivery ?? 0) + 1) return unavailable
+      const lines = groups.lines(source.session,trace)
+      const readable = (result:StoredResult) => {
+        if (result.memoryRefs?.length || result.attachments.length > 24) return false
+        const message = lines.find(line => line.seq === lineSeq(result.messageId) && line.workOrderId === row.orderId)
+        if (materialOwnerOnly(source.session,trace,result.messageId,message)) return false
+        return result.attachments.every(file => {
+          const origin = artifactLine(lines,result,file.id)
+          return origin && !materialOwnerOnly(source.session,trace,lineId(origin.line.seq),origin.line)
+        })
+      }
+      if (!readable(prior) || !readable(row)) return unavailable
+      const documents = (result:StoredResult) => {
+        const files = result.attachments.map(file => notices.attachment(result.id,file.id))
+        const report = result.text.split('**核对记录**')[0]!.trim()
+        return [{label:'交付摘要', format:'markdown', content:report}, ...files]
+      }
+      return compareDelivery(documents(prior),documents(row))
+    } catch { return unavailable }
+  }
+
   async function materialOriginal(ref: Exclude<MaterialSource,{kind:'liaison'}>): Promise<MaterialOriginal> {
     current()
     const {workspaceId} = ref, workspace = store.workspace(workspaceId)
@@ -2667,6 +2701,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     }
     if (seg[1] === 'notices') {
       const [, , id, command, fileId] = seg
+      if (!id && method === 'GET' && url.searchParams.get('today') === '1') {
+        const pending = (approvals?.pending() ?? []).flatMap(row => row.workOrderId && currentApproval(row) ? [row.workOrderId] : [])
+        return ok(notices.today(Number(url.searchParams.get('offset') ?? 0),pending))
+      }
+      if (id && command === 'changes' && seg.length === 4 && method === 'GET') return ok(deliveryChanges(id))
       if (!id && method === 'GET') return ok(notices.list(Number(url.searchParams.get('offset') ?? 0)))
       if (id && seg.length === 3 && method === 'GET') return ok(notices.detail(id))
       if (id && command === 'revise' && seg.length === 4 && method === 'POST') {
