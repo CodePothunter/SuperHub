@@ -70,6 +70,7 @@ try {
     run('workspace-engagement-acceptance', 4)
     run('workspace-revision-acceptance', 1)
     run('workspace-agreement-acceptance', 18)
+    run('workspace-proof-acceptance', 19)
     run('workspace-native-report-acceptance', 1)
     run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)
