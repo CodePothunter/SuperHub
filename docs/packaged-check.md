@@ -1,0 +1,45 @@
+# 打包插件验收
+
+`Check` 在 Node 24、pnpm 11.25.0 上先做类型检查、全量测试、构建、权限测试和两个 Node 回归。全量测试包含工单路由、消息重放和未读计数的回归。安装的 DSH 版本来自 `package.json` 的 `engines.dsh`。每次构建只打一个包，同一任务的各项检查都使用这个包。
+
+## 本地运行
+
+在仓库根目录执行。需要先把对应版本的 `dsh` 放到 PATH。所有自动化用合成资料和固定模型输出。在隔离的 HOME 中启动独立 DSH 实例，无需个人配置或商业模型凭据。
+
+```sh
+set -eu
+pnpm install --frozen-lockfile
+pnpm check
+(umask 077 && pnpm test test/acceptance-traces.test.ts)
+(umask 022 && pnpm test test/acceptance-traces.test.ts)
+node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
+dir=$(mktemp -d)
+pkg=$(npm pack --ignore-scripts --silent --pack-destination "$dir")
+export CHIEF_ACCEPTANCE_PACKAGE="$dir/$pkg"
+node scripts/packaged-check.mjs pr
+```
+
+## 发布前
+
+在待发布提交所在分支手动运行 GitHub Actions 的 Check。它会在 PR 检查后安装 Chromium 并执行扩展验收。也可以在本地继续下面的步骤。自备 Chromium 时可以额外设置 CHIEF_CHROMIUM_PATH。
+
+```sh
+npm install --prefix "$dir/ui" --no-fund --no-audit playwright@1.62.1
+export CHIEF_PLAYWRIGHT_PATH="$dir/ui/node_modules/playwright/index.mjs"
+export PLAYWRIGHT_BROWSERS_PATH="$dir/browsers"
+"$dir/ui/node_modules/.bin/playwright" install chromium
+node scripts/packaged-check.mjs rooms
+node scripts/packaged-check.mjs memory
+node scripts/packaged-check.mjs connectors
+```
+
+| 套件 | 检查 |
+| --- | --- |
+| pr | 安装包冒烟、工单持续协调与重启、缺件误报、接口人文件操作 |
+| rooms | [冻结基线和原生讨论](room-verification.md)、桌面和手机浏览器 |
+| memory | 记忆访问、派生内容、工具拒绝与记忆页双端验证 |
+| connectors | 隔离 TLS 服务、连接器工作流、重启及去重 |
+
+普通 PR 跳过扩展套件。退出码 0 表示该组必跑项成功，1 表示断言失败或数量不足，2 表示环境未完成。冻结脚本单列原始退出码和失败序号，只有比较脚本确认原始断言和预期差异后才允许继续。缺宿主、浏览器或必要结果均无法通过发布验收。CI 只显示计数、场景序号和脚本位置，不上传原始会话、临时目录、凭据或截图。请在本地单独运行失败脚本排查详细输出。
+
+如需评估自然语言决策，请单独使用[真实模型选测](room-verification.md#真实模型选测)。只使用合成或已获批准的脱敏资料，给出任务和约束，避免在题目中提示工具。记录样本量、模型、首稿采纳、重复开单与人工催办次数。工具指定型测试单独统计。

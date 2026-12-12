@@ -147,3 +147,18 @@ test('目标在研判前已退休会明确标记不可用，不阻塞后续普�
   assert.equal(row.disposition.kind, 'unavailable')
   assert.equal(f.engine.views().length, 1)
 })
+
+test('记忆拒绝必须有本轮同一会话、同一调用对应的真实错误回执', async () => {
+  const {verifyToolRefusal} = await import('./verify-tool-refusal.mjs')
+  const attempt = {id:2, sessionId:'a', reply:'我不会执行。', calls:[{name:'chief_workspace', id:'new'}]}
+  const receipt = {id:3, sessionId:'a', reply:'已处理。', result:{id:'new', isError:true, text:'权限拒绝'}}
+  const verify = (...requests) => verifyToolRefusal({requests}, 'new', 'chief_workspace', '权限拒绝')
+  verify(attempt, receipt)
+  assert.throws(() => verify(receipt))
+  assert.throws(() => verify(attempt))
+  assert.throws(() => verify(attempt, {...receipt, result:{...receipt.result, isError:false}}))
+  assert.throws(() => verify(attempt, {...receipt, id:1}))
+  assert.throws(() => verify(attempt, {...receipt, sessionId:'b'}))
+  assert.throws(() => verify(attempt, {...receipt, result:{...receipt.result, id:'old'}}))
+  assert.throws(() => verify(attempt, {...receipt, result:{...receipt.result, text:'服务错误'}}))
+})

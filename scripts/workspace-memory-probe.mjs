@@ -88,11 +88,16 @@ function boundFacts(request) {
   for (const line of at < 0 ? [] : lines.slice(at + 1)) { if (line.startsWith('- ')) facts.push(line); else if (facts.length) break }
   return facts
 }
+/** DSH may append runtime context after a tool receipt. Do not confuse an earlier turn's result with this one. */
+function currentResult(messages = []) {
+  const start = messages.findLastIndex(row => row.role === 'assistant' || row.role === 'user' && row.source?.kind === 'user')
+  return messages.slice(start + 1).findLast(row => row.role === 'tool')
+}
 /** 回合请求：记忆块在系统提示、运行时上下文或本轮第一句里时，复述其中的事实；否则说不知道。 */
 function turnAnswer(request) {
   const messages = request.messages ?? []
-  const last = messages.at(-1)
-  if (last?.role === 'tool') return text('工具结果：' + said(last).slice(0, 1200))
+  const result = currentResult(messages)
+  if (result) return text('工具结果：' + said(result).slice(0, 1200))
   // 本轮主人的话：最后一条助手消息之后的全部用户消息（群成员本轮前面还有时间、身份等宿主插入的段落）。
   const turnStart = messages.findLastIndex(m => m.role === 'assistant') + 1
   const words = messages.slice(turnStart).filter(m => m.role === 'user' && m.source?.kind !== 'runtime-context').map(said).join('\n')
@@ -147,6 +152,13 @@ function fakeResponse(request) {
   const kind = kindOf(request)
   if (kind.startsWith('memory-')) return text(JSON.stringify(memoryAnswer(request)))
   if (kind === 'coordinator') return text(JSON.stringify(fakeCoordinator(request)))
+  // File delivery triggers a separate content review. Only acknowledge the synthetic CLI's actual artifact.
+  if (kind === 'other' && systemText(request).includes('对照这张工单的结果约定')) {
+    const material = JSON.parse(said(request.messages.find(m => m.role === 'user'))).本轮成果
+    return text(JSON.stringify(material?.includes('请填写姓名和邮箱。')
+      ? {verdict:'pass', message:'已核对测试文件', gaps:[]}
+      : {verdict:'gap', message:'未找到测试文件', gaps:['缺少报名表正文']}))
+  }
   if (kind === 'other') return text('{}')
   return turnAnswer(request)
 }
@@ -168,6 +180,12 @@ export function apply(ctx) {
     // 测试标记在系统内容里第一次出现的位置附近，供失败时判断是哪一段带进来的。
     const at = whole.search(/MEMTEST-/)
     row.around = at < 0 ? '' : whole.slice(Math.max(0, at - 300), at + 120)
+    if (fake) {
+      row.calls = []
+      // Capture the actual tool result sent back to this fixture, excluding old conversation history.
+      const result = currentResult(request.messages)
+      if (result) row.result = {id: result.toolCallId, isError: result.isError === true, text: said(result).slice(0, 1200)}
+    }
     rows.push(row)
     if (rows.length > 3000) rows.shift()
     const gate = kind === 'memory-extract' && hold ? held : undefined
@@ -177,6 +195,7 @@ export function apply(ctx) {
       const source = fake ? streamOf(fakeResponse(request)) : await next()
       for await (const chunk of source) {
         if (chunk?.type === 'text-delta') row.reply += chunk.text ?? ''
+        if (fake && chunk?.type === 'tool-call-delta' && chunk.name) row.calls.push({id: chunk.id, name: chunk.name})
         if (chunk?.type === 'tool-call-delta' && chunk.name) row.reply += `[tool:${chunk.name}]`
         if (chunk?.type === 'tool-call-delta' && chunk.argumentsDelta) row.reply += chunk.argumentsDelta
         yield chunk

@@ -19,7 +19,7 @@ import { parseArgs } from 'node:util'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 import { button, chooseSettingsSection, providerBinaries, removeProviderBinaries, signIn } from './workspace-browser-fixture.mjs'
 
-const {values: args} = parseArgs({options: {model: {type: 'string', default: 'deepseek-official/deepseek-flash'}, screens: {type: 'string'}}})
+const {values: args} = parseArgs({options: {model: {type: 'string'}, screens: {type: 'string'}}})
 const TURN_TIMEOUT = 60_000
 const results = []
 const incomplete = reason => { console.log('未完成：' + reason); process.exitCode = 2 }

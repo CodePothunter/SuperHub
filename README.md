@@ -293,6 +293,7 @@ pnpm smoke
 - [src/client](src/client) 与 [src/mobile](src/mobile) 包含桌面和手机页面。
 - [site](site) 包含独立静态落地页和通用演示素材。
 - [注意力设计](docs/attention.md) · [后台模型](docs/models.md) · [CI 回归入口](.github/workflows/check.yml)
+- [打包插件与发布前验收](docs/packaged-check.md)
 
 ## 许可
 
