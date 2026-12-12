@@ -1602,6 +1602,89 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     }
   })
 
+  // #58: exercise the same order through the liaison, group ledger, notice reader and order action API.
+  // Only member output and the delivery verdict are scripted. The host must validate and archive the files.
+  it('总览 #58：先问再点名，收窄后补齐漏图，群内改稿跨重启后只有新版能收单', async () => {
+    const f = fixture({coordinate: async ({turn, order, source}) => turn === 'member' && order
+      ? {kind:'deliver', final:true, text:source.text} : {kind:'none'}})
+    const ws = await f.workspace()
+    const question = {requestId:f.id(), messageId:f.id(), text:'先问一下，图文分析需要几张图？'}
+    const {session} = await f.route().liaisonDialogue({mode:'start', workspaceId:ws.id, conversationId:'private-liaison',
+      source:question, original:question, question:question.text, title:'技术分析'})
+    f.dsh.answer('liaison','建议保留两张实测截图。',false)
+    expect(f.store().view(ws.id).orders).toHaveLength(0)
+
+    const promise = '必须提交一份名为报告.md的验收文件，必须配图'
+    const assign = () => f.route().assign('analysis','请研究员写技术分析，' + promise, undefined,ws.id,session.id,
+      {title:'图文技术分析',promise}, 'researcher')
+    const id = assign().delegation.id
+    expect(assign().delegation.id).toBe(id)
+    const assigned = (count:number) => vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(count))
+    await assigned(1)
+    await f.route().follow('scope','只用上次用过的材料。',ws.id,id)
+    await assigned(2)
+    expect(f.dsh.last('researcher').call.prompt).toContain('只用上次用过的材料')
+    expect(f.store().view(ws.id).orders).toMatchObject([{id, staffId:'researcher', sessionId:session.id}])
+
+    const dir = f.host().workDir(session)
+    const firstImage = readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url))
+    const replacement = readFileSync(new URL('../screenshots/superhub/workspace.png', import.meta.url))
+    const report = '# 两处实测\n\n![入口](入口.png)\n\n![结果](结果.png)'
+    const submit = () => f.dsh.answer('researcher','工单回报\n[报告](报告.md)',false)
+    writeFileSync(join(dir,'报告.md'), report)
+    writeFileSync(join(dir,'入口.png'), firstImage)
+    submit()
+    await assigned(3)
+    expect(f.dsh.last('researcher').call.prompt).toContain('结果.png')
+    expect((await notices(f)).data.items).toEqual([])
+    writeFileSync(join(dir,'结果.png'), firstImage)
+    submit()
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const firstGeneration = f.order(ws,id).generation
+    expect(firstGeneration).toBeGreaterThan(1) // the supplement advanced terms before the first publication
+    expect(first).toMatchObject({orderId:id,delivery:1,attachments:[{label:'报告'}]})
+
+    await f.say(session,'@研究员 写得怎么样了？',{workOrderId:id})
+    await assigned(4)
+    const old = f.dsh.last('researcher')
+    const revise = () => f.say(session,'@研究员 重新修订，只替换结果图，其余不变。',{workOrderId:id,requestId:'revise'})
+    const revision = await revise()
+    await assigned(5)
+    const running = f.dsh.last('researcher').call.callId
+    old.sink.finished(old.call.callId,{text:'迟到的初稿',status:'completed',toolCalls:0})
+    f.dsh.alive.add(running)
+    f.restart()
+    await vi.waitFor(() => expect(f.dsh.reattached).toContain(running))
+    expect((await revise()).data.messageId).toBe(revision.data.messageId)
+    expect((await notices(f)).data.items.map(row => row.id)).toEqual([first.id])
+    writeFileSync(join(dir,'结果.png'), replacement)
+    submit()
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(2))
+    const {items,unread} = (await notices(f)).data
+    const latest = items[0]!
+    expect(items).toMatchObject([{orderId:id,delivery:2,previous:first.id},{id:first.id,supersededBy:latest.id}])
+    expect(unread).toBe(1)
+    expect(latest.attachments[0]!.version).not.toBe(first.attachments[0]!.version)
+    expect(await f.route().liaisonOrderDocuments(ws.id,id)).toMatchObject([{attachment:{version:latest.attachments[0]!.version}}])
+    for (const [notice, bytes] of [[first,firstImage],[latest,replacement]] as const) {
+      const path = '/notices/' + notice.id + '/attachments/' + notice.attachments[0]!.id
+      const doc = (await f.call<{attachment:V2Attachment}>(path,undefined,true)).data.attachment
+      expect(doc.content).toBe(report)
+      const asset = doc.media!.find(row => row.href === '结果.png')!.id
+      const image = await f.call<Buffer>(path + '?version=' + doc.version + '&asset=' + asset,undefined,true)
+      expect(image.status).toBe(200)
+      expect(image.data.equals(bytes)).toBe(true)
+    }
+    const close = (expectedGeneration:number) => f.call<{order:V2Delegation}>('/' + ws.id + '/orders/' + id + '/action',
+      {requestId:f.id(),action:'complete',expectedGeneration})
+    const current = f.order(ws,id)
+    expect((await close(firstGeneration)).status).toBe(409)
+    expect(f.order(ws,id)).toEqual(current)
+    expect(await close(current.generation)).toMatchObject({status:200,data:{order:{id,status:'done'}}})
+    expect(f.dsh.count('researcher')).toBe(5)
+  })
+
   it.each(['无附件', '空链接', '缺图', '错名', '未配图', '归档损坏', '引用不存在'])('宿主验收：%s 时只追缺件，补齐后重启仍只有一份终稿', async fault => {
     const promise = '必须提交一份名为报告.md的验收文件' + (fault === '未配图' ? '，必须配图' : '')
     const previews: string[] = []
