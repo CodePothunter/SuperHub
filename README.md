@@ -33,10 +33,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.27.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.27/SuperHub-0.8.27.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.27)
+从发布页下载 [SuperHub-0.8.28.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.28/SuperHub-0.8.28.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.28)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.27.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.28.tgz
 dsh web
 ```
 
