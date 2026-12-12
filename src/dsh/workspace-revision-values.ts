@@ -149,8 +149,11 @@ export function requestedValues(text:string, metrics?:readonly string[], require
   }
   // Only the live agreement names candidates. Attachment labels and other
   // files in the conversation cannot disambiguate an owner's reference.
-  const reports = required.filter(name=>/(?:报告|简报|report)[^./]*\.(?:md|txt|html?)$/i.test(name))
-  const candidates = reports.length ? reports : required.filter(name=>!/摘要|附录|目录|明细|summary|appendix/i.test(name))
+  const candidates = required.filter(name=>{
+    const stem=name.replace(/\.(?:md|txt|html?)$/i,'')
+    return stem!==name && /报告|简报|(?:^|[._ -])report(?:[._ -]|$)/i.test(stem)
+      && !/摘要|附录|目录|明细|summary|appendix|details/i.test(stem)
+  })
   return [...changes.values()].map(change=>{
     if (!change.report || candidates.length !== 1) return change
     const {report:_,...resolved} = change
@@ -294,7 +297,12 @@ function observations(sentences:readonly string[], metric:string, publication = 
 function currentEvidence(content:string, metric:string) {
   return evidenceSpans(effectiveText(plain(content,false,false,new Set([metric])),true)).filter(span => {
     if (span.inactive || !span.text.includes(metric)) return false
-    if (span.section.some(title=>/^(?:本期|当前|现期|current period\b)/i.test(title))) return true
+    // A target, forecast or later reporting period is not an observation
+    // in this period, even under a nested heading labelled “本期”.
+    const prospective=/计划|预期|预测|预计|目标|未来|展望|预估|下(?:一)?(?:期|月|周|季|年)|明年|将来|forecast|prediction|planned|next period/i
+    if ([...span.section,span.text].some(s=>prospective.test(s))) return false
+    const period=span.section.findLast(title=>/上期|上月|上周|历史|去年|往期|本期|当前|现期|(?:current|previous) period\b/i.test(title))
+    if (period && /^(?:本期|当前|现期|current period\b)/i.test(period)) return true
     const text = span.text.normalize('NFKC').replace(/\*\*/g,'')
     const index = text.indexOf(metric)
     const prefix = text.slice(0,index)

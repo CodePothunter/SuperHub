@@ -385,7 +385,11 @@ describe('report references and current-period scope', () => {
     expect(valueIssues(selected,archive('## 预算预测\n超时率8%。'),'')).toHaveLength(1)
     expect(valueIssues(selected,archive('## 本期\n错误率8%。\n## 下期\n超时率8%。'),'')).toHaveLength(1)
     expect(valueIssues(selected,archive('超时率上期7%，本期8%。'),'')).toEqual([])
-    for (const names of [[],[name,'原型报告.md']]) {
+    for (const heading of ['本期\n### 下期','本期计划','本期\n### 未来','本期\n### 预测','本期\n### 上期','下期\n### 本期']) {
+      expect(valueIssues(selected,archive('## '+heading+'\n超时率为8%。'),'')).toHaveLength(1)
+    }
+    expect(requestedValues(words,undefined,[name,'报告摘要.md','报告明细.txt'])).toEqual(selected)
+    for (const names of [[],[name,'原型报告.md'],['报告.北区.md','南区报告.md'],['summary.md','预算.md']]) {
       const unresolved = requestedValues(words,undefined,names)
       expect(valueIssues(unresolved,archive(active),'本期超时率8%。')).toEqual([expect.stringMatching(/指定.*报告/)])
     }
