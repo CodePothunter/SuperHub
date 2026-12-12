@@ -1336,6 +1336,12 @@ export class WorkspaceV2Store {
     return structuredClone(agreementOf(this.board,order))
   }
 
+  earlierComparisons(order:V2Delegation,traceId:string) {
+    const history=this.board.agreements?.[order.id] ?? []
+    return new Map(history.flatMap(row=>row.traceId===traceId && row.generation<order.generation && row.criteria.comparison
+      ? [[row.generation,structuredClone(row.criteria.comparison)] as const] : []))
+  }
+
   publishedAgreement(notice:StoredResult) {
     if (!notice.agreementVersion) return
     const row=this.board.agreements?.[notice.orderId]?.[notice.agreementVersion-1]

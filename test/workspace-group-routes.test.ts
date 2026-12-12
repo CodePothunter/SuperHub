@@ -1741,11 +1741,48 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         t.put('报告.md',original+'\n新的结论。')
         await t.retry(report,/「D」缺/,prior)
         t.put('报告.md',original.replace('## C','## D'))
+        await t.retry(report,/「D」缺/,prior)
+        t.put('d.png',screenshot('delivery'))
+        t.put('报告.md',original.replace('## C','## D').replace('c.png','d.png'))
         t.send(report)
         await t.latest(2)
         t.f.restart()
         expect(content()).toEqual(requirements)
         expect((await t.finals()).map(n=>n.agreement?.comparison?.subjects.map(s=>s.name))).toEqual([['A','B','D'],['A','B','C']])
+      })
+
+      it('前次审核尚未发布，连续两次换对象且跨重启，旧图片不能改名重交',async ()=>{
+        const started=Promise.withResolvers<void>()
+        const hold=Promise.withResolvers<EngagementDecision>()
+        const t=await start('比较 A、B、C，每家一张实测截图。请提交报告.md。',undefined,{sqlite:true,
+          coordinate:async ({turn,order,source})=>{
+            if (turn!=='member' || !order) return {kind:'none'}
+            if (order.generation===1) { started.resolve(); return hold.promise }
+            return {kind:'deliver',final:true,text:source.text}
+          }})
+        t.put('b.png',screenshot('team'))
+        t.put('c.png',screenshot('mobile'))
+        const first='## A\n![图](实测.png)\n## B\n![图](b.png)\n## C\n![图](c.png)'
+        t.put('报告.md',first)
+        t.send(report)
+        await started.promise
+        await t.follow('把 C 换成 D。')
+        hold.resolve({kind:'deliver',final:true,text:report})
+        await t.called(2)
+        expect(await t.finals()).toEqual([])
+        const change=await t.f.say(t.session,'@研究员 把 D 换成 E。',{requestId:'another',workOrderId:t.id})
+        expect(change.status).toBe(200)
+        await t.called(3)
+        t.put('old.png',screenshot('mobile'))
+        t.put('报告.md',first.replace('## C','## E').replace('c.png','old.png'))
+        await t.retry(report,/「E」缺/)
+        t.f.restart()
+        await t.f.route().follow('check-after-restart','请重新提交报告.md。',t.session.workspaceId,t.id,undefined,undefined,undefined,undefined,true)
+        await t.called(5)
+        await t.retry(report,/「E」缺/)
+        t.put('old.png',screenshot('delivery'))
+        t.send(report)
+        expect((await t.latest(1)).agreement?.comparison?.subjects.map(s=>s.name)).toEqual(['A','B','E'])
       })
 
       it('冲突只澄清截图，已撤销的权限不因改期有歧义而恢复', async ()=>{

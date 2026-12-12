@@ -75,6 +75,17 @@ describe('逐对象比较约定',()=>{
     expect(comparisonIssues(c,[doc('- A：![a](a.png) ![b](b.png)\n- B：![b](a.png)\n- C：![c](c.png)')])).toEqual([])
     expect(comparisonIssues(c,[doc('## A\n- B：![a](a.png)\n- X：![c](c.png)')])).toHaveLength(2)
   })
+  it('历史中第一次绑定对象的代次优先，未换对象可以保留原图',()=>{
+    const initial=plan(first)!
+    const changed=plan('把 C 换成 D。',initial)!
+    const edited=plan('重点看定价。',changed,clock,3)!
+    const prior={generation:1,comparison:initial,file:doc(rows)}
+    const shifted=doc(rows.replace('## C','## D'))
+    const failed={generation:2,comparison:changed,file:shifted}
+    expect(comparisonIssues(edited,[shifted],[failed,prior])).toEqual([expect.stringContaining('D')])
+    expect(comparisonIssues(edited,[doc(shifted.content.replace('c.png','d.png'))],[prior,failed])).toEqual([])
+    expect(comparisonIssues(initial,[doc(rows)],[prior])).toEqual([])
+  })
   it('只冻结矛盾的条件，旧有效期限继续生效，澄清后可恢复',()=>{
     const initial=plan(first+'明天下午三点前交付。')!
     const conflict=plan('合计两张，重点看定价。改期到明天。',initial)!

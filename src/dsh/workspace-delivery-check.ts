@@ -1,5 +1,5 @@
 import type {Comparison} from '../core/workspace-comparison.ts'
-import {comparisonIssues} from './workspace-comparison.ts'
+import {comparisonIssues,type ComparisonArchive} from './workspace-comparison.ts'
 import {basename} from 'node:path'
 import type {GroupAttachment, GroupLine} from './workspace-group-ledger.ts'
 import {readKeptGroupFile} from './workspace-group-files.ts'
@@ -150,7 +150,7 @@ export function deliveryPreview(content: string, limit: number) {
 }
 
 /** Never substitute the working copy or the link label for the version the member actually submitted. */
-export function checkDelivery(root: string, dir: string, terms: string | DeliveryRequirements, lines: readonly GroupLine[], include?: ReadonlySet<string>, ownerChecks: readonly string[] = []) {
+export function checkDelivery(root: string, dir: string, terms: string | DeliveryRequirements, lines: readonly GroupLine[], include?: ReadonlySet<string>, ownerChecks: readonly string[] = [], comparisonHistory?:Iterable<ComparisonArchive>) {
   const issues = new Set<string>()
   const files: (V2Attachment & {version: string})[] = []
   const names = new Set<string>()
@@ -191,7 +191,7 @@ export function checkDelivery(root: string, dir: string, terms: string | Deliver
   }
   const images = new Set(files.flatMap(file => file.media?.map(asset => asset.id) ?? []))
   if (minImages > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (minImages - images.size) + ' 张可读的本地图片。')
-  if (required.comparison) for (const issue of comparisonIssues(required.comparison,files)) issues.add(issue)
+  if (required.comparison) for (const issue of comparisonIssues(required.comparison,files,comparisonHistory)) issues.add(issue)
   if (ownerChecks.some(check => /(?:附上|提供|包含|带上|提交)可复现实验/.test(check))) {
     // This checks the presence of materials only. Never run a command from a document.
     const sources = files.length ? files.map(file => file.content) : lines.map(line => line.text)

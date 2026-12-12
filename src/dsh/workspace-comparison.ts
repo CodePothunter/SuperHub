@@ -170,6 +170,11 @@ export function planComparison(text:string,prior:Comparison|undefined,version:nu
 }
 
 type Document = Pick<DocumentContent,'content'|'media'|'format'>
+export interface ComparisonArchive {
+  generation:number
+  comparison:Comparison
+  file:Document
+}
 function referencedImages(c:Comparison,file:Document,assigned:Map<string,Set<string>>) {
   if (!file.media?.length || file.format!=='markdown') return
   const assets=new Map(file.media.map(asset=>[asset.href,asset.id]))
@@ -221,13 +226,33 @@ function referencedImages(c:Comparison,file:Document,assigned:Map<string,Set<str
 
 /** Match references to verified media digests, not paths or alt text. A shared
  * digest can satisfy one slot only. Reassign it if another slot has no alternative. */
-export function comparisonIssues(c:Comparison,files:readonly Document[]) {
+export function comparisonIssues(c:Comparison,files:readonly Document[],history?:Iterable<ComparisonArchive>) {
   const issues=Object.values(c.pending)
   if (c.pending.images) return issues
   if (c.total && new Set(files.flatMap(f=>f.media?.map(a=>a.id)??[])).size<c.total) issues.push('需要合计 '+c.total+' 张不同的可读归档图片。')
   if (!c.perSubject) return issues
   const assigned=new Map(c.subjects.filter(s=>!s.exempt).map(s=>[s.id,new Set<string>()]))
   for (const f of files) referencedImages(c,f,assigned)
+  // A relabelled copy cannot establish a new subject. Bind each image to
+  // the first generation where its subject was known, even if review never
+  // finished. A rejected relabelling in a later generation cannot rebind it.
+  const digests=new Set([...assigned.values()].flatMap(ids=>[...ids]))
+  const original=new Map<string,{generation:number;subjects:Set<string>}>()
+  if (history && digests.size) for (const {generation,comparison,file} of history) {
+    if (!file.media?.some(a=>digests.has(a.id))) continue
+    const prior=new Map(comparison.subjects.map(s=>[s.id,new Set<string>()]))
+    referencedImages(comparison,file,prior)
+    for (const [subject,ids] of prior) for (const id of ids) {
+      if (!digests.has(id)) continue
+      const first=original.get(id)
+      if (!first || generation<first.generation) original.set(id,{generation,subjects:new Set([subject])})
+      else if (generation===first.generation) first.subjects.add(subject)
+    }
+  }
+  for (const [subject,ids] of assigned) for (const id of ids) {
+    const first=original.get(id)
+    if (first && !first.subjects.has(subject)) ids.delete(id)
+  }
   const used=new Map<string,string>()
   function take(subject:string,seen:Set<string>):boolean {
     if (seen.has(subject)) return false

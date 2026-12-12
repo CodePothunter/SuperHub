@@ -1265,6 +1265,11 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         registerOwnerLine(session, line)
         learnOwnerWords(session, line)
       } else if (coordinated) {
+        // Recovery may have started the engine between commit and dispatch.
+        // Do not stop an already posted handoff when replaying its receipt.
+        if (start.kind==='follow' && start.generation && !engine.ledger.byRef(start.requestId) && engine.busyOrders().has(order.id)) {
+          engine.stopOrder(order.id,'主人更新了工单约定，按新约定继续。')
+        }
         const members = named && start.staffId ? [start.staffId] : [LIAISON_MEMBER_ID]
         const text = (named ? '@' + named + ' ' : '') + start.handoff
         engine.dispatchEngagement(start.requestId, members, text, order.id, {original: start.original, inputAttachments: start.inputAttachments, memoryRefs: start.memoryRefs})
@@ -1412,6 +1417,27 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     return workspaceFingerprint(equivalent ? [binding,record,'equivalent'] : [binding,record])
   }
 
+  // Use only prior member archives still visible to this liaison on this
+  // order and branch. The earlier bytes are never supplied to the model.
+  function* comparisonHistory(dir:string,order:V2Delegation,trace:string,visible:readonly GroupLine[]) {
+    const earlier=store.earlierComparisons(order,trace)
+    if (!earlier.size) return
+    const seen=new Set<string>()
+    for (const line of visible) {
+      const generation=line.engagement?.generation
+      if (!generation || line.kind!=='message' || line.ref || line.workOrderId!==order.id ||
+        (line.traceId??INITIAL_WORKSPACE_TRACE)!==trace || line.speakerId===OWNER_ID || line.speakerId===HOST_ID || line.speakerId===LIAISON_MEMBER_ID) continue
+      const comparison=earlier.get(generation)
+      if (!comparison) continue
+      for (const {version} of line.attachments??[]) {
+        if (!version || seen.has(generation+'/'+version)) continue
+        seen.add(generation+'/'+version)
+        const file=readKeptGroupFile(dir,version)
+        if (file?.media?.length) yield {generation,comparison,file}
+      }
+    }
+  }
+
   function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision, settled:number) {
     const partial = decision.kind === 'continue' || decision.final === false
     const report = decision.kind === 'continue' ? decision.report : decision.text
@@ -1459,7 +1485,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     let constraints:EngagementDecision['claimConstraints']
     // A checkpoint need not contain every promised document. Its claims and
     // every file it does show must be backed by this authorized submission.
-    const checked = checkDelivery(store.root,dir,partial ? '' : deliveryWords(order),proofRows,selected,partial ? [] : deliveryChecks(order))
+    const checked = checkDelivery(store.root,dir,partial ? '' : deliveryWords(order),proofRows,selected,partial ? [] : deliveryChecks(order),
+      comparisonHistory(dir,order,engine.traceId??INITIAL_WORKSPACE_TRACE,visible))
     if (report && !checked.issues.length) {
       const amendments = revisedSources(candidates)
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
@@ -1999,7 +2026,9 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           && line.speakerId !== OWNER_ID && line.speakerId !== LIAISON_MEMBER_ID && line.speakerId !== HOST_ID), trigger, row.orderId)
         const before = history.map(line => line.author + '：' + line.text.trim().slice(0, 600)).join('\n---\n')
         const earlier = before.length > ORIGINAL_LIMIT ? before.slice(-ORIGINAL_LIMIT) : before
-        const verify = () => checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), results, undefined, deliveryChecks(order))
+        const dir=groups!.paths(session).dir
+        const verify = () => checkDelivery(store.root, dir, deliveryWords(order), results, undefined, deliveryChecks(order),
+          comparisonHistory(dir,order,engine!.traceId??INITIAL_WORKSPACE_TRACE,history))
         const {files, issues} = verify()
         const evidence = {messages: results.map(line => ({id: lineId(line.seq), role: 'agent' as const, author: line.author, at: line.at,
           text: line.author + '：' + line.text, deliveryIssues:line.deliveryIssues})), attachments: files}
@@ -3196,7 +3225,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         const state = store.groupFollow('result:' + mutation.id, body.text, row.workspaceId, row.orderId, '请按主人最新要求修改并重新交付。',
           undefined, undefined, undefined, undefined, {from:id, mutation},true,reading)
         if (generation !== store.delegation(row.workspaceId, row.orderId).generation) {
-          groups.loaded(row.sessionId)?.stopOrder(row.orderId, '主人要求修订交付成果，按新要求继续。')
+          const engine=groups.loaded(row.sessionId)
+          if (engine?.started) engine.stopOrder(row.orderId, '主人要求修订交付成果，按新要求继续。')
         }
         void postGroupStarts(row.sessionId)
         return ok({notice:notices.detail(row.id).notice, state})
@@ -3592,7 +3622,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         await readAgreement(delegation,text) : undefined
       const generation = store.delegation(workspaceId,workOrderId).generation
       const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note, undefined, ownerWords, reading)
-      if (store.delegation(workspaceId, workOrderId).generation !== generation) groups?.loaded(session.id)?.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
+      const engine=groups?.loaded(session.id)
+      if (engine?.started && store.delegation(workspaceId, workOrderId).generation !== generation) engine.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
       void postGroupStarts(session.id)
       return {workspace:store.workspace(workspaceId), delegation, session, state, ...plan.note && {memoryRedraft: {receiver: plan.note.receiver}}}
     }
