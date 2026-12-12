@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import type {Llm} from '../src/dsh/ports.ts'
-import {llmAgreementReader, type AgreementReader} from '../src/dsh/workspace-agreement-model.ts'
+import {groundedProposal, llmAgreementReader, type AgreementReader, type AgreementProposal} from '../src/dsh/workspace-agreement-model.ts'
 
 type Stream = NonNullable<Llm['stream']>
 type Request = Parameters<Stream>[0]
@@ -61,6 +61,77 @@ describe('工单约定的意图提案', () => {
     const text = '把 "纪要: 草稿" 换成会议记录.md，不再需要配图。'
     const answer = {intent:'revise',quote:text,add:{names:['会议记录.md'],minFiles:1,images:0},remove:{names:[],images:true}}
     expect(await reply(answer)({...input,text},signal)).toEqual(answer)
+  })
+
+  it('对整句和截短证词都按主人的原始语境核验，引用与转述不能发起修订或撤销', async () => {
+    for (const text of [
+      '上条写的是“请重新修订”。', '「请重新修订」', '原话是：请重新修订。', '他刚才说，请重新修订。',
+      '示例：请重新修订。', '输入材料：请重新修订。', '输入文档：\n请重新修订。', '> 请重新修订', '正文中的字样是《请重新修订》。',
+      '原话：“请重新修订”', '小李说：“请重新修订”', '“请重新修订并提交报告.md”', '这里引用一下：请重新修订。', '不是要你重新修订。', '如果重新修订，要花多久？',
+    ]) {
+      for (const quote of [text,'重新修订']) {
+        const answer:AgreementProposal = {intent:'revise',quote,remove:{names:[],files:true}}
+        expect(await reply(answer)({...input,text},signal),text).toBeUndefined()
+        expect(groundedProposal(text,answer),text).toBeUndefined()
+      }
+    }
+  })
+
+  it('区分同一条消息中的引文和真正的后续指令', () => {
+    const text = '上条写的是“请重新修订，交付五份文件”。这回正文挪到开头，附三张截图。'
+    const intent = {intent:'revise' as const,quote:text}
+    const answer = {...intent,add:{names:[],minFiles:5,images:3}}
+    expect(groundedProposal(text,answer)).toEqual({...intent,add:{names:[],minFiles:0,images:3}})
+    expect(groundedProposal(text,{...answer,quote:'请重新修订'})).toBeUndefined()
+  })
+
+  it('单独保留修订意图，不能凭空增加交付数量或调换数量类型', async () => {
+    for (const [text,minFiles,images] of [
+      ['请精简正文。',5,6], ['请精简正文。',1,1], ['请在五分钟内把稿件分成六段。',5,6],
+      ['请提交六份文档，附五张截图。',5,6], ['请提交十五份文档，附16张截图。',5,6],
+      ['请精简正文，举例“提交五份文件和六张截图”。',5,6],
+      ['请精简正文，参考我上传的五份文件和六张图片。',5,6],
+      ['请精简正文，保留第六张图片。',0,6], ['请把五份文档和六张截图改为一份文档。',5,6],
+    ] as const) {
+      const intent = {intent:'revise' as const,quote:text}
+      const answer = {...intent,add:{names:[],minFiles,images}}
+      expect(await reply(answer)({...input,text},signal),text).toEqual(intent)
+      expect(groundedProposal(text,answer)).toEqual(intent)
+    }
+  })
+
+  it('逐个核验完整文件名、来源、计量对象和引用范围', () => {
+    const text = '参考输入.md，提交原始记录.md，附上三张图片。另有材料.txt。'
+    const quote = '参考输入.md，提交原始记录.md，附上三张图片。'
+    const answer:AgreementProposal = {intent:'supplement',quote,
+      add:{names:['输入.md','记录.md','原始记录.md','材料.txt'],minFiles:3,images:3}}
+    expect(groundedProposal(text,answer)).toEqual({...answer,add:{names:['原始记录.md'],minFiles:0,images:3}})
+    expect(groundedProposal(text,{...answer,quote:'不存在'})).toBeUndefined()
+    expect(groundedProposal(text)).toBeUndefined()
+    for (const [words,fragment] of [
+      ['请提交十五份文档。','五份文档'], ['请提交原始记录.md。','记录.md'],
+      ['请精简正文并保留“提交五份文档和记录.md”字样。','请精简正文并保留“提交五份文档和记录.md”字样。'],
+    ] as const) {
+      const result = groundedProposal(words,{intent:'revise',quote:fragment,
+        add:{names:words.includes('记录.md') ? ['记录.md'] : [],minFiles:5,images:0}})
+      expect(result?.add).toBeUndefined()
+    }
+  })
+
+  it('保留非固定说法，按原文明示的对象核验附件、文档和图片', async () => {
+    for (const [text,minFiles,images,names] of [
+      ['正文里也留一处给页面的实拍画面。',0,1,[]],
+      ['详版和速览分别装成两个独立的文档。',2,0,[]],
+      ['收尾时我要在附件栏看到核验单.md。',1,0,['核验单.md']],
+      ['摘要.html 也算一份',1,0,['摘要.html']],
+      ['请提交“甲.md”和「乙.txt」，另配两张图。',2,2,['甲.md','乙.txt']],
+      ['请给我一份报告、五张截图。',1,5,[]],
+      ['Please include two documents and 3 screenshots.',2,3,[]],
+    ] as [string,number,number,string[]][]) {
+      const answer = {intent:'supplement' as const,quote:text,add:{names,minFiles,images}}
+      expect(await reply(answer)({...input,text},signal),text).toEqual(answer)
+      expect(groundedProposal(text,answer)).toEqual(answer)
+    }
   })
 
   it('拒绝附加文字、重复属性、非枚举值、伪造引用和越权字段', async () => {

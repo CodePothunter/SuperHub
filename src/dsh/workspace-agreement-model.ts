@@ -1,4 +1,5 @@
 import type { Llm, ModelSelection } from './ports.ts'
+import {groundedChange} from './workspace-owner-grounding.ts'
 
 /** A suggestion grounded in one owner message. Only the host can change a work order. */
 export type AgreementProposal = {
@@ -21,7 +22,7 @@ const SYSTEM = `你只为 SuperHub 提议如何理解主人这一条消息里的
 只返回一个 JSON 对象。必填 intent 和 quote。quote 必须逐字复制原文中支持判断的一段连续文字，保留否定、条件和限定词，最长 2000 字。
 按整句含义判断 intent。query 是询问状态、内容或依据，不改约定。revise 是要求改动或替换既有成果或约定。supplement 是初次指定交付物或在原约定上补充要求。clarify 是需要主人澄清指代、范围或冲突。other 是与交付要求无关。引用、例子、假设、输入材料和可选建议都不能当作要求。
 仅 revise 或 supplement 可按需附加以下字段。没有明确增删就省略。不要猜测原文没有指明的文件名，不把未提及的旧要求当作取消。
-add 形如 {"names":[],"minFiles":0,"images":0}，依次为新增的明确文件名、要求的最低文件数和必要配图数。数量仅用 0 到 100 的整数，未指定填 0。
+add 形如 {"names":[],"minFiles":0,"images":0}，依次为新增的明确文件名、要求的最低文件数和必要配图数。数量仅用 0 到 100 的整数，未指定填 0。每个名称和数量都必须在 quote 里有直接依据，份数和图数分别核实，不能从时长、页数、编号推算。主人说“再补两张”就只填追加的 2，说“共两张”就填总数 2。quote 保留“再补”或“共”等原话，不自行累加。
 remove 形如 {"names":[],"files":true,"images":true}，names 列出明确撤回的文件名。只有明确取消整类文件或配图要求时才写对应的 true，否则省略该标记。
 每个 names 必须是数组，最多 32 项，每项为原文中的 .md、.txt、.htm 或 .html 交付文件名，不含目录，最长 255 字。不要添加其他字段、说明或代码围栏。`
 
@@ -39,29 +40,41 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100
 }
 
-function parse(text: string, source: string): AgreementProposal | undefined {
-  const value: unknown = JSON.parse(text)
+function validate(source: string, value: unknown): AgreementProposal | undefined {
   if (!fields(value, ['intent', 'quote', 'add', 'remove'])) return
   const {intent, quote, add, remove} = value
   if (intent !== 'query' && intent !== 'revise' && intent !== 'supplement' && intent !== 'clarify' && intent !== 'other') return
   if (typeof quote !== 'string' || !quote.trim() || quote.length > 2000 || !source.includes(quote)) return
   if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined)) return
   const proposal: AgreementProposal = {intent, quote}
-  let keys = Object.keys(value).length
   if (add !== undefined) {
     if (!fields(add, ['names', 'minFiles', 'images']) || !names(add.names, source) || !count(add.minFiles) || !count(add.images)) return
     proposal.add = {names: add.names, minFiles: add.minFiles, images: add.images}
-    keys += Object.keys(add).length
   }
   if (remove !== undefined) {
     if (!fields(remove, ['names', 'files', 'images']) || !names(remove.names, source) ||
       (remove.files !== undefined && remove.files !== true) || (remove.images !== undefined && remove.images !== true)) return
     proposal.remove = {names: remove.names, ...remove.files && {files: true}, ...remove.images && {images: true}}
-    keys += Object.keys(remove).length
   }
-  // JSON.parse silently overwrites duplicate fields, including escaped spellings. Count separators outside strings.
-  if (text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1 !== keys) return
   return proposal
+}
+
+/** Apply the same checks to model output and injected readers. The host still verifies removals. */
+export function groundedProposal(text:string, proposal?:AgreementProposal): AgreementProposal | undefined {
+  if (typeof text !== 'string' || text.length > 64000) return
+  const checked = validate(text,proposal)
+  if (!checked || (checked.intent !== 'revise' && checked.intent !== 'supplement')) return checked
+  return groundedChange(text,checked)
+}
+
+function parse(json:string, source:string) {
+  const raw = JSON.parse(json)
+  const checked = groundedProposal(source,raw)
+  if (!checked) return
+  const keys = Object.keys(raw).length + Object.keys(raw.add ?? {}).length + Object.keys(raw.remove ?? {}).length
+  // JSON.parse silently overwrites duplicate fields, including escaped spellings. Count separators outside strings.
+  if (json.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1 !== keys) return
+  return checked
 }
 
 /** Limit both the model request and the caller's wait, even for streams that ignore cancellation. */

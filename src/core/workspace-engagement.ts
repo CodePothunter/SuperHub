@@ -60,6 +60,12 @@ export interface EngagementInput {
   now?: string
 }
 
+export interface ResultExcerpt {
+  seq: number
+  kind: 'body' | 'conclusion' | 'support'
+  quote: string
+}
+
 export interface EngagementDecision {
   kind: 'none' | 'continue' | 'ask' | 'deliver' | 'wait'
   text?: string
@@ -76,6 +82,7 @@ export interface EngagementDecision {
   report?: string
   sourceSeq?: number
   evidenceSeqs?: number[]
+  resultEvidence?: ResultExcerpt[]
   /** Host only. A completed native review is bound to the exact publication evidence. */
   nativeReview?: string
   /** The host stamps versions that informed a durable handoff. */
