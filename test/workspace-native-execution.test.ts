@@ -124,3 +124,25 @@ it('换包后重测原包，无论封面写旧包还是省略名称，都不能�
     expect(check([],'新包.tgz 安装已顺利完成。','请安装 新包.tgz').issues.size).toBe(1)
   }
 })
+
+describe('执行约定与结果核验分离',()=>{
+  it.each(['请将 A.tgz 换成 B.tgz，然后确认是否安装成功。','把 A.tgz 换成 B.tgz，是否可以？',
+    '请改用 B.tgz，确认是否装好。','Replace A.tgz with B.tgz and report whether it succeeds.'])('问句不会改变前一条独立指令 %s',async instruction=>{
+    const {executionTargets}=await import('../src/dsh/workspace-execution-targets.ts')
+    expect(executionTargets(['A.tgz'],instruction)).toEqual(['B.tgz'])
+  })
+  it.each(['是否把 A.tgz 换成 B.tgz？','如果改用 B.tgz，会怎样？','有人说“改用 B.tgz”。','不要换成 B.tgz。'])('保留查询和引用边界 %s',async text=>{
+    const {executionTargets}=await import('../src/dsh/workspace-execution-targets.ts')
+    expect(executionTargets(['A.tgz'],text)).toEqual(['A.tgz'])
+  })
+  it.each(['B.tgz 能正常安装。','B.tgz 已安装。','Installation of B.tgz succeeded.','B.tgz is installed.',
+    'B.tgz 安装已顺利完成。','安装一切正常。'])('不同表述不得凭空宣布执行成功 %s',text=>{
+    const {capture,check,line}=harness()
+    expect(check([],text).issues.size).toBe(1)
+    expect(check([line(capture())],text).issues.size).toBe(0)
+  })
+  it.each(['B.tgz 还没安装。','B.tgz 尚未安装。','是否已安装 B.tgz？','无法确认 B.tgz 能否安装。','B.tgz 安装失败。','B.tgz 未经验证。','Installation of B.tgz failed.',
+    'B.tgz was not installed.','安装包 B.tgz 供参考。'])('保留未完成和未验证的说明 %s',text=>{
+    expect(harness().check([],text).issues.size).toBe(0)
+  })
+})

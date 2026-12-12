@@ -19,15 +19,19 @@ export function executionNames(text:string) {
  * permissions or a coordinator's cover cannot redirect a proof obligation. */
 export function executionTargets(prior:readonly string[],words:string) {
   const current=new Set(prior)
-  for (const clause of independentInstructions(words).replace(/^\s*>.*$|“[^”]*”|「[^」]*」|‘[^’]*’/gm,'').split(/[。；;！!\n]/)) {
+  for (const clause of independentInstructions(words).replace(/^\s*>.*$|“[^”]*”|「[^」]*」|‘[^’]*’/gm,'').split(/[，,。；;！!\n]/)) {
     if (progressOnly(clause) || /如果|例如|举例|是否|[?？]|假如|不用改|不要换/.test(clause)) continue
     const names=executionNames(clause)
     if (!names.length) continue
-    const change=/(?:改为|改用|换成|改成|替换为|换为|切换到|instead\s+of|replace\b)/i.exec(clause)
-    if (change) {
-      const incoming=executionNames(clause.slice(change.index+change[0].length))
-      const removed=executionNames(clause.slice(0,change.index))
-      if (!incoming.length || /instead\s+of/i.test(change[0])) continue
+    // Separate old and new operands before collecting names. An appended
+    // question is a new clause and cannot undo an already explicit swap.
+    const swap=/\b(?:replace|switch)\b(.+?)\b(?:with|to)\b(.+)/i.exec(clause)
+    const change=/(?:改为|改用|换成|改成|替换为|换为|切换到|\binstead\s+of\b)/i.exec(clause)
+    if (change || swap) {
+      const sides=swap ? [swap[1]!,swap[2]!] : [clause.slice(0,change!.index),clause.slice(change!.index+change![0].length)]
+      if (change && /instead\s+of/i.test(change[0])) sides.reverse()
+      const [removed,incoming]=[executionNames(sides[0]!),executionNames(sides[1]!)]
+      if (!incoming.length) continue
       for (const name of current) if (removed.length ? removed.includes(name) :
           incoming.some(n=>inputType(n)===inputType(name))) current.delete(name)
       for (const name of incoming) current.add(name)
