@@ -19,6 +19,7 @@ import { groupLeadId, liaisonSpeakerId } from './workspace-speaker-id.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { OrderFollowupState, StoredCommitment } from './workspace-followup.ts'
 import { checkedOrderBrief, interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
+import {specifyReport} from './workspace-revision-values.ts'
 import {planRevision, type RevisionPlan} from './workspace-revision-plan.ts'
 import {actionable, agreementView, snapshot, type Agreement, type AgreementOrigin, type Reading} from './workspace-agreement.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
@@ -386,6 +387,7 @@ function saveAgreement(board:Board, order:V2Delegation, source:AgreementOrigin, 
   if (!history.length) history.push(initialAgreement(board,order,source === 'initial' ? id : order.id,source !== 'initial'))
   if (source === 'initial') return
   const next = snapshot(order,agreementTrace(board,order),source,id,text,agreementOf(board,order),reading?.proposal)
+  if (next.targets?.some(change=>change.report)) workspaceError(409,specifyReport)
   next.version = history.length + 1
   if (next.operations?.some(op => op.kind === 'set' && op.target === 'files' && op.count! < next.criteria.names.length)) {
     workspaceError(409,'必交文件名多于指定的文件总数，请说明要取消哪些文件。')

@@ -364,3 +364,35 @@ describe('untrusted metric vocabulary', () => {
     expect(publicationValueIssues(changes,[],'吞吐量40MB/s。','吞吐量40MB。')).not.toEqual([])
   })
 })
+
+describe('report references and current-period scope', () => {
+  const name = '接入复测报告.md'
+  const archive = (content:string) => [{name,content}]
+  const old = '## 上期\n超时率为 8%。'
+  const active = old + '\n## 本期\n超时率为 8.0%。'
+  it.each(['接入复测报告.md里的','接入复测报告.md里的本期','报告里的','报告里的本期'])('resolves %s independently from the metric', location => {
+    const changes = requestedValues('请把' + location + '超时率从 7% 改为 8%。',undefined,[name])
+    expect(changes).toEqual([{name,metric:'超时率',value:'8%',...location.endsWith('本期') && {period:'current'}}])
+    expect(valueIssues(changes,archive(active),'')).toEqual([])
+    expect(valueIssues(changes,archive(old),'本期超时率为8%。')).toHaveLength(1)
+    expect(valueIssues(changes,archive(old+'\n## 本期\n超时率为9%。'),'')).toHaveLength(1)
+    expect(valueIssues(changes,archive('本期超时率为8%。'),'')).toEqual([])
+  })
+
+  it('requires local period evidence when explicitly requested and never guesses a report', () => {
+    const words = '请把报告里的本期超时率改为8%。'
+    const selected = requestedValues(words,undefined,[name,'摘要.md'])
+    expect(valueIssues(selected,archive('## 预算预测\n超时率8%。'),'')).toHaveLength(1)
+    expect(valueIssues(selected,archive('## 本期\n错误率8%。\n## 下期\n超时率8%。'),'')).toHaveLength(1)
+    expect(valueIssues(selected,archive('超时率上期7%，本期8%。'),'')).toEqual([])
+    for (const heading of ['本期\n### 下期','本期计划','本期\n### 未来','本期\n### 预测','本期\n### 上期','下期\n### 本期']) {
+      expect(valueIssues(selected,archive('## '+heading+'\n超时率为8%。'),'')).toHaveLength(1)
+    }
+    expect(requestedValues(words,undefined,[name,'报告摘要.md','报告明细.txt'])).toEqual(selected)
+    for (const names of [[],[name,'原型报告.md'],['报告.北区.md','南区报告.md'],['summary.md','预算.md']]) {
+      const unresolved = requestedValues(words,undefined,names)
+      expect(valueIssues(unresolved,archive(active),'本期超时率8%。')).toEqual([expect.stringMatching(/指定.*报告/)])
+    }
+    expect(requestedValues('请把正文中的超时率改为8%。',undefined,[name])).toEqual([{body:true,metric:'超时率',value:'8%'}])
+  })
+})
