@@ -1814,6 +1814,15 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
       })
 
+      it('精简稿只保留原稿中的完整结论也算有效删减',async () => {
+        const t = await start('提供简报正文')
+        t.send('现场验收工作已结束。五项检查全部通过。下周将组织复查。')
+        const first = await t.latest(1)
+        await t.say('请精简正文。')
+        t.send('五项检查全部通过。')
+        expect((await t.latest(2)).previous).toBe(first.id)
+      })
+
       it('模型凭空要求五文件六张图，精简正文即可正常交付',async () => {
         const shorten = '请精简正文。'
         const agreementReader:AgreementReader = async ({text}) => text.includes(shorten)

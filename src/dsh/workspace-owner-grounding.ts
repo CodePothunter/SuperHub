@@ -38,6 +38,11 @@ function ownerClauses(text:string, quote:string) {
   return clauses
 }
 
+export function requestsShortening(text:string) {
+  return ownerClauses(text,text).some(({body}) => revisionIntent(body).request &&
+    /精简|压缩|缩短|\b(?:shorten|condense)\b/i.test(body))
+}
+
 function outputName({raw,body,start,end}:Evidence, name:string) {
   const at = raw.indexOf(name,start)
   if (at < 0 || at + name.length > end) return false

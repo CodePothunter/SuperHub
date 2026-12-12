@@ -29,6 +29,21 @@ describe('current text delivery evidence',()=>{
     const quote = text.includes('8%') ? '超时率 8%' : '报告将于明日提交。'
     expect(resultEvidence({...outcome(accepted),resultEvidence:[proof(quote)]},[line(text)],10,prior)).toBeUndefined()
   })
+  it('accepts a shorter selection only when requested and the whole original sentence survives',()=>{
+    const original = '现场验收工作已结束。五项检查全部通过。下周将组织复查。'
+    const text = '五项检查全部通过。'
+    const d = {...outcome(text),resultEvidence:[proof(text)]}
+    expect(resultEvidence(d,[line(text)],10,original,true)).toBeTruthy()
+    expect(resultEvidence(d,[line(text)],10,original)).toBeUndefined()
+    expect(resultEvidence(d,[line(text)],10,'并非五项检查全部通过。还需复核。',true)).toBeUndefined()
+    expect(resultEvidence({...d,text:original},[line(text)],10,original,true)).toBeUndefined()
+  })
+  it('distinguishes predictions from a promise of future delivery',()=>{
+    const forecast = '天气预报：预计明天晴，最高气温22℃。'
+    const promise = '预计明天15点交稿。'
+    expect(resultEvidence(outcome(forecast),[line(forecast)],10)).toContain('22℃')
+    expect(resultEvidence(outcome(promise),[line(promise)],10)).toBeUndefined()
+  })
   it('validates outcome citations before admitting the coordinator response',()=>{
     const source = line(accepted)
     const input: EngagementInput = {turn:'member',source,messages:[{...line('只需一句话',9),speakerId:'owner'}],members:[],pending:[]}

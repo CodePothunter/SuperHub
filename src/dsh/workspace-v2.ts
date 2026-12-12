@@ -1335,7 +1335,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     const checked = checkDelivery(store.root,dir,deliveryWords(order),proofRows,selected,deliveryChecks(order))
     if (decision.kind === 'deliver' && decision.final !== false && !checked.issues.length) {
       const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
-      const body = resultEvidence(decision,contributors,settled,prior?.text)
+      const body = resultEvidence(decision,contributors,settled,prior?.text,revision?.shorten)
       const submitted:ProofFile[] = checked.files.map(file => ({
         name:basename(artifactLine(proofRows,{orderId:order.id},file.id)!.path),
         version:file.version,content:file.content,images:file.media?.map(asset => asset.id) ?? [],

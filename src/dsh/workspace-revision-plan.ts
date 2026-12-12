@@ -1,5 +1,6 @@
 import {excludedFiles, type Agreement, type RevisionOperation} from './workspace-agreement.ts'
 import {requestedValues, type ValueChange} from './workspace-revision-values.ts'
+import {requestsShortening} from './workspace-owner-grounding.ts'
 import {revisionIntent} from './workspace-revision.ts'
 import type {StoredResult} from './workspace-notices.ts'
 
@@ -11,6 +12,7 @@ export interface RevisionPlan {
   generation: number
   requestId: string
   inherit: boolean
+  shorten?: boolean
   exclude?: string[]
   operations?: RevisionOperation[]
   values?: ValueChange[]
@@ -53,6 +55,7 @@ export function planRevision(prior:StoredResult, agreement:Agreement, text:strin
   return {
     previous:prior.id, previousVersion:prior.version, generation:agreement.generation, requestId:agreement.requestId,
     inherit:!!pending?.inherit || revisionIntent(text).inherit || operations.some(op => op.kind === 'keep'),
+    ...(pending?.shorten || requestsShortening(text)) && {shorten:true},
     operations, values, exclude:[...exclude],
   }
 }
