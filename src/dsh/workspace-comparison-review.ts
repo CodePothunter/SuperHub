@@ -59,8 +59,16 @@ export function reviewInstructions(words:string,c:Comparison) {
   const names=new Set(c.subjects.map(s=>s.name))
   return words.split('\n').filter(line=>{
     const command=line.trim().replace(/^@\S+\s+/,'').replace(/[。.]$/,'')
-    const swap=/^(?:请)?(?:把|将)?\s*[\p{L}\p{N}_、-]{1,64}\s*(?:换成|替换成|替换为)\s*([\p{L}\p{N}_、-]{1,64})$/u.exec(command)
-    if (swap && swap[1]!.split('、').every(name=>names.has(name))) return false
+    const swap=/^(?:请)?(?:把|将)?\s*([\p{L}\p{N}_、-]{1,64})\s*(?:换成|替换成|替换为)\s*([\p{L}\p{N}_、-]{1,64})$/u.exec(command)
+    if (swap) {
+      const prior=swap[1]!.split('、'),next=swap[2]!.split('、')
+      // A label like "A" can also be an environment or a benchmark.
+      // Only discard a standalone full-list substitution with survivors.
+      if (names.size>1 && next.length===names.size && prior.length===names.size &&
+          new Set(next).size===names.size && new Set(prior).size===names.size &&
+          next.every(name=>names.has(name)) && prior.some(name=>names.has(name)) &&
+          prior.some(name=>!names.has(name))) return false
+    }
     const retry=/^(?:请)?(?:按(?:照)?最新范围|补上\s*([\p{L}\p{N}_-]{1,32})\s*的实测截图[，,])?重新提交[\p{L}\p{N}_.-]+\.md$/u.exec(command)
     return !retry || !!retry[1] && !names.has(retry[1])
   }).join('\n')

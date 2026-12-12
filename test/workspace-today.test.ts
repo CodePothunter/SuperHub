@@ -79,3 +79,12 @@ describe('归档版本对照', () => {
     expect(compareDelivery([before],[{...before,content:'b\n\n'.repeat(2000)}]).incomplete).toBe(true)
   })
 })
+
+it('到达检查时间时提醒核对，不能再承诺无需处理，也不能覆盖审批',()=>{
+  const checkAt='2026-12-01T16:00:00Z',at=Date.parse(checkAt)
+  const view={scope:'brain',orders:[{...place,traceId:'current',status:'waiting' as const,checkAt}],items:[]}
+  expect(todayItems(view,[],[],[],at-1)[0]!.category).toBe('active')
+  expect(todayItems(view,[],[],[],at)[0]!.category).toBe('attention')
+  expect(todayItems(view,[],[],[],at+1)[0]!.explanation).not.toContain('无需答复')
+  expect(todayItems(view,[],[approval],[],at+1)[0]!.category).toBe('decide')
+})

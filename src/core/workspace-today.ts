@@ -23,13 +23,16 @@ export interface TodayDisposition {
 
 /** Read-only projection. An open decision is independent of delivery and reading receipts. */
 export function classifyToday(order:TodayOrder | undefined, latest:Pick<TodayReport,'kind'|'incomplete'> | undefined,
-  approval:boolean, question:boolean, acceptance:boolean):TodayDisposition {
+  approval:boolean, question:boolean, acceptance:boolean, now=Date.now()):TodayDisposition {
   if (approval) return {category:'decide',explanation:'每项授权只对所列操作生效。到期未批准，该操作不会执行。'}
   if (question) return {category:'decide',explanation:'需要你答复后才能继续这一项。查看问题不会代替答复。'}
   if (order?.paused) return {category:'attention',explanation:'工单已暂停。恢复前团队不会继续执行。'}
   if (acceptance) return {category:'review',explanation:'核查仍有缺口，请在工单里决定下一步。'}
   if (latest?.incomplete) return {category:'attention',explanation:'本次回报不完整，请查看缺口。'}
   if (latest?.kind==='report') return {category:'review',explanation:'查看成果后可要求修改或收单。已读不会自动收单。'}
+  if (order?.checkAt && !(Date.parse(order.checkAt)>now)) {
+    return {category:'attention',explanation:'已到约定的检查时间，请查看资料是否到达和下一步安排。'}
+  }
   if (order?.checkAt) return {category:'active',explanation:'团队负责继续跟进，暂时无需答复。'}
   if (order?.status==='waiting' && order.reason) return {category:'attention',explanation:'工作暂未继续，请查看等待原因。'}
   if (latest) return {category:'result',explanation:latest.kind==='weekly' ? '周报供你了解近况。' : '这是阶段回报，尚未完成整单。'}
@@ -90,7 +93,7 @@ export function todayItems(view:TodayView, questions:readonly OwnerAction[], app
     questions.sort((a,b)=>compareId(a.id,b.id))
     if (!approvals.length && !questions.length && !acceptance && !order && !item.results.some(row=>!row.read)) return false
     // Action lists refresh independently. Never resurrect a button from a stale page snapshot.
-    Object.assign(item,classifyToday(order,latest,!!approvals.length,!!questions.length,!!acceptance))
+    Object.assign(item,classifyToday(order,latest,!!approvals.length,!!questions.length,!!acceptance,now))
     return true
   }).sort((a,b) => {
     const first = a.approvals[0], second = b.approvals[0]

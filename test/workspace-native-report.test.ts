@@ -318,3 +318,14 @@ describe('单份比较报告按独立对象核对',()=>{
     expect((await pending)?.blocked).toBeUndefined()
   })
 })
+
+it('只有完整同规模名单的纯替换才允许忽略该句，换环境或基准必须重审',async()=>{
+  const {reviewInstructions}=await import('../src/dsh/workspace-comparison-review.ts')
+  const before=planComparison('比较 A、B、C，每家一张实测截图。',undefined,1)!
+  const agreement=planComparison('A、B、C 换成 A、B、D。',before,2)!
+  const retained='请分别双审。'
+  expect(reviewInstructions(retained+'\nA、B、C 换成 A、B、D。',agreement)).toEqual(retained)
+  for (const change of ['把测试环境换成 A。','请把基准换成 B。','把不同的测试环境换成 A、B、D。','A、B、C 换成 A、B、B。']) {
+    expect(reviewInstructions(change,agreement)).toEqual(change)
+  }
+})
