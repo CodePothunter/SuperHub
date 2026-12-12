@@ -8,6 +8,28 @@ const question = {...place,id:'q',at:'2026-12-02',question:'采用哪一版？',
 const approval = {...place,sessionTitle:'群', workOrderId:'a',id:'p',turnId:'t',tool:'codex' as const,command:'创建文件',cwd:'/',reason:'需要授权',requestedAt:'2026-12-02',expiresAt:'2026-12-03'}
 
 describe('今天按工单聚合', () => {
+  it('同单每项审批和不同卡片按最早到期时间排列，同刻按审批标识排序，刷新不受接口顺序影响', () => {
+    const urgent = {...approval,id:'2',expiresAt:'2026-12-02T10:02:00+08:00'}
+    const earlier = {...approval,id:'3',workOrderId:'b',expiresAt:'2026-12-02T02:01:00Z'}
+    const tied = {...urgent,id:'1',expiresAt:'2026-12-02T02:02:00Z'}
+    const rows = [approval,urgent,{...tied,id:'4',workOrderId:'c'},earlier,tied]
+    const questions = [{...question,id:'q2',orderId:'d'},question]
+    for (const list of [rows,rows.toReversed()]) {
+      const items = todayItems({scope:'brain',orders:[],items:[notice]},questions,list,[])
+      expect(items.map(item=>[item.orderId,item.approvals.map(row=>row.id)])).toEqual([
+        ['b',['3']],['a',['1','2','p']],['c',['4']],['d',[]],
+      ])
+      expect(items[1]).toMatchObject({questions:[question],latest:notice})
+    }
+  })
+
+  it('更紧急的旧分支或其他会话审批不抢占当前工单', () => {
+    const items = todayItems({scope:'brain',orders:[{...place,traceId:'current',status:'active'}],items:[]},
+      [question],[{...approval,id:'old',traceId:'old'}, {...approval,id:'other',sessionId:'other'},
+        {...approval,traceId:'current',expiresAt:'2026-12-04'}],[])
+    expect(items).toMatchObject([{orderId:'a',approvals:[{id:'p'}]}])
+  })
+
   it('十条过程、两个版本和三项独立决定仍只有一个主入口，另一工单单列', () => {
     const results = Array.from({length:10}, (_,i) => ({...notice,id:String(i),delivery:undefined,kind:'partial' as const}))
     const rows = todayItems({scope:'brain',orders:[],items:[...results,notice,{...notice,id:'v1',supersededBy:'v2'}]},

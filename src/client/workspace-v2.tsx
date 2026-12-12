@@ -448,7 +448,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         <TodayWork questions={pending} approvals={pendingDecisions.approvals} acceptances={pendingDecisions.acceptances ?? []}
           revision={noticeRevision} openQuestion={openOwnerAction} refresh={ownerActions.refresh}
           openOrder={(workspace,delegation) => go({view:'workspace',workspace,delegation})}
-          openApproval={openApproval}/>
+          refreshApprovals={approvals.refresh}/>
       </> : <>{pendingList(false)}
         <OrderResultInbox today={false} goToday={() => go({view:'today'})} revision={noticeRevision} workspaces={spaces}/></>}
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">

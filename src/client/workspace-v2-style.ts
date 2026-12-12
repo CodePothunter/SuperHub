@@ -245,6 +245,11 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-today-item+.v2-today-item { border-top:1px solid var(--v-line); }
 .wv2 .v2-today-item small { color:var(--v-muted); }
 .wv2 .v2-today-item p { margin:0; }
+.wv2 .v2-today-approvals { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
+.wv2 .v2-today-approvals button { padding:8px 12px; border:1px solid var(--v-line); border-inline-start:3px solid var(--v-amber); border-radius:8px; text-align:left; line-height:1.4; }
+.wv2 .v2-today-approvals button:hover { background:var(--v-soft); }
+.wv2 .v2-today-approvals .v2-exec-command { margin:2px 0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.wv2 .v2-today-approvals time { display:block; color:var(--v-amber); font-size:13px; }
 .wv2 .v2-today summary,.wv2 .v2-today-item summary { cursor:pointer; padding:8px 0; }
 .wv2 .v2-compare-change { margin:12px 0; padding:12px; border:1px solid var(--v-line); border-radius:8px; overflow-wrap:anywhere; }
 .wv2 .v2-compare-change p { white-space:pre-wrap; margin:6px 0; }
@@ -701,6 +706,13 @@ ${chatMarkdown} .md-table[data-comparison] th:first-child { inline-size:calc(7ic
   .wv2 .v2-busy-list .v2-button { min-height:44px; }
 }
 @container(max-width:420px) {
+  .wv2 .v2-home:has(.v2-today-approvals)>.v2-liaison-card { grid-row:4; }
+  .wv2 .v2-home:has(.v2-today-approvals)>.v2-pending-approvals { grid-row:3; padding-top:6px; }
+  .wv2 .v2-home:has(.v2-today-approvals)>.v2-home-emblem { height:105px; }
+  .wv2 .v2-today-item:has(.v2-today-approvals) { padding:10px 12px; gap:4px; }
+  .wv2 .v2-today-item:has(.v2-today-approvals)>:is(strong,small) { line-height:1.25; }
+  .wv2 .v2-today:has(.v2-today-approvals)>.v2-section-head { margin-bottom:4px; }
+  .wv2 .v2-today-approvals button { padding:6px 9px; font-size:14px; }
   .wv2 .v2-workspace-management-list li { flex-wrap:wrap; }
   .wv2 .v2-workspace-management-list .v2-space-description { flex-basis:calc(100% - 38px); }
   .wv2 .v2-workspace-row-actions { margin-inline-start:auto; }

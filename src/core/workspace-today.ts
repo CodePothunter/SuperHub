@@ -14,6 +14,15 @@ export interface TodayItem {
   category:'decide'|'attention'|'result'|'active'
 }
 
+// Compare instants, not the API's representation of the local time zone.
+function byDeadline(a:Approval, b:Approval) {
+  const when = (row:Approval) => {
+    const time = Date.parse(row.expiresAt)
+    return Number.isFinite(time) ? time : Infinity
+  }
+  return when(a) - when(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
 /** One UI identity per active order. Keep action IDs separate even if text and author are identical. */
 export function todayItems(view:TodayView, questions:readonly OwnerAction[], approvals:readonly Approval[], acceptances:readonly Acceptance[]) {
   const items = new Map<string,TodayItem>()
@@ -51,11 +60,17 @@ export function todayItems(view:TodayView, questions:readonly OwnerAction[], app
   for (const order of view.orders) get(order.workspaceId,order.workspaceName,order.orderId,order.orderTitle,'')
   return [...items.values()].filter(item => {
     const {questions, approvals, acceptance, order, latest} = item
+    approvals.sort(byDeadline)
     if (questions.length || approvals.length || acceptance) item.category = 'decide'
     else if (order?.paused || latest?.incomplete || order?.status === 'waiting' && !latest && order.reason) item.category = 'attention'
     else if (item.results.some(row => !row.read)) item.category = 'result'
     else if (!order || order.status === 'waiting' && latest) return false
     return true
+  }).sort((a,b) => {
+    const first = a.approvals[0], second = b.approvals[0]
+    if (first && second) return byDeadline(first,second)
+    // Untimed cards keep their existing order within each section.
+    return first ? -1 : second ? 1 : 0
   })
 }
 
