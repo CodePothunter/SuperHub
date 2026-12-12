@@ -1673,6 +1673,20 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       const before = '超时率：7%\n样本量：100'
       const after = '超时率：8%\n样本量：100'
 
+      it('跨成员交付不能把报名表声称为练字清单，重交真实清单后可从文件摘录',async () => {
+        const t = await start('整理本周练字安排',undefined,{coordinate:async ({turn,source}) => turn === 'member'
+          ? {kind:'deliver',final:true,evidenceSeqs:[source.seq],text:source.text.includes('报名表')
+            ? '工程师已整理好练字清单。' : '每天练字十分钟。'}
+          : {kind:'none'}})
+        t.put('报名表.md','# 报名表\n\n请填写姓名和邮箱。')
+        await t.retry('报名表已整理好。[打开报名表](报名表.md)',/终稿/)
+        t.put('练字清单.md','# 练字清单\n\n每天练字十分钟。\n周末复习本周的字。')
+        t.send('[打开练字清单](练字清单.md)')
+        const latest = await t.latest(1)
+        expect(t.f.store().resultNotice(latest.id).text).toContain('每天练字十分钟。')
+        expect((await t.archived(latest,'打开练字清单')).content).toContain('每天练字十分钟。')
+      })
+
       it.each([false,true])('验收结束但尚未发布时重启，不能替换已核对的终稿（改写 %s）',async changed => {
         const text = '实测超时率为 8%。共检查 100 次。'
         const t = await start('请交付核查结论')

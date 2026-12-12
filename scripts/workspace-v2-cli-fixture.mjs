@@ -89,6 +89,10 @@ function respond(prompt) {
     }
     return {answers:['[现场检查报告](现场检查报告.md)']}
   }
+  if (codex && process.env.CHIEF_FIXTURE_PRACTICE_LIST === '1') {
+    writeFileSync('练字清单.md', '# 练字清单\n\n每天练字十分钟。\n周末复习本周的字。\n')
+    return {answers:['已整理练字安排。','[打开练字清单](练字清单.md)'],command:'fixture-internal-only'}
+  }
   if (codex) {
     writeFileSync('报名表.md', '# 报名表\n\n请填写姓名和邮箱。\n')
     return {answers: ['我先核对两个必填字段。', '报名表已整理好。[打开报名表](报名表.md)'], command: 'fixture-internal-only'}

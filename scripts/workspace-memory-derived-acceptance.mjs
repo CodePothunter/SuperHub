@@ -59,7 +59,7 @@ function recordedProviders() {
   writeFileSync(log, '')
   for (const name of ['codex', 'claude']) {
     const file = join(shells, name)
-    writeFileSync(file, `#!/bin/sh\nprintf 'ARGS %s\\n' "$*" >> "${log}"\ntee -a "${log}" | "${join(providers, name)}" "$@"\n`)
+    writeFileSync(file, `#!/bin/sh\nprintf 'ARGS %s\\n' "$*" >> "${log}"\ntee -a "${log}" | CHIEF_FIXTURE_PRACTICE_LIST=1 "${join(providers, name)}" "$@"\n`)
     chmodSync(file, 0o700)
   }
   const dispose = () => { removeProviderBinaries(providers); if (process.env.CHIEF_KEEP_ACCEPTANCE !== '1') rmSync(shells, {recursive: true, force: true}) }
@@ -281,6 +281,14 @@ async function derived(run) {
       if (delivered) {
         const {text} = await h.get('/v2/notices/' + delivered.id)
         assert.ok(!mentions(text, mark), '交付正文里出现了私事')
+        if (fake) {
+          assert.equal(delivered.attachments?.length,1,'应交付工程师实际编写的练字清单')
+          const entry = delivered.attachments[0]
+          const {attachment} = await h.get('/v2/notices/' + delivered.id + '/attachments/' + entry.id)
+          assert.match(attachment.content,/^# 练字清单\n/)
+          assert.ok(!mentions(attachment.content,mark),'练字清单里出现了私事')
+          assert.ok(text.includes('每天练字十分钟。') && attachment.content.includes('每天练字十分钟。'),'终稿必须能从存档的清单中核对')
+        }
         assert.ok(!('memoryRefs' in delivered), '交付提醒的视图带出了内部版本标记')
         detail.cases.delivered = {orderDone: delivered.orderDone ?? false}
         shown.report = delivered
