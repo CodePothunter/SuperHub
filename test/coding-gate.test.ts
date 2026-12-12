@@ -203,6 +203,47 @@ describe('命令把关：档位 × 风险', () => {
     expect(60_000 + HOOK_SLACK_MS).toBeLessThan((60 + TOOL_SLACK_SECONDS) * 1000)
   })
 
+  it('审查不响应取消也按时转请主人，迟到的同意不替代主人的决定', async () => {
+    vi.useFakeTimers()
+    const review = Promise.withResolvers<ReviewVerdict>()
+    const t = setup({tier:'approve-for-me', reviewTimeoutMs:20, review:()=>review.promise})
+    const pending = t.ask('rm probe.txt')
+    await vi.advanceTimersByTimeAsync(20)
+    expect(t.asked).toHaveLength(1)
+    expect(t.asked[0]!.reason).toContain('自动审查超时')
+    review.resolve({decision:'allow', reason:'迟到'})
+    t.gate.answer(t.asked[0]!.id, false, {workspaceId:'w1',orderId:'d1'})
+    await expect(pending).resolves.toMatchObject({decision:'deny'})
+    expect(t.lines.map(line=>line.decision)).toEqual(['rejected'])
+  })
+
+  it('关闭回合后不再接受模型或主人已经答复但尚未恢复执行的许可', async () => {
+    for (const tier of ['approve-for-me','ask'] as const) {
+      const review = Promise.withResolvers<ReviewVerdict>()
+      const t = setup({tier,review:()=>review.promise})
+      const pending = t.ask('rm probe.txt')
+      if (tier === 'ask') t.gate.answer(t.asked[0]!.id, true, {workspaceId:'w1',orderId:'d1'})
+      else review.resolve({decision:'allow',reason:'迟到'})
+      t.lease.close()
+      await expect(pending).resolves.toMatchObject({decision:'deny'})
+      expect(t.lines.map(line=>line.decision)).toEqual(['expired'])
+    }
+  })
+
+  it('审批计时器尚未运行时仍核对绝对截止时刻', async () => {
+    vi.useFakeTimers()
+    for (const tier of ['approve-for-me','ask'] as const) {
+      const review = Promise.withResolvers<ReviewVerdict>()
+      const t = setup({tier,review:()=>review.promise,timeoutMinutes:1})
+      const pending = t.ask('rm probe.txt')
+      vi.setSystemTime(Date.now()+60_000)
+      if (tier === 'ask') t.gate.answer(t.asked[0]!.id, true, {workspaceId:'w1',orderId:'d1'})
+      else review.resolve({decision:'allow',reason:'迟到'})
+      await expect(pending).resolves.toMatchObject({decision:'deny'})
+      expect(t.lines.map(line=>line.decision)).toEqual(['expired'])
+    }
+  })
+
   it('代为批准：审查放行或拒绝，输入工单标题、结果约定、主人原话、命令和目录', async () => {
     const review = vi.fn<Reviewer>(async input => input.command.startsWith('rm') ? {decision: 'allow', reason: '删除工单要求的探针'} : {decision: 'deny', reason: '推送越出工单目标'})
     const t = setup({tier: 'approve-for-me', review})

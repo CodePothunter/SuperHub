@@ -10,6 +10,7 @@ import { codingPermission, type V2CodingPermission, type V2CommandDecision, type
 import type { PendingCommand } from './approvals.ts'
 import type { ApprovalOutcome, Llm, Logger, ModelSelection } from './ports.ts'
 import type { GateLine } from './workspace-command-log.ts'
+import { timedTask } from './workspace-deadline.ts'
 import { commandText, toolUseText, type CodingTool } from './workspace-v2-coding.ts'
 
 /**
@@ -183,6 +184,7 @@ export function llmReviewer(llm: () => Llm | undefined, model: () => ModelSelect
       }
       if (text.length > 20_000) break
     }
+    signal.throwIfAborted()
     const verdict = parseReview(text)
     if (!verdict) throw new Error('审查答复无法解析')
     return verdict
@@ -325,6 +327,8 @@ export class CodingGate {
       latest?.revision === order?.revision && codingPermission(latest) === tier &&
       latest?.project === order?.project && latest?.projectWrite === order?.projectWrite
     const refuseExecution = (recheck = true) => {
+      if (signal.aborted || entry.controller.signal.aborted || this.turns.get(token) !== entry)
+        return finish('expired', 'gate', '回合已结束，审批已撤回', 'SuperHub：回合已结束，审批已撤回。' + carryOn)
       const reason = this.options.executionRefusal?.(turn)
       if (reason) return finish('rejected', 'gate', reason, 'SuperHub：' + reason + '，本次工具调用没有执行。' + carryOn)
       // Re-read after a reviewer or owner decision. A pending approval cannot restore withdrawn access.
@@ -358,8 +362,13 @@ export class CodingGate {
       else {
         const reviewWindow = Math.min(this.options.reviewTimeoutMs ?? REVIEW_TIMEOUT_MS, Math.max(0, deadline - Date.now()))
         try {
-          const verdict = await this.options.review({title: order!.title, promise: order!.promise, original: order!.original ?? order!.promise,
-            command: shown, cwd, tool: turn.tool, risk: risk.reason}, AbortSignal.any([signal, entry.controller.signal, AbortSignal.timeout(reviewWindow)]))
+          // Providers can ignore cancellation or silently close a stream after
+          // its last chunk. The gate owns the deadline and stops awaiting them.
+          const review = this.options.review
+          const verdict = await timedTask(AbortSignal.any([signal, entry.controller.signal]), reviewWindow,
+            active => review({title: order!.title, promise: order!.promise, original: order!.original ?? order!.promise,
+              command: shown, cwd, tool: turn.tool, risk: risk.reason}, active))
+          if (Date.now() >= deadline) throw new DOMException('审批窗口已到期', 'TimeoutError')
           const refused = refuseExecution()
           if (refused) return refused
           if (verdict.decision === 'allow') return finish('reviewer-allowed', 'reviewer', verdict.reason, 'SuperHub 自动审查已放行：' + verdict.reason)
@@ -395,7 +404,11 @@ export class CodingGate {
     const note = fallback ? '；' + fallback : ''
     const decision: V2CommandDecision = outcome === 'allowed-once' ? 'allowed' : outcome === 'rejected' ? 'rejected' : 'expired'
     const refusedAfterApproval = refuseExecution()
-    if (refusedAfterApproval) { this.remember(id, 'rejected'); return refusedAfterApproval }
+    if (refusedAfterApproval) { this.remember(id, signal.aborted || entry.controller.signal.aborted ? 'expired' : 'rejected'); return refusedAfterApproval }
+    if (decision === 'allowed' && Date.now() >= deadline) {
+      this.remember(id, 'expired')
+      return finish('expired', 'gate', '审批窗口已到期', 'SuperHub：这条命令的审批已过期。' + carryOn)
+    }
     this.remember(id, decision)
     if (decision === 'allowed') return finish('allowed', 'owner', '主人允许本次执行' + note, 'SuperHub：主人已允许本次执行。')
     if (decision === 'rejected') return finish('rejected', 'owner', '主人拒绝' + note, 'SuperHub：主人拒绝了这条命令（' + risk.reason + '）。' + carryOn)
