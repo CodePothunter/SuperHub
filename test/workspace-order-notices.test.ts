@@ -77,7 +77,7 @@ describe('SuperHub 工作区站内交付回执',()=>{
       {...old,id:'wrong-generation',requestId:'checkpoint:'+(job.generation+1)+':final'},
       {...old,id:'wrong-branch',traceId:'other'}, {...old,id:'gone',orderId:'absent'}, ...history,...weekly,current])
     const today=f.today().today(0,[job.id])
-    expect(today.orders).toMatchObject([{orderId:job.id,moreReports:true}])
+    expect(today.orders).toMatchObject([{orderId:job.id,moreReports:true,progressCount:1000,disposition:{category:'decide'}}])
     expect(today.items).toHaveLength(50)
     expect(today.items[0]?.id).toBe('current')
     expect(today.items.slice(1).every(row=>row.id.startsWith('progress-') || row.id.startsWith('weekly-'))).toBe(true)
@@ -90,6 +90,31 @@ describe('SuperHub 工作区站内交付回执',()=>{
     expect(f.today().today().items).toHaveLength(0)
     expect(f.today().today(0,[job.id]).items).toHaveLength(1)
     reports.mockRestore()
+  })
+
+  it('keeps four read deliveries in review across restart and accepts only the selected order each time',async()=>{
+    const f=fixture(), jobs=Array.from({length:4},(_,i)=>f.makeOrder('核查'+i))
+    for (const [i,job] of jobs.entries()) {
+      const doc=f.file('result'+i)
+      expect((await f.publish(job,'run'+i,{attachments:[doc],messages:[{id:'summary'+i,workOrderId:job.id,
+        role:'agent',author:'核查员',at:f.at(),text:'报告已交。仅完成试验环境核查。',attachments:[{id:doc.id,label:doc.label}]}]})).status).toBe(200)
+    }
+    const current=()=>f.today().today()
+    const versions=current().items.map(r=>[r.id,r.version])
+    expect(versions).toHaveLength(4)
+    for (const row of current().items) {
+      expect((await f.call('notices/'+row.id+'/read',{requestId:'read-'+row.id})).status).toBe(200)
+    }
+    f.restart()
+    expect(current().items.map(r=>[r.id,r.version])).toEqual(versions)
+    expect(current().items.every(r=>r.read)).toBe(true)
+    expect(current().orders.every(o=>o.disposition?.category==='review')).toBe(true)
+    for (const [i,job] of jobs.entries()) {
+      const action='workspaces/'+job.workspaceId+'/orders/'+job.id+'/action'
+      expect((await f.call(action,{requestId:'done-'+i,action:'complete',expectedGeneration:job.generation})).status).toBe(200)
+      expect(current().items.map(r=>r.orderId).sort()).toEqual(jobs.slice(i+1).map(r=>r.id).sort())
+    }
+    expect(f.see()).toMatchObject({unread:0,total:4})
   })
 
   it('surfaces the actual final file once, opens the original version and remembers read state across restarts',async()=>{

@@ -4,7 +4,7 @@ import {ReviewStopped} from './workspace-verification.ts'
 import {timedTask} from './workspace-deadline.ts'
 import {checkObservation, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
-import {compareDelivery} from '../core/workspace-today.ts'
+import {byDeadline,compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
@@ -3178,7 +3178,9 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
     if (seg[1] === 'notices') {
       const [, , id, command, fileId] = seg
       if (!id && method === 'GET' && url.searchParams.get('today') === '1') {
-        const pending = (approvals?.pending() ?? []).flatMap(row => row.workOrderId && currentApproval(row) ? [row.workOrderId] : [])
+        const instant=+(now?.() ?? new Date())
+        const pending = (approvals?.pending() ?? []).filter(currentApproval).sort((a,b)=>byDeadline(a,b,instant))
+          .flatMap(row => row.workOrderId ? [row.workOrderId] : [])
         return ok(notices.today(Number(url.searchParams.get('offset') ?? 0),pending))
       }
       if (id && command === 'changes' && seg.length === 4 && method === 'GET') return ok(deliveryChanges(id))

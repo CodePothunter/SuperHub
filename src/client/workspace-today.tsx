@@ -10,7 +10,7 @@ import {ApprovalCard} from './workspace-execution.tsx'
 import {noticeDocument, useOpenDocument} from './workspace-document.tsx'
 import {OrderResultInbox} from './workspace-notices.tsx'
 
-const categories = {decide:'需要你决定',attention:'需要关注',result:'已有新成果',active:'正在推进'}
+const categories = {decide:'需要你决定',attention:'需要关注',review:'待验收',result:'仅供了解',active:'团队可自行推进'}
 function validToday(value:Scoped):value is TodayView {
   const data = value as TodayView
   return (data.nextOffset === undefined || Number.isSafeInteger(data.nextOffset) && data.nextOffset > 0) &&
@@ -18,6 +18,9 @@ function validToday(value:Scoped):value is TodayView {
     (row.preview === undefined || typeof row.preview === 'string') && (row.incomplete === undefined || row.incomplete === true)) &&
     (data.orders === undefined || Array.isArray(data.orders) && data.orders.every(row => row &&
       [row.workspaceId,row.workspaceName,row.orderId,row.orderTitle,row.traceId,row.sessionId,row.status].every(field => typeof field === 'string') &&
+      (row.checkAt===undefined || typeof row.checkAt==='string' && Number.isFinite(Date.parse(row.checkAt))) &&
+      (row.responsible===undefined || typeof row.responsible==='string') &&
+      (row.progressCount===undefined || Number.isSafeInteger(row.progressCount) && row.progressCount>=0) &&
       (row.reason === undefined || typeof row.reason === 'string') && (row.paused === undefined || typeof row.paused === 'boolean')))
 }
 
@@ -114,7 +117,7 @@ function TodayRow({item,openQuestion,openOrder,openApproval,refresh,now}:Props &
       </button>
       <OwnerActionReply item={q} changed={refresh} showQuestion={false}/>
     </div>)
-  return <article className="v2-today-item" data-today-order={item.orderId} aria-label={approvals.length ? '等你决定' : undefined}>
+  return <article className="v2-today-item" data-today-order={item.orderId} data-today-category={item.category} aria-label={approvals.length ? '等你决定' : undefined}>
     {(item.orderId || !questions.length) && <><strong>{item.title}{latest?.delivery && ' · 第 ' + latest.delivery + ' 版'}</strong>
     <small>{item.workspaceName}{latest && ' · ' + readableTime(latest.at)}</small></>}
     {approvals.length>0 && <div className="v2-today-approvals">{approvals.map(row=>{
@@ -126,18 +129,20 @@ function TodayRow({item,openQuestion,openOrder,openApproval,refresh,now}:Props &
         <time dateTime={row.expiresAt}>{deadlineLabel(row.expiresAt,ms)}</time>
       </button>
     })}</div>}
-    {latest?.preview && <p>{latest.preview}</p>}
+    {latest?.preview && <p className="v2-today-preview">{latest.preview}</p>}
+    <small>{item.explanation}</small>
+    {order?.checkAt && !order.paused && <small>{order.responsible ?? '团队'} · 下次检查 <time dateTime={order.checkAt}>{readableTime(order.checkAt)}</time></small>}
     {order?.reason && <p>{order.reason}</p>}
+    {order?.progressCount ? <small>阶段回报 {order.progressCount} 条，逐条保留时间和已读状态。</small> : null}
     {acceptance && <p>待验收 · {acceptance.gaps.join('；') || '需要确认成果'}</p>}
-    {replies[0]}
-    {replies.length > 1 && <details><summary>其他待决定事项（{replies.length - 1}）</summary>{replies.slice(1)}</details>}
+    {replies}
     <div className="v2-actions">
       {latest?.previous && <button className="v2-link" onClick={event => open({...noticeDocument(latest),showChanges:true},event.currentTarget)}>查看修改</button>}
       {latest && <button className="v2-link" onClick={event => open(noticeDocument(latest), event.currentTarget)}>查看{latest.kind === 'weekly' ? '周报' : '成果'}</button>}
-      {item.orderId && !latest?.orderDeletedAt && <button className="v2-link" onClick={() => openOrder(item.workspaceId,item.orderId!)}>{acceptance ? '前往验收' : '打开工单'}</button>}
+      {item.orderId && !latest?.orderDeletedAt && <button className="v2-link" onClick={() => openOrder(item.workspaceId,item.orderId!)}>{acceptance || item.category==='review' ? '前往验收' : '打开工单'}</button>}
     </div>
     {earlier.length > 0 && <details><summary>其他回报（{earlier.length}）</summary>{earlier.map(row =>
-      <button key={row.id} className="v2-row" onClick={event => open(noticeDocument(row),event.currentTarget)}>{row.title} · {readableTime(row.at)}</button>)}</details>}
+      <button key={row.id} className="v2-row" onClick={event => open(noticeDocument(row),event.currentTarget)}>{row.title} · {readableTime(row.at)} · {row.read ? '已读' : '未读'}</button>)}</details>}
     {order?.moreReports && <small>更多回报见下方「全部交付记录」。</small>}
   </article>
 }
