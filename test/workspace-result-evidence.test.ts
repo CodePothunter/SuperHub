@@ -17,13 +17,17 @@ describe('current text delivery evidence',()=>{
   it('requires actual outcome text in the current authorized source, not a previous contribution, intent or supporting reference',()=>{
     const proposal = (quote:string,seq=10) => ({...outcome('客户将按原计划出行。'),resultEvidence:[proof(quote,seq)]})
     const rows = [line('行程如常。',8),line('两条航线均维持原计划。')]
-    expect(resultEvidence(proposal('两条航线均维持原计划。'),rows,10,prior)).toBe('两条航线均维持原计划。')
+    expect(resultEvidence(proposal('两条航线均维持原计划。'),rows,10,prior)).toBe('两条航线均维持原计划')
     expect(resultEvidence(proposal('行程如常。',8),rows,10,prior)).toBeUndefined()
     expect(resultEvidence(proposal('行程如常。'),rows,10,prior)).toBeUndefined()
     expect(resultEvidence(proposal('8%'),[line('我还在核查数据，超时率是否为 8% 尚未确定。')],10,prior)).toBeUndefined()
     expect(resultEvidence({...proposal('行程如常。'),resultEvidence:[{...proof('两条航线均维持原计划。'),kind:'support'}]},rows,10,prior)).toBeUndefined()
     expect(resultEvidence(outcome(prior),[line(prior)],10,prior)).toBeUndefined()
     expect(resultEvidence(outcome(accepted),[line(accepted)],10,prior)).toContain('8%')
+  })
+  it.each(['超时率 8% 并非事实。','请问超时率 8%？','超时率 8% 尚未核实。','报告将于明日提交。'])('keeps the surrounding sentence for %s',text=>{
+    const quote = text.includes('8%') ? '超时率 8%' : '报告将于明日提交。'
+    expect(resultEvidence({...outcome(accepted),resultEvidence:[proof(quote)]},[line(text)],10,prior)).toBeUndefined()
   })
   it('validates outcome citations before admitting the coordinator response',()=>{
     const source = line(accepted)

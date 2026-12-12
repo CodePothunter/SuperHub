@@ -35,6 +35,42 @@ describe('逐份核实修订交付的归档差异', () => {
     expect(verify([{...two,names:undefined,all:true}],both,[changed,summary])).toContain(summary.name)
   })
 
+  it('Markdown 和 HTML 的不可见注释、样式或标签属性不算正文修改，代码示例仍可修改', () => {
+    for (const name of ['报告.md', '报告.html', '报告.htm']) {
+      const change = {...edit,names:[name]}
+      const old = file(name,'原文')
+      for (const invisible of ['原文\n<!--abc-->', '原<!--注释-->文', '原文\n<style>body{color:red}</style>', '原文\u200b']) {
+        expect(verify([change],[old],[file(name,invisible)])).toContain(name)
+      }
+      expect(verify([change],[old],[file(name,'更新正文<!--abc-->')])).toBe('')
+      const tagged = (id:string) => file(name,'<p id="' + id + '">原文</p>')
+      expect(verify([change],[tagged('a')],[tagged('b')])).toContain(name)
+    }
+    const literal = (comment:string) => file(report.name,'`<!--' + comment + '-->`')
+    expect(verify([{...edit,names:[report.name]}],[literal('旧')],[literal('新')])).toBe('')
+  })
+
+  it('在句中插图、加粗或改为链接后仍是同一句正文', () => {
+    const old = file(report.name,'验收通过。')
+    const change = {...edit,names:[report.name]}
+    for (const text of ['验收![截图](a.png)通过。','验收**通过**。','验收[通过](说明.md)。','验收<span>通过</span>。']) {
+      expect(verify([change],[old],[file(report.name,text)])).toContain(report.name)
+    }
+    expect(verify([change],[old],[file(report.name,'验收**未通过**。')])).toBe('')
+  })
+
+  it('只改正文并保留其余内容时，不能删除或调换旧图片，指定换图仍然可以', () => {
+    const old = file(report.name,'原文','a','b')
+    const operations = [{...edit,names:[report.name]},keep]
+    for (const images of [['a'],['a','c'],['b','a']]) {
+      expect(verify(operations,[old],[file(report.name,'新文',...images)])).toContain('图')
+    }
+    const next = file(report.name,'新文','a','c')
+    expect(verify([...operations,{...replace,index:2}],[old],[next])).toBe('')
+    expect(verify(operations,[old],[file(report.name,'新文','a','b')])).toBe('')
+    expect(verify(operations,[summary,report],[summary,changed])).toBe('')
+  })
+
   it('保留其余附件按归档版本检查，按名称定位且不依赖提交顺序', () => {
     const operations = [keep,{...edit,names:[report.name]}]
     expect(verify(operations,both,[changed])).toContain(summary.name)
@@ -90,6 +126,24 @@ describe('逐份核实修订交付的归档差异', () => {
     expect(verify([append,replace],[report],[file(report.name,'原文','b','c')])).toBe('')
     const addFile = {kind:'append',target:'files'} as const
     expect(verify([addFile,addFile],[report],both)).toContain('文件')
+  })
+
+  it('不同文档和不同位置不能借用彼此的图片增删；追加时必须保留同图的原有引用', () => {
+    const copy = file(summary.name,'摘要','a')
+    const inserted = file(report.name,'原文','b','a')
+    expect(verify([{...replace,index:1}],[report,copy],[inserted,summary])).toContain('图')
+    const pair = file(report.name,'原文','a','a')
+    expect(verify([append],[pair],[file(report.name,'原文','a','b')])).toContain('图')
+    expect(verify([append],[report,copy],[report,file(summary.name,'摘要','b')])).toContain('图')
+    const ops = [{...replace,index:1},{...replace,index:2}]
+    expect(verify(ops,[pair],[file(report.name,'原文','b','c','a')])).toContain('图')
+    expect(verify(ops,[pair],[file(report.name,'原文','b','c')])).toBe('')
+    const scoped = {...replace,index:2,names:[report.name]}
+    expect(verify([scoped,append],[pair],[file(report.name,'原文','a','b','c')])).toBe('')
+    expect(verify([scoped,append],[pair],[file(report.name,'原文','b','c')])).toContain('图')
+    const remove = {kind:'remove',target:'images',index:2,forbidden:true} as const
+    expect(verify([remove],[pair],[report])).toBe('')
+    expect(verify([remove],[pair],[pair])).toContain('图')
   })
 
   it('新增文件按新名称计数，保留原文件；明确改名允许复用正文', () => {

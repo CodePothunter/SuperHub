@@ -9,6 +9,15 @@ export interface ProofFile {
   images: string[]
 }
 
+// Strip non-rendered markup, without evaluating the document. Markdown code tokens
+// bypass this step because literal HTML examples are part of their displayed text.
+function htmlText(text: string) {
+  return text.replace(/<!--[\s\S]*?(?:-->|$)/g,'')
+    .replace(/<(script|style|head|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'')
+    .replace(/<\/?[a-z!][^>]*>/gi,'')
+    .replace(/&nbsp;|&#160;/gi,' ')
+}
+
 // Compare text independently of image paths, alt text and link destinations. In particular
 // adding an unrelated picture changes the archive version without revising the report.
 function body(file: ProofFile) {
@@ -17,17 +26,20 @@ function body(file: ProofFile) {
     const content: string[] = []
     walkTokens(lexer(text), token => {
       if (token.type === 'image') token.tokens = []
-      if (token.type === 'text' && !token.tokens?.length || token.type === 'code' || token.type === 'codespan'
-        || token.type === 'escape' || token.type === 'html') content.push(token.text)
+      else if (token.type === 'html') content.push(htmlText(token.text))
+      else if (token.type === 'text' && !token.tokens?.length || token.type === 'code' || token.type === 'codespan'
+        || token.type === 'escape') content.push(token.text)
     })
-    text = content.join(' ')
-  }
-  return text.replace(/\s+/gu,' ').trim()
+    text = content.join('')
+  } else if (/\.html?$/i.test(file.name)) text = htmlText(text)
+  return text.replace(/[\u00ad\u200b\u2060\ufeff]/gu,'').replace(/\s+/gu,' ').trim()
 }
 
 function images(files: readonly ProofFile[]) {
   return files.flatMap(file => file.images.map((id,index) => ({name:file.name, index, id})))
 }
+
+const imageKey = ({name,id}: {name:string; id:string}) => name + '\0' + id
 
 function counts(ids: string[]) {
   const result = new Map<string,number>()
@@ -41,7 +53,15 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
   if (!operations.length) return []
   const before = new Map(previous.map(file => [file.name,file]))
   const after = new Map(current.map(file => [file.name,file]))
-  const oldIds = new Set(images(previous).map(slot => slot.id))
+  const priorImages = images(previous)
+  const oldIds = new Set(priorImages.map(slot => slot.id))
+  // An occurrence removed from one file cannot prove a replacement in another.
+  // Consume each loss only once, even across several indexed operations.
+  const losses = counts(priorImages.map(imageKey))
+  for (const row of images(current)) {
+    const key = imageKey(row)
+    losses.set(key,(losses.get(key) ?? 0) - 1)
+  }
   const fileTargets = (op: RevisionOperation) => op.index ? [previous[op.index-1]?.name ?? ''] : op.names ?? []
   const removed = new Set(operations.flatMap(op => op.kind === 'remove' && op.target === 'files' && op.forbidden ? fileTargets(op) : []))
   const appendedFiles = [...after.keys()].filter(name => !before.has(name))
@@ -90,10 +110,9 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
     const prior = images(previous.filter(scope)), submitted = images(current.filter(scope))
     const slots = op.index === undefined ? prior : prior.slice(op.index-1, op.index)
     const ids = new Set(submitted.map(row => row.id))
-    const originals = counts(prior.map(row => row.id))
-    const actual = counts(submitted.map(row => row.id))
+    const originals = new Set(prior.map(row => row.id))
     const fresh = new Set([...ids].filter(id => !oldIds.has(id) && !replacements.has(id)))
-    const retained = prior.every(row => ids.has(row.id) || replaced.has(slotKey(row.name,row.index)))
+    const retained = prior.every(row => (losses.get(imageKey(row)) ?? 0) <= 0)
     const location = names.length ? '「' + names.join('、') + '」内的' : ''
     const target = location + (op.index ? '第 ' + op.index + ' 张图' : '配图')
     if (op.kind === 'replace') {
@@ -104,12 +123,14 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
         if (!op.all && used.size >= count && names.every(name => touched.has(name))) break
         const next = after.get(name)?.images[index]
         if (!next || !fresh.has(next) || used.has(next) || unchanged(name)) continue
-        if ((originals.get(id) ?? 0) <= (actual.get(id) ?? 0)) continue
+        const key = imageKey({name,id})
+        const available = losses.get(key) ?? 0
+        if (available <= 0) continue
+        losses.set(key,available-1)
         used.add(next)
         touched.add(name)
         replacements.add(next)
         replaced.add(slotKey(name,index))
-        originals.set(id, originals.get(id)! - 1)
         illustrated.add(name)
       }
       if (used.size < count || op.all && used.size !== slots.length || names.some(name=>!touched.has(name))) {
@@ -123,12 +144,14 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
       if (names.length && fresh.size < count) issues.add('请为「' + names.join('、') + '」新增 ' + count + ' 张不同的图片。')
       for (const row of submitted) if (fresh.has(row.id)) illustrated.add(row.name)
     }
-    if (op.kind === 'keep' && (op.index ? !slots.length || slots.some(s=>after.get(s.name)?.images[s.index] !== s.id) : !retained)) {
+    if (op.kind === 'keep' && (op.index && !slots.length || slots.some(s =>
+      (op.index || !replaced.has(slotKey(s.name,s.index))) && after.get(s.name)?.images[s.index] !== s.id))) {
       issues.add('请保留上版的' + target + '。')
     }
     if (op.kind === 'set' && ids.size !== count) issues.add('请将' + location + '配图总数调整为 ' + count + ' 张。')
     if (op.kind === 'remove' && op.forbidden) {
-      const incomplete = op.index ? !slots.length || slots.some(s => ids.has(s.id))
+      const incomplete = op.index ? !slots.length || slots.some(s =>
+        (losses.get(imageKey(s)) ?? 0) <= 0 || after.get(s.name)?.images[s.index] === s.id)
         : op.count ? originals.size - ids.size < count : ids.size > 0
       if (incomplete) issues.add('请按要求移除' + target + '。')
     }
@@ -143,14 +166,15 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
 
   // “Keep the rest” excludes documents edited above, including those embedding the changed
   // images. An explicit keep by name still pins that exact archived version.
-  const preserveOtherImages = !operations.some(op => op.target === 'images' && (op.kind === 'set' || op.kind === 'remove' && op.forbidden))
+  const resized = operations.filter(op => op.target === 'images' && (op.kind === 'set' || op.kind === 'remove' && op.forbidden))
   for (const op of operations) if (op.target === 'files' && op.kind === 'keep') {
     const names = fileTargets(op), named = !!names.length
     for (const name of named ? names : before.keys()) {
-      if (!named && (removed.has(name) || edited.has(name))) continue
+      if (!named && removed.has(name)) continue
       const old = before.get(name), next = after.get(name)
-      if (!named && old && next && illustrated.has(name) && body(old) === body(next)) {
-        if (preserveOtherImages && old.images.some((id,i) => !replaced.has(slotKey(name,i)) && !next.images.includes(id))) {
+      if (!named && old && next && (edited.has(name) || illustrated.has(name) && body(old) === body(next))) {
+        const preserve = !resized.some(op => !op.names?.length || op.names.includes(name))
+        if (preserve && old.images.some((id,i) => !replaced.has(slotKey(name,i)) && next.images[i] !== id)) {
           issues.add('请保留「' + name + '」未指定修改的配图。')
         }
         continue

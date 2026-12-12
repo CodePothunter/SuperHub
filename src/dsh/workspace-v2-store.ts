@@ -19,7 +19,8 @@ import { groupLeadId, liaisonSpeakerId } from './workspace-speaker-id.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import type { OrderFollowupState, StoredCommitment } from './workspace-followup.ts'
 import { checkedOrderBrief, interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
-import {actionable, agreementView, excludedFiles, snapshot, type Agreement, type AgreementOrigin, type Reading} from './workspace-agreement.ts'
+import {planRevision, type RevisionPlan} from './workspace-revision-plan.ts'
+import {actionable, agreementView, snapshot, type Agreement, type AgreementOrigin, type Reading} from './workspace-agreement.ts'
 import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { weeklyResult, type StoredResult } from './workspace-notices.ts'
 import { checkProjectDirectory, suggestDirectories, type DirectoryRules } from './project-directory.ts'
@@ -354,6 +355,8 @@ function stopOrderSchedule(board: Board, orderId: string) {
 /** A new generation of the order's instructions: work accepted for the old one stops. */
 function advance(board: Board, order: V2Delegation) {
   order.generation++
+  const pending = board.revisions?.[order.id]
+  if (pending && !board.resultNotices?.[pending.previous]?.supersededBy) pending.generation = order.generation
   if (board.starts?.length) board.starts = board.starts.filter(start => {
     if (start.delegationId !== order.id) return true
     dropStart(board, start)
@@ -365,23 +368,36 @@ function agreementTrace(board:Board, order:V2Delegation) {
 }
 
 /** Legacy orders retain the original instruction even when a coordinator shortened the brief. */
-function initialAgreement(board:Board, order:V2Delegation, requestId:string) {
+function initialAgreement(board:Board, order:V2Delegation, requestId:string, legacy=false) {
   const original = board.originals?.[order.id]
   const text = original?.complete ? original.text : ''
-  return snapshot(order,agreementTrace(board,order),'initial',requestId,[...new Set([text, order.promise])].filter(Boolean).join('\n'))
+  // Keep old commitments on migration. A new coordinator's paraphrase does
+  // not establish a quantity, recipient or permission that the owner omitted.
+  return snapshot(order,agreementTrace(board,order),'initial',requestId,
+    legacy ? [...new Set([text,order.promise])].filter(Boolean).join('\n') : text || order.promise)
 }
 function agreementOf(board:Board, order:V2Delegation) {
   const trace = agreementTrace(board,order)
   const history = board.agreements?.[order.id]
-  return history?.findLast(row => row.traceId === trace) ?? history?.at(-1) ?? initialAgreement(board,order,order.id)
+  return history?.findLast(row => row.traceId === trace) ?? history?.at(-1) ?? initialAgreement(board,order,order.id,true)
 }
 function saveAgreement(board:Board, order:V2Delegation, source:AgreementOrigin, id:string, text='', reading?:Reading) {
   const history = (board.agreements ??= {})[order.id] ??= []
-  if (!history.length) history.push(initialAgreement(board,order,source === 'initial' ? id : order.id))
+  if (!history.length) history.push(initialAgreement(board,order,source === 'initial' ? id : order.id,source !== 'initial'))
   if (source === 'initial') return
   const next = snapshot(order,agreementTrace(board,order),source,id,text,agreementOf(board,order),reading?.proposal)
   next.version = history.length + 1
+  if (next.operations?.some(op => op.kind === 'set' && op.target === 'files' && op.count! < next.criteria.names.length)) {
+    workspaceError(409,'必交文件名多于指定的文件总数，请说明要取消哪些文件。')
+  }
   history.push(next)
+  if (source === 'answer') {
+    const pending = board.revisions?.[order.id]
+    const prior = pending && board.resultNotices?.[pending.previous]
+    if (prior && !prior.supersededBy && (prior.traceId ?? INITIAL_WORKSPACE_TRACE) === next.traceId) {
+      board.revisions![order.id] = planRevision(prior,next,text,pending)
+    }
+  }
 }
 
 function agreementToken(board:Board, order:V2Delegation) {
@@ -398,7 +414,6 @@ function isQuery(text:string, reading?:Reading) {
 
 /** Commit the new generation with the request receipt and the recoverable dispatch. */
 function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string, reading?:Reading) {
-  const intent = revisionIntent(text)
   if ((text && isQuery(text,reading)) || (entry === 'group' && !actionable(text,reading?.proposal))) return false
   const trace = board.dialogueTraces?.[order.sessionId]?.active ?? INITIAL_WORKSPACE_TRACE
   const prior = latestFinal(Object.values(board.resultNotices ?? {}), order.id, order.sessionId, trace)
@@ -408,9 +423,8 @@ function beginRevision(board: Board, order: V2Delegation, requestId: string, tex
   advance(board, order)
   saveAgreement(board,order,entry,requestId,text,reading)
   if (prior) {
-    const agreement = agreementOf(board,order)
-    const exclude = excludedFiles(agreement,text)
-    ;(board.revisions ??= {})[order.id] = {generation:order.generation, previous:prior.id, requestId, inherit:intent.inherit,exclude}
+    const revisions = board.revisions ??= {}
+    revisions[order.id] = planRevision(prior,agreementOf(board,order),text,revisions[order.id])
     order.reason = '正在修订交付成果'
   }
   delete order.autoFollowUps
@@ -532,7 +546,7 @@ export interface Board {
   projectInstructions?: Record<string,{revision:string; text:string}>
   resultNotices?: Record<string, StoredResult>
   /** The version the owner chose to revise. Only the current turn can inherit from its predecessor. */
-  revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean; exclude?:string[]}>
+  revisions?: Record<string,RevisionPlan>
   resultNoticesBackfilled?: boolean
   /** Roster groups: the last ledger line whose results were published (lines after it are checked next). */
   groupResultsChecked?: Record<string, number>
@@ -710,6 +724,7 @@ function retireLegacyOrders(board: Board, scope: string, activeSessionIds: Reado
     for (const report of board.followups?.[id]?.reports ?? []) reports.add(report.id)
     delete board.followups?.[id]
     delete board.agreements?.[id]
+    delete board.revisions?.[id]
     delete board.originals?.[id]
     delete board.ownerForms?.[id]
   }
@@ -1138,6 +1153,7 @@ export class WorkspaceV2Store {
         if (base) bases.set(id,base)
       }
       state.active = edit.traceId
+      for (const id of current.delegationIds) delete board.revisions?.[id]
       for (const [id,base] of bases) {
         const order = board.delegations.find(row => row.id === id && !row.deletedAt)
         if (!order) continue
@@ -1286,7 +1302,7 @@ export class WorkspaceV2Store {
       const history = (board.agreements ??= {})[order.id] ??= [previous]
       const text = this.ownerReportWords(live)
       const refined = snapshot(live,agreementTrace(board,live),'initial',previous.requestId,
-        [text,live.promise].join('\n'),undefined,reading.proposal)
+        text || live.promise,undefined,reading.proposal)
       // No work has run yet. Finalize this same initial version once, with additive model evidence only.
       history[history.length-1] = {...previous,interpreted:true,criteria:refined.criteria,change:{
         added:refined.criteria.names,removed:[],files:refined.criteria.minFiles,images:refined.criteria.images}}
@@ -1541,9 +1557,12 @@ export class WorkspaceV2Store {
   revisionBase(order: V2Delegation, traceId: string) {
     this.current()
     const revision = this.board.revisions?.[order.id]
-    if (!revision?.inherit || revision.generation !== order.generation) return
+    if (!revision || revision.generation !== order.generation) return
     const row = this.board.resultNotices?.[revision.previous]
-    if (row && row.orderId === order.id && row.sessionId === order.sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId) return {...row,exclude:revision.exclude ?? []}
+    if (row && row.orderId === order.id && row.workspaceId === order.workspaceId && row.sessionId === order.sessionId &&
+        (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId && !row.supersededBy && !row.incomplete &&
+        (!revision.previousVersion || revision.previousVersion === row.version)) return {revision,prior:row}
+    return {revision,prior:undefined}
   }
   resultNotice(id: string): StoredResult {
     this.current()
@@ -1662,7 +1681,7 @@ export class WorkspaceV2Store {
           board.delegations.push(order)
           saveAgreement(board,order,'initial',job.id)
           if (intake.initial) board.agreements![order.id]![0] = snapshot(order,agreementTrace(board,order),'initial',job.id,
-            [intake.text,order.promise].join('\n'),undefined,intake.initial)
+            intake.text,undefined,intake.initial)
         }
         row.orderId = id
         row.intakeSeq = intake.source
@@ -2379,6 +2398,7 @@ export class WorkspaceV2Store {
         if (!matches(order, order.id) || order !== row && order.deletedAt) continue
         advance(board, order)
         delete board.agreements?.[order.id]
+        delete board.revisions?.[order.id]
         if (order.acceptance?.awaitingOwner) delete order.acceptance.awaitingOwner
         if (target === 'session' && !orderEnded(order)) {
           order.status = 'waiting'

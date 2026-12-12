@@ -68,6 +68,32 @@ describe('可由归档逐项验证的变更',()=>{
     expect(result.operations).toContainEqual({kind:'replace',target:'files',names:['报告.md']})
     expect(revisionIntent(text)).toMatchObject({request:true,inherit:true})
   })
+  it.each([
+    '只修改报告.md中的超时率从7%改为8%，其余附件沿用。',
+    '只修改报告.md的正文，其余附件沿用。',
+    '只修改报告.md。',
+    '请只修改报告.md中的结论。',
+    '请保留其余附件，只修改报告.md。',
+  ])('限定修改正文时仅保留其余附件一次 %s',text=>{
+    const result = revise(text)
+    expect(result.operations).toHaveLength(2)
+    expect(result.operations).toContainEqual({kind:'replace',target:'files',names:['报告.md']})
+    expect(result.operations).toContainEqual({kind:'keep',target:'files'})
+    expect(excludedFiles(result,text)).toEqual(['报告.md'])
+    expect(result.criteria).toEqual(before)
+  })
+  it.each(['只替换截图。','只替换截图，其余附件沿用。'])('限定替换截图时保留其他附件 %s',text=>{
+    expect(revise(text).operations).toEqual([{kind:'replace',target:'images',count:1},{kind:'keep',target:'files'}])
+  })
+  it('针对文档内部的图片操作仍然仅作用于图片',()=>{
+    expect(revise('只替换报告.md里的第二张截图。').operations).toEqual([
+      {kind:'replace',target:'images',names:['报告.md'],index:2,count:1},{kind:'keep',target:'files'},
+    ])
+    expect(revise('再补一张截图，保留原图。').operations).toEqual([
+      {kind:'append',target:'images',count:1},{kind:'keep',target:'images'},
+    ])
+    expect(revise('保留原图。').operations).toEqual([{kind:'keep',target:'images'}])
+  })
   it('改名由删除旧名和增加新名表示，保留的文件不排除',()=>{
     const text='请把报告.md重命名为终稿.md，保留附录.txt'
     const result=revise(text)
@@ -86,8 +112,10 @@ describe('可由归档逐项验证的变更',()=>{
     expect(revise('删除第二张截图').operations).toEqual([{kind:'remove',target:'images',index:2,count:1,forbidden:true}])
   })
   it.each([
+    ['请精简报告.md的正文。',['报告.md']],
     ['请修改报告.md，摘要.md',['报告.md','摘要.md']],
     ['请修改报告.md 和 摘要.md',['报告.md','摘要.md']],
+    ['请修改报告.md中的超时率，从7%改为8%。',['报告.md']],
     ['请修改报告.md，把超时率从7%改为8%',['报告.md']],
     ['请修改“报告.md”和《摘要.md》',['报告.md','摘要.md']],
     ['Please update report.md and brief.md.',['report.md','brief.md']],

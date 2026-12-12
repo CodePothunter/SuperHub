@@ -1,6 +1,6 @@
 import {codingPermission, type V2Delegation} from '../core/workspace-v2.ts'
 import {workspaceFingerprint} from './superhub-goals.ts'
-import type {AgreementProposal} from './workspace-agreement-model.ts'
+import {groundedProposal, type AgreementProposal} from './workspace-agreement-model.ts'
 import {extractRequirements, type DeliveryRequirements} from './workspace-delivery-check.ts'
 import {cancellationTarget,revisionIntent} from './workspace-revision.ts'
 
@@ -49,7 +49,8 @@ export function actionable(text:string, proposal?:AgreementProposal) {
   const intent = revisionIntent(text)
   if (intent.progress) return false
   if (intent.request) return true
-  if (!proposal || !text.includes(proposal.quote)) return false
+  proposal = groundedProposal(text,proposal)
+  if (!proposal) return false
   return (proposal.intent === 'revise' || proposal.intent === 'supplement') && !revisionIntent(proposal.quote).progress
 }
 
@@ -57,6 +58,7 @@ export function actionable(text:string, proposal?:AgreementProposal) {
  * It cannot choose a different order, lower a minimum, change a recipient or authorize a write. */
 function additions(text:string, proposal?:AgreementProposal) {
   const required = extractRequirements(text)
+  proposal = groundedProposal(text,proposal)
   const add = proposal?.add
   if (!add || !actionable(text,proposal) || !text.includes(proposal!.quote)) return required
   if (/无需|不用|不要|撤销|取消|可选|例如|比如|不要求|not required|optional/i.test(proposal!.quote)) return required
@@ -98,14 +100,16 @@ function fileList(text:string) {
   return {names:[...names],rest}
 }
 
-const image = /^(?:配图|图片|截图|截屏|插图|图像|图|结果图|实测图|screenshots?|images?|illustrations?)$/i
+const image = /^(?:原图|配图|图片|截图|截屏|插图|图像|图|结果图|实测图|screenshots?|images?|illustrations?)$/i
 const files = /^(?:文件|附件|文档|files?|attachments?|documents?)$/i
 const targetOf = (text:string) => image.test(text) ? 'images' : files.test(text) ? 'files' : undefined
 const quantityPrefix = /^(第)?([一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]|\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten)\s*(?:张|幅|个|份|篇|more\b)?\s*/i
 
+const instructionPrefix = /^(?:请你?|帮我|只(?!要|需)|麻烦|务必|必须|please\s+|only\s+|\s)+/i
+
 function operation(clause:string, previous:DeliveryRequirements): RevisionOperation[] {
   if (/^[「“《"`'‘>]|[?？]|假如|如果|是否|例如|比如|考虑|可能|反例|示例|举例|引用|照录|参考|可选|\b(?:optional|example|if)\b/i.test(clause)) return []
-  const words = clause.replace(/[「」“”《》"`'‘’]/g,'').replace(/^(?:请你?|帮我|只(?!要|需)|麻烦|务必|必须|please\s+|only\s+|\s)+/i,'')
+  const words = clause.replace(/[「」“”《》"`'‘’]/g,'').replace(instructionPrefix,'')
   const cancel = cancellationTarget(words)
   if (cancel) {
     const forbidden = /^(?:删除|移除|去掉|不要|remove\b|omit\b)/i.test(words) && !/(?:要求|限制)$/.test(words)
@@ -135,7 +139,7 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
   const keep = /^(?:沿用|保留|继承|keep\b|retain\b|reuse\b)\s*/i.exec(words)
   const suffix = /(?:沿用|保留|保持不变|不变|不动|照旧)$/.exec(words)
   const append = /^(?:再(?:多)?(?:补充?|加上?|附上?|提交|提供|增加|添加)|(?:额外|另外|另)(?:附上?|提交|提供|增加|添加|加上?)|增加|追加|新增|添加|加上|append\b|add\b)\s*/i.exec(words)
-  const replace = /^(?:修改|更新|改写|修订|重做|重写|更换|替换|改|换|edit\b|revise\b|rewrite\b|update\b|replace\b)\s*/i.exec(words)
+  const replace = /^(?:修改|更新|改写|修订|重做|重写|精简|压缩|缩短|润色|更换|替换|改|换|edit\b|revise\b|rewrite\b|update\b|replace\b)\s*/i.exec(words)
   const remove = /^(?:移除|删除|去掉|remove\b)\s*/i.exec(words)
   const kind = keep || suffix ? 'keep' : append ? 'append' : replace ? 'replace' : remove ? 'remove' : undefined
   if (!kind) return []
@@ -153,6 +157,8 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
   if (all) body = body.slice(all[0].length)
   const number = quantityPrefix.exec(body)
   const target = targetOf(body.slice(number?.[0].length ?? 0))
+  // A location inside a named file can specify a body edit as well as an image.
+  if (within && kind === 'replace' && target !== 'images') return [{kind,target:'files',names}]
   if (!target || within && target !== 'images') return []
   const index = number?.[1] ? quantity(number[2]!) : undefined
   const count = index ? 1 : number ? quantity(number[2]!) : all && !within && kind === 'replace'
@@ -168,10 +174,17 @@ function changes(text:string, previous:DeliveryRequirements, proposal?:Agreement
   const operations:RevisionOperation[] = []
   if (revisionIntent(text).progress) return {operations,criteria:structuredClone(previous)}
   const minima: string[] = []
+  let keepOthers = false
   for (const clause of split(text)) {
     const parsed = operation(clause,previous)
-    if (parsed.length) operations.push(...parsed)
-    else minima.push(clause)
+    if (!parsed.length) minima.push(clause)
+    else {
+      operations.push(...parsed)
+      if (parsed.some(op=>op.kind === 'replace') && /只|only/i.test(instructionPrefix.exec(clause)?.[0] ?? '')) keepOthers = true
+    }
+  }
+  if (keepOthers && !operations.some(op=>op.kind === 'keep' && op.target === 'files' && !op.names && !op.index)) {
+    operations.push({kind:'keep',target:'files'})
   }
   // A quantity already consumed by an operation is never also a new minimum.
   // Parse independent output clauses together, preserving comma-separated lists.

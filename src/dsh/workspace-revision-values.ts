@@ -10,9 +10,10 @@ const unit = /%|‰|毫秒|ms|秒|s|分钟|万元|亿元|元|次|人|件|GB|MB/
 const quantity = number.source + String.raw`\s*(?:` + unit.source + ')'
 const metric = /(?:[\p{Script=Han}A-Za-z0-9]{1,12}(?:率|时长|延迟|耗时|时间|金额|价格|人数|次数)|延迟|耗时|金额|价格|人数|次数|P\d{2})/u
 const documentName = /[\p{L}\d_.-]{1,100}?\.(?:md|txt|html?)\b/iu
+const pair = new RegExp('^(' + documentName.source + ')\\s*(?:和|及|与|、)\\s*(' + documentName.source + ')', 'iu')
 const quoted = /‘[^’\n]*’|'[^'\n]*'|“[^”\n]*”|「[^」\n]*」|《[^》\n]*》|"[^"\n]*"|`[^`\n]*`/g
 const hypothetical = /[?？]|如果|假如|假设|倘若|假定|设想|比如|例如|示例|举例|引用|引文/
-const edit = new RegExp('^(' + metric.source + ')\\s*(?:(?:从|由)\\s*' + quantity +
+const edit = new RegExp('^(' + metric.source + ')\\s*(?:(都|均)\\s*)?(?:(?:从|由)\\s*' + quantity +
   '\\s*)?(?:改为|改成|修改为|调整为|更正为|修正为|更新为|替换为|变更为|改到|改至|调至)\\s*(' + quantity + ')$', 'u')
 const label = new RegExp('^(?:' + [documentName.source,metric.source,quantity].join('|') + ')$', 'iu')
 
@@ -45,27 +46,35 @@ function plain(text:string, request:boolean) {
 
 export function requestedValues(text:string): ValueChange[] {
   const changes = new Map<string,ValueChange>()
-  let name: string | undefined
-  let ambiguous = false
+  // An unnamed target may use the body. An ambiguous set must never fall back to it.
+  let names: (string | undefined)[] = [undefined]
   for (const sentence of plain(text,true).split(/[。;!\n]/)) {
     if (hypothetical.test(sentence) || /是否|了吗|建议/.test(sentence)) continue
-    for (let part of sentence.split(/,|并且?(?=把|将|修改|更新)/)) {
+    // Only a directly adjacent “从/由 <number>” may complete the preceding metric.
+    const joined = sentence.replace(/,\s*(?=(?:从|由)\s*[+-]?\d)/g,' ')
+    for (let part of joined.split(/,|并且?(?=把|将|修改|更新)/)) {
       part = part.trim().replace(/^@[^\s:]+[\s:]+/,'').replace(/^(?:请|麻烦|只|仅|再|帮我|你|把|将|在|\s)+/,'')
       if (/不要|不用|不必|别改|别把|别将|无需|请勿|暂不|考虑/.test(part)) continue
       part = part.replace(/^(?:修改|修订|更新|改写|编辑|调整)\s*/,'')
       const documents = [...part.matchAll(new RegExp(documentName,'giu'))]
       if (documents.length) {
         const file = documents[0]!
-        ambiguous = documents.length !== 1 || file.index !== 0 || /^(?:保留|沿用|参考|阅读)/.test(part)
-        if (ambiguous) continue
-        name = file[0]
-        part = part.slice(name.length).replace(/^\s*(?:中|里|内|:)?的?\s*(?:把|将)?\s*/,'')
+        const both = documents.length === 2 && pair.exec(part)
+        if (file.index !== 0 || /^(?:保留|沿用|参考|阅读)/.test(part)) names = []
+        else if (both && both[1] !== both[2]) names = [both[1]!,both[2]!]
+        else names = documents.length === 1 ? [file[0]] : []
+        part = part.slice(both ? both[0].length : file[0].length).replace(/^\s*(?:中|里|内|:)?的?\s*(?:把|将)?\s*/,'')
       }
-      if (ambiguous) continue
+      if (!names.length) continue
+      if (names.length === 2) part = part.replace(/^(?:这)?(?:两|2)(?:份|个)(?:简报|报告|文件|文档|附件)(?:中|里|内)?的\s*/,'')
       const match = edit.exec(part)
-      if (!match) continue
+      // Two documents alone don't establish which one to edit. Require “都/均”.
+      if (!match || !!match[2] !== (names.length === 2)) continue
       const metric = match[1]!
-      changes.set(JSON.stringify([name,metric]), {...name && {name}, metric, value:normalized(match[2]!)})
+      if (names.length === 2 && /其中|的|前者|后者|之一/.test(metric)) continue
+      for (const name of names) {
+        changes.set(JSON.stringify([name,metric]), {...name && {name}, metric, value:normalized(match[3]!)})
+      }
     }
   }
   return [...changes.values()]

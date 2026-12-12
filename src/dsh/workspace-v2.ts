@@ -16,8 +16,11 @@ import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
 import { reportMode, requestedReview } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
-import type {AgreementReader} from './workspace-agreement-model.ts'
-import {finalGeneration, latestFinal, progressOnly, revisionIntent} from './workspace-revision.ts'
+import {groundedProposal, type AgreementReader} from './workspace-agreement-model.ts'
+import {resultEvidence} from './workspace-result-evidence.ts'
+import {revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
+import {valueIssues} from './workspace-revision-values.ts'
+import {finalGeneration, latestFinal, revisionIntent} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
@@ -228,8 +231,8 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
   async function readAgreement(order:V2Delegation, text:string, phase?:'initial'|'revision'):Promise<Reading|undefined> {
     if (!agreementReader || phase !== 'initial' && requestsReadOnly(text) || !text.trim() || text.length > 64_000 || orderEnded(order) || order.paused) return
     const {token,published} = store.agreementContext(order)
-    const proposal = await agreementReader({text, generation:order.generation, phase:phase ?? (published ? 'published' : 'active')},
-      reviews.signal).catch(() => undefined)
+    const proposal = groundedProposal(text,await agreementReader({text, generation:order.generation, phase:phase ?? (published ? 'published' : 'active')},
+      reviews.signal).catch(() => undefined))
     current()
     if (phase !== 'initial' && proposal && (proposal.intent === 'clarify' && revisionIntent(text).ambiguous ||
       unsupportedRemoval(store.agreement(order).criteria,text,proposal))) {
@@ -1008,7 +1011,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
       orderId: result.orderId, messageId, staffId, traceId, quote}
   }
 
-  function artifactLine(lines: readonly GroupLine[], result: StoredResult, fileId: string) {
+  function artifactLine(lines: readonly GroupLine[], result: Pick<StoredResult,'orderId'>, fileId: string) {
     const match = /^g-(\d+)-(\d+)$/.exec(fileId)
     if (!match) return
     const line = lines.find(item => item.seq === Number(match[1]) && item.workOrderId === result.orderId)
@@ -1290,7 +1293,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     return workspaceFingerprint([order.id, order.generation, engine.traceId ?? INITIAL_WORKSPACE_TRACE, files.map(f => [f.id,f.version])])
   }
 
-  function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision) {
+  function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision, settled:number) {
     const cited = new Set(decision.evidenceSeqs)
     const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
     const candidates = visible.filter(item => item.workOrderId === order.id && item.kind === 'message' && !item.ref &&
@@ -1303,24 +1306,61 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
       row.attachments?.length || row.deliveryIssues?.length ? latest.get(row.speakerId) === row.seq : !!row.engagement)
     // An explicit carry-over may use only readable files actually attached to the preceding final.
     // Select by physical source path, never by the member's display label or by file hash alone.
-    const prior = store.revisionBase(order, engine.traceId ?? INITIAL_WORKSPACE_TRACE)
+    const base = store.revisionBase(order, engine.traceId ?? INITIAL_WORKSPACE_TRACE)
+    const prior = base?.prior
+    const revision = base?.revision
+    const dir = groups!.paths(session).dir
+    const previous:ProofFile[] = []
     const inherited = new Set<string>()
     const currentFiles = new Map(refs.flatMap(row => (row.attachments ?? []).map((file, index) => [file.path, lineId(row.seq) + '-' + index] as const)))
     const paths = new Set(currentFiles.keys())
     const inheritedRows = new Map<number, GroupLine>()
     if (prior) for (const file of prior.attachments) {
       const source = artifactLine(visible, prior, file.id)
-      if (!source || paths.has(source.path) || prior.exclude.includes(basename(source.path))) continue
+      if (!source) continue
+      const name = basename(source.path)
+      // Compare with the exact authorized, published archive even if there
+      // is a new link at the same path, or no inheritance was requested.
+      const old = readKeptGroupFile(dir,file.version)
+      if (old && !old.media?.some(asset => !readDocumentMedia(store.root,old,asset.id))) {
+        previous.push({name,version:file.version,content:old.content,images:old.media?.map(asset=>asset.id) ?? []})
+      }
+      if (!revision?.inherit || paths.has(source.path) || revision.exclude?.includes(name)) continue
       paths.add(source.path)
       inherited.add(file.id)
       inheritedRows.set(source.line.seq, source.line)
     }
     const selected = new Set([...currentFiles.values(), ...inherited])
-    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), [...refs, ...inheritedRows.values()], selected, deliveryChecks(order))
-    const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
-    if (decision.kind === 'deliver' && decision.final !== false && !checked.issues.length &&
-      !checked.files.some(file => !inherited.has(file.id)) && (progressOnly(decision.text ?? '') || !contributors.some(row => !progressOnly(row.text)))) {
-      checked.issues.push('本轮只有进度或完成声明，请提交实际成果正文或可核查的新文件。')
+    const proofRows = [...refs, ...inheritedRows.values()]
+    const checked = checkDelivery(store.root,dir,deliveryWords(order),proofRows,selected,deliveryChecks(order))
+    if (decision.kind === 'deliver' && decision.final !== false && !checked.issues.length) {
+      const contributors = refs.filter(row => row.speakerId !== LIAISON_MEMBER_ID || !order.staffId)
+      const body = resultEvidence(decision,contributors,settled,prior?.text)
+      const submitted:ProofFile[] = checked.files.map(file => ({
+        name:basename(artifactLine(proofRows,{orderId:order.id},file.id)!.path),
+        version:file.version,content:file.content,images:file.media?.map(asset => asset.id) ?? [],
+      }))
+      const changed = checked.files.some(file => !inherited.has(file.id) && !previous.some(old => old.version === file.version))
+      const operations = revision?.operations ?? []
+      if (revision) {
+        if (!revision.operations) {
+          checked.issues.push('旧版修订缺少可重放的变更要求，请主人在原工单重新明确要改的内容。')
+        } else if (!prior || prior.attachments.length !== previous.length) {
+          checked.issues.push('上版交付依据缺失或已无权读取，无法核实变化，请先恢复原归档或请主人核对。')
+        } else if ([previous,submitted].some(list => new Set(list.map(file=>file.name)).size !== list.length)) {
+          checked.issues.push('上版或本版有同名文件，无法唯一确定修改对象，请明确文件名。')
+        } else {
+          checked.issues.push(...revisionIssues(operations,previous,submitted))
+          checked.issues.push(...valueIssues(revision.values ?? [],submitted,body ?? ''))
+        }
+      }
+      const renamed = operations.some(op => op.kind === 'remove' && op.forbidden && op.target === 'files') &&
+        operations.some(op => op.kind === 'append' && op.target === 'files' && op.names?.length)
+      const reduced = operations.some(op => op.kind === 'remove' && op.forbidden || op.kind === 'set') &&
+        submitted.length < previous.length && submitted.length > 0
+      if (!changed && !renamed && !reduced && !body && !checked.issues.length) {
+        checked.issues.push('缺少本轮实际成果，请提交可核对的新正文、结论或修订文件，不能只报进度或重链旧稿。')
+      }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
     return {refs, inheritedRows:[...inheritedRows.values()], ...checked}
@@ -1435,7 +1475,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
       if (order && decision.kind === 'deliver' && decision.final !== false &&
         store.engagementCheckpoints(order.id,order.generation,job.traceId).includes('final')) decision = {kind:'none'}
       if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && pending.every(row => row.id === answered?.id)) {
-        const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+        const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
         const words = reportWords(order,engine)
@@ -1470,7 +1510,8 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
         if (issues.length) {
           const text = '交付待补齐：' + issues.slice(0, 8).join('；')
           const member = refs.find(row => row.deliveryIssues?.length)?.speakerId ?? line.speakerId
-          decision = selected.has(member) && order.remainingTurns
+          const legacy = store.revisionBase(order,engine.traceId ?? INITIAL_WORKSPACE_TRACE)
+          decision = legacy && !legacy.revision.operations ? {kind:'ask', text} : selected.has(member) && order.remainingTurns
             ? {kind:'continue', memberIds:[member], text:text + ' 只补上述缺项，重交时附上完整成果。'}
             : {kind:'ask', text:text + ' 目前无法自动补交，请决定是否调整范围或重新安排。'}
         }
@@ -1569,7 +1610,7 @@ export function workspaceV2Routes({ agreementReader, reportChecks, staff, store,
     if (publication) {
       const traceId = engine.traceId ?? INITIAL_WORKSPACE_TRACE
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
-      const {refs, inheritedRows, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision)
+      const {refs, inheritedRows, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision,job.seq)
       // A durable decision may be replayed after a restart or after access to the evidence was revoked.
       if (final && requestedReview(reportWords(order,engine)) && decision.nativeReview !== reviewVersion(order,engine,files)) {
         issues.push('当前版本缺少独立核查依据，请重新核查或人工确认。')

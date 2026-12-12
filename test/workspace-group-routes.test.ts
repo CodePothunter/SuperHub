@@ -1692,6 +1692,20 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect((await t.archived(await t.latest(2))).content).toBe(after)
       })
 
+      it('明确重命名时不强制改写正文，旧文件仍可从上版读取',async () => {
+        const t = await start(original)
+        t.put('报告.md',before)
+        t.send(report)
+        const first = await t.latest(1)
+        await t.say('请重新修订，把报告.md重命名为终稿.md。')
+        t.put('终稿.md',before)
+        t.send('[终稿](终稿.md)')
+        const second = await t.latest(2)
+        expect(second.attachments).toHaveLength(1)
+        expect((await t.archived(second,'终稿')).content).toBe(before)
+        expect((await t.archived(first)).content).toBe(before)
+      })
+
       it('指定字段已修改，重启重放同一请求仍只有一份新版，旧版仍可查',async () => {
         const t = await start(original,original,{sqlite:true})
         t.put('报告.md',before)

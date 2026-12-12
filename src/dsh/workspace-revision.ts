@@ -77,7 +77,7 @@ export function revisionIntent(text: string) {
   const inherit = inheritance.test(words) || /(?:保留|沿用|继承)(?:原有|已有|之前|原来|原先)?的?(?:图片|配图|截图|文件|附件|[^\s，。；]{1,240}\.(?:md|txt|html?))|\b(?:keep|retain|reuse) (?:the )?(?:existing|previous|original)\b/i.test(words)
   const clauses = words.split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
   const conditional = hypothetical.test(words)
-  let blocked = !clauses.length || conditional
+  let blocked = !clauses.length || conditional || /(?:上条|上一条|原文|之前|上次|原话).{0,10}(?:写的|说的|写着|提到|说过|是).*…/.test(words)
   const request = !conditional && clauses.some(clause => {
     const inquiry = question.test(clause) && (!polite.test(clause) || removing.test(clause))
     const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(clause) && progressOnly(clause)

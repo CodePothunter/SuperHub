@@ -10,11 +10,27 @@ describe('requested numeric corrections', () => {
     for (const request of [
       '请修改报告.md，把超时率改为 8%，其余附件沿用。',
       '请修改报告.md，把超时率从7%改为8%。',
+      '请修改报告.md中的超时率，从7%改为8%。',
+      '请修改报告.md，把超时率， 由 7 % 改为 8 %。',
       '@研究员 请修改 报告.md ，把 超时率 从 7 % 改为 8 % 。',
       '请将「报告.md」中的超时率由 7％ 调整为 8.00％。',
       '请更新 `报告.md`，将“超时率”改成“8%”。私人说明另附。',
       '请在报告.md中把超时率改为8%。', '请修改报告.md：把超时率改为8%，不要动其他附件。',
     ]) expect(requestedValues(request), request).toEqual([change])
+  })
+
+  it('requires the explicit shared correction in each of the two named files', () => {
+    const expected = [change,{...change,name:'摘要.md'}]
+    const changes = requestedValues('请修改报告.md 和 摘要.md，把两份简报的超时率都从7%改为8%。')
+    expect(changes).toEqual(expected)
+    expect(requestedValues('请修改报告.md和摘要.md，两份文件的超时率均改为 8%。')).toEqual(expected)
+    const revised = report('报告。超时率为 8%。')
+    const summary = {name:'摘要.md',content:'摘要。超时率为 8%。'}
+    expect(valueIssues(changes,[revised,summary],'')).toEqual([])
+    for (const files of [[revised],[revised,{...summary,content:'更换标题。超时率为 7%。'}]]) {
+      expect(valueIssues(changes,files,'超时率为8%。')).toEqual([expect.stringContaining('摘要.md')])
+    }
+    expect(valueIssues(changes,[summary,report('超时率为 7%。')],'')).toEqual([expect.stringContaining('报告.md')])
   })
 
   it('keeps simultaneous metrics and separate document targets independent', () => {
@@ -29,6 +45,9 @@ describe('requested numeric corrections', () => {
       '如果测试通过，请修改报告.md，把超时率改为8%。', '不要把超时率改为8%。', '超时率改为8%了吗？',
       '请引用“请修改报告.md，把超时率改为8%。”', '> 把超时率改为8%', '示例：把超时率改为8%',
       '请把附件数量改为3份，配图改为2张。', '把年份改为2028年。', '请将超时率改为8%或9%。',
+      '请修改报告.md中的超时率，保留截图，从7%改为8%。',
+      '请修改报告.md或摘要.md，把两份简报的超时率都从7%改为8%。',
+      '请修改报告.md和摘要.md，把其中一份的超时率从7%改为8%。',
       '请把手机号码改为13800000000。','修改甲.md和乙.md，把超时率改为8%。',
     ]) expect(requestedValues(request),request).toEqual([])
   })
