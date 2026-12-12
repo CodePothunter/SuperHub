@@ -20,7 +20,7 @@ function htmlText(text: string) {
 
 // Compare text independently of image paths, alt text and link destinations. In particular
 // adding an unrelated picture changes the archive version without revising the report.
-function body(file: ProofFile) {
+export function body(file: ProofFile) {
   let text = file.content
   if (/\.md$/i.test(file.name)) {
     const content: string[] = []
@@ -47,6 +47,20 @@ function counts(ids: string[]) {
   return result
 }
 
+/** An authorized reduction is a real revision even if all remaining bytes are
+ * identical. A withdrawal is not a blanket exemption for any missing file. */
+export function reducedFiles(operations:readonly RevisionOperation[], previous:readonly ProofFile[], current:readonly ProofFile[]) {
+  if (!current.length || current.length >= previous.length) return false
+  const kept = new Set(current.map(file => file.name))
+  const missing = previous.filter(file => !kept.has(file.name))
+  if (missing.length !== previous.length - current.length) return false
+  return missing.every(file => operations.some(op => op.target === 'files' && (
+    op.kind === 'set' ? op.count === current.length :
+    op.kind === 'remove' && (op.names?.length ? op.names.includes(file.name) :
+      op.index ? previous[op.index-1]?.name === file.name : !op.count || missing.length === op.count)
+  )))
+}
+
 /** Compare only the two authorized archives. A withdrawn requirement isn't a ban on the material. */
 export function revisionIssues(operations: readonly RevisionOperation[], previous: readonly ProofFile[], current: readonly ProofFile[]): string[] {
   const issues = new Set<string>()
@@ -63,7 +77,7 @@ export function revisionIssues(operations: readonly RevisionOperation[], previou
     losses.set(key,(losses.get(key) ?? 0) - 1)
   }
   const fileTargets = (op: RevisionOperation) => op.index ? [previous[op.index-1]?.name ?? ''] : op.names ?? []
-  const removed = new Set(operations.flatMap(op => op.kind === 'remove' && op.target === 'files' && op.forbidden ? fileTargets(op) : []))
+  const removed = new Set(operations.flatMap(op => op.kind === 'remove' && op.target === 'files' ? fileTargets(op) : []))
   const appendedFiles = [...after.keys()].filter(name => !before.has(name))
   const replacements = new Set<string>()
   const replaced = new Set<string>()

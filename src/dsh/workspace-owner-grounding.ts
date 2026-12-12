@@ -15,7 +15,7 @@ interface Evidence {
   end:number
 }
 
-function ownerClauses(text:string, quote:string) {
+export function ownerClauses(text:string, quote:string) {
   const start = text.indexOf(quote), end = start + quote.length
   const masked = text.replace(quotation, part => '…'.repeat(part.length))
   const clauses:Evidence[] = []
@@ -36,11 +36,6 @@ function ownerClauses(text:string, quote:string) {
     clauses.push({raw:text.slice(from,until),body,start:left,end:right})
   }
   return clauses
-}
-
-export function requestsShortening(text:string) {
-  return ownerClauses(text,text).some(({body}) => revisionIntent(body).request &&
-    /精简|压缩|缩短|\b(?:shorten|condense)\b/i.test(body))
 }
 
 function outputName({raw,body,start,end}:Evidence, name:string) {

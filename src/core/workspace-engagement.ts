@@ -83,6 +83,8 @@ export interface EngagementDecision {
   sourceSeq?: number
   evidenceSeqs?: number[]
   resultEvidence?: ResultExcerpt[]
+  /** Host only. Binds the reviewed proposal to the actual sources and the separate review record. */
+  publication?: {digest:string; record?:string}
   /** Host only. A completed native review is bound to the exact publication evidence. */
   nativeReview?: string
   /** The host stamps versions that informed a durable handoff. */

@@ -14,6 +14,79 @@ describe('current text delivery evidence',()=>{
     expect(resultEvidence(outcome(text),[line(text)],10,prior)).toBeUndefined()
     expect(resultEvidence(outcome(accepted),[line('结论：全部通过。',9),line(text)],10,prior)).toBeUndefined()
   })
+  it.each([
+    ['当前进度 30%。','30%'],
+    ['进度：已完成 80%。剩余20%未处理。','20%'],
+    ['当前撰稿进度30%。','30%'],
+    ['报告已撰写80%。','80%'],
+    ['修订稿完成度80%。','80%'],
+    ['简报正文：完成五项检查，结论待复核。','完成五项检查'],
+    ['进度：已完成 80%。剩余部分待处理。','剩余部分'],
+    ['报告修订完成率 80%。','80%'],
+    ['目前已完成 80%，还有 2 个部分。','2 个部分'],
+    ['进度：已完成 80%，剩余部分待处理。','已完成 80%'],
+    ['进度：已完成 80%，剩余部分待处理。','剩余部分'],
+    ['结论：我的报告已写完八成。','八成'],
+    ['工单回报\n稿件修订进度：90％。','90％'],
+    ['我已完成了 3 项，余下 2 项继续整理。','3 项'],
+    ['整理任务已过半。','过半'],
+    ['I am 80% done with the revision.','80%'],
+    ['Progress: 30% complete.','30%'],
+    ['下一步将收集样本。','收集样本'],
+    ['计划三天内更新 2 份报告。','2 份报告'],
+    ['计划明天提交报告，结论是超时率 8%。','超时率 8%'],
+    ['我打算再测一次，通过率 80%。','通过率 80%'],
+    ['I plan to verify that success is 90%.','success is 90%'],
+    ['超时率 8%，但仍需进一步确认。','超时率 8%'],
+    ['还没查证，超时率 8%。','超时率 8%'],
+    ['初步推测通过率为 80%，有待复核。','通过率为 80%'],
+    ['Result: 80% success, pending verification.','80% success'],
+  ])('rejects work updates even when the model cherry-picks part of %s', (text,quote) => {
+    const cited = {...outcome(accepted),resultEvidence:[proof(quote)]}
+    for (const previous of [undefined,prior]) {
+      expect(resultEvidence(outcome(text),[line(text)],10,previous,true)).toBeUndefined()
+      expect(resultEvidence(cited,[line(text)],10,previous,true)).toBeUndefined()
+      expect(resultEvidence(outcome(text),[line(accepted)],10,previous,true)).toBeUndefined()
+    }
+  })
+
+  it.each([
+    ['通过率 80%。','80%'],
+    ['第一版简报：五项验收检查中有一项待复核。','一项待复核'],
+    ['简报正文：完成五项检查。','完成五项检查'],
+    ['第一版简报正文，今天完成了三项核对。','三项核对'],
+    ['业务指标：本月订单完成率 90%。','完成率 90%'],
+    ['待处理订单 12 个。','12 个'],
+    ['剩余库存20件。','20件'],
+    ['剩余预算30万元。','30万元'],
+    ['本周交付完成率为 80%。','80%'],
+    ['客户项目当前进度 30%。','30%'],
+    ['稿件进度 20%，客户项目当前进度 30%。','30%'],
+    ['施工进度：已完成 80%。','已完成 80%'],
+    ['检查结果：三项测试全部通过。','全部通过'],
+    ['Project completion: 80%.','80%'],
+  ])('retains a finding about the subject of the report: %s', (text,quote) => {
+    const cited = {...outcome(text),resultEvidence:[proof(quote)]}
+    expect(resultEvidence(outcome(text),[line(text)],10)).toContain(quote)
+    expect(resultEvidence(outcome(text),[line(text)],10,prior)).toContain(quote)
+    expect(resultEvidence(cited,[line(text)],10,prior)).toContain(quote)
+  })
+
+  it.each(['当前进度 30%，实测超时率 8%。','实测超时率 8%，稿件已完成 30%。','当前进度 30%。实测超时率 8%。'])(
+    'keeps only independently reported findings in mixed updates: %s', text => {
+      const cite = (quote:string) => ({...outcome(accepted),resultEvidence:[proof(quote)]})
+      expect(resultEvidence(outcome(text),[line(text)],10,prior)).toBe('实测超时率 8%')
+      expect(resultEvidence(cite('超时率 8%'),[line(text)],10,prior)).toBe('实测超时率 8%')
+      expect(resultEvidence(cite('30%'),[line(text)],10,prior)).toBeUndefined()
+    })
+  it('checks the finding itself when a full quoted sentence mixes work progress with a result', () => {
+    const text = '进度 90%，实测超时率 8%。'
+    const cited = {...outcome(text),resultEvidence:[proof(text)]}
+    expect(resultEvidence(cited,[line(text)],10,prior)).toBe('实测超时率 8%')
+    expect(resultEvidence(cited,[line(text)],10,'实测超时率 8%。')).toBeUndefined()
+    const ambiguous = '进度 90%，实际通过率 90%。'
+    expect(resultEvidence({...outcome(ambiguous),resultEvidence:[proof('90%')]},[line(ambiguous)],10)).toBeUndefined()
+  })
   it('requires actual outcome text in the current authorized source, not a previous contribution, intent or supporting reference',()=>{
     const proposal = (quote:string,seq=10) => ({...outcome('客户将按原计划出行。'),resultEvidence:[proof(quote,seq)]})
     const rows = [line('行程如常。',8),line('两条航线均维持原计划。')]

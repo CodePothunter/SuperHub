@@ -138,7 +138,7 @@ function fakeCoordinator(request) {
   if (speaker === '道医' && engineer && String(input.source.text).includes('你说过')) {
     return {kind: 'continue', text: '请工程师把道医说的整理成清单：' + input.source.text, memberIds: [engineer.id]}
   }
-  if (speaker === '工程师') return {kind: 'deliver', final: true, text: '工程师已整理好练字清单。', evidenceSeqs: [input.source.seq]}
+  if (speaker === '工程师') return {kind: 'deliver', final: true, text: '每天练字十分钟。', evidenceSeqs: [input.source.seq]}
   return {kind: 'none'}
 }
 async function* streamOf(block) {
@@ -155,9 +155,9 @@ function fakeResponse(request) {
   // File delivery triggers a separate content review. Only acknowledge the synthetic CLI's actual artifact.
   if (kind === 'other' && systemText(request).includes('对照这张工单的结果约定')) {
     const material = JSON.parse(said(request.messages.find(m => m.role === 'user'))).本轮成果
-    return text(JSON.stringify(material?.includes('请填写姓名和邮箱。')
+    return text(JSON.stringify(material?.includes('周末复习本周的字。')
       ? {verdict:'pass', message:'已核对测试文件', gaps:[]}
-      : {verdict:'gap', message:'未找到测试文件', gaps:['缺少报名表正文']}))
+      : {verdict:'gap', message:'未找到测试文件', gaps:['缺少练字清单正文']}))
   }
   if (kind === 'other') return text('{}')
   return turnAnswer(request)

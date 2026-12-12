@@ -1673,6 +1673,132 @@ describe('工单交付提醒：成员在群里交出成果', () => {
       const before = '超时率：7%\n样本量：100'
       const after = '超时率：8%\n样本量：100'
 
+      it('跨成员交付不能把报名表声称为练字清单，重交真实清单后可从文件摘录',async () => {
+        const t = await start('整理本周练字安排',undefined,{coordinate:async ({turn,source}) => turn === 'member'
+          ? {kind:'deliver',final:true,evidenceSeqs:[source.seq],text:source.text.includes('报名表')
+            ? '工程师已整理好练字清单。' : '每天练字十分钟。'}
+          : {kind:'none'}})
+        t.put('报名表.md','# 报名表\n\n请填写姓名和邮箱。')
+        await t.retry('报名表已整理好。[打开报名表](报名表.md)',/终稿/)
+        t.put('练字清单.md','# 练字清单\n\n每天练字十分钟。\n周末复习本周的字。')
+        t.send('[打开练字清单](练字清单.md)')
+        const latest = await t.latest(1)
+        expect(t.f.store().resultNotice(latest.id).text).toContain('每天练字十分钟。')
+        expect((await t.archived(latest,'打开练字清单')).content).toContain('每天练字十分钟。')
+      })
+
+      it.each([false,true])('验收结束但尚未发布时重启，不能替换已核对的终稿（改写 %s）',async changed => {
+        const text = '实测超时率为 8%。共检查 100 次。'
+        const t = await start('请交付核查结论')
+        const store = t.f.store()
+        const record = store.recordEngagement.bind(store)
+        vi.spyOn(store,'recordEngagement').mockImplementationOnce((...args)=>{
+          const saved = record(...args)
+          t.f.route().dispose()
+          return saved
+        })
+        t.send(text)
+        await t.wait(()=>expect(store.pendingEngagement()[0]?.decision?.publication?.digest).toBeTruthy())
+        expect(store.resultNotices()).toHaveLength(0)
+        if (changed) {
+          const dir = join(t.f.root,'ops','superhub-v2')
+          const file = join(dir,readdirSync(dir).find(name=>name.endsWith('.json'))!)
+          const board = JSON.parse(readFileSync(file,'utf8'))
+          // Even a true excerpt cannot silently replace the reviewed final.
+          board.engagementJobs[store.pendingEngagement()[0]!.id].decision.text = '共检查 100 次。'
+          writeFileSync(file,JSON.stringify(board))
+        }
+        t.f.restart()
+        await t.wait(()=>expect(t.f.store().pendingEngagement()).toEqual([]))
+        if (changed) expect(await t.finals()).toEqual([])
+        else expect(t.f.store().resultNotice((await t.latest(1)).id).text).toContain(text)
+      })
+
+      it.each(['群聊','成果页继续修改','接口人跟进','报告附件'])('%s：摘录和实际成果为 8% 时不能发布声称 7% 的终稿',async via => {
+        const file = via === '报告附件'
+        const old = '超时率为 7%。', updated = '超时率为 8%。'
+        const request = file ? edit : '请修改正文，把超时率从7%改为8%。'
+        const reply = '共核查 100 次请求。' + updated + (file ? '\n' + report : '')
+        let attempts = 0
+        const coordinate:EngagementCoordinator = async ({turn,order,source}) => {
+          if (turn !== 'member' || !order) return {kind:'none'}
+          if (!source.text.includes(updated)) return {kind:'deliver',final:true,text:source.text}
+          // Both decisions cite the correct sentence from the current member. Only the second final agrees.
+          return {kind:'deliver',final:true,text:++attempts === 1 ? '核查结果：' + old : updated,
+            resultEvidence:[{seq:source.seq,kind:'conclusion',quote:updated}]}
+        }
+        const t = await start(file ? original : '提供简报正文',undefined,{coordinate})
+        if (file) t.put('报告.md',before)
+        t.send(old + (file ? '\n' + report : ''))
+        const first = await t.latest(1)
+        if (via === '接口人跟进') await t.follow(request)
+        else if (via === '成果页继续修改') {
+          expect((await t.f.call('/notices/'+first.id+'/revise',{requestId:'edit',text:request},true)).status).toBe(200)
+        } else await t.say(request)
+        await t.called(2)
+        expect(t.generation()).toBe(2)
+        if (file) t.put('报告.md',after)
+        await t.retry(reply,/超时率|8%|正文|终稿/,first)
+        expect(attempts).toBe(1)
+        t.send(reply)
+        const second = await t.latest(2)
+        expect(attempts).toBe(2)
+        const detail = (await t.f.call<{text:string}>('/notices/'+second.id,undefined,true)).data
+        expect(detail.text).toContain(updated)
+        expect(detail.text).not.toContain(old)
+        if (file) expect((await t.archived(second)).content).toBe(after)
+      })
+
+      it.each(['当前进度 30%。','进度30%','进度：已完成80%，剩余部分待处理。'])('比例进度“%s”不构成正式成果',async status => {
+        const t = await start('提供简报正文')
+        t.send('第一版简报：五项验收检查中有一项待复核。')
+        const first = await t.latest(1)
+        await t.say('请重新修订并再次交给我。')
+        expect(t.generation()).toBe(2)
+        t.send(status)
+        await t.wait(async ()=>expect((await t.f.view(t.session)).data.messages.some(row=>row.text.includes(status))).toBe(true))
+        await t.wait(()=>expect(t.f.store().pendingEngagement()).toEqual([]))
+        expect((await t.finals()).map(row=>row.id)).toEqual([first.id])
+      })
+
+      it('实测超时率是成果，不能当作任务进度',async () => {
+        const t = await start('提供简报正文')
+        t.send('第一版简报：本次核查了 100 次请求，其中有 30 次超时。')
+        await t.latest(1)
+        await t.say('请精简正文。')
+        t.send('实测超时率 30%。')
+        expect((await t.latest(2)).attachments).toHaveLength(0)
+      })
+
+      it('精简不能只给原文加标题，重交时允许直接摘录原稿完整结论',async () => {
+        const t = await start('提供简报正文')
+        const conclusion = '五项检查全部通过。'
+        const draft = '现场验收工作已结束。' + conclusion + '下周将组织复查。'
+        t.send(draft)
+        const first = await t.latest(1)
+        await t.say('请精简正文。')
+        await t.retry('精简稿。' + draft,/精简|正文|成果/,first)
+        t.send(conclusion)
+        const second = await t.latest(2)
+        expect((await t.f.call<{text:string}>('/notices/'+second.id,undefined,true)).data.text).toContain(conclusion)
+      })
+
+      it.each(['取消摘要.md，请重新提交报告.md。','取消摘要.md，报告.md保持原样，请重新提交报告.md。',
+        '删除摘要.md，请重新提交报告.md。'])('仅撤下摘要即可交付上版报告：%s',async text => {
+        const t = await start(pair)
+        t.put('报告.md',before)
+        t.put('摘要.md','原摘要')
+        t.send(report+' '+summary)
+        const first = await t.latest(1)
+        await t.say(text)
+        if (text.startsWith('删除')) await t.retry(report+' '+summary,/摘要/,first)
+        t.send(report)
+        const second = await t.latest(2)
+        expect(second.attachments).toMatchObject([{label:'报告',version:first.attachments[0]!.version}])
+        expect((await t.archived(second)).content).toBe(before)
+        expect((await t.archived(first,'摘要')).content).toBe('原摘要')
+      })
+
       it.each([
         ['原样重链',before],
         ['仅修改无关字段','超时率：7%\n样本量：120'],
