@@ -200,3 +200,38 @@ describe('补交按原句归属重定位',()=>{
     expect(retry(next,'详见报告。','reader','另一个').excluded).toHaveLength(0)
   })
 })
+
+describe('重定位与发布用相同的主体和表述等价规则',()=>{
+  const note='那行判定请划掉。'
+  const changed={...source,text:claim+note}
+  const original=read({...link,kind:'withdrawn',context:note},{...input,source:changed})!.claimLinks!
+  const {constraints}=checkClaimLinks(original,[changed],[],claim,'测量')
+  it.each(['## 结论\n'+claim,'## 结果\n'+claim,'南区 验收通过。','**南区验收通过**。'])('相同事实的标题和排版不能恢复撤回的结论 %s',edit=>{
+    const next={...changed,seq:8,text:edit+note+other}
+    const again=reapplyClaimLinks([],constraints,[next],[])
+    expect(checkClaimLinks(again,[next],[],claim,'测量').issues).not.toEqual([])
+    expect(checkClaimLinks(again,[next],[],other,'测量').issues).toEqual([])
+  })
+  it.each(['超时率为8%。','超时率为 8.0%。','**超时率**为 8%。'])('历史值只改等价表述仍须剔除 %s',edit=>{
+    const heading='首批试车',value='超时率为 8%。'
+    const raw='## '+heading+'\n'+value
+    const doc={seq:source.seq,label:'现场',name:'现场.md',content:raw}
+    const decision=read({...link,file:'现场',kind:'historical',claim:value,context:heading},{...input,
+      source:{...source,attachments:[{label:doc.label,excerpt:raw}]}})!
+    const prior=checkClaimLinks(decision.claimLinks!,[source],[doc],claim,'测量').constraints
+    const next={...doc,content:'## '+heading+'\n'+edit+'\n## 本期\n'+value}
+    const links=reapplyClaimLinks([],prior,[source],[next])
+    const {excluded}=checkClaimLinks(links,[source],[next],'详见报告。','测量')
+    expect(withoutClaims(next.content,excluded)).toBe('## '+heading+'\n\n\n## 本期\n'+value)
+  })
+  it('附件撤回只约束原来源，另一位成员的独立证据必须明确指向同一结论',()=>{
+    const doc={seq:source.seq,label:'现场',name:'现场.md',content:claim+note}
+    const decision=read({...link,file:'现场',kind:'withdrawn',context:note},{...input,
+      source:{...source,attachments:[{label:doc.label,excerpt:doc.content}]}})!
+    const second={...source,speakerId:'another',author:'乙',seq:7,text:claim+other}
+    const inspect=(quote:string)=>checkClaimLinks(decision.claimLinks!,[source,second],[doc],claim,'测量',
+      new Set([7]),[{seq:7,quote,kind:'conclusion'}]).issues
+    expect(inspect(other)).not.toEqual([])
+    expect(inspect(claim)).toEqual([])
+  })
+})

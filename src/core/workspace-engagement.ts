@@ -70,9 +70,9 @@ export interface ResultExcerpt {
 // ordered ancestry, so identical statements under siblings stay independent.
 interface ClaimLocation {
   origin:string
-  section:string
+  statement:string
   // Absent for a heading on the claim's own path.
-  contextSection?:string
+  contextStatement?:string
 }
 
 // Host-grounded, content-addressed relations inside a single contribution.

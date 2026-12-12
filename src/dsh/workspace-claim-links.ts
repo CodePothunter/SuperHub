@@ -1,4 +1,4 @@
-import type {ClaimConstraint, ClaimLink, EngagementInput} from '../core/workspace-engagement.ts'
+import type {ClaimConstraint, ClaimLink, EngagementInput, ResultExcerpt} from '../core/workspace-engagement.ts'
 import {workspaceFingerprint as digest} from './superhub-goals.ts'
 import {evidenceSpans, type EvidenceSpan} from './workspace-evidence-context.ts'
 import {authorOf,claimKey,publicationDocument} from './workspace-publication.ts'
@@ -47,26 +47,30 @@ function origin(row:Source,file?:Document) {
   return digest([row.speakerId ?? row.author,file ? ['file',file.name] : ['message']])
 }
 
-const sectionOf=(span:EvidenceSpan)=>digest(span.section)
-
-// Index the full, authorized document once. Neither the model excerpt nor
-// arbitrary whitespace collapsing can establish ownership of a statement.
-function indexSource(value:string) {
+// Quotes from models always have to match literal originals. On resubmission,
+// compare previously verified statements using the same subject, hierarchy
+// and equivalences as publication (including presentation-only headings).
+function indexSource(value:string,attribution:{title:string;authors:string[]}) {
   const spans=evidenceSpans(value)
-  const entries=new Map<string,EvidenceSpan[]>()
-  for (const span of spans) {
-    const id=anchor(span.text)
-    if (!entries.has(id)) entries.set(id,[])
-    entries.get(id)!.push(span)
+  const literal=new Map<string,EvidenceSpan[]>()
+  const verified=new Map<string,EvidenceSpan[]>()
+  function add(index:Map<string,EvidenceSpan[]>,id:string,span:EvidenceSpan) {
+    if (!index.has(id)) index.set(id,[])
+    index.get(id)!.push(span)
   }
-  const find=(id:string,section?:string)=>(entries.get(id) ?? [])
-    .filter(span=>section===undefined || sectionOf(span)===section)
+  for (const span of spans) {
+    add(literal,anchor(span.text),span)
+    add(verified,digest(claimKey(span,attribution)),span)
+  }
+  const find=(id:string,statement?:string)=>
+    (statement===undefined ? literal.get(id) : verified.get(statement)) ?? []
   return {spans,find}
 }
 
 export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly ClaimConstraint[],
-  sources:readonly Source[],files:readonly Document[]) {
+  sources:readonly Source[],files:readonly Document[],title='') {
   if (!prior.length) return proposed
+  const attribution={title,authors:sources.map(s=>s.author)}
   const byVersion=new Map<string,ClaimConstraint[]>()
   const byOrigin=new Map<string,ClaimConstraint[]>()
   for (const item of prior) {
@@ -97,8 +101,8 @@ export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly C
       const id=digest(link)
       if (restored.has(id)) continue
       restored.add(id)
-      indexed ??= indexSource(file ? publicationDocument(file) : row.text)
-      if (indexed.find(claim,location.section).length) result.push(link)
+      indexed ??= indexSource(file ? publicationDocument(file) : row.text,attribution)
+      if (indexed.find(claim,location.statement).length) result.push(link)
     }
   }
   for (const row of sources) add(row)
@@ -113,7 +117,7 @@ export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly C
  * The original proof must pass independently. These constraints can only
  * remove a route to publication. They cannot suppress a conflicting number. */
 export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Source[],files:readonly Document[],
-  text:string,title:string,quotedSources?:ReadonlySet<number>) {
+  text:string,title:string,quotedSources?:ReadonlySet<number>,quotes?:readonly ResultExcerpt[]) {
   const issues=new Set<string>()
   const excluded:Restriction[]=[]
   const constraints:ClaimConstraint[]=[]
@@ -128,33 +132,43 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
     const file=matching.length===1 ? matching[0] : undefined
     const source=link.file ? file===undefined ? undefined : publicationDocument(files[file]!) : row?.text
     if (!row || !source) { issues.add(unavailable); continue }
-    const indexed=cache.get(source) ?? indexSource(source)
+    const indexed=cache.get(source) ?? indexSource(source,attribution)
     cache.set(source,indexed)
     const {spans,find}=indexed
     const {location}=link
-    const claims=find(link.claim,location?.section)
+    const claims=find(link.claim,location?.statement)
     const claim=claims[0]
-    const heading=!location?.contextSection && claim?.section.some(h=>anchor(h)===link.context)
-    const details=heading ? [] : find(link.context,location?.contextSection)
+    const heading=!location?.contextStatement && claim?.section.some(h=>anchor(h)===link.context)
+    const details=heading ? [] : find(link.context,location?.contextStatement)
     const context=details[0]
     const quoted=file!==undefined || !quotedSources || quotedSources.has(seq)
+    // A different author's explicit, complete proof can stand on its own.
+    // A quote of an unrelated sentence cannot clear the file's restriction.
+    const independent=(span:EvidenceSpan)=>file!==undefined && quotedSources && !quotedSources.has(seq) &&
+      quotes?.some(quote=>{
+        if (quote.kind==='support' || !quotedSources.has(quote.seq)) return false
+        const witness=sources.find(s=>s.seq===quote.seq)
+        return witness?.speakerId && row.speakerId && witness.speakerId!==row.speakerId &&
+          evidenceSpans(witness.text).some(s=>!s.inactive && !s.qualifies && !s.limits.length &&
+            anchor(s.text)===anchor(quote.quote) && key(s)===key(span))
+      })
     if (!claim || claims.length!==1 || (!heading && details.length!==1)) {
       // A changed document may still support other results. Never let
       // ambiguity stand in for evidence of a current metric.
-      if (!location || quoted && claims.some(candidate=>output.some(part=>key(part)===key(candidate)))) issues.add(unavailable)
+      if (!location || quoted && claims.some(candidate=>!independent(candidate) && output.some(part=>key(part)===key(candidate)))) issues.add(unavailable)
       if (location) for (const span of claims) excluded.push({seq,file,span})
       continue
     }
     if (!location) {
       const doc=file===undefined ? undefined : files[file]
       constraints.push({basis:basis(row,doc),kind,claim:link.claim,context:link.context,
-        location:{origin:origin(row,doc),section:sectionOf(claim),...context && {contextSection:sectionOf(context)}}})
+        location:{origin:origin(row,doc),statement:digest(key(claim)),...context && {contextStatement:digest(key(context))}}})
     }
     if (kind==='withdrawn' || kind==='historical') excluded.push({seq,file,span:claim})
     // Publication binds an explicit excerpt to its actual message. An
     // unquoted contributor cannot revoke another member’s identical words.
     // Still retain the constraint and exclude invalid data from value proof.
-    if (!quoted) continue
+    if (!quoted || independent(claim)) continue
     // A heading is already bound by sectionKey, except for presentation
     // labels. Preserve even those if the model says they carry meaning.
     const id=key(claim)
