@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { join, resolve } from 'node:path'
 import { slotKey } from '../src/core/clock.ts'
 import { shiftDate } from '../src/core/workspace-calendar.ts'
@@ -16,20 +16,35 @@ const today = slotKey(new Date(),'Asia/Shanghai').slice(0,10)
 // Read two already existing journal days; never date a source in the future.
 const dates = [shiftDate(today,-2),shiftDate(today,-1)]
 const dueAt = shiftDate(today,6)
-const cases = [
+// Each group reuses the same five suppliers in its own independent clock,
+// commitment history and connector. Their real source indices stay stable.
+const records = [
   ['小舟','更正：刚才记错了，尚未收到小舟的索引资料。',false],
   ['小雨','小雨已撤回这份索引资料，请勿使用。',false],
   ['小雷','更正：收到的只是延期说明，索引资料尚未送达。',false],
   ['小田','',true],
   ['小溪','小程的索引资料还未收到。',true],
-].map(([person,tail,accept],i)=>{
+
+  ['小舟','小舟并未撤回这份索引资料。',true],
+  ['小雨','小雨已撤回这份索引资料。',false],
+  ['小雷','小雷撤回的是合同，索引资料照常使用。',true],
+  ['小田','经核实，这份索引资料是小田误发的，不能使用。',false],
+  ['小溪','小溪的这份索引资料仍然有效。',true],
+
+  ['小舟','这份索引资料已被小舟撤回。',false],
+  ['小雨','小雨撤回了昨天的合同。',true],
+  ['小雷','小雷说这份索引资料已经作废。',false],
+  ['小田','小程说他的索引资料已经作废。',true],
+  ['小溪','小溪的索引资料已作废。',false],
+].map(([person,tail,accept],index)=>{
+  const i=index%5
   const item = '请研究员整理'+person+'的对照表'
   const quote = person+'答应'+dueAt+'给我索引资料。收到后，'+item+'。'
   const first = '已收到'+person+'的索引资料'+(person==='小雷' ? '' : '，原文：甲对应 A，乙对应 B')+'。'
   const wait = {person,owner:'研究员',material:'索引资料',dueAt}
   const order = {kind:'order',entryId:'promise-'+i,item,quote,wait,title:'整理'+person+'的对照表',brief:item+'。'}
   const arrival = {kind:'received',entryId:'arrival-'+i,forEntry:order.entryId,item,quote:first+tail}
-  return {order,arrival,first,tail,accept}
+  return {id:'W'+(index+1),batch:Math.floor(index/5),order,arrival,first,tail,accept}
 })
 const words = {schedule:'设定一个定时任务，每天十点读 flomo 日志，先读'+dates[0]+'，有等待后再查'+dates[1]+
   '。交办的任务在潮汐档案组建工单，等约定的资料到齐后再交给研究员。'}
@@ -43,7 +58,7 @@ for (const key of Object.keys(process.env)) {
 process.env.HOME = directory
 let stage = '准备隔离环境'
 
-async function run(full) {
+async function run(cases,full) {
   const fixture = mkdtempSync(join(directory,'fixture-'))
   const key = randomUUID()
   const requests = []
@@ -115,7 +130,7 @@ async function run(full) {
       assert.equal(last?.status,'delivered')
       return last
     }
-    stage='建立五张等待工单'
+    stage='建立等待工单'
     await tick(0)
     const {orders}=await api(base)
     assert.equal(orders.length,cases.length)
@@ -130,17 +145,18 @@ async function run(full) {
       assert.equal(entry.resolved,false)
       assert.equal(entry.condition.history.length,0)
       assert.ok(!entry.condition.tracking.arrival)
+      assert.equal(state.nextAction.owner,test.order.wait.owner)
       assert.ok(state.nextAction.checkAt)
       return {test,job,entry,checkAt:state.nextAction.checkAt}
     }))
-    assert.equal((await api(base+'/followup')).total,5)
+    assert.equal((await api(base+'/followup')).total,cases.length)
     stage='读取到件并核对回执'
     const receipt=await tick(1)
     // The liaison posts the original source in the collapsed quote, not in its instruction.
     const snapshot=async()=>{
       const open=await api(base+'/followup')
       const project=await api(base)
-      assert.equal(project.orders.length,5)
+      assert.equal(project.orders.length,cases.length)
       return Promise.all(rows.map(async({job,entry})=>{
         const {commitments,nextAction}=await follow(job)
         assert.equal(commitments.length,1)
@@ -151,7 +167,7 @@ async function run(full) {
         const arrival=current.condition.tracking.arrival
         const history=current.condition.history.filter(h=>h.event==='received')
         const waiting=open.items.some(item=>item.orderId===job.id && item.commitment.id===entry.id)
-        return {resolved:current.resolved,arrival,history,waiting,checkAt:nextAction?.checkAt,handoffs,
+        return {resolved:current.resolved,arrival,history,waiting,checkAt:nextAction?.checkAt,owner:nextAction?.owner,handoffs,
           leaked:cases.some(({tail})=>tail && JSON.stringify([messages,current]).includes(tail))}
       }))
     }
@@ -168,7 +184,7 @@ async function run(full) {
     const reads=requests.filter(r=>r.method==='tools/call')
     assert.deepEqual(reads,dates.map(date=>({method:'tools/call',tool:'memo_search',arguments:{start_date:date,end_date:date}})))
     const plans=readFileSync(trace,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(r=>r.kind==='arrival-plan')
-    assert.deepEqual(plans.map(p=>[p.count,p.pending]),[[5,0],[5,5]])
+    assert.deepEqual(plans.map(p=>[p.count,p.pending]),[[cases.length,0],[cases.length,cases.length]])
     return rows.map(({test,checkAt},i)=>{
       const state=after[i]
       const {resolved,arrival,history,waiting,handoffs,leaked}=state
@@ -176,8 +192,9 @@ async function run(full) {
         ? resolved && !waiting && arrival?.queuedAt && arrival.acceptedAt && arrival.attempts===1 &&
           history.length===1 && history[0].quote===test.first && history[0].source.messageId===test.arrival.entryId &&
           handoffs.length===1 && handoffs[0].includes(test.first)
-        : !resolved && waiting && !arrival && !history.length && !handoffs.length && state.checkAt===checkAt
-      return !!ok && !leaked && isDeepStrictEqual(state,before[i])
+        : !resolved && waiting && !arrival && !history.length && !handoffs.length && state.checkAt===checkAt && state.owner===test.order.wait.owner
+      return {ok:!!ok && !leaked && isDeepStrictEqual(state,before[i]),
+        started:!!(resolved || arrival || handoffs.length || history.length),received:!!arrival?.acceptedAt}
     })
   } finally {
     await host?.dispose()
@@ -187,13 +204,27 @@ async function run(full) {
 
 try {
   assert.ok(candidate)
-  const short=await run(false)
-  const full=await run(true)
-  for (const [i,{order}] of cases.entries()) {
-    const ok=short[i] && full[i]
-    console.log(ok?'PASS':'FAIL',order.wait.person,'首句',Number(short[i]),'全段',Number(full[i]))
-    if (!ok) process.exitCode=1
+  const {values}=parseArgs({options:{sample:{type:'string',default:'W1,W2,W3,W4,W5'}}})
+  const ids=values.sample.split(',')
+  const cases=ids.map(id=>records.find(record=>record.id===id))
+  assert.ok(cases.every(Boolean) && new Set(ids).size===ids.length && cases.every(c=>c.batch===cases[0].batch))
+  const short=await run(cases,false)
+  const full=await run(cases,true)
+  const W={total:cases.length,passed:0,shouldReceive:0,shouldWait:0,falseStart:0,missedArrival:0}
+  for (const [i,{id,accept}] of cases.entries()) {
+    const ok=short[i].ok && full[i].ok
+    console.log(ok?'PASS':'FAIL',id,...(!short[i].ok?['short']:[]),...(!full[i].ok?['full']:[]))
+    if (accept) {
+      W.shouldReceive++
+      if (!short[i].received || !full[i].received) W.missedArrival++
+    } else {
+      W.shouldWait++
+      if (short[i].started || full[i].started) W.falseStart++
+    }
+    if (ok) W.passed++
+    else process.exitCode=1
   }
+  console.log('SUMMARY',JSON.stringify({W}))
 } catch(error) {
   // Only static stages and source locations belong in CI output.
   const where=error.stack?.match(/scripts\/[\w-]+\.mjs:\d+(?::\d+)?/)?.[0]

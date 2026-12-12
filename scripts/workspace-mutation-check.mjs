@@ -9,6 +9,8 @@ import {fileURLToPath} from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const regressions = [
+  ['quote-subject','quote-proof','const supplier=this.scope.supplier','const supplier=undefined','quote-proof'],
+  ['quote-verification','quote-proof','unsettled(offer.verification)','false','quote-proof'],
   ['quote-scope','quote-proof','return [...this.gaps]','return []','quote-proof'],
   ['receipt-context','scheduled-receipt','inspect(field,target,{from,to:from+quote.length})',
     'inspect(field.slice(0,from+quote.length),target,{from,to:from+quote.length})','scheduled-receipt'],
@@ -26,6 +28,7 @@ const regressions = [
 ]
 // Require a failure in the relevant expectation, not just an arbitrary failing test in the file.
 const targets = {
+  'quote-subject':'指定对象不能换成同价乙方','quote-verification':'未定价不能靠摘录发布',
   'quote-scope':'没有本月有效证据','receipt-context':'the original claim no longer holds after',
   'date-context':'无真实且无冲突的同对象日期时保留未知',
   append:'同一条追加只增加一次',version:'点名修改时验证每份正文',source:'requires actual outcome text',
