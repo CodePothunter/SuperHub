@@ -1,0 +1,90 @@
+name: Publish verified SuperHub package
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA on main to release
+        required: true
+        type: string
+      version:
+        description: Package version without the v prefix
+        required: true
+        type: string
+      notes:
+        description: Release notes in Markdown
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ inputs.commit }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify merge and package version
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$COMMIT" HEAD
+          git checkout --detach "$COMMIT"
+          test "$(jq -r .version package.json)" = "$VERSION"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.25.0'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
+      - name: Test packaged plugin
+        run: |
+          npm install --global @deepseek-ai/dsh@0.2.2-rc.5
+          mkdir -p "$RUNNER_TEMP/dist"
+          pkg=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/dist")
+          export CHIEF_ACCEPTANCE_PACKAGE="$RUNNER_TEMP/dist/SuperHub-$VERSION.tgz"
+          mv "$RUNNER_TEMP/dist/$pkg" "$CHIEF_ACCEPTANCE_PACKAGE"
+          pnpm smoke --tarball "$CHIEF_ACCEPTANCE_PACKAGE"
+          node scripts/workspace-engagement-acceptance.mjs
+          cd "$RUNNER_TEMP/dist"
+          sha256sum "SuperHub-$VERSION.tgz" > "SuperHub-$VERSION.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-package
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-package
+      - name: Publish the tested archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          sha256sum -c "SuperHub-$VERSION.sha256"
+          gh release create "v$VERSION" "SuperHub-$VERSION.tgz" "SuperHub-$VERSION.sha256" \
+            --target "$COMMIT" --title "SuperHub $VERSION" --notes "$NOTES"
