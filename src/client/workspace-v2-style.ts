@@ -240,6 +240,15 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-settings-fold { margin:5px 0; }
 .wv2 .v2-settings-fold summary { padding:8px 0; cursor:pointer; font-weight:560; }
 .wv2 .v2-settings-fold details { padding-inline:12px; border-inline-start:1px solid var(--v-line); }
+.wv2 .v2-today { margin:16px 0; }
+.wv2 .v2-today-item { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:14px 16px; overflow-wrap:anywhere; }
+.wv2 .v2-today-item+.v2-today-item { border-top:1px solid var(--v-line); }
+.wv2 .v2-today-item small { color:var(--v-muted); }
+.wv2 .v2-today-item p { margin:0; }
+.wv2 .v2-today summary,.wv2 .v2-today-item summary { cursor:pointer; padding:8px 0; }
+.wv2 .v2-compare-change { margin:12px 0; padding:12px; border:1px solid var(--v-line); border-radius:8px; overflow-wrap:anywhere; }
+.wv2 .v2-compare-change p { white-space:pre-wrap; margin:6px 0; }
+.wv2 .v2-compare-change .before { color:var(--v-muted); }
 .wv2 .v2-order-outputs { margin:12px 0 20px; }
 .wv2 .v2-order-outputs .v2-card { margin-top:8px; }
 .wv2 .v2-outputs { margin-top:20px; }

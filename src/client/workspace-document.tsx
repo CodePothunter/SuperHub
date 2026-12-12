@@ -21,6 +21,7 @@ export type DocumentSource =
   | {kind:'workspace'; workspaceId: string; sessionId: string; messageId: string; traceId?: string; orderId?: string}
   | {kind:'liaison'; sessionId: string; messageId: string; traceId: string}
 export interface DocumentRequest {
+  showChanges?: boolean
   target: DocumentTarget
   label?: string
   context?: string

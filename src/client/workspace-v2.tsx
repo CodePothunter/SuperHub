@@ -24,6 +24,8 @@ import { OutputsBoard, RecentOutputs } from './workspace-outputs.tsx'
 import { OrderFollowup } from './workspace-followup.tsx'
 import { OrderExecution, OrderPermission, PendingCommandApprovals, usePendingApprovals } from './workspace-execution.tsx'
 import { DirectoryDialog, directoryText, ProjectDirectory } from './workspace-directory.tsx'
+import {TodayWork} from './workspace-today.tsx'
+import type {ApprovalListItem} from './workspace-v2-response.ts'
 import { NoticeDocumentBody, OrderResultInbox } from './workspace-notices.tsx'
 import { OwnerActions, useOwnerActions } from './workspace-owner-actions.tsx'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
@@ -374,10 +376,12 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     + (pendingBadge ? '，' + (pendingCount > 99 ? '超过 99' : pendingCount) + ' 件待回应' : '')
   const openOwnerAction = (row: OwnerAction) => go({view:'workspace', workspace:row.workspaceId, panel:'execution',
     session:row.sessionId, delegation:row.orderId, message:row.messageId})
+  const openApproval = (row: ApprovalListItem) => go(row.workOrderId
+    ? {view:'workspace',workspace:row.workspaceId,delegation:row.workOrderId}
+    : {view:'workspace',workspace:row.workspaceId,panel:'execution',session:row.sessionId})
   const pendingList = (today: boolean) => <PendingCommandApprovals today={today} goToday={() => go({view:'today'})}
     list={pendingDecisions} ownerActions={pending} openOwnerAction={openOwnerAction} ownerActionError={ownerActions.error} retryOwnerActions={ownerActions.refresh}
-    open={row => go(row.workOrderId ? {view:'workspace',workspace:row.workspaceId,delegation:row.workOrderId}
-      : {view:'workspace',workspace:row.workspaceId,panel:'execution',session:row.sessionId})}
+    open={openApproval}
     openOrder={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId})}/>
   const lostOrder = !panel && place.delegation && (index.data && !workspace || view && !delegation)
   const reread = useCallback(async () => { await Promise.all([index.refresh(), current.refresh()]) }, [index.refresh, current.refresh])
@@ -438,8 +442,15 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         </div>}
         {place.view === 'profile' && <button className="v2-link" onClick={() => setPopup('export')}>导出</button>}
       </div>}
-      {pendingList(place.view === 'today')}
-      <OrderResultInbox today={place.view === 'today'} goToday={() => go({view:'today'})} revision={noticeRevision} workspaces={spaces}/>
+      {place.view === 'today' ? <>
+        <Issue text={ownerActions.error} retry={ownerActions.refresh}/>
+        <Issue text={approvals.error} retry={approvals.refresh}/>
+        <TodayWork questions={pending} approvals={pendingDecisions.approvals} acceptances={pendingDecisions.acceptances ?? []}
+          revision={noticeRevision} openQuestion={openOwnerAction} refresh={ownerActions.refresh}
+          openOrder={(workspace,delegation) => go({view:'workspace',workspace,delegation})}
+          openApproval={openApproval}/>
+      </> : <>{pendingList(false)}
+        <OrderResultInbox today={false} goToday={() => go({view:'today'})} revision={noticeRevision} workspaces={spaces}/></>}
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">
         <button aria-current={!place.panel ? 'page' : undefined} onClick={() => openWorkspace(chosenId)}><V2Icon name="work"/>概览</button>
         <button aria-current={panel ? 'page' : undefined} onClick={() => go({ view: 'workspace', workspace: chosenId, panel: 'execution' })}><V2Icon name="chat"/>执行</button>
