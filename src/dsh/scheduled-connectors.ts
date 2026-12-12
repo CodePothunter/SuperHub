@@ -56,7 +56,7 @@ const SYSTEM = [
   '读完用 {"actions":[...]} 完成。每个动作引用一条确切原句 quote，page 从 1 开始。个人资料用 {"kind":"profile","page":1,"quote":"…"}；需要工作区执行或讨论时用 {"kind":"order"或"session","page":1,"quote":"…","workspaceId":"目录中的 id","title":"简短标题","brief":"供该工作区处理的必要工作说明"}。工单标题最多 48 字，brief 是最多 160 字的一句交付要求。只选 outputs 中允许的去向，工作区按关联目标选择。只在有具体待办或讨论议题时派发。同一事项只办一次；没有符合条件的内容或不必采取行动时返回空 actions。若主人要求总结，可附 summary 供主人私聊查看。不要给工作区转发整篇私人资料。只返回一个 JSON 对象。',
   'entryId 用服务返回的条目 id。每项 order/session 的 item 逐字选取标识此事项的完整独立交办短语，不含会变化的期限或补充内容，修订沿用。只对明确交办建单，提议或评价不派活。人物事实仅用 profile 交本人核对，不推测别名，不向工作区传递私人评价。',
   '须等资料才执行时，order 的 quote 须同时引用承诺和交办，增加 wait:{"person":"原文中的承诺人","material":"原文中的资料名","owner":"原文中的后续负责人","dueAt":"YYYY-MM-DD"}。即使带时刻也只填日期，保留原文时刻供宿主换算。延期用同一 entryId 和 item 更新原句。缺依据时不派活。',
-  'pending 是同一授权下等资料的工单。只有已读条目明确证实已收到匹配的资料时，使用 {"kind":"received","page":1,"workspaceId":"…","entryId":"到件条目 id","quote":"仅含承诺人、资料名和材料内容的到件原句，若同人同资料有多项委托，需同句明确指向原委托","forEntry":"原委托条目 id","item":"原交办短语"}。原条目明确取消用 kind:"cancel" 并引用含 item 的取消原话。延期说明、缺少约定附件、身份不符均不算收到。不推断已收到，不催促、不扩大读取范围。'
+  'pending 是同一授权下等资料的工单。只有已读条目明确证实已收到匹配的资料时，使用 {"kind":"received","page":1,"workspaceId":"…","entryId":"到件条目 id","quote":"仅含承诺人、资料名和材料内容的到件原句，若同人同资料有多项委托，需同句明确指向原委托","forEntry":"原委托条目 id","item":"原交办短语"}。原条目明确取消用 kind:"cancel" 并引用含 item 的取消原话。按条目顺序核对同一人、同一资料和原委托是否仍有效。只引用目前有效的到件原句，勿带入旁人的资料或私事。遇到针对该材料的更正或撤回，等有明确的新到件再继续。延期说明、缺少约定附件、身份不符均不算收到。不推断已收到，不催促、不扩大读取范围。'
 ].join('\n')
 const MAX_PAGES = 16
 const MAX_INPUT = 240_000
@@ -134,6 +134,37 @@ function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, plac
   // A cancellation wins over an arrival in the same window regardless of page order.
   const rank = (action:Action) => action.kind === 'received' ? 2 : action.kind === 'cancel' ? 1 : 0
   return actions.sort((a,b) => rank(a)-rank(b))
+}
+
+// A newer version can be a tombstone without any of the earlier names or
+// words. Keep one digest per ID while a wait that witnessed it is still open.
+// One private index per schedule; never persist the ID or the text here.
+type Witness = {revision:number; unchangedSince:number; fingerprint?:string; observed:number}
+function guardReceipts(file:string, authority:string, catalog:ReturnType<typeof sourceCatalog>, oldestWait:number) {
+  const prior=readProfileFile(file)
+  const index:{authority:string;rows:Record<string,Witness>}|undefined=prior.version ? JSON.parse(prior.text) : undefined
+  const seen=index?.authority===authority ? index.rows : {}
+  for (const [id,old] of Object.entries(seen)) if (old.observed<oldestWait) delete seen[id]
+  if (Number.isFinite(oldestWait)) for (const [entry,record] of catalog) {
+    const {revision}=record
+    if (revision===undefined) continue
+    const id=workspaceFingerprint(entry)
+    const before=seen[id]
+    if (before && before.revision>revision) {
+      record.conflict=true
+      before.observed=Date.now()
+      continue
+    }
+    // Another instruction on the same page can acquire a higher revision
+    // without changing this entry at all. Preserve the continuous version span.
+    const fingerprint=workspaceFingerprint({...record.row,revision:undefined,version:undefined})
+    if (before?.revision===revision && before.fingerprint!==fingerprint) record.conflict=true
+    const unchangedSince=before?.fingerprint===fingerprint ? before.unchangedSince : revision
+    seen[id]={revision,unchangedSince,fingerprint:record.conflict ? undefined : fingerprint,observed:Date.now()}
+  }
+  const text=JSON.stringify({authority,rows:seen})
+  if (prior.text!==text && (prior.version || Object.keys(seen).length)) writeProfileFile(file,text)
+  return (entry:string)=>seen[workspaceFingerprint(entry)]
 }
 
 async function choose(deps: ScheduledDeps, input: unknown, signal: AbortSignal): Promise<Record<string, unknown>> {
@@ -219,6 +250,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
     try {
       await store.awaitMcpReady(grant.connectorId, grant.connection, signal)
       const tool = verify()
+      let catalog:ReturnType<typeof sourceCatalog>|undefined
       if (!state.actions) {
         const skill = tool.hasSkill ? await bridge.loadSkill(grant.connectorId,signal) : undefined
         const workspaces = grant.outputs.some(output => output !== 'profile') ? places() : []
@@ -234,7 +266,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
           const next = await connectorAbortable(choose(deps,{...context,pages:state.pages,...(correction && {correction})},signal),signal)
           await sensitive(next)
           if (next.read === undefined) {
-            const catalog = sourceCatalog(state.pages.map(page=>page.text))
+            catalog = sourceCatalog(state.pages.map(page=>page.text))
             try { state.actions = plan(next.actions,state.pages,grant,workspaces.map(row => row.id),deps.timeZone,catalog) }
             catch (error) {
               if (correction || !(error instanceof Error)) throw error
@@ -268,6 +300,16 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
         }
       }
       const actions = state.actions!
+      // Rebind to the original page even when resuming a saved proposal. Only
+      // the selected evidence, never the surrounding log, enters the order.
+      const receipts=grant.outputs.includes('order') ? catalog ?? sourceCatalog(state.pages.map(p=>p.text)) : undefined
+      const guard=()=>{
+        if (!receipts) return
+        verify()
+        const index=join(sources,'waits-'+workspaceFingerprint([scope,schedule.id])+'.json')
+        return guardReceipts(index,workspaceFingerprint([grant,schedule.since]),receipts,commitments.oldestWait(places().map(p=>p.id)))
+      }
+      const witnessed=guard()
       while (state.next < actions.length) {
         verify()
         const action = actions[state.next]!, page = state.pages[action.page - 1]!
@@ -300,8 +342,10 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
             sourceAt:action.sourceAt,supplierId:action.supplierId,attachments:action.attachments}
           let destination: WorkspaceRef | undefined
           if ('forEntry' in action) {
+            const entry=action.kind==='received' && receipts ? sourceEntry(page.text,action.quote,action.entryId,deps.timeZone,true,receipts) : undefined
             const outcome = !action.target || action.sender !== undefined && !commitments.pending([action.workspaceId]).some(r=>
-              r.target===action.target && r.person===action.sender) ? 'review' : await commitments.event(action,source)
+              r.target===action.target && r.person===action.sender) ? 'review' : await commitments.event(action,source,
+                entry && {...entry,original:witnessed?.(action.forEntry)})
             if (outcome === 'review') {
               state.reviews = (state.reviews ?? 0)+1
               state.result.summary = [state.result.summary,'到件记录无法唯一对应原工单，请核对后继续。'].filter(Boolean).join('\n')
@@ -316,7 +360,8 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
             const previous = readProfileFile(path)
             const mapped = previous.version ? JSON.parse(previous.text) : undefined
             if (action.wait && (!mapped || mapped.conditional)) {
-              destination = commitments.hold(action,action.wait,source)
+              if (receipts?.get(action.entryId)?.conflict) state.reviews=(state.reviews ?? 0)+1
+              else destination = commitments.hold(action,action.wait,source)
             } else if (!mapped?.destination) {
               const handoff = '定时安排「' + schedule.title + '」所交办的工作。\n' + action.brief
               if (action.kind === 'order') {
@@ -342,6 +387,8 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
         save()
       }
       verify()
+      // Capture the opening version too, and drop witnesses for closed waits.
+      if (actions.some(a=>a.kind==='received' || a.kind==='cancel' || a.kind==='order' && !!a.wait)) guard()
       const orders = state.result.workspaces.filter(row => row.delegationId).length
       const reminders = !deps.orderReminders && grant.outputs.includes('order') ? commitments.due(places().map(row=>row.id),slot) : []
       for (const order of reminders) {

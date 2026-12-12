@@ -703,3 +703,139 @@ it('does not release a new wait on old or future evidence, compares instants and
   await d.run(9,d.arrived,{created_at:'2027-01-03T16:31:00Z'})
   expect(d.follow).toHaveBeenCalledOnce()
 })
+
+const variants = [
+  [evidence, true],
+  [evidence+'小程的索引资料还未收到。', true],
+  [evidence+'更正：刚才记错了，尚未收到小舟的索引资料。', false],
+  [evidence+'小舟已撤回这份索引资料，请勿使用。', false],
+  ['已收到小舟的索引资料。更正：收到的只是延期说明，索引资料尚未送达。', false],
+] as const
+for (const group of [false,true]) for (const full of [false,true]) {
+  for (const [sourceText,ok] of variants) it('receipt26 '+group+' '+full+' '+sourceText, async()=>{
+    const d = await daily(group)
+    await d.run(4,d.wait)
+    d.restart()
+    const quote=full ? sourceText : sourceText.split('。')[0]+'。'
+    const action={...d.arrived,quote,sourceText,revision:6}
+    await d.run(6,action)
+    d.restart()
+    await d.run(7,action)
+    const row=d.records()[0]!.commitments[0]!
+    expect.soft(d.follow.mock.calls.length).toBe(Number(ok))
+    expect.soft(!!row.resolvedAt).toBe(ok)
+    expect.soft(row.condition!.history.filter(h=>h.event==='received')).toHaveLength(Number(ok))
+    expect.soft(d.friday().items.length).toBe(ok?0:1)
+    if(ok) expect(row.condition!.history[0]?.quote).toBe(evidence)
+  })
+}
+
+it.each([false,true])('keeps a corrected wait live until a newer, cited receipt; across restart (group %s)',async group=>{
+  const d=await daily(group)
+  await d.run(4,d.wait)
+  const withdrawn=evidence+'此件已撤回。'
+  const late='已收到小舟的索引资料，原文：甲对应 C。'
+  const privateNote='私事：今晚去医院。'
+  const read=(revision:number,sourceText:string,quote=evidence)=>({...d.arrived,quote,revision,sourceText})
+  await d.run(5,read(6,withdrawn))
+  d.restart()
+  await d.run(6,read(5,evidence))
+  await d.run(7,read(6,evidence))
+  await d.run(8,read(7,withdrawn+late))
+  expect(d.follow).not.toHaveBeenCalled()
+  const waiting=d.records()[0]!.commitments[0]!
+  expect(waiting.condition!.tracking).toMatchObject({version:1,checkAt:'2027-01-08T01:00:00.000Z'})
+  expect(waiting.condition!.tracking!.arrival).toBeUndefined()
+  expect(waiting.condition!.history).toEqual([])
+  expect(d.friday().items).toHaveLength(1)
+  d.restart()
+  const current=read(8,withdrawn+late+privateNote,withdrawn+late+privateNote)
+  await d.run(9,current)
+  d.restart()
+  await d.run(9,current)
+  await d.run(10,current)
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.follow.mock.calls[0]![1]).toContain(late)
+  expect(d.follow.mock.calls[0]![1]).not.toContain('甲对应 A')
+  expect(JSON.stringify([d.records(),d.follow.mock.calls])).not.toContain(privateNote)
+  expect(d.records()[0]!.commitments[0]!.condition!.history).toMatchObject([{event:'received',quote:late,source:{revision:8}}])
+  expect(d.friday().total).toBe(0)
+})
+
+it('checks other fields of the same authorized record, not unrelated notes or attachments',async()=>{
+  const d=await daily()
+  await d.run(4,d.wait)
+  const note='更正：小舟的索引资料已撤回。'
+  await d.run(5,d.arrived,{note})
+  expect(d.follow).not.toHaveBeenCalled()
+  const field={id:d.arrived.entryId,revision:6,created_at:'2027-01-06',text:evidence,
+    attachments:[{id:'fake',name:'note',content:note}]}
+  await d.run(6,d.arrived,{},[[field,{id:'unrelated',revision:20,text:note}]])
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.follow.mock.calls[0]![1]).not.toContain(note)
+})
+
+it('does not use a suppressed version just because the planner skipped the correction',async()=>{
+  const d=await daily()
+  await d.run(4,d.wait)
+  const text=evidence+'更正：尚未收到。'
+  await d.run(5,undefined,{},[[{id:d.arrived.entryId,revision:6,text,created_at:'2027-01-05'}]])
+  d.restart()
+  await d.run(6,{...d.arrived,revision:5})
+  await d.run(7,{...d.arrived,revision:6})
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(8,{...d.arrived,entryId:'independent',revision:1})
+  expect(d.follow).toHaveBeenCalledOnce()
+})
+
+it.each([{revoked:true},{deleted:true},{readable:false},{text:'更正：实际是延期通知。'}])(
+  'remembers newer tombstones without names, materials or a model action (%o)',async change=>{
+  const d=await daily(true)
+  await d.run(4,d.wait)
+  await d.run(5,undefined,{},[[{id:d.arrived.entryId,revision:6,created_at:'2027-01-05',...change}]])
+  const dir=join(d.f.root,'ops',CONNECTOR_STUDIO_FOLDER,'scheduled-sources')
+  const index=()=>readFileSync(join(dir,readdirSync(dir).find(f=>f.startsWith('waits-'))!),'utf8')
+  const observed=index()
+  expect(observed).not.toMatch(/thursday|小舟|延期通知/)
+  expect(Object.values(JSON.parse(observed).rows)).toMatchObject([{revision:4},{revision:6}])
+  d.restart()
+  await d.run(6,{...d.arrived,revision:5})
+  expect(d.follow).not.toHaveBeenCalled()
+  await d.run(7,{...d.arrived,revision:7})
+  expect(d.follow).toHaveBeenCalledOnce()
+  await d.run(8)
+  expect(JSON.parse(index()).rows).toEqual({})
+})
+
+it.each(['仅我可见：合成私人内容。','我今天去医院做检查。','小程的住址是合成住址。'])(
+  'preserves only material data, even across a comma before %s',async privateText=>{
+  const d=await daily()
+  await d.run(4,d.wait)
+  await d.run(5,{...d.arrived,quote:evidence.slice(0,-1)+'，'+privateText})
+  expect(d.follow).toHaveBeenCalledOnce()
+  expect(d.records()[0]!.commitments[0]!.condition!.history[0]!.quote).toBe(evidence.slice(0,-1))
+  expect(JSON.stringify([d.records(),d.follow.mock.calls])).not.toContain(privateText)
+})
+
+it.each([{revoked:true},{deleted:true},{readable:false},{text:'原委托已作废。'},{text:'取消'+item+'。'}])(
+  'does not lose a newer original instruction merely because the next read omits it (%o)',async change=>{
+  const d=await daily(true)
+  await d.run(4,d.wait)
+  await d.run(5,undefined,{},[[{id:d.wait.entryId,revision:5,created_at:'2027-01-04',...change}]])
+  d.restart()
+  await d.run(6,d.arrived)
+  expect(d.follow).not.toHaveBeenCalled()
+  expect(d.friday().items).toHaveLength(1)
+  await d.run(7,d.wait)
+  await d.run(8,d.arrived)
+  expect(d.follow).toHaveBeenCalledOnce()
+})
+
+it('retains a tombstone observed on the same read that established the wait',async()=>{
+  const d=await daily(true)
+  await d.run(4,d.wait,{},[[{id:d.wait.entryId,revision:4,created_at:'2027-01-04',text:promised},
+    {id:d.arrived.entryId,revision:6,created_at:'2027-01-04',revoked:true}]])
+  d.restart()
+  await d.run(6,{...d.arrived,revision:5})
+  expect(d.follow).not.toHaveBeenCalled()
+})
