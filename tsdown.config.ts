@@ -15,6 +15,7 @@ export default defineConfig([
   { entry: { 'coding-gate-hook': 'src/hook/coding-gate-hook.ts' }, outDir: out, format: 'esm', platform: 'node', target: 'es2024', dts: false, clean: false, fixedExtension: false },
   // 命令行用的导出逻辑（bin/cli.mjs 的 export 子命令）：纯函数，不依赖 DSH。
   { entry: { export: 'src/core/export.ts' }, outDir: out, format: 'esm', platform: 'node', target: 'es2024', dts: false, clean: false, fixedExtension: false },
+  { entry: { 'workspace-board-migration': 'src/dsh/workspace-board-migration.ts' }, outDir: out, format: 'esm', platform: 'node', target: 'es2024', dts: false, clean: false, fixedExtension: false },
   { entry: { 'legacy-order-cleanup': 'src/dsh/legacy-order-cleanup.ts' }, outDir: out, format: 'esm', platform: 'node', target: 'es2024', dts: false, clean: false, fixedExtension: false },
   // ④ 的兜底补标（bin/cli.mjs 的 memory-backfill-derived 子命令）。
   { entry: { 'memory-derived-backfill': 'src/dsh/memory-derived-backfill.ts' }, outDir: out, format: 'esm', platform: 'node', target: 'es2024', dts: false, clean: false, fixedExtension: false },

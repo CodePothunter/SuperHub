@@ -26,6 +26,7 @@ import { WORKSPACE_LIBRARY_FOLDER } from './brain-private.ts'
 import { GROUP_LEDGER_FILE, readGroupLedger, type GroupLine } from './workspace-group-ledger.ts'
 import { INITIAL_WORKSPACE_TRACE, initialTraceState, type WorkspaceTraceState } from './workspace-dialogue-trace.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
+import {BoardDatabase, databasePath} from './workspace-board-database.ts'
 import { workspaceBoardFile, workspaceScope } from './workspace-v2-store.ts'
 
 // ───────────── 旧文件 ─────────────
@@ -476,8 +477,14 @@ export function diskHistory(root: string, scope: string, liaison: HistoryAccess[
   let cached: BoardView | undefined | null = null
   const board = () => {
     if (cached !== null) return cached
-    const raw = readText(join(root, workspaceBoardFile(scope)))
-    const parsed = readJson<BoardView>(raw)
+    const file = join(root, workspaceBoardFile(scope))
+    const raw = readText(file)
+    let parsed = readJson<BoardView & {schema?:number}>(raw)
+    const database = parsed && databasePath(file, parsed)
+    if (database) {
+      const db = new BoardDatabase(database, scope, 'check')
+      try { parsed = db.metadata() } finally { db.close() }
+    }
     cached = parsed && Array.isArray(parsed.workspaces) && Array.isArray(parsed.sessions) ? parsed : undefined
     return cached
   }

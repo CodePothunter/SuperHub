@@ -283,6 +283,8 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 业务记录保存在所选第二大脑目录。工作区记录位于 `ops/superhub-v2/`，会话来源位于 `ops/superhub-v2-dialogues/`，经验和整理记录分别位于 `ops/superhub-staff/` 与 `ops/superhub-experience-learning/`，个人记忆（含迁入的工作做法）位于 `ops/superhub-memory/`，定时安排位于 `ops/superhub-schedules.json`。已存资料及图文交付的配图分别位于 `ops/superhub-library/` 与 `ops/superhub-v2-document-media/`，备份第二大脑时一并保留。每场会话有单独的 `work/superhub-v2/` 子目录。第二大脑位置、接口人会话和手机访问设置保存于 DSH 主机的 `$DSH_HOME/chief/`。执行时，任务所需内容会交给你配置的模型服务商。
 
+工作区看板默认沿用 JSON。历史回报较多时，可按[增量存储与回退指南](docs/workspace-board-storage.md)离线切换到 SQLite。切换后请停机备份整个第二大脑，尤其保留本机的 `ops/superhub-board-storage/`，只备份 Git 记录无法恢复看板。
+
 链接器的方案、绑定和回执保存在第二大脑的 `ops/superhub-connector-studio/`。密钥原文由 DSH 主机的凭据服务保存，默认使用 `$DSH_HOME/.credentials.yaml`。备份该文件时应按凭据文件保护。[链接器的数据流向与安全边界](docs/connectors.md)
 
 ## 开发

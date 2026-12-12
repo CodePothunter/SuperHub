@@ -1,3 +1,4 @@
+import {BoardDatabase, databasePath, draftBoard} from './workspace-board-database.ts'
 import { isEngagementReporting, type EngagementDecision, type EngagementReporting, type OwnerAction } from '../core/workspace-engagement.ts'
 import { mergeMemoryRefs, type MemoryRef } from '../core/personal-memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
@@ -462,7 +463,7 @@ interface StoredOwnerAction extends Omit<OwnerAction, 'workspaceName' | 'session
   resolved?: true
 }
 
-interface Board {
+export interface Board {
   schema: 1 | 2
   dialogueTraces?: Record<string, WorkspaceTraceState>
   portraits?: Record<string, SpeakerPortraits>
@@ -608,8 +609,11 @@ function workspaceIds(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(id => typeof id === 'string' && !!id) && new Set(value).size === value.length
 }
 
-function parseBoard(raw: string): Board {
-  const board = JSON.parse(raw) as Board
+function parseBoard(raw: string) {
+  return validateBoard(JSON.parse(raw))
+}
+
+export function validateBoard(board: Board): Board {
   if ((board?.schema !== 1 && board?.schema !== 2) || ![board.workspaces, board.delegations, board.sessions, board.decisions].every(Array.isArray)
     || !board.receipts || typeof board.receipts !== 'object' || Array.isArray(board.receipts)
     || board.retiredOrders && (!Array.isArray(board.retiredOrders.orders) || !board.retiredOrders.orders.every(isLegacyOrder)
@@ -617,7 +621,7 @@ function parseBoard(raw: string): Board {
   return board
 }
 
-function isLegacyOrder(order: V2Delegation): order is LegacyDelegation {
+export function isLegacyOrder(order: V2Delegation): order is LegacyDelegation {
   return 'legacyTicketId' in order && typeof order.legacyTicketId === 'string' && /^T-\d+$/.test(order.legacyTicketId)
 }
 
@@ -857,6 +861,7 @@ export class WorkspaceV2Store {
   private readonly file: string
   private readonly retiredOrderIds: ReadonlySet<string>
   private board: Board
+  private readonly database?: BoardDatabase
   private disposed = false
   private checkedOldResults = false
   private lastResultCheck?: string
@@ -874,7 +879,17 @@ export class WorkspaceV2Store {
     this.rosterGroups = options.rosterGroups === true
     this.rules = {brainRoot: root, internal: options.internal ?? [], ...options.directoryRules}
     this.file = join(root, workspaceBoardFile(scope))
-    this.board = existsSync(this.file) ? parseBoard(readFileSync(this.file, 'utf8')) : newBoard()
+    const source = existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : newBoard()
+    const path = databasePath(this.file, source)
+    if (path) this.database = new BoardDatabase(path, scope, 'open')
+    try {
+      this.board = validateBoard(this.database?.snapshot() ?? source)
+      this.retiredOrderIds = this.initialize()
+    } catch (error) { this.database?.close(); throw error }
+  }
+
+  private initialize() {
+    const scope = this.scope
     const repairIcons = this.board.workspaces.some(needsWorkspaceIcon)
     const fillColors = this.board.workspaces.some(space => !isWorkspaceColor(space.color))
     // Persist appearance metadata from the original board including legacy orders.
@@ -896,7 +911,6 @@ export class WorkspaceV2Store {
       }
     })
     const retired = retireLegacyOrders(this.board,scope)
-    this.retiredOrderIds = new Set(retired.orders.map(order => order.id))
     const unfinished = Object.values(this.board.receipts).some(r => r.kind === 'turn' && r.state === 'pending' || r.kind === 'interject' && r.state === 'steering')
     if (unfinished || this.board.schema === 1) this.commit(board => {
       if (board.schema === 1) migrateBoard(board)
@@ -909,26 +923,36 @@ export class WorkspaceV2Store {
         if (receipt.kind === 'interject' && receipt.state === 'steering') receipt.state = 'unknown'
       }
     })
+    return new Set(retired.orders.map(order => order.id))
   }
 
-  dispose() { this.disposed = true }
+  dispose() {
+    if (!this.disposed) this.database?.close()
+    this.disposed = true
+  }
   private current() {
     if (this.disposed) workspaceError(409, '第二大脑已切换，请重新打开工作区')
   }
 
   private commit<T>(change: (next: Board, deliveries: StoredResult[]) => T): T {
     this.current()
-    const next = structuredClone(this.board)
+    const draft = this.database && draftBoard(this.board)
+    const next = draft?.next ?? structuredClone(this.board)
     const deliveries: StoredResult[] = []
     const result = change(next, deliveries)
-    const temporary = this.file + '.' + randomUUID() + '.tmp'
-    try {
-      mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
-      writeFileSync(temporary, JSON.stringify(next) + '\n', { flag: 'wx', mode: 0o600 })
-      renameSync(temporary, this.file)
-    } catch {
-      if (existsSync(temporary)) unlinkSync(temporary)
-      return workspaceError(503, '暂时无法保存工作区，请检查本地存储')
+    if (draft && this.database) {
+      try { draft.save(this.database) }
+      catch { return workspaceError(503, '暂时无法保存工作区，请检查本地存储') }
+    } else {
+      const temporary = this.file + '.' + randomUUID() + '.tmp'
+      try {
+        mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+        writeFileSync(temporary, JSON.stringify(next) + '\n', { flag: 'wx', mode: 0o600 })
+        renameSync(temporary, this.file)
+      } catch {
+        if (existsSync(temporary)) unlinkSync(temporary)
+        return workspaceError(503, '暂时无法保存工作区，请检查本地存储')
+      }
     }
     this.board = next
     // Save only after the notice was durably published. A failed copy never suppresses the original report.
@@ -1547,7 +1571,9 @@ export class WorkspaceV2Store {
           const order = findDelegation(board, row.workspaceId, result.orderId)
           if (order.generation !== finalGeneration(result) || (result.traceId ?? INITIAL_WORKSPACE_TRACE) !== trace ||
               order.sessionId !== result.sessionId || orderEnded(order) || order.paused) { row.done = true; return }
-          const previous = latestFinal(Object.values(board.resultNotices ?? {}), order.id, row.sessionId, trace)
+          // Search the read-only snapshot before cloning just the superseded record.
+          const prior = latestFinal(Object.values(this.board.resultNotices ?? {}), order.id, row.sessionId, trace)
+          const previous = prior && board.resultNotices?.[prior.id]
           if (previous) {
             previous.delivery ??= 1
             previous.supersededBy = result.id
