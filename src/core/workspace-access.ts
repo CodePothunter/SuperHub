@@ -10,3 +10,5 @@ export const READ_ONLY_SCOPE = '本单只读，可查阅材料，报告以正文
 export const REPORT_SCOPE = '可读取材料，报告正文由宿主另存到本单的成果目录。禁止修改项目和对外操作。'
 export const restrictedTools = (tier?: string) => tier === 'read-only' || tier === 'report-only'
 export const externalTool = (name: string) => name.startsWith('mcp__')
+
+export const PROJECT_SCOPE = '仅本单本用途。DSH 可在项目沙箱内用文件工具编辑普通文件，禁止命令和对外操作。无法验证沙箱时只读。Codex 和 Claude Code 仅做只读分析。'

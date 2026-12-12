@@ -4,7 +4,7 @@ import { mergeMemoryRefs, type MemoryRef } from '../core/personal-memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { MessageReply } from '../core/message-reply.ts'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderAccess, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
 import { requestsReadOnly } from '../core/workspace-access.ts'
@@ -272,7 +272,7 @@ function recordInterjection(board: Board, mutation: Mutation, session: V2Session
     const d = findDelegation(board, session.workspaceId, workOrderId)
     if (d.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
     if (orderEnded(d) || d.paused) return workspaceError(409, stoppedReason(d))
-    narrowAccess(d, text)
+    narrowAccess(board, d, text)
     generation = d.generation
   }
   const receipt: Interjected = {kind: 'interject', hash: mutation.hash, sessionId: session.id, ...(parent && {parent}), workOrderId: workOrderId ?? null,
@@ -487,6 +487,7 @@ export interface Board {
   originals?: Record<string,V2OrderOriginal>
   /** Immutable creation receipts for owner-entered forms. A model can later rewrite the public promise. */
   ownerForms?: Record<string,string>
+  projectInstructions?: Record<string,{revision:string; text:string}>
   resultNotices?: Record<string, StoredResult>
   /** The version the owner chose to revise. Only the current turn can inherit from its predecessor. */
   revisions?: Record<string, {generation: number; previous: string; requestId: string; inherit: boolean}>
@@ -792,20 +793,33 @@ function setAccess(order: V2Delegation, permission: V2CodingPermission, source: 
   if (previous) previous.revokedAt ??= at
   order.permission = permission
   if (source !== 'order') order.permissionChangedAt = at
-  ;(order.accessHistory ??= []).push({permission, source, at, ...project && {project}})
+  const access: V2OrderAccess = {permission, source, at, ...project && {project}}
+  ;(order.accessHistory ??= []).push(access)
+  return access
 }
 
-function narrowAccess(order: V2Delegation, text: string) {
-  if (order.permission !== 'read-only' && requestsReadOnly(text)) {
-    setAccess(order, 'read-only', 'instruction', order.directory ?? order.accessHistory?.at(-1)?.project)
+function narrowAccess(board: Board, order: V2Delegation, text: string) {
+  // The request receipt is checked before this mutation. Even a repeated phrase is a new confirmation context.
+  if (order.directory || board.workspaces.find(ws => ws.id === order.workspaceId)?.projectDirectory) {
+    ;(board.projectInstructions ??= {})[order.id] = {revision:randomUUID(), text:text.trim()}
+  }
+  const access = order.accessHistory?.at(-1)
+  if ((order.permission !== 'read-only' || access?.projectTrust) && (!text.trim() || requestsReadOnly(text))) {
+    setAccess(order, 'read-only', 'instruction', order.directory ?? access?.project)
+  } else if (access?.projectTrust && text.trim() !== access.projectTrust.purpose) {
+    // An additional owner instruction can change purpose before a coordinator revises the brief.
+    setAccess(order, 'read-only', 'purpose', access.project)
   }
 }
 
-function makeDelegation(workspace: V2Workspace, sessionId: string, body: Body, turns: number, directory?: string): V2Delegation {
+function makeDelegation(workspace: V2Workspace, sessionId: string, body: Body, turns: number, directory: string | undefined,
+  origin: 'owner' | 'relay' = 'relay'): V2Delegation {
   const title = field(body.title, '工单名称', 500)
   const chosen = permissionOf(body.permission)
-  const permission = [title, body.promise, body.boundary, body.text, body.authorization].some(value => typeof value === 'string' && requestsReadOnly(value))
-    ? 'read-only' : chosen
+  const project = directory ?? workspace.projectDirectory
+  // An intermediary's tier argument does not authorize project writes. Only the owner UI can grant them.
+  const review = [title, body.promise, body.boundary, body.text, body.authorization].some(value => typeof value === 'string' && requestsReadOnly(value))
+  const permission = review || project && (origin !== 'owner' || !chosen) ? 'read-only' : chosen
   const order: V2Delegation = {
     ...(directory && {directory}),
     id: randomUUID(), workspaceId: workspace.id, sessionId, title, owner: field(body.owner, '负责人', 160, workspace.owner),
@@ -1527,7 +1541,7 @@ export class WorkspaceV2Store {
 
   /** Persist the next action before dispatch. Replayed receipts stay visible only within their original generation. */
   recordEngagement(job: EngagementJob, decision: EngagementDecision, question?: {seq: number; at: string},
-    intake?: {source: number; text: string; title: string; promise: string; reporting: EngagementReporting}, answer?: OwnerAction, revised?: {reporting?: EngagementReporting; promise?: string}) {
+    intake?: {source: number; text: string; title: string; promise: string; reporting: EngagementReporting}, answer?: OwnerAction, revised?: {reporting?: EngagementReporting; promise?: string}, ownerReply?:string) {
     return this.commit(board => {
       const row = board.engagementJobs?.[job.id]
       if (!row || row.done || !this.activeEngagement(row)) return
@@ -1554,7 +1568,11 @@ export class WorkspaceV2Store {
       }
       if (answer?.orderId && !job.orderId) {
         row.orderId = answer.orderId
-        row.generation = findDelegation(board, row.workspaceId, answer.orderId).generation
+        const target = findDelegation(board, row.workspaceId, answer.orderId)
+        if (target.sessionId !== row.sessionId) return workspaceError(409, '待回应项与当前会话不符')
+        // Only the original ledger line may inform permissions. The coordinator supplies the link, never consent.
+        narrowAccess(board, target, ownerReply ?? '')
+        row.generation = target.generation
       }
       row.decision = structuredClone(decision)
       delete row.until
@@ -1578,7 +1596,8 @@ export class WorkspaceV2Store {
           row.generation = order.generation
           order.promise = promise.slice(0, 8000)
           const access = order.accessHistory?.at(-1)
-          if (access?.source === 'owner') setAccess(order, 'read-only', 'purpose', access.project)
+          const project = order.directory ?? board.workspaces.find(ws => ws.id === order.workspaceId)?.projectDirectory
+          if (access || project) setAccess(order, 'read-only', 'purpose', project)
           // 改写后的结果约定出自这次判断：它读过的个人记忆版本并进工单印章（④），重拟时不再把它当作干净简介。
           if (decision.memoryRefs?.length) (board.orderMemory ??= {})[order.id] = mergeMemoryRefs(board.orderMemory?.[order.id], decision.memoryRefs)
           for (const action of Object.values(actions)) {
@@ -1990,6 +2009,37 @@ export class WorkspaceV2Store {
     const [hour, minute] = plan.time.split(':').map(Number)
     return nextSlot({kind: 'daily', days: [plan.weekday], minute: hour! * 60 + minute!}, now, timeZone)?.toISOString()
   }
+  /** The owner confirms the displayed terms of this order. Never infer consent from a model's brief.
+   * A path alone is not an identity. Re-check the bound directory and the original owner words on each use. */
+  private projectBinding(order: V2Delegation) {
+    const project = order.directory ?? this.board.workspaces.find(ws => ws.id === order.workspaceId)?.projectDirectory
+    if (!project || orderEnded(order) || order.deletedAt || !this.rosterGroups ||
+        !this.board.sessions.some(row => row.id === order.sessionId && isRosterGroup(row))) return
+    try {
+      if (realpathSync(project) !== project) return
+      const stat = lstatSync(project, {bigint:true})
+      if (!stat.isDirectory() || !stat.ino || !stat.birthtimeNs) return
+      const original = this.board.originals?.[order.id]
+      if (order.hasOriginal && !original?.complete) return
+      const instruction = this.board.projectInstructions?.[order.id]
+      const purpose = instruction?.text ?? order.promise
+      const binding = workspaceFingerprint([this.scope, order.workspaceId, order.id, project, String(stat.dev),
+        String(stat.ino), String(stat.birthtimeNs), original, order.title, order.promise, order.boundary, purpose])
+      return {project, binding, purpose, token: workspaceFingerprint([binding, instruction?.revision, order.accessHistory?.length ?? 0])}
+    } catch { return }
+  }
+
+  /** Only a current, explicitly confirmed grant may add file editing to a read-only launch. */
+  projectWrite(order: V2Delegation, at = new Date(), identity = this.projectBinding(order)) {
+    const access = order.accessHistory?.at(-1)
+    const trust = access?.projectTrust
+    if (identity && trust && access.source === 'owner' && !access.revokedAt && !order.paused &&
+        order.permission === 'read-only' && access.permission === 'read-only' && access.project === identity.project &&
+        trust.binding === identity.binding && Date.parse(access.at) <= at.getTime() && at.getTime() < Date.parse(trust.expiresAt)) {
+      return identity.token
+    }
+  }
+
   /** An order as views show it: the stored follow-up time is replaced by the schedule's next run (or left out). */
   present(order: V2Delegation, timeZone: string, now = new Date()): V2Delegation {
     const {nextCheckAt: _stored, hasSchedule: _flag, conversationId: _conversation, ...shown} = order
@@ -1999,7 +2049,10 @@ export class WorkspaceV2Store {
       const reference = this.reference(order.workspaceId, 'session', id)
       return reference?.deletedAt ? [{id, title: reference.title, deletedAt: reference.deletedAt}] : []
     })
-    return {...shown, ...(next && {nextCheckAt: next}), ...(this.hasSchedule(order) && {hasSchedule: true as const}),
+    const identity = this.projectBinding(order)
+    const projectAccess = identity && {project:identity.project, token:identity.token, active:!!this.projectWrite(order, now, identity),
+      ...identity.purpose !== order.promise && {instruction:identity.purpose}}
+    return {...shown, ...projectAccess && {projectAccess}, ...(next && {nextCheckAt: next}), ...(this.hasSchedule(order) && {hasSchedule: true as const}),
       ...(sessionDeletedAt && {sessionDeletedAt}), ...(deletedHistorySessions.length && {deletedHistorySessions})}
   }
   /** Remember which liaison conversation opened an order, so the owner's next words there ("先别改") can refer to it. */
@@ -2446,7 +2499,7 @@ export class WorkspaceV2Store {
       if (isRosterGroup(session)) {
         // The members of a group share one directory: an order's own directory opens its group there.
         if (requested !== undefined && this.checkDirectory(requested) !== session.directory) return workspaceError(400, GROUP_DIRECTORY)
-        const delegation = makeDelegation(workspace, session.id, staff ? {...body,owner:staff.name} : body, this.turnLimit, session.directory)
+        const delegation = makeDelegation(workspace, session.id, staff ? {...body,owner:staff.name} : body, this.turnLimit, session.directory, 'owner')
         if (staff) delegation.staffId = staff.id
         if (staff || delegation.reporting) {
           ;(board.groupStarts ??= []).push({kind: 'order', requestId: 'staff-' + assignmentId('staff', mutation.id), workspaceId: workspace.id, sessionId: session.id,
@@ -2461,7 +2514,7 @@ export class WorkspaceV2Store {
       }
       if (requested !== undefined && session.kind !== 'coding') return workspaceError(400, CODING_ONLY)
       const delegation = makeDelegation(workspace, session.id, {...body, reporting: undefined, ...(staff && {owner:staff.name})}, this.turnLimit,
-        requested === undefined ? undefined : this.checkDirectory(requested))
+        requested === undefined ? undefined : this.checkDirectory(requested), 'owner')
       if (staff) {
         if (session.executor !== 'dsh') return workspaceError(409,'具名幕僚使用本区的 DSH 会话')
         delegation.staffId = staff.id
@@ -2668,7 +2721,7 @@ export class WorkspaceV2Store {
       const said = handoff ?? followHandoff(job.title)
       ;(board.liaisonTurns ??= {})[requestId] = {handoff: said}
       const order = findDelegation(board, workspaceId, job.id)
-      narrowAccess(order, text)
+      narrowAccess(board, order, text)
       delete order.autoFollowUps
       if (reporting) order.reporting = reporting
       if (order.reporting) beginRevision(board, order, requestId, text, revision ? 'result' : 'follow', revision?.from)
@@ -2703,7 +2756,7 @@ export class WorkspaceV2Store {
         const order = findDelegation(board, session.workspaceId, workOrderId)
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
-        if (owner) narrowAccess(order, owner.text)
+        if (owner) narrowAccess(board, order, owner.text)
         if (owner && owner.allowRevision !== false && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
           revision = order.generation
           ;(board.groupStarts ??= []).push({kind:'revision', requestId:mutation.id, workspaceId:session.workspaceId,
@@ -2910,10 +2963,17 @@ export class WorkspaceV2Store {
       if (orderEnded(delegation)) return workspaceError(409, delegation.status === 'done' ? '这张工单已经完成' : '这张工单已经关闭')
       const to = permissionOf(body.permission) ?? workspaceError(400, '请选择只读、仅写报告、请求批准、代为批准或完全访问')
       const from = codingPermission(delegation)
-      if (from === to) return { delegation }
+      const previous = delegation.accessHistory?.at(-1)
       const project = delegation.directory ?? board.workspaces.find(ws => ws.id === workspaceId)?.projectDirectory
-      setAccess(delegation, to, 'owner', project, at.toISOString())
-      return { delegation, change: {at: at.toISOString(), from, to} }
+      const identity = body.projectTrust !== undefined ? this.projectBinding(delegation) : undefined
+      if (body.projectTrust !== undefined && (to !== 'read-only' || !identity || body.projectTrust !== identity.token || delegation.paused)) {
+        return workspaceError(409, '项目或工单约定已变化，请重新核对后授权')
+      }
+      if (from === to && !identity && !previous?.projectTrust) return { delegation }
+      const access = setAccess(delegation, to, 'owner', project, at.toISOString())
+      if (identity) access.projectTrust = {binding:identity.binding, purpose:identity.purpose,
+        expiresAt:new Date(at.getTime() + 30 * 86400000).toISOString()}
+      return { delegation, change: {at: at.toISOString(), from, to, ...((identity || previous?.projectTrust) && {projectWrite:!!identity})} }
     })
     return replay ? {delegation: result.delegation} : result
   }
@@ -3011,7 +3071,7 @@ export class WorkspaceV2Store {
       liaisonTurns[requestId] = {handoff: handoff ?? followHandoff(job.title)}
       // A supplement changes the terms: the liaison may follow up once more.
       const order = findDelegation(board, workspaceId, job.id)
-      narrowAccess(order, text)
+      narrowAccess(board, order, text)
       delete order.autoFollowUps
       return 'queued' as const
     })

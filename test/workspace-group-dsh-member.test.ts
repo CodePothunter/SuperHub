@@ -1,6 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { CodingMemberRunner } from '../src/dsh/workspace-group-coding-member.ts'
+import { cliHost } from './coding-cli-fake.ts'
+import { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2CodingPermission } from '../src/core/workspace-v2.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
@@ -8,7 +11,7 @@ import type { ExperienceEntry } from '../src/core/workspace-experience.ts'
 import { MEMORY_BINDING, MEMORY_STORE_REFUSAL, HOST_RECORDS_REFUSAL, MemoryStaleError, type PreparedMemory } from '../src/core/personal-memory.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
-import { CodingGate, type Reviewer } from '../src/dsh/coding-gate.ts'
+import { CodingGate, GATE_TOKEN_ENV, type Reviewer } from '../src/dsh/coding-gate.ts'
 import type { Agent, HostContext, ModelSelection, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { DshMemberRunner, MEMBER_DENY, memberSessionId, memberSessionPrefix } from '../src/dsh/workspace-group-dsh-member.ts'
 import { GroupMemberSessions, type GroupContext, type MemberCall, type MemberCallSink, type MemberFinish } from '../src/dsh/workspace-group-members.ts'
@@ -91,10 +94,12 @@ function fakeHost() {
     },
     get: (name: string) => {
       if (name === 'workingDirectory') return { get: (session: unknown) => [...agents.values()].find(agent => agent.session === session)!.cwd }
+      if (name === 'fs') return {resolve:async (path:string,{cwd}:{cwd:string}) =>
+        ({displayPath:resolve(cwd,path),targetKey:resolve(cwd,path)})}
       if (name === 'sandboxPolicy') return { resolve: ({ session }: { session: unknown }) => {
         const agent = [...agents.values()].find(row => row.session === session)!
         const pinned = agent.appended.filter(row => row.type === 'sandbox/mode').at(-1)?.data as { mode?: string } | undefined
-        return { mode: pinned?.mode ?? 'workspace-write' }
+        return { mode: pinned?.mode ?? 'workspace-write', workspaceRoot:agent.cwd }
       } }
       return undefined
     },
@@ -129,22 +134,22 @@ function sinkLog() {
   return { sink, log, finished }
 }
 
-function setup(options: { tier?: V2CodingPermission; review?: Reviewer; timeoutMinutes?: number; gate?: boolean; inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>; hostRecords?: string[]; hostRoots?: string[] } = {}) {
+function setup(options: { project?:string; trust?: () => string | undefined; tier?: V2CodingPermission; review?: Reviewer; timeoutMinutes?: number; gate?: boolean; inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>; hostRecords?: string[]; hostRoots?: string[] } = {}) {
   const dir = temp()
   const host = fakeHost()
   const asked: PendingCommand[] = []
   const approvals = commandApprovals({ logger: { warn: () => {} } } as unknown as HostContext, () => undefined, { timeoutMinutes: options.timeoutMinutes ?? 30, onRequest: row => asked.push(row) })
   cleanups.push(() => approvals.dispose())
   const gate = new CodingGate({ scope: 'brain', socketDir: join(dir, 'run'), hookScript: join(dir, 'missing-hook.js'), approvals, review: options.review,
-    order: () => ({ permission: options.tier, title: '查端点', promise: '列出开通的端点' }) })
+    order: () => ({ permission: options.tier, project:options.project, projectWrite:options.trust?.(), title: '查端点', promise: '列出开通的端点' }) })
   cleanups.push(() => gate.dispose())
   const runner = new DshMemberRunner(host.ctx, { scope: 'brain', inputAttachments: options.inputAttachments, ...options.gate !== false && { gate }, ...options.hostRecords && { hostRecords: options.hostRecords }, ...options.hostRoots && { hostRoots: options.hostRoots } })
   cleanups.push(() => runner.dispose())
   const sessions = new GroupMemberSessions(join(dir, 'group'))
-  const group: GroupContext = { scope: 'brain', workspaceId: 'w1', groupId: 'g1', workspaceName: '方舟评测', title: '端点排查', workDir: dir, sessions, commandsPath: join(dir, 'group', 'commands.jsonl') }
+  const group: GroupContext = { scope: 'brain', workspaceId: 'w1', groupId: 'g1', workspaceName: '方舟评测', title: '端点排查', workDir: options.project ?? dir, sessions, commandsPath: join(dir, 'group', 'commands.jsonl') }
   const call = (callId: string, extra: Partial<MemberCall> = {}): MemberCall => ({ callId, group, member: { id: 'res', name: '研究员', kind: 'dsh', model: { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'high' } },
     identity: '〔群成员身份〕你是「研究员」', prompt: '群成员：…\n#1 主人：@研究员 查一下', workOrderId: 'd1', ...extra })
-  const sessionId = memberSessionId('brain', 'w1', 'g1', 'res', dir)
+  const sessionId = memberSessionId('brain', 'w1', 'g1', 'res', options.project ?? dir)
   return { host, runner, gate, approvals, asked, group, call, sessionId, dir, sessions }
 }
 
@@ -547,6 +552,95 @@ describe('DSH 成员的命令把关（tools/pre-execute）', () => {
     t.host.emit(t.sessionId, 'turn/end', {turn:1, reason:{kind:'completed'}})
     expect(t.finished[0]?.text).toBe('核查报告')
     expect(readFileSync(input,'utf8')).toBe('原件')
+  })
+
+  it('项目信任只允许沙箱内的普通文件，撤回和目录不可验证时只读', async () => {
+    const project = temp()
+    let grant: string | undefined = 'verified'
+    const t = await running({project,tier:'read-only',trust:() => grant})
+    const agent = t.host.agents.get(t.sessionId)!
+    let token = Symbol()
+    const check = (path:string) => t.host.preExecute({agent,token:token=Symbol(),name:'write',arguments:{file_path:path}}).result
+    const intent = (path:string,targetKey=path,call=token) => t.host.listeners['fs/write-intent']![0]!({displayPath:path,targetKey},{agent,name:'write',token:call},() => 'ok')
+    expect(t.host.prompts[0]!.text).toContain('项目沙箱')
+    const file = join(project,'a.txt')
+    if ((await check(file)).kind === 'allow' && intent(file) === 'ok') writeFileSync(file,'约定改动')
+    expect(readFileSync(file,'utf8')).toBe('约定改动')
+    const outside = join(t.dir,'other.txt')
+    writeFileSync(outside,'外部原件')
+    expect(() => intent(file)).toThrow('只读')
+    await expect(check(file)).resolves.toMatchObject({kind:'allow'})
+    expect(() => intent(file,outside)).toThrow('只读')
+    expect(() => intent(outside,file)).toThrow('只读')
+    expect(() => intent(file,'')).toThrow('只读')
+    expect(() => intent(file,file,Symbol())).toThrow('只读')
+    expect(() => intent(outside)).toThrow('只读')
+    linkSync(outside,join(project,'hard'))
+    symlinkSync(outside,join(project,'link'))
+    for (const path of [outside,'../other.txt','hard','link']) await expect(check(path)).resolves.toMatchObject({kind:'deny'})
+    await expect(t.bash('ls').result).resolves.toMatchObject({kind:'deny'})
+    await expect(t.host.preExecute({agent,name:'mcp__synthetic__post'}).result).resolves.toMatchObject({kind:'deny'})
+    agent.appended.push({type:'sandbox/mode',data:{mode:'danger-full-access'}})
+    await expect(check(file)).resolves.toMatchObject({kind:'deny'})
+    agent.appended.push({type:'sandbox/mode',data:{mode:'workspace-write'}})
+    await expect(check(file)).resolves.toMatchObject({kind:'allow'})
+    const old = token
+    grant = undefined
+    expect(() => intent(file)).toThrow('只读')
+    await expect(check(file)).resolves.toMatchObject({kind:'deny'})
+    grant = 'renewed'
+    await expect(check(file)).resolves.toMatchObject({kind:'deny'})
+    t.host.emit(t.sessionId,'turn/end',{turn:1,reason:{kind:'completed'}})
+    await t.runner.run(t.call('second'),t.sink)
+    await expect(check(file)).resolves.toMatchObject({kind:'allow'})
+    expect(() => intent(file,file,old)).toThrow('只读')
+  })
+
+  it('同一份合成项目仅评审：三种成员交回可读正文，项目清单和摘要不变', async () => {
+    const project = temp(), source = join(project,'input.md')
+    writeFileSync(source,'原稿 314')
+    const digest = () => createHash('sha256').update(JSON.stringify(readdirSync(project))).update(readFileSync(source)).digest('hex')
+    const before = digest()
+    const report = () => '核查报告：' + readFileSync(source,'utf8')
+    const t = await running({project,tier:'report-only'})
+    const agent = t.host.agents.get(t.sessionId)!
+    const read = await t.host.preExecute({agent,name:'read',arguments:{path:source}}).result
+    expect(read.kind).toBe('allow')
+    const write = await t.host.preExecute({agent,name:'write',arguments:{path:source}}).result
+    if (write.kind === 'allow') writeFileSync(source,'改稿')
+    t.host.emit(t.sessionId,'assistant/message',{message:{content:[{type:'text',text:report()}]}})
+    t.host.emit(t.sessionId,'turn/end',{turn:1,reason:{kind:'completed'}})
+    expect(t.finished[0]?.text).toBe('核查报告：原稿 314')
+    expect(digest()).toBe(before)
+    const hookScript = join(t.dir,'hook.js')
+    writeFileSync(hookScript,'')
+    for (const tool of ['codex','claude-code'] as const) {
+      for (const trusted of [false,true]) {
+        const gate = new CodingGate({scope:'brain',socketDir:join(t.dir,'run'),hookScript,approvals:t.approvals,
+          order:() => ({project,title:'验证',promise:'核查',permission:trusted ? 'read-only' : 'report-only',projectWrite:trusted ? 'grant' : undefined})})
+        cleanups.push(() => gate.dispose())
+        const host = cliHost(async (spec,_prompt,{say}) => {
+          const token = spec.env![GATE_TOKEN_ENV]
+          expect(spec.cwd).toBe(project)
+          expect((await gate.decide({token,tool_name:tool === 'codex' ? 'read_file' : 'Read',tool_input:{path:source}})).decision).toBe('allow')
+          const write = await gate.decide({token,tool_name:'Write',tool_input:{path:source}})
+          if (write.decision === 'allow') writeFileSync(source,'改稿')
+          if (tool === 'codex') {
+            say({type:'item.completed',item:{id:'m',type:'agent_message',text:report()}})
+            say({type:'turn.completed'})
+          } else say({type:'result',subtype:'success',num_turns:1,session_id:'native',result:report()})
+          return 0
+        }, {thread:() => 'thread-'+tool})
+        const runner = new CodingMemberRunner({tool,gate,subprocess:() => host.subprocess,executable:() => '/fake/'+tool})
+        cleanups.push(() => runner.dispose())
+        const s = sinkLog(), id = tool + '-' + trusted
+        await runner.run(t.call(id,{member:{id,name:id,kind:tool,duty:'仅评审'}}),s.sink)
+        await vi.waitFor(() => expect(s.finished[0]?.text).toBe('核查报告：原稿 314'))
+        expect(digest()).toBe(before)
+        if (tool === 'codex') expect(host.calls[0]?.thread).toMatchObject({sandbox:'read-only'})
+        else expect(host.calls[0]?.spec.argv).toContain('Read,Glob,Grep')
+      }
+    }
   })
 
   it('执行范围：DSH 的模拟 MCP 动作也需要一次性批准，自动审查不能替主人授权外发', async () => {

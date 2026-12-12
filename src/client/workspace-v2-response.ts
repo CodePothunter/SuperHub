@@ -47,6 +47,10 @@ function delegation(value: unknown): value is V2Delegation {
     && (value.historySessionIds === undefined || Array.isArray(value.historySessionIds) && value.historySessionIds.every(id => typeof id === 'string'))
     && optionalText(value.staffId)
     && (value.permission === undefined || tier(value.permission)) && optionalText(value.permissionChangedAt) && optionalText(value.directory)
+    && (value.projectAccess === undefined || record(value.projectAccess) && strings(value.projectAccess, 'project', 'token') && optionalText(value.projectAccess.instruction) && typeof value.projectAccess.active === 'boolean')
+    && (value.accessHistory === undefined || Array.isArray(value.accessHistory) && value.accessHistory.every(row =>
+      record(row) && tier(row.permission) && strings(row,'at','source') && optionalText(row.project) && optionalText(row.revokedAt) &&
+      (row.projectTrust === undefined || record(row.projectTrust) && strings(row.projectTrust,'binding','purpose','expiresAt'))))
     && (value.autoFollowUps === undefined || Number.isSafeInteger(value.autoFollowUps)) && (value.acceptance === undefined || acceptance(value.acceptance))
 }
 function acceptance(value: unknown): value is V2Acceptance {

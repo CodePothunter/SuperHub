@@ -1515,7 +1515,8 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const question = decision.kind === 'ask' && decision.text && !existingQuestion ? sameMessage ? line :
         engine.note({speaker: 'liaison', text: decision.text, workOrderId: job.orderId, ref: job.id + '-question', experienceRefs, memoryRefs}) : undefined
       const revised = order && ownerSource && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
-      const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake, answer, revised)
+      const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake, answer, revised,
+        job.turn === 'owner' && line.speakerId === OWNER_ID && line.kind === 'message' ? line.text : undefined)
       if (!recorded) return
       if (recorded.generation !== job.generation && job.orderId) engine.stopOrder(job.orderId, '主人更新了交办范围，按新约定继续。')
       routed = recorded
@@ -1729,7 +1730,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
   /** The owner changed the tier of a group's order: one line in the group's execution record. */
   function appendGroupPermission(session: V2Session, orderId: string, change: V2PermissionChange) {
     appendCommandLog(join(groups!.paths(session, store.assertActiveTrace(session)).dir, GROUP_COMMANDS_FILE), {kind: 'permission', id: 'p-' + dialogueKey(orderId, change.at).slice(0, 24), workOrderId: orderId,
-      at: change.at, from: change.from, to: change.to, by: 'owner'})
+      ...change, by: 'owner'})
   }
   /** Where a group's members work: the group's own directory, the workspace's, or SuperHub's. */
   function groupDirectory(session: V2Session): V2WorkDirectory {
