@@ -1,39 +1,125 @@
 import {basename} from 'node:path'
-import type {GroupLine} from './workspace-group-ledger.ts'
+import type {GroupAttachment, GroupLine} from './workspace-group-ledger.ts'
 import {readKeptGroupFile} from './workspace-group-files.ts'
 import {readDocumentMedia} from './workspace-document-media.ts'
 import type {V2Attachment} from '../core/workspace-v2.ts'
 
-/** Derive only explicit deliverables from the saved wording. Input documents and optional examples are not outputs. */
-export function deliveryTerms(words: string) {
+export interface DeliveryRequirements {
+  names: string[]
+  minFiles: number
+  images: number
+}
+
+const quantities = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten']
+const quantity = /^(?:至少|不少于|最少|at least\b)?\s*([1-9]\d{0,2}(?![\d.])|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九]|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|an?\b(?!\.))\s*/i
+
+function count(text: string) {
+  const match = quantity.exec(text)
+  if (!match || /^\.(?:md|txt|html?)\b/i.test(text.slice(match[0].length))) return {n:1, rest:text}
+  const token = match[1]!.toLowerCase().replace('两', '二')
+  const digit = (d: string) => '零一二三四五六七八九'.indexOf(d)
+  const [tens = '', ones] = token.split('十')
+  const n = ones !== undefined ? (digit(tens) || 1) * 10 + digit(ones)
+    : Math.max(1, Number(token) || 0, quantities.indexOf(token), digit(token))
+  return {n, rest:text.slice(match[0].length)}
+}
+
+// Only consume lists directly following an output verb. Later references in the same sentence
+// (e.g. “提交报告.md 并参考输入.md”) are not additional deliverables.
+const filename = /^(?:[「“《"'`](.{1,100}?\.(?:md|txt|html?))[」”》"'`]|([^\s「」“”《》"'`<>、:：/\\,，]{1,100}?\.(?:md|txt|html?))(?![a-z0-9]))/i
+function fileList(text: string) {
+  const names: string[] = []
+  while (text) {
+    const name = filename.exec(text)
+    if (!name || /[/\\]/.test(name[0])) break
+    names.push(name[1] ?? name[2]!)
+    text = text.slice(name[0].length).trimStart()
+    if (/^(?:或|任一|二选一|or\b)/i.test(text)) return {names:[], alternative:true}
+    const separator = /^(?:、|和|以及|及|与|&|\+|and\b)\s*/i.exec(text)
+    if (!separator) break
+    text = text.slice(separator[0].length)
+  }
+  return {names, alternative:false}
+}
+
+const output = /(?:另存为|保存为|导出|输出|交付[件物]?|提交|需要(?=\s*(?:至少)?[一二两三四五六七八九十1-9])|生成|附上|写入|提供|交回|创建|整理成|写成|撰写|编写|制作|写(?=一|带)|给我|命名为|名为|文件名[为：:]|\b(?:write|create|deliver|submit|provide|produce|generate|export|attach|save as)\b)(?!的)\s*/gi
+const fileDescription = /^(?:(?:不同|可阅读|可下载|独立|单独|完整|验收|报告|成果|交付|文本|Markdown|HTML|md|\.md|separate|readable|text)的?\s*)*(?:文件|附件|文档|files?\b|attachments?\b|documents?\b)/i
+const mediaAction = /(?:附上|带上|请带|必须带|包含|包括|提供(?!的)|加入|提交|交付|配上|补上|附带|放上|嵌入|插入|贴上|加上|要有|必须有|必须|务必|需要|请|需|附|\b(?:include|attach|provide|embed|add|insert)\b)\s*/gi
+const optional = /可选|非必需|不是必须|例如|比如|如果|可以不|必要时|有条件|视情况|建议|最好|\b(?:optional(?:ly)?|if possible|if needed|for example|may|could)\b/i
+const negative = /无需|无须|不必|不用|不要|不要求|不需|不强制|不再|取消|移除|删除|去掉|免去|省去|\b(?:no|not|don't|drop|omit|remove)\b/i
+const input = /阅读|参考|查看|核对|检查|分析|根据|输入|示例|我提供|已有|上传的|\b(?:read|review|analyze|inspect|input|example|provided)\b/i
+
+function imageCount(text: string) {
+  const {n, rest} = count(text)
+  return /^(?:张|幅|个)?\s*(?:(?:实测|本地|页面|界面|必要|清晰|实际|操作|不同|local|distinct)的?\s*)*(?:屏幕截图|截图|截屏|配图|插图|图片|图(?!表|书|片)|screenshots?\b|images?\b|illustrations?\b)/i.test(rest) ? n : 0
+}
+
+/** Conservative offline lower bound. Repeated promises and supplements reinforce the same minimum. */
+function parseTerms(words: string) {
   const names = new Set<string>()
-  let file = false, images = 0
-  for (const clause of words.split(/[。；;，,\n]/)) {
-    if (/无需|不必|不用|不要|不要求|可选|例如|比如|如果|可以不/.test(clause)) continue
-    // “请分析截图” describes input, whereas “请附上两张截图” is an output requirement.
-    const media = /(?:附上|带上|包含|包括|提供|加入|提交|交付|配上|补上|附带|要有|必须有|必须|务必|需要|请|需|附)\s*(?:至少)?([一二两三四五六七八九十]|[1-9]\d?)?张?(?:实测|本地|页面|界面|必要的|清晰的)?(?:截图|配图|插图)/.exec(clause)
-    if (media || /带图.{0,6}报告|(?:写|撰写|提交|交付|提供|生成|制作|整理|输出)(?:一份|一篇)?带图(?:的)?(?:技术)?分析/.test(clause)) {
-      const count = media?.[1] ?? '1'
-      images = Math.max(images, Number(count) || '零一二三四五六七八九十'.indexOf(count.replace('两', '二')))
+  let file = false, minFiles = 0, images = 0
+  // Carry only a file list over a comma or a bulleted newline. A fresh instruction,
+  // optional item or input reference ends it, even if that clause also ends in ".md".
+  const lists = words.replace(/([：:])\s*\n\s*(?:[-*]|\d+[.)、])?\s*/g, '$1')
+    .replace(/\n\s*(?:[-*]|\d+[.)、])\s*/g, '，')
+    .replace(/[（(](?:例如|比如|e\.g\.)[^）)\n]*[）)]/gi, '')
+  let continuation = false
+  for (const part of lists.split(/[。；;\n]|\.(?=\s)|但是?|\bbut\b|(?<=[，,])/i)) {
+    const clause = part.replace(/[，,]$/, '').trim()
+    const continued = continuation
+    continuation = false
+    if (optional.test(clause) || negative.test(clause)) continue
+    const isInput = input.test(clause)
+    const comma = /[，,]$/.test(part)
+    // A standalone “带图报告” is also a deliverable, unlike “阅读带图报告”.
+    if (!isInput && /^带(?:有)?(?:图|截图|图片)的?.{0,6}报告/.test(clause)) {
+      minFiles = Math.max(minFiles, 1)
+      images = Math.max(images, 1)
     }
-    const output = /(?:命名为|名为|文件名[为：:]?|保存为|另存为|输出|交付|提交|生成|附上|写入|提供|交回|导出|创建|写成|写一份)\s*(?:一份|一个)?\s*(?:名为|文件名为)?\s*[「“《"`]?/g
-    for (const match of clause.matchAll(output)) {
-      const rest = clause.slice(match.index + match[0].length)
-      const name = /^([^\s「」“”《》"`<>、:：/]{1,100}?\.(?:md|txt|html?))(?![a-z0-9])/i.exec(rest)?.[1]
-      if (name) {
-        names.add(name)
-        let restNames = rest.slice(name.length)
-        while (restNames) {
-          const extra = /^[」”》"`]?\s*(?:、|和|及)\s*[「“《"`]?([^\s「」“”《》"`<>、:：/]{1,100}?\.(?:md|txt|html?))(?![a-z0-9])/i.exec(restNames)
-          if (!extra) break
-          names.add(extra[1]!)
-          restNames = restNames.slice(extra[0].length)
-        }
+    const actions = [...clause.matchAll(output)]
+    if (continued && !isInput && !actions.length) {
+      const list = fileList(clause.replace(/^(?:分别为|分别是|and\b)\s*/i, ''))
+      for (const name of list.names) names.add(name)
+      continuation = comma && list.names.length > 0
+    }
+    for (const action of actions) {
+      const verb = action[0].trim()
+      if (isInput && /名为|文件名|提供/.test(verb) && input.test(clause.slice(0, action.index))) continue
+      const target = clause.slice(action.index + action[0].length).replace(/^(?:以下|如下|下列|the following\b|the\b)?\s*[:：]?\s*/i, '')
+      const {n, rest} = count(target)
+      const body = (rest === target ? rest : rest.replace(/^[份个篇]\s*/, '')).replace(/^(?:文件名为|命名为|名为)\s*/, '')
+      const doc = filename.test(body) ? null : fileDescription.exec(body)
+      const after = doc ? body.slice(doc[0].length).trimStart() : body
+      const list = fileList(after.replace(/^(?:分别)?(?:命名为|名为|文件名为|named\b|called\b)?\s*[:：]?\s*/i, ''))
+      for (const name of list.names) names.add(name)
+      if (doc || list.alternative || list.names.length) {
+        continuation = comma
+        file ||= !!doc || list.alternative
+        minFiles = Math.max(minFiles, n)
       }
-      if (/^(?:可阅读的|可下载的|独立的|完整的|一份|一个|验收|报告|成果|交付|Markdown|HTML|文本|md|\.md|\s)*(?:文件|附件)/i.test(rest)) file = true
+      const withImages = /^(?:附带|带有?|附有?|配有?|配上|含有?|包含|(?:[\w -]{0,40}\b(?:report|document|analysis|file))\s+with\b)\s*/i.exec(body)
+      if (withImages) {
+        const needed = imageCount(body.slice(withImages[0].length))
+        images = Math.max(images, needed)
+        if (needed) minFiles = Math.max(minFiles, n)
+      }
+    }
+    for (const action of clause.matchAll(mediaAction)) {
+      if (isInput && /包含|包括|提供|附带/.test(action[0])) continue
+      images = Math.max(images, imageCount(clause.slice(action.index + action[0].length)))
     }
   }
+  return {names, file, images, minFiles:Math.max(minFiles, names.size)}
+}
+
+export function deliveryTerms(words: string) {
+  const {names, file, images} = parseTerms(words)
   return {names, file, images}
+}
+
+export function extractRequirements(words: string): DeliveryRequirements {
+  const {names, minFiles, images} = parseTerms(words)
+  return {names:[...names], minFiles, images}
 }
 
 export function deliveryPreview(content: string, limit: number) {
@@ -43,34 +129,46 @@ export function deliveryPreview(content: string, limit: number) {
 }
 
 /** Never substitute the working copy or the link label for the version the member actually submitted. */
-export function checkDelivery(root: string, dir: string, terms: string, lines: readonly GroupLine[], include?: ReadonlySet<string>, ownerChecks: readonly string[] = []) {
+export function checkDelivery(root: string, dir: string, terms: string | DeliveryRequirements, lines: readonly GroupLine[], include?: ReadonlySet<string>, ownerChecks: readonly string[] = []) {
   const issues = new Set<string>()
   const files: (V2Attachment & {version: string})[] = []
   const names = new Set<string>()
-  const required = deliveryTerms([terms,...ownerChecks].join('\n'))
+  const required = typeof terms === 'string' ? extractRequirements(terms) : terms
+  const owner = extractRequirements(ownerChecks.join('\n'))
+  const requiredNames = new Set([...required.names, ...owner.names])
+  const minFiles = Math.max(required.minFiles, owner.minFiles, requiredNames.size)
+  const minImages = Math.max(required.images, owner.images)
+  // Count distinct source paths, retaining only their latest selected versions and images.
+  const selected = new Map<string, {seq:number; id:string; file:GroupAttachment}>()
   for (const line of lines) {
     for (const issue of line.deliveryIssues ?? []) issues.add(issue)
     for (const [index, file] of (line.attachments ?? []).entries()) {
       const id = 'g-' + line.seq + '-' + index
       if (include && !include.has(id)) continue
-      const version = file.version
-      const saved = version && readKeptGroupFile(dir, version)
-      if (!version || !saved || !saved.content.trim()) {
-        issues.add('「' + file.name + '」归档版本不可读或为空，请重新提交。')
-        continue
-      }
-      if (saved.media?.some(asset => !readDocumentMedia(root, saved, asset.id))) {
-        issues.add('「' + file.name + '」归档配图不可读，请补齐后重新提交。')
-        continue
-      }
-      names.add(basename(file.path))
-      files.push({id, label:file.name, version, ...saved})
+      if ((selected.get(file.path)?.seq ?? -1) <= line.seq) selected.set(file.path, {seq:line.seq, id, file})
     }
   }
-  for (const name of required.names) if (!names.has(name)) issues.add('缺少约定文件「' + name + '」，请提交可读文件并链接。')
-  if (required.file && !files.length && !required.names.size) issues.add('缺少约定的可读文件，请提交文件并链接。')
+  for (const {id, file} of selected.values()) {
+    const version = file.version
+    const saved = version && readKeptGroupFile(dir, version)
+    if (!version || !saved || !saved.content.trim()) {
+      issues.add('「' + file.name + '」归档版本不可读或为空，请重新提交。')
+      continue
+    }
+    if (saved.media?.some(asset => !readDocumentMedia(root, saved, asset.id))) {
+      issues.add('「' + file.name + '」归档配图不可读，请补齐后重新提交。')
+      continue
+    }
+    names.add(basename(file.path))
+    files.push({id, label:file.name, version, ...saved})
+  }
+  for (const name of requiredNames) if (!names.has(name)) issues.add('缺少约定文件「' + name + '」，请提交可读文件并链接。')
+  if (minFiles > files.length && minFiles > requiredNames.size) {
+    issues.add(minFiles === 1 ? '缺少约定的可读文件，请提交文件并链接。'
+      : '缺少约定的可读文件，请再提交 ' + (minFiles - files.length) + ' 份不同文件并链接。')
+  }
   const images = new Set(files.flatMap(file => file.media?.map(asset => asset.id) ?? []))
-  if (required.images > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (required.images - images.size) + ' 张可读的本地图片。')
+  if (minImages > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (minImages - images.size) + ' 张可读的本地图片。')
   if (ownerChecks.some(check => /(?:附上|提供|包含|带上|提交)可复现实验/.test(check))) {
     // This checks the presence of materials only. Never run a command from a document.
     const sources = files.length ? files.map(file => file.content) : lines.map(line => line.text)
