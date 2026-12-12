@@ -156,13 +156,66 @@ describe('报价日期观察按当前稿中的对象核查完整字段',()=>{
     ['D8', line+'。\n更正：上述报价日期有误，现已撤回。实际报价日期未知。',false],
     ['D9', '> '+line+'\n实际日期待补。',false],
     ['D10', '原记录已更正，以下为实际日期。\n报价日期：2026-11-02',true],
+    ['D11',line+'（已核实）',true],
+    ['D12',line+'（核实中）',false],
+    ['D13',line+'（尚在核实）',false],
+    ['D14',line+'（运费待核实）',true],
+    ['D15',line+'（尚未核实）',false],
+    ['D16',line+'（没有撤回）',true],
+    ['D17','供应商甲：'+line+'。供应商乙的报价日期待定。',true],
+    ['D18','供应商甲：'+line+'。供应商甲的报价日期待定。',false],
+    ['D19','供应商甲：'+line+'。供应商甲：报价日期：2026-11-02。',false],
+    ['D20','供应商甲：'+line+'。更正：供应商甲的报价日期为2026-11-02。',true],
   ] as const
   for (const [key,content,expected] of examples) it(key,()=>{
     expect(!!checkObservation(label,'本月比价结果\n'+content)).toBe(expected)
   })
 
+  it.each(['核实中','正在核实','尚在核实','未核实','正在重新核验','核对尚未完成','等待供应商核查'])('待核实的值只接受同稿、同对象、同字段的确认 · %s',note=>{
+    const pending='供应商甲：'+line+'（'+note+'）。'
+    expect(checkObservation(label,pending)).toBeUndefined()
+    expect(checkObservation(label,pending+'现已确认。')).toBe('列出了报价日期')
+    expect(checkObservation(label,pending+'甲供应商的报价日期已确认。')).toBe('列出了报价日期')
+    expect(checkObservation(label,pending+'供应商乙的报价日期已确认。')).toBeUndefined()
+    expect(checkObservation(label,pending+'运费已确认。')).toBeUndefined()
+    expect(observationEvidence(label,[pending,'供应商甲的报价日期已确认。'])).toBeUndefined()
+    expect(checkObservation(label,line+'（运费'+note+'）')).toBe('列出了报价日期')
+    expect(checkObservation(label,'甲供应商：'+line+'。供应商甲的报价日期'+note+'。')).toBeUndefined()
+  })
+
+  it.each(['已撤回','示例','占位','已作废','有误','非真实日期','实际日期未知'])('确认不能重新激活已失效或占位的原值 · %s',note=>{
+    expect(checkObservation(label,line+'（'+note+'）。现已确认。')).toBeUndefined()
+    expect(checkObservation(label,line+'（'+note+'）。更正：报价日期为2026-11-02。')).toBe('列出了报价日期')
+  })
+
+  it('待核实状态不接受重复原值、引述、其他字段或错误日期提供的确认',()=>{
+    const pending='供应商甲：'+line+'（核实中）。'
+    for (const note of [line,'“已核实”','尚未得到供应商确认','含税金额已确认','已核实运费','报价已核实',
+      '乙供应商已核实','报价日期：2026-02-31已确认','已确认地址','已核实收货','已核实供应商乙','已确认供应商乙的报价日期']) {
+      expect(checkObservation(label,pending+note),note).toBeUndefined()
+    }
+    expect(checkObservation(label,pending+line+'（已确认）')).toBe('列出了报价日期')
+    expect(checkObservation(label,pending+'现已确认。还需进一步核查。')).toBeUndefined()
+  })
+
+  it('原文保留英文状态的词界，供应商标识不能吞掉状态说明',()=>{
+    for (const note of ['still unverified','pending verification','under review','being verified','not yet confirmed']) {
+      expect(checkObservation(label,line+' ('+note+')'),note).toBeUndefined()
+      expect(checkObservation(label,line+' ('+note+'). Confirmed.'),note).toBe('列出了报价日期')
+    }
+  })
+
+  it('有明确字段边界时保留完整的供应商名',()=>{
+    const pending='供应商星辰科技：'+line+'（尚在核实）。'
+    expect(checkObservation(label,pending+'星辰科技供应商的报价日期已确认。')).toBe('列出了报价日期')
+    expect(checkObservation(label,pending+'星辰供应商的报价日期已确认。')).toBeUndefined()
+    expect(checkObservation(label,'供应商甲：'+line+'。供应商甲乙的报价日期尚未确认。')).toBe('列出了报价日期')
+    expect(checkObservation(label,'供应商甲乙：'+line+'。甲乙供应商的报价日期尚未确认。')).toBeUndefined()
+  })
+
   it.each([
     line+'（报价方已核实）',line+'（并非示例，供应商已确认）',
+    '供应商甲：'+line+'（乙供应商尚在核实）',line+'（含税金额核实中）',
     line+'。\n交货日期待定。',line+'，运费暂未确认。',line+'（另一家供应商报价日期待定）',
     '供应商甲报价日期：2026年11月1日。供应商乙的报价日期待确认。',
     '甲：'+line+'\n乙：报价日期待定。','## 甲公司\n'+line+'\n## 乙公司\n报价日期有误，已撤回。',
@@ -184,6 +237,8 @@ describe('报价日期观察按当前稿中的对象核查完整字段',()=>{
   })
   it.each([
     line+' (placeholder)',line+' （非真实日期）',line+'（仅演示）',line+'（待供应商确认）',
+    line+'（尚待采购部核实）',line+'（尚待书面确认）',line+'（尚未签字确认）',line+'（仅待最终人工确认）',
+    '供应商甲'+line+'。该供应商的报价日期核实中。',line+'（核验状态：核实中）',line+'（目前状态：核实中）',
     line+'，暂未核实。',line+'。以上日期仅用于举例。',line+'。\n\n（填写样例）',
     line+'。\n真正的报价日期尚待确认。',line+'。\n该日期作废。',line+'。\n更正：实际日期未知。',
     line+'。\n报价日期：2026-11-02',line+' 或 2026-11-02',line+'，另一个可能日期为 2026-11-02。',

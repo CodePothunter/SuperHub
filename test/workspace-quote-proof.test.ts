@@ -18,7 +18,7 @@ function verify(source:string,text:string,request=monthly,opts:{excerpt?:string;
     ...excerpt && {resultEvidence:[{seq:1,kind:'conclusion',quote:excerpt}]}}
   const row={text:source,seq:1,author:'研究员',speakerId:'reader'}
   const audit=new QuoteProof(quoteScope(request)!,partial)
-  const evidence=resultEvidence(decision,[row],1)
+  const evidence=resultEvidence(decision,[row],1,undefined,false,false,quoteScope(request))
   const files=archive ? [{name:'报告.md',content:archive,version:'archived',images:[]}] : []
   const issues=publicationIssues(decision,evidence,source,files,excerpt ? [] : [source],
     {authors:[row.author],title:'比价',sources:[row],pricing:audit,settled:1})
@@ -126,5 +126,58 @@ describe('只核对本次授权、当前对象的有效报价',()=>{
     expect(quoteScope('请列明报价日期。')).toBeUndefined()
     expect(quoteScope('请提供一个报价模板。')).toBeUndefined()
     expect(quoteScope('请取消报价，改为仅列出供应商的名称。',extended)).toMatchObject({cancelled:true})
+  })
+})
+
+describe('先按报价归属读完整来源，再核对摘录',()=>{
+  const order='请写出供应商甲的本月报价。'
+  const a='供应商甲本月报价为 300 元。'
+  const b='供应商乙本月报价为 300 元。'
+  it.each([order,'请给出本月甲供应商的报价。'])('指定对象不能换成同价乙方 %s',request=>{
+    expect(verify(b,b,request,{excerpt:b})).not.toEqual([])
+    expect(verify(link,link,request,{archive:b})).not.toEqual([])
+    expect(verify(a,a,request,{excerpt:a})).toEqual([])
+  })
+  it.each(['这份报价还在核实中。','甲供应商的报价尚在核实。','报价有待核查。','核实中。','仍在复核。','该价格正在重新核实。',
+    '供应商甲的报价还在核实，运费已确认。','这份报价仍需核对，报价日期已确认。','甲的报价仍在复核，乙的报价已核实。',
+    '有待核实。','需继续核实。','稍后再核实。','还没核实报价。','还需核实价格。','这份报价尚未获得确认。',
+    '报价核实中。已核实地址。','报价核实中。已确认供应商乙。','报价核实中。已确认收货。','报价核实中。'+a,a+'这份报价还在核实中。',
+    '上月供应商甲报价为 300 元。供应商甲本月报价核实中。',
+    '这份报价还在核实，运费为30元。','这份报价尚待采购部核实。','该价格尚未签字确认。',
+    '供应商甲报价还在核实。供应商乙报价已确认。','该报价待确认。运费已经确认。','报价正在核实。联系人已核实。'
+  ])('未定价不能靠摘录发布 %s',note=>{
+    const source=a+note
+    expect(verify(source,a,order,{excerpt:a})).not.toEqual([])
+    expect(verify(link,link,order,{archive:source})).not.toEqual([])
+  })
+  it.each(['报价已确认。','这份报价已确认，运费正在核实。','报价日期尚在核实。','供应商乙报价核实中。',
+    '甲的运费待核实。','供应商乙的报价还在核实，供应商甲的报价已确认。','报价还在核实。该报价现已核实。',
+    '该价格仍在核实。甲供应商的报价已经确认。','联系人名单附后。核实中。','这份报价核实中，现已核实。'
+  ])('其他字段、供应商或已完成的核实不误伤有效报价 %s',note=>{
+    const source=a+note
+    expect(verify(source,a,order,{excerpt:a})).toEqual([])
+    expect(verify(link,link,order,{archive:source})).toEqual([])
+  })
+  it('不含金额的核实进度只可按已授权的对象与月份作阶段回报',()=>{
+    for (const [text,request] of [['本月报价还在核实。',monthly],['供应商甲本月报价核实中。',order]] as const) {
+      expect(verify(text,text,request,{partial:true})).toEqual([])
+      expect(verify(text,text,request)).not.toEqual([])
+    }
+    for (const text of ['供应商乙本月报价核实中。','供应商甲上月报价核实中。','供应商甲本月报价300元，还在核实中。']) {
+      expect(verify(text,text,order,{partial:true})).not.toEqual([])
+    }
+  })
+  it('同一成员再次发送相同的金额不能避开核实条件',()=>{
+    const first={seq:1,text:a+'这份报价尚在核实。',speakerId:'reader'}
+    const repeat={...first,seq:2,text:a}
+    const revised=(row:typeof first)=>revisedSources([first,row],quoteScope(order))
+    expect(revised(repeat).get(2)?.trim()).toBe('')
+    expect(revised({...repeat,text:a+'这份报价已经确认。'}).has(2)).toBe(false)
+    expect(revised({...repeat,speakerId:'other'}).has(2)).toBe(false)
+  })
+  it('已撤回、过期或估算的金额不因附加确认而有效',()=>{
+    for (const note of ['这份报价已撤回。','这份报价已过期。','该报价仅为估算。']) {
+      expect(verify(a+note+'这份报价已确认。',a,order,{excerpt:a})).not.toEqual([])
+    }
   })
 })

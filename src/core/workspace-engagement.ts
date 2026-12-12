@@ -73,13 +73,15 @@ interface ClaimLocation {
   statement:string
   // Absent for a heading on the claim's own path.
   contextStatement?:string
+  // Scoped price identity for a pending check, stable across role order.
+  offer?:string
 }
 
 // Host-grounded, content-addressed relations inside a single contribution.
 export interface ClaimLink {
   seq:number
   file?:string
-  kind:'withdrawn'|'requires'|'historical'
+  kind:'withdrawn'|'requires'|'historical'|'pending'|'confirmed'
   claim:string
   context:string
   /** Added when restoring a verified relation. Not a model field. */
@@ -87,7 +89,7 @@ export interface ClaimLink {
 }
 
 /** A verified relationship tied to the speaker and complete source, not its path. */
-export type ClaimConstraint = Pick<ClaimLink,'kind'|'claim'|'context'|'location'> & {basis:string}
+export type ClaimConstraint = Pick<ClaimLink,'kind'|'claim'|'context'|'location'> & {basis:string;observed?:true}
 
 export interface EngagementDecision {
   kind: 'none' | 'continue' | 'ask' | 'deliver' | 'wait'

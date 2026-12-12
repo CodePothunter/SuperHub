@@ -1,4 +1,4 @@
-import {OfferBook,type QuoteScope} from './workspace-quote-proof.ts'
+import {disputedOffer,OfferBook,type Offer,type QuoteScope} from './workspace-quote-proof.ts'
 import {claimLanguage, claimTarget, headingRole, isClaimHeading, isCorrectionHeading, isLimitHeading} from './workspace-claim-language.ts'
 import {historicalHeading, historicalLabel, layout, type Heading} from './workspace-evidence-structure.ts'
 
@@ -163,6 +163,7 @@ interface Submission {seq:number; speakerId:string; text:string}
  * and branch. Never link statements belonging to two different authors. */
 export function revisedSources(rows:readonly Submission[],pricing?:QuoteScope) {
   const authors=new Map<string,Discourse>()
+  const pending=new WeakSet<Offer>()
   const originals=rows.map(row=>{
     let context=authors.get(row.speakerId)
     if (!context) {
@@ -174,19 +175,28 @@ export function revisedSources(rows:readonly Submission[],pricing?:QuoteScope) {
     // source and only a later message can remove an earlier selection.
     const spans=evidenceSpans(row.text,false,context)
     const prices=context.prices?.read(spans)
+    const local=prices?.size ? new Set(spans) : undefined
     const initial=spans.filter(span=>!span.inactive).map(span=>{
       const offer=prices?.get(span)
-      return {span,count:span.limits.length,offer,terms:offer?.restrictions.size,disputed:offer?.uncertain || offer?.superseded}
+      // A bare repetition in a later message is not a confirmation.
+      // Keep the original annotation for the local publication audit.
+      const status=offer && context.prices?.lastStatus.get(offer)
+      const repeated=offer && pending.has(offer) && offer.verification==='pending' && !(status && local?.has(status))
+      return {span,count:span.limits.length,offer,terms:offer?.restrictions.size,disputed:offer && disputedOffer(offer),repeated}
     })
+    if (prices) for (const offer of prices.values()) {
+      if (offer.verification==='pending') pending.add(offer)
+      else pending.delete(offer)
+    }
     return {row,initial}
   })
   const amended=new Map<number,string>()
   for (const {row,initial} of originals) {
     let from=0
     const parts:string[]=[]
-    for (const {span,count,offer,terms,disputed} of initial) {
-      if (!span.inactive && count===span.limits.length && (!offer || disputed ||
-        !offer.superseded && !offer.uncertain && terms===offer.restrictions.size)) continue
+    for (const {span,count,offer,terms,disputed,repeated} of initial) {
+      if (!repeated && !span.inactive && count===span.limits.length && (!offer || disputed ||
+        !disputedOffer(offer) && terms===offer.restrictions.size)) continue
       parts.push(row.text.slice(from,span.start),'\n')
       from=span.end
     }

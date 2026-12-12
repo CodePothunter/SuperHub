@@ -299,13 +299,14 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
   for (const name of criteria.names) forbidden.delete(name)
   if (forbidden.size) criteria.forbiddenNames=[...forbidden]
   else delete criteria.forbiddenNames
+  const reading=groundedProposal(text,proposal)
   if (stamp && source!=='scope' && source!=='access') {
-    const comparison=planComparison(text,before.comparison,version,stamp,groundedProposal(text,proposal)?.comparison)
+    const comparison=planComparison(text,before.comparison,version,stamp,reading?.comparison)
     if (comparison) criteria.comparison=comparison
   } else if (before.comparison) criteria.comparison=before.comparison
   // Commit each explicit value with the owner receipt. A new reading of
   // the same words after a restart may not silently change a pending target.
-  const targets = operations && requestedValues(text,groundedProposal(text,proposal)?.metrics,criteria.names)
+  const targets = operations && requestedValues(text,reading?.metrics,criteria.names)
   // A value explicitly bound to an existing required file also identifies
   // the exception in “keep the other files”, even without a separate edit verb.
   if (operations && targets) {
@@ -318,7 +319,7 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
   }
   const instructions=source==='scope' || source==='access' ? '' : text
   const executionInputs=executionTargets(prior?.executionInputs ?? [],instructions)
-  const pricing=quoteScope(instructions,prior?.pricing)
+  const pricing=quoteScope(instructions,prior?.pricing,reading?.subject)
   return {
     ...pricing && {pricing},
     ...(executionInputs.length || prior?.executionInputs ? {executionInputs} : {}),

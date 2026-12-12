@@ -396,13 +396,19 @@ function ownerWords(board:Board,order:V2Delegation) {
   return ''
 }
 
-// Earlier boards have no price fields. Recover only the original owner
-// receipt, not the liaison's summary. An explicit cancellation is a snapshot
-// in its own right. Never rewrite older versions during a read or branch edit.
+// Earlier boards may have price fields but no party. Recover only the
+// missing dimension from the original owner receipt. An explicit removal
+// ends that scope, including when a later request for a price is generic.
+// Never rewrite older versions during a read or branch edit.
 function withOwnerTerms(board:Board,order:V2Delegation,prior:Agreement) {
-  if (prior.pricing) return prior
+  const saved=prior.pricing
+  if (saved?.cancelled || saved?.supplierChecked || saved?.supplier || saved?.supplierUnresolved) return prior
+  if (saved && board.agreements?.[order.id]?.some(row=>row.version<prior.version &&
+    row.traceId===prior.traceId && row.pricing?.cancelled)) return prior
   const pricing=quoteScope(ownerWords(board,order))
-  return pricing ? {...prior,pricing} : prior
+  if (!saved) return pricing ? {...prior,pricing} : prior
+  if (!pricing?.supplier && !pricing?.supplierUnresolved) return prior
+  return {...prior,pricing:{...saved,supplier:pricing.supplier,supplierUnresolved:pricing.supplierUnresolved}}
 }
 
 function agreementOf(board:Board, order:V2Delegation) {
@@ -1418,8 +1424,11 @@ export class WorkspaceV2Store {
       const text = this.ownerReportWords(live)
       const refined = snapshot(live,agreementTrace(board,live),'initial',previous.requestId,
         text || live.promise,undefined,reading.proposal)
+      const supplier=text && !previous.pricing?.cancelled && !previous.pricing?.supplier && refined.pricing?.supplier
       // No work has run yet. Finalize this same initial version once, with additive model evidence only.
-      history[history.length-1] = {...previous,interpreted:true,criteria:{...refined.criteria,...previous.criteria.comparison && {comparison:previous.criteria.comparison}},change:{
+      history[history.length-1] = {...previous,interpreted:true,
+        ...supplier && previous.pricing && {pricing:{...previous.pricing,supplier,supplierUnresolved:undefined,supplierChecked:true}},
+        criteria:{...refined.criteria,...previous.criteria.comparison && {comparison:previous.criteria.comparison}},change:{
         added:refined.criteria.names,removed:[],files:refined.criteria.minFiles,images:refined.criteria.images}}
     })
   }

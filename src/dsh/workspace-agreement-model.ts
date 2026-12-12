@@ -1,12 +1,14 @@
 import type { Llm, ModelSelection } from './ports.ts'
 import {validMetricLabel} from './workspace-revision-values.ts'
 import {groundedChange} from './workspace-owner-grounding.ts'
+import {groundedSubject,type QuoteSubject} from './workspace-quote-proof.ts'
 
 /** A suggestion grounded in one owner message. Only the host can change a work order. */
 export type AgreementProposal = {
   intent: 'query' | 'revise' | 'supplement' | 'clarify' | 'other'
   quote: string
   metrics?: string[]
+  subject?: QuoteSubject
   comparison?: {operation:'set'|'append'|'replace'; subjects:string[];start:number;end:number}
   add?: { names: string[]; minFiles: number; images: number }
   remove?: { names: string[]; files?: true; images?: true }
@@ -29,6 +31,7 @@ add 形如 {"names":[],"minFiles":0,"images":0}，依次为新增的明确文件
 remove 形如 {"names":[],"files":true,"images":true}，names 列出明确撤回的文件名。只有明确取消整类文件或配图要求时才写对应的 true，否则省略该标记。
 当主人明确要求修改某项指标时，可给出 metrics，原样列出 quote 中的指标名，例如 ["平均客单价","首屏绘制"]，最多八项。不要填数值、单位、编号、姓名或自行改写名词。区分提议修改和要求补充建议，后者不得抹去其他要求。
 比较对象有变更时可提议 comparison，operation 为 set、append 或 replace，subjects 为修改后的明确对象名数组，start 和 end 是完整指令子句在 text 中从零起算的 UTF-16 首尾位置，尾端不含。例“把 D 也纳入比较”只追加 D。不推测未知名称，不填登录或权限信息。
+主人明确要求一家供应商的报价时可提议 subject。name 逐字摘录供应商名称，去除前后角色词。start 和 end 只标记名称在 text 中的 UTF-16 位置，从零起算，尾端不含。例“请写出供应商甲的本月报价”对应 {"name":"甲","start":6,"end":7}。quote 须包含完整报价要求。不要用经办人、产品、上次对象、示例或未确定的候选人代替。
 每个 names 必须是数组，最多 32 项，每项为原文中的 .md、.txt、.htm 或 .html 交付文件名，不含目录，最长 255 字。不要添加其他字段、说明或代码围栏。`
 
 function fields(value: unknown, allowed: string[]): value is Record<string, unknown> {
@@ -46,12 +49,20 @@ function count(value: unknown): value is number {
 }
 
 function validate(source: string, value: unknown): AgreementProposal | undefined {
-  if (!fields(value, ['intent', 'quote', 'add', 'remove', 'metrics', 'comparison'])) return
-  const {intent, quote, add, remove, metrics, comparison} = value
+  if (!fields(value, ['intent', 'quote', 'add', 'remove', 'metrics', 'comparison', 'subject'])) return
+  const {intent, quote, add, remove, metrics, comparison, subject} = value
   if (intent !== 'query' && intent !== 'revise' && intent !== 'supplement' && intent !== 'clarify' && intent !== 'other') return
   if (typeof quote !== 'string' || !quote.trim() || quote.length > 2000 || !source.includes(quote)) return
-  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined || metrics !== undefined || comparison !== undefined)) return
+  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined || metrics !== undefined || comparison !== undefined || subject !== undefined)) return
   const proposal: AgreementProposal = {intent, quote}
+  if (subject !== undefined) {
+    if (!fields(subject,['name','start','end'])) return
+    const {name,start,end}=subject
+    if (typeof name!=='string' || !name || name.length>64 ||
+      typeof start!=='number' || typeof end!=='number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      start<0 || end<=start || end>source.length) return
+    if (groundedSubject(source,quote,{name,start,end})) proposal.subject={name,start,end}
+  }
   if (comparison !== undefined) {
     if (!fields(comparison,['operation','subjects','start','end'])) return
     const {operation,subjects,start,end}=comparison
@@ -91,7 +102,7 @@ function parse(json:string, source:string) {
   const raw = JSON.parse(json)
   const checked = groundedProposal(source,raw)
   if (!checked) return
-  const keys = Object.keys(raw).length + Object.keys(raw.add ?? {}).length + Object.keys(raw.remove ?? {}).length + Object.keys(raw.comparison ?? {}).length
+  const keys = Object.keys(raw).length + Object.keys(raw.add ?? {}).length + Object.keys(raw.remove ?? {}).length + Object.keys(raw.comparison ?? {}).length + Object.keys(raw.subject ?? {}).length
   // JSON.parse silently overwrites duplicate fields, including escaped spellings. Count separators outside strings.
   if (json.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1 !== keys) return
   return checked
