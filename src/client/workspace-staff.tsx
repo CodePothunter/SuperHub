@@ -281,6 +281,10 @@ function ExperienceSources({sources, openEvidence}: {sources:ExperienceEvidence[
   </>
 }
 
+const feedbackLabels = {
+  'owner-correction':'主人纠正', supported:'有采用依据', 'not-applicable':'不适用',
+  contradicted:'依据冲突', 'owner-acceptance':'主人收单', 'model-review':'模型评议',
+}
 function ExperienceDetails({memory, openEvidence, timeZone}: {
   memory:ExperienceMemory; openEvidence?:Props['openEvidence']; timeZone?:string
 }) {
@@ -289,6 +293,12 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
     <small>{memory.source === 'suggestion' ? '幕僚建议' : memory.source === 'observation' ? '结果观察' : memory.source === 'owner' ? '本人指示' : '来源未注明'} · 版本 {memory.version}
       {memory.recordedAt ? ' · 登记于 '+readableTime(memory.recordedAt) : ''}
       {memory.adoptedAt && memory.adoptedAt !== memory.recordedAt ? ' · 采纳于 '+readableTime(memory.adoptedAt) : ''}</small>
+    {memory.source === 'suggestion' && !memory.evidence?.some(row => ['artifact','test','tool'].includes(row.kind)) &&
+      <p className="v2-quiet">仅供参考，尚无原件核实成效。</p>}
+    {memory.impact && <p className="v2-quiet">收到长期检查要求的工单 {memory.impact.tasks} 张，按工单去重。
+      有依据采纳 {memory.impact.adopted} 张，首稿通过 {memory.impact.firstPass} 张，主人改变要求 {memory.impact.changed} 张，
+      结果未知 {memory.impact.unknown} 张。重复纠正率 {memory.impact.correctedAgain}/{memory.impact.tasks}，
+      错误套用率 {memory.impact.misapplied}/{memory.impact.tasks}。只统计有直接依据的情况，不能据此判断节省了多少返工。</p>}
     {memory.situation && <p>适用情境 · {memory.situation}</p>}
     {memory.boundary && <p>适用边界 · {memory.boundary}</p>}
     {!!memory.domains?.length && <p>领域 · {memory.domains.join('、')}</p>}
@@ -306,7 +316,7 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
       <small>经验编号 · {memory.id}</small>
       {!memory.evidence?.length && <p>暂无可定位的原始记录。</p>}
       {!!memory.evidence?.length && <ExperienceSources sources={memory.evidence} openEvidence={openEvidence}/>}
-      {memory.feedback?.map(feedback=><p key={feedback.id}>版本 {feedback.memory.version} · {evidenceLabels[feedback.evidence.kind]}
+      {memory.feedback?.map(feedback=><p key={feedback.id}>版本 {feedback.memory.version} · {feedbackLabels[feedback.kind]} · {evidenceLabels[feedback.evidence.kind]}
         {feedback.evidence.quote && ' · '+feedback.evidence.quote}</p>)}
     </details>
   </>

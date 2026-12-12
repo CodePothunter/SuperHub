@@ -55,7 +55,8 @@ it('shows the local duty, granted excerpt, and limited reset on the same card',(
 it('reads and manages shared experience from a dedicated workspace projection',()=>{
   const common = {id:'common',audience:'shared',workspaceId:space.id,text:'复述访谈决定',status:'active',version:2,at:'2026-11-24',
     situation:'访谈收尾',taskTypes:['访谈'],evidence:[{kind:'owner',id:'message-id',quote:'以后要复述访谈决定'}]} as const
-  const current = {...common,evidence:[...common.evidence],taskTypes:[...common.taskTypes]}
+  const current = {...common,evidence:[...common.evidence],taskTypes:[...common.taskTypes],
+    impact:{tasks:3,adopted:1,correctedAgain:1,misapplied:0,changed:0,firstPass:1,unknown:1}}
   const staff: StaffView = {...local,members:[],memories:[],received:[],
     sharedExperiences:[current,{...current,id:'candidate',status:'proposed',text:'访谈前复述提纲'},
       {...current,id:'retired',status:'retired',text:'旧的访谈安排',reason:'交接已统一',previousVersions:[1]},
@@ -67,7 +68,7 @@ it('reads and manages shared experience from a dedicated workspace projection',(
   const html = renderToStaticMarkup(<StaffBoard workspace={view} experience spaces={[space]} select={()=>{}}
     openOrder={()=>{}} openMembership={()=>{}} openGlobal={()=>{}}/>)
   expect(read).toHaveBeenCalledWith(path,isStaffView,10000)
-  for (const text of ['本区共同经验','复述访谈决定','以后要复述访谈决定','任务类型 · 访谈','添加共同经验','已停用','交接已统一','历史版本',
+  for (const text of ['重复纠正率 1/3','错误套用率 0/3','本区共同经验','复述访谈决定','以后要复述访谈决定','任务类型 · 访谈','添加共同经验','已停用','交接已统一','历史版本',
     '全局共同经验','统一全局命名','到「我的幕僚」管理','获准参考实例','获准借入 · 只读','编写访谈提纲']) expect(html).toContain(text)
   // Candidates and the manual organizer have ended: an older host's candidate is not shown.
   for (const text of ['现在整理','待采纳','访谈前复述提纲','>采纳<']) expect(html).not.toContain(text)

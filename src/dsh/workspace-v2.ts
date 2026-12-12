@@ -14,8 +14,8 @@ import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-member
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
-import {latestFinal} from './workspace-revision.ts'
 import { reportMode, requestedReview } from './workspace-native-report.ts'
+import {finalGeneration, latestFinal} from './workspace-revision.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
@@ -32,7 +32,7 @@ import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceRe
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
 import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import type { ExperienceEvidence, ExperienceMemory, WorkspaceExperiencePort } from '../core/workspace-experience.ts'
+import { experienceImpact, type ExperienceDelivery, type ExperienceEvidence, type ExperienceMemory, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ExperienceLearning, VerifiedExperienceOriginal } from './workspace-experience-learning.ts'
 import { WorkspaceFollowup } from './workspace-followup.ts'
 import { fileVersion, groupResults, WorkspaceResultNotices, type GroupResultLine, type StoredResult } from './workspace-notices.ts'
@@ -230,7 +230,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
 
   function learnResult(result: StoredResult, deferred = false) {
     // 用到个人记忆的回报不进经验整理：经验会发给别的成员，私事不能借此流出去（④）。
-    if (!learning || result.memoryRefs?.length || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' || result.incomplete ||
+    if (!learning || result.memoryRefs?.length || result.at < learning.startedAt || !result.text.trim() || result.kind === 'weekly' || result.incomplete || result.supersededBy ||
       store.deletedReason(result.workspaceId, result.sessionId, result.orderId)) return
     const evidence: ExperienceEvidence = {kind: 'delivery', id: result.id, workspaceId: result.workspaceId,
       sessionId: result.sessionId, traceId: result.traceId, orderId: result.orderId, messageId: result.messageId, version: result.version}
@@ -402,9 +402,35 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
   }
 
   function staffReferences(view: ReturnType<WorkspaceStaffStore['view']>) {
-    return {...view, memories: view.memories.map(experienceReferences),
+    const index = new Map<string, ExperienceDelivery[]>()
+    function measured<T extends Pick<ExperienceMemory, 'id' | 'version' | 'workspaceId' | 'staffId' | 'feedback' | 'status' | 'source'>>(memory: T): T {
+      const visible = experienceReferences(memory)
+      const workspaceId = memory.workspaceId
+      if (!staff || !workspaceId || memory.source !== 'owner' || memory.status !== 'active' || view.workspaceId !== workspaceId) return visible
+      let deliveries = index.get(workspaceId)
+      if (!deliveries) {
+        deliveries = staff.experienceDeliveries({workspaceId}).filter(row => row.orderId && !store.deletedReason(workspaceId,row.sessionId,row.orderId))
+        index.set(workspaceId,deliveries)
+      }
+      const impact = experienceImpact(workspaceId,memory,deliveries,memory.feedback ?? [],proof => {
+        try {
+          const original = verifyLearningOriginal(proof,{staffId:memory.staffId})
+          if (!original || original.current === false || original.authoritative === false) return
+          // The owner accepted this particular first publication. Do not infer success from delivery alone.
+          if (proof.orderId && proof.resultId && !original.previous && store.delegation(workspaceId,proof.orderId).status === 'done') {
+            const publications = store.resultNotices().filter(row => row.workspaceId === workspaceId && row.orderId === proof.orderId)
+            const reports = publications.filter(row => row.kind === 'report')
+            if (reports.length === 1 && reports[0]?.id === proof.resultId && (original.delivery ?? 1) === 1
+              && !publications.some(row => row.incomplete)) return 'first-pass'
+          }
+          return 'adopted'
+        } catch { return }
+      })
+      return impact.tasks ? {...visible,impact} : visible
+    }
+    return {...view, memories: view.memories.map(measured),
       ...(view.retiredMemories && {retiredMemories: view.retiredMemories.map(experienceReferences)}),
-      ...(view.sharedExperiences && {sharedExperiences: view.sharedExperiences.map(experienceReferences)})}
+      ...(view.sharedExperiences && {sharedExperiences: view.sharedExperiences.map(measured)})}
   }
 
   function activeMember(workspaceId:string,staffId:unknown) {
@@ -770,7 +796,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const outcomes = lines.flatMap(line => {
       const delivery = formal.get(lineId(line.seq))
       const isDelivery = !!delivery && delivery.workspaceId === workspaceId && delivery.sessionId === sessionId && delivery.orderId === line.workOrderId
-      if (line.deliveryIssues?.length || delivery?.incomplete || line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
+      if (line.deliveryIssues?.length || delivery?.incomplete || delivery?.supersededBy || line.at < learning.startedAt || line.memoryRefs?.length || !line.memberCallId || !line.memberCompleted && !isDelivery
         || line.seq <= from && !isDelivery || [LIAISON_MEMBER_ID, OWNER_ID, HOST_ID].includes(line.speakerId)) return []
       const id = memberCompletionEvidenceId(sessionId, line, isDelivery)
       return id ? [{line, id, callId: line.memberCallId}] : []
@@ -862,7 +888,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       && (line.kind === 'message' || line.kind === 'progress') && line.ref === undefined && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID
       && line.workOrderId !== undefined && orders.has(line.workOrderId) ? [{seq: line.seq, at: line.at, text: line.text, orderId: line.workOrderId, traceId: line.traceId,
         deliveryIssues: line.attachments?.length || /^(?:#{1,3}\s+)?工单回报/.test(line.text.trim()) || line.text.includes('```chief-report')
-          ? checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(orders.get(line.workOrderId)!), [line]).issues : line.deliveryIssues,
+          ? checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(orders.get(line.workOrderId)!), [line], undefined, deliveryChecks(orders.get(line.workOrderId)!)).issues : line.deliveryIssues,
         ...line.memoryRefs?.length && {memoryRefs: line.memoryRefs},
         files: (line.attachments ?? []).flatMap((file, index) => {
           const id = lineId(line.seq) + '-' + index
@@ -1018,7 +1044,16 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     const result = eligible.find(entry => entry.id === evidence.resultId && entry.orderId === orderId
       && entry.sessionId === sessionId && entry.workspaceId === workspaceId)
     const ref = result?.attachments.find(file => file.id === fileId && file.version === evidence.version)
-    if (!result || !ref) return
+    if (!result || !ref || result.memoryRefs?.length) return
+    const generation = finalGeneration(result)
+    const activeTrace = store.traceState(session).active
+    const order = store.delegation(workspaceId,orderId)
+    const provenance = {
+      current: !result.supersededBy && !result.incomplete && result.kind === 'report'
+        && (result.traceId ?? INITIAL_WORKSPACE_TRACE) === activeTrace
+        && (!generation || generation === order.generation || order.status === 'done'),
+      generation, delivery:result.delivery, previous:result.previous, resultVersion:result.version,
+    }
     const file = fileFromResult(result, fileId)
     if (!file) return
     const verified = artifactEvidence(result, ref, staffId, file)
@@ -1030,13 +1065,16 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       if (!original || original.staffId !== staffId) return
       const location = source.resultFileIdentity?.(session, fileId)
       const authoritative = result.kind === 'report' && !!location
-      const prior = authoritative && published.filter(entry => entry.id !== result.id && entry.kind === 'report' && entry.at < result.at)
+      const sameBranch = published.filter(entry => entry.kind === 'report' && (entry.traceId ?? INITIAL_WORKSPACE_TRACE) === activeTrace)
+      if (authoritative && sameBranch.some(entry => entry.at > result.at && entry.attachments.some(candidate =>
+        candidate.version !== ref.version && source.resultFileIdentity?.(session,candidate.id) === location))) provenance.current = false
+      const prior = authoritative && sameBranch.filter(entry => entry.id !== result.id && entry.at < result.at)
         .sort((a,b) => b.at.localeCompare(a.at))
         .flatMap(entry => entry.attachments.filter(candidate => source.resultFileIdentity?.(session, candidate.id) === location))[0]
       const replacementOf = prior && prior.version !== ref.version
         ? artifactSource({...verified, fileId: prior.id, version: prior.version}) : undefined
       if (!learningRefsAllowed(workspaceId, original.refs, staffId, replacementOf)) return
-      return {origin, source: artifactSource(verified), replacementOf, authoritative}
+      return {origin, source: artifactSource(verified), replacementOf, authoritative, ...provenance}
     }
     const lines = learningGroupLines(session)
     const attached = artifactLine(lines, result, fileId)
@@ -1047,17 +1085,20 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       && !!(line?.memberCompleted || /^checkpoint:\d+:final$/.test(entry.requestId ?? ''))
     const authoritative = final(result, publishedLine) && published.some(entry => entry.id === result.id)
     // A completed publication of a new version at the same path supersedes the previous publication.
-    const prior = authoritative && published.filter(entry => entry.at <= result.at && final(entry, lines.find(line => line.seq === lineSeq(entry.messageId))))
+    const versions = published.filter(entry => (entry.traceId ?? INITIAL_WORKSPACE_TRACE) === activeTrace
+      && final(entry, lines.find(line => line.seq === lineSeq(entry.messageId))))
       .flatMap(entry => entry.attachments.flatMap(file => {
-        const previous = artifactLine(lines, entry, file.id)
-        return previous && previous.line.seq < attached.line.seq && previous.path === attached.path
-          && previous.line.speakerId === attached.line.speakerId ? [{seq: previous.line.seq, file}] : []
-      })).sort((a,b) => b.seq - a.seq)[0]
+        const revision = artifactLine(lines, entry, file.id)
+        return revision && revision.path === attached.path && revision.line.speakerId === attached.line.speakerId
+          ? [{seq:revision.line.seq,file}] : []
+      })).sort((a,b) => b.seq - a.seq)
+    if (versions.some(item => item.seq > attached.line.seq && item.file.version !== ref.version)) provenance.current = false
+    const prior = authoritative && versions.find(item => item.seq < attached.line.seq)
     const replacementOf = prior && prior.file.version !== ref.version
       ? artifactSource({...verified, fileId: prior.file.id, version: prior.file.version}) : undefined
     if (!learningRefsAllowed(workspaceId, attached.line.experienceRefs, staffId, replacementOf)
       || !learningRefsAllowed(workspaceId, publishedLine.experienceRefs, staffId, replacementOf)) return
-    return {origin, source: artifactSource(verified), replacementOf, authoritative}
+    return {origin, source: artifactSource(verified), replacementOf, authoritative, ...provenance}
   }
   groups?.attach({
     holdOrderWakes: !!review,
@@ -1192,6 +1233,16 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       ...files.length && {attachments: files}}
   }
 
+  /** Only the owner's shared, explicitly scoped instructions can add a delivery check.
+   * Re-select at acceptance to respect expiry, replacement and revocation since dispatch. */
+  function deliveryChecks(order: V2Delegation) {
+    if (!order.hasOriginal) return []
+    const task = store.orderOriginal(order.workspaceId,order.id).text
+    return (experience ?? staff)?.selectExperience({workspaceId:order.workspaceId,task,purposeTask:task}).entries
+      .filter(entry => entry.checkTask && !entry.staffId && !entry.shareId && entry.workspaceId === order.workspaceId
+        && (order.generation === 1 || order.promise.includes(entry.checkTask))).map(entry => entry.text) ?? []
+  }
+
   function deliveryWords(order: V2Delegation) {
     if (order.hasOriginal && order.generation === 1) {
       try { return store.orderOriginal(order.workspaceId, order.id).text + '\n' + order.promise }
@@ -1243,7 +1294,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       inheritedRows.set(source.line.seq, source.line)
     }
     const selected = new Set([...currentFiles.values(), ...inherited])
-    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), [...refs, ...inheritedRows.values()], selected)
+    const checked = checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), [...refs, ...inheritedRows.values()], selected, deliveryChecks(order))
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
     return {refs, inheritedRows:[...inheritedRows.values()], ...checked}
   }
@@ -1580,7 +1631,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
           && line.speakerId !== OWNER_ID && line.speakerId !== LIAISON_MEMBER_ID && line.speakerId !== HOST_ID), trigger, row.orderId)
         const before = history.map(line => line.author + '：' + line.text.trim().slice(0, 600)).join('\n---\n')
         const earlier = before.length > ORIGINAL_LIMIT ? before.slice(-ORIGINAL_LIMIT) : before
-        const verify = () => checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), results)
+        const verify = () => checkDelivery(store.root, groups!.paths(session).dir, deliveryWords(order), results, undefined, deliveryChecks(order))
         const {files, issues} = verify()
         const evidence = {messages: results.map(line => ({id: lineId(line.seq), role: 'agent' as const, author: line.author, at: line.at,
           text: line.author + '：' + line.text, deliveryIssues:line.deliveryIssues})), attachments: files}

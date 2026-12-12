@@ -79,6 +79,12 @@ export interface VerifiedExperienceOriginal {
   source?: string
   replacementOf?: string
   authoritative?: boolean
+  /** Superseded or incomplete artifacts remain readable as historical premises, never as new validation. */
+  current?: boolean
+  generation?: number
+  delivery?: number
+  previous?: string
+  resultVersion?: string
 }
 
 interface Original extends VerifiedExperienceOriginal {
@@ -120,8 +126,8 @@ interface Queue {
 const empty = (startedAt: string): Queue => ({schema: 1, startedAt, pending: [], receipts: {}, slots: {}})
 const MAX_SUMMARY = 4_000
 const MAX_RELATED = 12
-/** Cached change sets planned under an older policy are re-planned. 2: adoption is the model's judgment. */
-const MAINTENANCE_POLICY = 2
+/** Cached change sets planned under an older policy are re-planned. 4: do not reuse plans made with unavailable context. */
+const MAINTENANCE_POLICY = 4
 /** Owner messages and corrections planned since this policy are still valid; raise it when their planning changes. */
 const OWNER_POLICY = 1
 /** Increment whenever the organizing instructions change, so that every audience is reviewed again. */
@@ -164,6 +170,16 @@ const directEvidence = new Set<ExperienceEvidence['kind']>(['artifact', 'tool', 
 const flat = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim()
 const uniqueEvidence = (items: readonly ExperienceEvidence[]) =>
   [...new Map(items.map(item => [evidenceKey(item), item])).values()]
+
+const temporaryInstruction = (text:string) => /(?:这一次|这次|这一篇|这一份|这篇|本次|本轮|仅此一次)|别记|不要记|不必记|[?？]/.test(text)
+
+/** Explicit retirement remains available. A one-off exception cannot change persistent instructions. */
+function oneOff(material: Material) {
+  if (material.kind === 'owner') return temporaryInstruction(material.source.text)
+  return material.kind === 'correction' && material.input.action !== 'retire' && temporaryInstruction(material.input.source.text)
+}
+
+const recurring = (quote:string) => /(以后|今后|往后|每次|每篇|每份|始终|长期|记住|一直|默认|一律|截至|有效至)/.test(quote)
 
 function ownerDeadline(quote: string, timeZone: string) {
   const matches = [...quote.matchAll(/(?:截至|有效期至|有效至|只用到)\s*(\d{4}-\d{2}-\d{2})(?![\dT]|\s+\d{1,2}:)/gu)]
@@ -304,7 +320,7 @@ export function createExperienceLearning(options: Options) {
       && (!item.staffId || item.staffId === input.staffId) && string(item.id, 500))
       .slice(0, EXPERIENCE_EVIDENCE_LIMIT).map(item => ({...item, quote: item.quote?.slice(0, 3000)}))
     if (!evidence.length) return
-    const signal = {...input, summary: input.summary.slice(0, MAX_SUMMARY), evidence}
+    const signal = {...input, summary: evidence.length === input.evidence.length ? input.summary.slice(0, MAX_SUMMARY) : '', evidence}
     const state = read()
     const result = enqueue(state, signal.id, signal.workspaceId, {kind: 'outcome', signal})
     if (result.added) save(state)
@@ -353,6 +369,7 @@ export function createExperienceLearning(options: Options) {
   function correct(input: ExperienceCorrection) {
     shutdown.signal.throwIfAborted()
     if (input.workspaceId) writable(input.workspaceId)
+    if (oneOff({kind:'correction',input})) workspaceError(403,'本轮要求不会保存为长期经验')
     if (!string(input.requestId, 400) || !string(input.source.id, 400)) workspaceError(400, '更正需要有效的请求和原话标识')
     const state = read()
     const {id} = enqueue(state, input.requestId, input.workspaceId, {kind: 'correction', input})
@@ -391,9 +408,8 @@ export function createExperienceLearning(options: Options) {
 
   async function ownerChanges(source: ExperienceOwnerSource, memories: ExperienceMemory[]) {
     const named = source.workspaceId ? staff.view(source.workspaceId).members.filter(member => source.text.includes(member.name)) : []
-    const available = related(source.text, memories).filter(entry => entry.status !== 'proposed'
-      && (entry.status !== 'retired' || !!entry.conflict?.length)
-      && (entry.audience === 'shared' || named.some(member => member.id === entry.staffId)))
+    const available = related(source.text, memories.filter(entry => reviewable(entry)
+      && (entry.audience === 'shared' || named.some(member => member.id === entry.staffId))))
     const decision = await modelJson(OWNER_PROMPT, {text: source.text.slice(0, MAX_SUMMARY),
       staffNames: [...new Set(named.map(member => member.name))],
       existing: available.map(({id, text, staffId}) => ({id, text, staffName: named.find(member => member.id === staffId)?.name}))},
@@ -401,6 +417,7 @@ export function createExperienceLearning(options: Options) {
     const {action} = decision
     const quote = string(decision.quote, 3000)
     if (!quote || !source.text.includes(quote) || (action !== 'remember' && action !== 'revise' && action !== 'retire')) return
+    if (oneOff({kind:'owner',source}) || action === 'remember' && !recurring(quote)) return
     const matched = decision.staffName ? named.filter(member => member.name === decision.staffName) : []
     if (decision.staffName && matched.length !== 1) return
     const staffId = matched[0]?.id
@@ -481,6 +498,14 @@ export function createExperienceLearning(options: Options) {
     if (proof?.origin) return {...proof, evidence}
   }
 
+  /** Historical originals may establish a replacement chain. Never give their text to a model as current evidence. */
+  function availableToModel(workspaceId:string | undefined, staffId:string | undefined, item:ExperienceEvidence) {
+    if (item.staffId && item.staffId !== staffId) return false
+    if (!directEvidence.has(item.kind) || !verifyOriginal) return evidenceAvailable(workspaceId,item)
+    const proof = original(workspaceId,staffId,item)
+    return !!proof && proof.current !== false
+  }
+
   function checkedOriginals(workspaceId: string | undefined, staffId: string | undefined, evidence: readonly ExperienceEvidence[]) {
     return evidence.flatMap(item => {
       const proof = original(workspaceId, staffId, item)
@@ -508,8 +533,10 @@ export function createExperienceLearning(options: Options) {
    */
   async function outcomeChanges(signal: ExperienceSignal, memories: ExperienceMemory[]) {
     const {workspaceId, staffId} = signal
-    const evidence = signal.evidence.filter(item => (!item.staffId || item.staffId === staffId) && evidenceAvailable(workspaceId, item))
+    const evidence = signal.evidence.filter(item => availableToModel(workspaceId,staffId,item))
     if (!evidence.length) return
+    // A mixed summary may quote the unavailable material. Keep only independently readable sources.
+    const summary = evidence.length === signal.evidence.length ? signal.summary : ''
     const turnIds = [...new Set([...(signal.sourceTurnIds ?? []), ...(signal.turnId ? [signal.turnId] : [])])]
     const orderFallback = signal.orderId && !evidence.some(item => item.kind === 'artifact')
     const deliveries = signal.sessionId && (turnIds.length || orderFallback) ?
@@ -522,12 +549,12 @@ export function createExperienceLearning(options: Options) {
     const sourceRefs = [...delivered, ...signal.sourceExperienceRefs ?? []]
     const dependencies = [...new Map(sourceRefs.map(item => [workspaceFingerprint(reference(item)), reference(item)])).values()]
     // Legacy candidates stay on disk untouched: the organizer neither shows nor maintains them.
-    const inAudience = memories.filter(memory => memory.staffId === staffId && memory.status !== 'proposed')
+    const inAudience = memories.filter(memory => memory.staffId === staffId && memory.status === 'active' && !memory.conflict?.length)
     const reachableEvidence = new Map(evidence.map(item => [evidenceKey(item), item]))
     const originalByKey = new Map(checkedOriginals(workspaceId, staffId, evidence).map(item => [evidenceKey(item.evidence), item]))
     const replacements = new Map<string, {current: ExperienceMemory; old: Original; next: Original}>()
     for (const current of inAudience) {
-      if (!current.premise || current.status === 'retired') continue
+      if (!current.premise) continue
       const old = original(workspaceId, staffId, current.premise)
       const next = old && [...originalByKey.values()].find(proof =>
         proof.replacementOf === (old.source ?? old.origin) && proof.origin !== old.origin)
@@ -535,21 +562,28 @@ export function createExperienceLearning(options: Options) {
     }
     if (!sourceRefsCurrent(workspaceId, staffId, dependencies, memories, replacements)) return
     const replacesInput = dependencies.some(ref => replacements.get(ref.id)?.current.replacementPending)
-    const relatedText = [signal.summary, ...[...originalByKey.values()].map(item => item.evidence.quote?.slice(0, 800))].join('\n')
+    const relatedText = [summary, ...[...originalByKey.values()].map(item => item.evidence.quote?.slice(0, 800))].join('\n')
     const available = [...new Map([...replacements.values()].map(item => item.current)
-      .concat(related(relatedText, inAudience)).map(memory => [memory.id, memory])).values()].slice(0, MAX_RELATED)
+      .concat(related(relatedText, inAudience.filter(reviewable))).map(memory => [memory.id, memory])).values()].slice(0, MAX_RELATED)
     let response: Change
     try {
       response = await modelJson(ORGANIZE_PROMPT, {
-        kind: signal.kind, summary: signal.summary,
-        evidence: [...reachableEvidence].map(([id, item]) => ({...item, id, original: originalByKey.has(id)})),
-        existing: available.map(memory => ({
-          id: memory.id, version: memory.version, text: memory.text, status: memory.status, readOnly: readOnly(memory),
-          situation: memory.situation, boundary: memory.boundary, lastDecision: memory.maintenance?.reason ?? memory.reason,
-          pendingReason: memory.pendingReason,
-          previousQuotes: memory.evidence?.flatMap(item => item.quote ? [item.quote.slice(0, 500)] : []).slice(0, 2),
-          replacement: replacements.has(memory.id) ? evidenceKey(replacements.get(memory.id)!.next.evidence) : undefined,
-        })),
+        kind: signal.kind, summary,
+        evidence: [...reachableEvidence].map(([id, item]) => {
+          const proof = originalByKey.get(id)
+          const publication = proof?.resultVersion && {generation:proof.generation, version:proof.resultVersion,
+            delivery:proof.delivery, previous:proof.previous, current:proof.current, verified:proof.authoritative}
+          return {...item, id, original:!!proof && proof.current !== false, ...publication && {publication}}
+        }),
+        existing: available.map(memory => {
+          const header = {id: memory.id, version: memory.version, status: memory.status, readOnly: readOnly(memory)}
+          const replacement = replacements.get(memory.id)
+          if (replacement) return {...header, replacement:evidenceKey(replacement.next.evidence)}
+          return {...header, text: memory.text, situation: memory.situation, boundary: memory.boundary,
+            lastDecision: memory.maintenance?.reason ?? memory.reason, pendingReason: memory.pendingReason,
+            previousQuotes: memory.evidence?.flatMap(item => item.quote && availableToModel(workspaceId,staffId,item)
+              ? [item.quote.slice(0, 500)] : []).slice(0, 2)}
+        }),
         delivered: delivered.map(reference),
       })
     } catch (error) {
@@ -563,7 +597,7 @@ export function createExperienceLearning(options: Options) {
     const sourceText = (key: string) => {
       const item = reachableEvidence.get(key)
       if (!item) return
-      return item.quote ?? readOriginal(item, staffId) ?? (item.kind === 'delivery' ? signal.summary : undefined)
+      return item.quote ?? readOriginal(item, staffId) ?? (item.kind === 'delivery' ? summary : undefined)
     }
     const audience = staffId ? 'staff' : 'shared'
     const changes: Change[] = []
@@ -581,6 +615,12 @@ export function createExperienceLearning(options: Options) {
       const basis = basisOf(change.basis, reachableEvidence)
       if (!basis || !citationsHold(change.citations, basis.keys, sourceText)) continue
       const cited = [...basis.keys].flatMap(key => originalByKey.get(key) ?? [])
+      if (basis.items.some(item => directEvidence.has(item.kind) && !originalByKey.has(evidenceKey(item)))
+        || cited.some(proof => proof.current === false)) continue
+      const verified = cited.some(proof => proof.authoritative !== false)
+      // A self-report can suggest a practice. It cannot validate or overwrite a previous one.
+      if (!verified && (change.action === 'support' || change.action === 'revise' || change.action === 'pause')) continue
+      if (basis.items.every(item => item.kind === 'model-review' || item.kind === 'owner-acceptance')) continue
       const accept = change.verdict === 'accept'
       const requestedPremise = typeof change.premise === 'string' && basis.keys.has(change.premise) ? originalByKey.get(change.premise) : undefined
       const premise = requestedPremise?.evidence.kind === 'artifact' && requestedPremise.authoritative !== false ? requestedPremise : undefined
@@ -605,7 +645,7 @@ export function createExperienceLearning(options: Options) {
         || typeof change.version === 'number' && change.version !== current.version) continue
       const replacement = replacements.get(current.id)
       if (change.action === 'support' || change.action === 'learn') {
-        if (replacement || current.replacementPending) continue
+        if (!accept || !verified || replacement || current.replacementPending) continue
         // Further evidence for an entry already in use; candidates are excluded from `inAudience` above.
         const fresh = basis.items.filter(item => !(current.evidence ?? []).some(old => evidenceKey(old) === evidenceKey(item)))
         if (!fresh.length) continue
@@ -646,13 +686,15 @@ export function createExperienceLearning(options: Options) {
         const memory = delivery?.entries.find(entry => entry.id === item?.id && entry.version === item.version)
         const proof = typeof item?.basis === 'string' ? reachableEvidence.get(item.basis) : undefined
         if (!delivery || !memory || !proof || !item) continue
+        if (staffId && !inAudience.some(entry => same(memory,entry))) continue
+        if (proof.orderId && delivery.orderId !== proof.orderId) continue
         const {kind} = item
         const exact = string(item.exactEvidenceQuote, 1000)
         const verified = typeof item.basis === 'string' ? originalByKey.get(item.basis) : undefined
         const typed = (kind === 'model-review' && proof.kind === 'model-review')
           || (kind === 'owner-acceptance' && proof.kind === 'owner-acceptance')
           || ((kind === 'supported' || kind === 'not-applicable' || kind === 'contradicted')
-            && verified && !!exact && proof.quote?.includes(exact))
+            && verified && verified.current !== false && (kind !== 'supported' || verified.authoritative !== false) && !!exact && proof.quote?.includes(exact))
         if (!typed) continue
         changes.push({action: 'feedback', feedback: {id: workspaceFingerprint(['experience-feedback', signal.id, memory, kind]),
           memory: reference(memory), kind, evidence: proof, sessionId: delivery.sessionId, turnId: delivery.turnId}})
@@ -677,7 +719,11 @@ export function createExperienceLearning(options: Options) {
   /** R9: entries recently delivered or with feedback first, then the rest. */
   function dreamOrder(memories: readonly ExperienceMemory[]) {
     const at = now().getTime()
-    const rank = (memory: ExperienceMemory) => memory.feedback?.length || at - Date.parse(memory.lastDeliveredAt ?? '') < RECENT_USE ? 0 : 1
+    const rank = (memory: ExperienceMemory) => {
+      const corrections = new Set(memory.feedback?.filter(item => item.kind === 'owner-correction').map(item => item.evidence.orderId).filter(Boolean))
+      if (corrections.size > 1 || memory.feedback?.some(item => item.kind === 'contradicted' || item.kind === 'not-applicable')) return 0
+      return memory.feedback?.length || at - Date.parse(memory.lastDeliveredAt ?? '') < RECENT_USE ? 1 : 2
+    }
     return [...memories].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
   }
 
@@ -733,7 +779,7 @@ export function createExperienceLearning(options: Options) {
       const evidence = sources.map(item => {
         const key = 'e' + ++shown
         // R4: what the host can still read now; deleted, archived or out-of-scope originals are marked unreadable.
-        const available = (!item.staffId || item.staffId === memory.staffId) && evidenceAvailable(workspaceId, item)
+        const available = availableToModel(workspaceId,memory.staffId,item)
         const text = available ? readOriginal(item, memory.staffId) : undefined
         if (available) usable.set(key, {item, text})
         return {key, kind: item.kind, readable: !!text, ...(text && {excerpt: text.slice(0, DREAM_EXCERPT)})}
@@ -839,6 +885,11 @@ export function createExperienceLearning(options: Options) {
       complete(entry.id)
       return null
     }
+    if (oneOff(entry.material) || entry.material.kind === 'owner' && batch.changes.some(change =>
+      change.action === 'learn' && (typeof change.text !== 'string' || !recurring(change.text)))) {
+      complete(entry.id)
+      return null
+    }
     if (batch.policy === MAINTENANCE_POLICY) return batch
     // What the owner's own words decide did not change with the adoption rules: re-planning an owner message would only
     // ask the model to interpret it again, and a different reading could drop the owner's instruction.
@@ -852,11 +903,15 @@ export function createExperienceLearning(options: Options) {
     if (entry.workspaceId) writable(entry.workspaceId)
     if (!batch.changes.length) { complete(entry.id); return 0 }
     try {
-      if (!batch.evidence.every(item => evidenceAvailable(entry.workspaceId, item))
+      const material = entry.material
+      if (!batch.evidence.every(item => material.kind === 'dream' || material.kind === 'outcome'
+        ? availableToModel(entry.workspaceId, material.kind === 'dream' ? material.staffId : material.signal.staffId, item)
+        : evidenceAvailable(entry.workspaceId, item))
         || batch.originals?.some(item => {
           const checked = original(entry.workspaceId, batch.staffId, item.evidence)
           return checked?.origin !== item.origin || checked.source !== item.source
-            || checked.replacementOf !== item.replacementOf || checked.authoritative !== item.authoritative
+            || checked.replacementOf !== item.replacementOf || checked.authoritative !== item.authoritative || checked.current !== item.current || checked.resultVersion !== item.resultVersion
+            || checked.generation !== item.generation || checked.delivery !== item.delivery || checked.previous !== item.previous
         })
         || batch.sourceExperienceRefs?.length && !sourceRefsCurrent(entry.workspaceId, batch.staffId, batch.sourceExperienceRefs,
           staff.experienceMemories(entry.workspaceId), new Set(batch.replacing))) {
@@ -900,6 +955,7 @@ export function createExperienceLearning(options: Options) {
     let batch = replayableBatch(entry)
     if (batch === null) return 0
     if (!batch) {
+      if (entry.material.kind === 'correction' && oneOff(entry.material)) { complete(entry.id); return 0 }
       if (entry.workspaceId) writable(entry.workspaceId)
       const memories = staff.experienceMemories(entry.workspaceId)
       const planned = await plan(entry, memories)
