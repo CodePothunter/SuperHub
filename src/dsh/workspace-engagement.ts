@@ -1,5 +1,6 @@
 import { isEngagementReporting, type EngagementCoordinator, type EngagementDecision, type EngagementInput } from '../core/workspace-engagement.ts'
 import type { Llm, ModelSelection } from './ports.ts'
+import { withinDeadline } from './workspace-deadline.ts'
 
 const kinds = new Set(['none', 'continue', 'ask', 'deliver', 'wait'])
 const fieldLimits = {text: 6000, reason: 600, checkpoint: 100, report: 6000, reviewAt: 60, title: 48, promise: 160} as const
@@ -85,7 +86,7 @@ ask：下一步只有主人能提供必需信息、做决定、改变范围或�
 order.agreement 是主人当前生效的交付材料约定，优先于旧简介。names 是全部必交文件名，minFiles 是最少文件数，images 是最少归档配图数。进度回复和完成声明不能当成果。
 deliver：有可核对的实质结果，且当前约定的发布节点已达标，text 是面向主人的完整摘要和证据索引。整单最终交付填写 final:true；阶段交付填写 final:false 和稳定 checkpoint。提供 evidenceSeqs 列出用于本次成果的相关输入消息序号，含所引用附件的消息；continue 附带 report 时同样填写。证据不足时不要把缺失内容写成已交付。待主人确认收单时交付成果仍由主人决定。
 正文交付时请在 resultEvidence 数组逐条摘录执行成员本轮已经给出的实际正文、结论或依据。每项包含消息序号 seq、类别 kind（body 正文、conclusion 结论、support 依据）与该消息中逐字连续的原话 quote（单句，不超过 1200 字，最多 12 项）。至少一条正文或结论须来自当前 source。保留否定词和上下文。进度、未来计划、将要核查的数值、仅声称完成均不能摘作成果。没有实质成果则继续办理或请求澄清。交付附件时可省略该数组。
-终稿 text 只选用成员已经交回的完整成果句或本次归档文件的原句，可以删减整句及调整排版。保留指标名称、单位、否定词、适用范围和时间。不要重新推算、改写结论或补充其他断言。附件交付可以只说明交付了哪些文件。将执行进度、未来计划和业务指标分开，办到百分之多少不能代替实际成果。
+终稿 text 只选用成员已经交回的完整成果句或本次归档文件的原句，可以删减整句及调整排版。保留标题与对象的归属、指标名称、单位、否定词、适用范围和时间。相邻句包含影响结论的限制时必须一同保留。参考全文后续更正，作废内容、错误示例不能作为依据。阶段回报和继续派发时附带的报告也遵守这些规则。不要重新推算、改写结论或补充其他断言。附件交付可以只说明交付了哪些文件。将执行进度、未来计划和业务指标分开，办到百分之多少不能代替实际成果。
 wait：只能等外部依赖、正在执行的成员或约定时间，提供 reason 和下一次复核时间 reviewAt（ISO 时间，参考输入的现在）。如在等待本群成员交回，填写该成员的 waitForMember ID。reason 写明等待条件和谁负责跟进。能在范围内取得新证据就继续；反复补做仍是原缺口且无新证据时，说明尝试过的动作和有意义的选择。禁止无限重试。
 reporting 可为 final（最终汇总）、milestone（约定的阶段）或 each（逐项）。新正式交办的缺省是 final；只有主人明确改变汇报节点时才为已有工单修改此字段。汇报节奏不改变执行顺序。临时查进度不会改约。汇总模式下逐项写入证据，直到约定工作齐备才 deliver。
 群里首次承接主人明确交给团队的工作时可以提供 title、promise 和 sourceSeq（对应主人原话）；如果只是问答或可由接口人当轮回答，不登记工单。工单存在时参考本轮和已经交回的证据，步骤数量可以未知。只有在确有需要时才填写可选字段。`
@@ -95,7 +96,7 @@ const OWNER_QUESTION_CHECK = `
 
 /** Interpret a settled turn using the same model selection as the liaison. */
 export function llmEngagementCoordinator(llm: () => Llm | undefined, model: () => ModelSelection | undefined): EngagementCoordinator {
-  return async (input, signal) => {
+  return (input, signal) => withinDeadline(signal, async () => {
     const port = llm(), selection = model()
     if (!port?.stream || !selection) throw new Error('没有可用的接口人模型')
     const prompt = JSON.stringify({
@@ -121,5 +122,5 @@ export function llmEngagementCoordinator(llm: () => Llm | undefined, model: () =
     const decision = parseEngagement(text, input)
     if (!decision) throw new Error('无法读取接口人的交接决定')
     return decision
-  }
+  })
 }

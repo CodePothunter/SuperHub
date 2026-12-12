@@ -105,12 +105,14 @@ export function WorkspaceV2(props: Props) { return <BrainWorkspace key={props.sc
 
 function BrainWorkspace(props: Props) {
   const [denied, setDenied] = useState('')
+  const deniedTitle = useRef<HTMLHeadingElement>(null)
+  useLayoutEffect(() => { if (denied) deniedTitle.current?.focus() }, [denied])
   const client = useMemo(() => ({ scope: props.scope, revoke(message: string) {
     clearV2PrivateCache(props.scope)
     setDenied(message)
   } }), [props.scope])
   return <div className="wv2"><style>{WORKSPACE_V2_STYLE + WORKSPACE_DOCUMENT_STYLE + WORKSPACE_COLOR_STYLE}</style><V2Client.Provider value={client}>
-    {denied ? <main className="v2-bound v2-offline"><h1>工作区暂不可读</h1><p role="alert">{denied}</p>
+    {denied ? <main className="v2-bound v2-offline"><h1 ref={deniedTitle} tabIndex={-1}>工作区暂不可读</h1><p role="alert">{denied}</p>
       <button className="v2-button primary" onClick={() => setDenied('')}>重新连接</button>
       {props.native && <button className="v2-button" onClick={props.native}>返回 DSH</button>}</main> : <Home {...props}/>}
   </V2Client.Provider></div>
@@ -448,7 +450,9 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
         <TodayWork questions={pending} approvals={pendingDecisions.approvals} acceptances={pendingDecisions.acceptances ?? []}
           revision={noticeRevision} openQuestion={openOwnerAction} refresh={ownerActions.refresh}
           openOrder={(workspace,delegation) => go({view:'workspace',workspace,delegation})}
-          openApproval={openApproval}/>
+          approvalDecided={row => approvals.refresh(previous => ({
+            ...previous, approvals:previous.approvals.filter(item => item.id !== row.id),
+          }))}/>
       </> : <>{pendingList(false)}
         <OrderResultInbox today={false} goToday={() => go({view:'today'})} revision={noticeRevision} workspaces={spaces}/></>}
       {selecting && <nav className="v2-subnav" aria-label="工作区版面">

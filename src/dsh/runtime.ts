@@ -56,6 +56,7 @@ import { workspaceV2Routes } from './workspace-v2.ts'
 import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
 import { llmEngagementCoordinator } from './workspace-engagement.ts'
+import {llmWordingReviewer} from './workspace-wording.ts'
 import {llmAgreementReader} from './workspace-agreement-model.ts'
 import { llmCommandJudge } from './workspace-order-command.ts'
 import { LiaisonTiming, LiaisonTurnTools } from './liaison-turn.ts'
@@ -1425,6 +1426,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       // The liaison reviews new results with its own model, and reminds the owner when an order still falls short.
       review: llmAcceptanceReviewer(() => ctx.get('llm'), backgroundModel('review')),
       // It also reads the owner's short words about an order itself (可以收单) before they go to the executor.
+      wording: llmWordingReviewer(() => ctx.get('llm'), backgroundModel('quick')),
       agreementReader: llmAgreementReader(() => ctx.get('llm'), backgroundModel('quick')),
       judge: llmCommandJudge(() => ctx.get('llm'), backgroundModel('quick')),
       retireReminders: () => { outbox.retire(orderRemoved) },

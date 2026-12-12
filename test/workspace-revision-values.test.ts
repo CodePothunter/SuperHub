@@ -165,3 +165,78 @@ describe('published corrections', () => {
     }
   })
 })
+
+describe('numeric revision scope and visible context', () => {
+  const body = requestedValues('请修改正文，把超时率从7%改为8%。')
+  const target = '超时率为 8%。'
+
+  it('recognizes conversational requests without turning denials or progress questions into edits', () => {
+    for (const words of [
+      '请修改正文，把超时率从7%改为8%吧。','把正文中的超时率改成 8% 呀！',
+      '请修改正文，超时率改为 8% 就好。','请修改正文，把超时率改为8%即可，不要改其他数据。',
+    ]) expect(requestedValues(words),words).toEqual(body)
+    for (const words of [
+      '请修改正文，不要把超时率从7%改为8%。','别再把超时率改为8%吧。','正文里的超时率不得改为8%。',
+      '请勿将超时率改为8%。','暂时不把超时率改为8%。','超时率改为8%了吗？','正文已把超时率改为8%。',
+    ]) expect(requestedValues(words),words).toEqual([])
+  })
+
+  it('asks for a checkable target when a definite numeric edit has an unsupported form', () => {
+    for (const words of ['请修改正文，把超时率从7%改为八个百分点。','把超时率改为8%左右。','把响应时间改为 50 微秒。']) {
+      const changes = requestedValues(words)
+      expect(changes,words).toHaveLength(1)
+      expect(publicationValueIssues(changes,[],'超时率为9%。','超时率为9%。')[0]).toMatch(/明确.*单位/)
+      expect(JSON.stringify(changes)).not.toContain(words)
+    }
+  })
+
+  it('matches unit and decimal scale only when explicitly required, and keeps identifiers exact', () => {
+    const precise = requestedValues('请修改正文，把超时率改为8%，保留两位小数。')
+    expect(precise).toEqual([{body:true,metric:'超时率',value:'8%',precision:2}])
+    expect(requestedValues('请把正文中超时率改为8.00%（保留小数点后2位）')).toEqual(precise)
+    const exact = '超时率为8.00%。'
+    expect(publicationValueIssues(precise,[],exact,exact)).toEqual([])
+    for (const wrong of [target,'超时率为8.0%。','超时率为8.000%。','超时率为8.00‰。']) {
+      expect(publicationValueIssues(precise,[],wrong,exact),wrong).not.toEqual([])
+      expect(publicationValueIssues(precise,[],exact,wrong),wrong).not.toEqual([])
+    }
+    expect(publicationValueIssues(body,[],target,'超时率为8.0%。')).toEqual([])
+    const id = requestedValues('请把报告.md中的样本编号从007改为008。')
+    expect(id).toEqual([{name:'报告.md',metric:'样本编号',value:'008'}])
+    expect(valueIssues(id,[report('样本编号为008。')],'')).toEqual([])
+    for (const wrong of ['样本编号为8。','样本编号为008.0。','样本编号为008%。']) {
+      expect(valueIssues(id,[report(wrong)],''),wrong).not.toEqual([])
+    }
+  })
+
+  it('binds the current period to the right metric even when the label is shared', () => {
+    for (const sentence of [
+      '上期超时率为7%，本期超时率为8%。','超时率上期7%，本期8%。','超时率：上期为7%，本期为8%。',
+      '上期超时率为7%，本期8%。','超时率本期8%，上期7%。','本期超时率8%，上期超时率7%。',
+      '## 上期\n超时率7%。\n## 本期\n超时率8%。',
+    ]) expect(publicationValueIssues(body,[],sentence,sentence),sentence).toEqual([])
+    for (const sentence of [
+      '超时率上期8%，本期7%。','上期超时率为8%。','超时率上期8%。','上期超时率为8%，本期为7%。',
+      '超时率上期7%，本期错误率8%。','上期超时率8%，本期错误率8%。',
+      '## 上期\n超时率8%。','连接超时率上期7%，本期8%。',
+    ]) expect(publicationValueIssues(body,[],sentence,sentence),sentence).not.toEqual([])
+  })
+
+  it('rejects revoked values throughout the source before considering any individual clause', () => {
+    for (const source of [
+      '超时率为 8%（此数值有误，不能采用）。','超时率为 8%（错误值，请勿采用）。',
+      '超时率为 8%。更正：这个数字错误，实际只有 7%。','超时率为 8%。上一句作废。最终值为 7%。',
+      '超时率为 8%，这一说法是错误的。','超时率并非 8%。','## 错误示例\n超时率为8%。\n## 实测\n超时率为7%。',
+    ]) {
+      expect(publicationValueIssues(body,[],source,target),source).not.toEqual([])
+      expect(publicationValueIssues(body,[],target,source),source).not.toEqual([])
+      expect(valueIssues([change],[report(source)],''),source).not.toEqual([])
+    }
+    const corrected = '超时率为7%。更正：上一句作废，最终超时率为8%。'
+    expect(publicationValueIssues(body,[],corrected,target)).toEqual([])
+    const valid = target + '以上数据已经复核。'
+    expect(publicationValueIssues(body,[],valid,target)).toEqual([])
+    expect(valueIssues([change],[report(valid)],'')).toEqual([])
+    expect(valueIssues([change],[report('## 错误示例\n超时率为7%。\n## 实测\n超时率为8%。')],'')).toEqual([])
+  })
+})

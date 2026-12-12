@@ -44,6 +44,18 @@ const polite = /(?:能否|能不能|可不可以|是否可以|可否|可以帮�
 const question = /[?？]|[吗呢](?:\s|$)|是否|能不能|可不可以|能否|有没有|有无|需不需要|要不要|还用/
 const inheritance = /(?:其余|其他|其它|未改|剩下).{0,12}(?:沿用|保留|不变|照旧|不动)|(?:保留|沿用).{0,10}(?:其余|其他|其它|未改)|只(?:替换|更换|修改|更新|改|换).{0,12}(?:图|附件|文件)|\b(?:keep|retain|reuse|leave) (?:all )?(?:the rest|everything else|other (?:files|attachments))\b|\bonly (?:update|change|replace|edit)\b/i
 
+// Normalize prohibitions on length before detecting a negated edit. Keep
+// “不要精简到十字” and “不要超过十分钟” outside this exception.
+export function normalizeLengthLimits(text:string) {
+  return text
+    .replace(/(字数|词数)(\s*(?:[上下]限(?:是|为|改为|[:：])?|(?:不要|不得|不能|不)?(?:超过|超出|多于|少于|低于))\s*[０-９\d一二两三四五六七八九十百千万零]+)(?=\s*(?:吧|哦|即可)?\s*(?:[，,；;。！？!?\n]|$))/g,
+      (_,unit:string,amount:string) => unit+amount+unit[0])
+    .replace(/(?<!要|能)(?:不(?:要|得|能|可(?:以)?|允许|准|应(?:该)?)?|请勿|切勿|别|勿)\s*(?:再\s*)?(超过|超出|高于|多于|大于|少于|低于)(?=[^，,；;。！？!?\n]{0,24}(?:字(?!节|号|体|典|形)|词))/g,
+      (_,comparison:string) => /少于|低于/.test(comparison) ? '不少于' : '不超过')
+    .replace(/\b(?:(?:must|do|should) not exceed|don['’]t exceed|no more than)(?=\s+[^,;?!\n]{1,24}\b(?:words?|characters?)\b)/gi,'at most')
+    .replace(/\bno less than(?=\s+[^,;?!\n]{1,24}\b(?:words?|characters?)\b)/gi,'at least')
+}
+
 function revisionClause(clause: string) {
   const words = clause.trim()
   if (!words) return false
@@ -54,7 +66,7 @@ function revisionClause(clause: string) {
   if (/^(?:总共|共计|一共|合计|额外|另外|另附|补|加|删除|移除|去掉).{0,20}(?:张|份|幅)(?:截图|配图|图片|文件|附件)/.test(action)) return true
   if (/^(?:把|将)?[^\s/\\:：<>]{1,240}\.(?:md|txt|html?)\s*(?:改为|改成|更名为|重命名为|替换为|换成)/i.test(action)) return true
   if (/^(?:修订|修改|重写|重做|精简|扩写|扩充|展开|改写|配图)(?:稿|得|的|后|版|已经?|完成|中|好|了)/.test(action) && !/(?:再发|重交|提交|交给|交付)/.test(action)) return false
-  if (/^(?:正文|全文|字数|篇幅)?(?:控制在|限制在|限制为|最多|不超过|至少|不低于|少于|多于|不多于|不少于)\s*[\d一二两三四五六七八九十百千万]+\s*(?:个)?字/.test(action)) return true
+  if (/^(?:正文|全文|字数|篇幅|词数)?(?:控制在|限制在|限制为|最多|不超过|至少|不低于|少于|多于|不多于|不少于|[上下]限(?:是|为|改为|:)?)\s*[\d一二两三四五六七八九十百千万]+\s*(?:个)?(?:汉字|字(?!节|号|体|典|形)|词)/.test(action.normalize('NFKC'))) return true
   if (/^(?:修订|修改|重写|重做|重交|改稿|改写|返工|改成|改为|换成|替换|更换|精简|压缩|缩短|扩写|扩充|展开|写短一点|润色|改一版|改一下|收窄(?:范围|材料)|配图|补图)/.test(action)) return true
   if (/^(?:改|换)(?:第?[一二三四五六七八九十0-9]+[张幅份个]?)?(?:图片?|附件|文件)/.test(action)) return true
   if (/^(?:追加|补充|补上|补入|补交|补齐|补一|补个|增加|加上|添加|附上|附加|更新|提交|提供|上传|交付).{0,48}(?:图|表|附件|文件|数据|资料|报告|来源|引用|证据|材料|\.[a-z0-9]{1,8}\b)/i.test(action)) return true
@@ -64,7 +76,8 @@ function revisionClause(clause: string) {
     .replace(/^(?:you|(?:the |this )?(?:report|draft|revision)) must /, '')
     .replace(/^(?:(?:(?:can|could|would|will) you|please|kindly|only|just|also|then)\s+)+/, '')
   if (/^mind (?:rewriting|revising|resubmitting|shortening|adding|replacing)\b/.test(en)) return true
-  return /^(?:revise|rewrite|redo|rework|shorten|condense|expand|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
+  return /^(?:at most|at least)\s+\d+\s+(?:words?|characters?)\b/.test(en) ||
+    /^(?:revise|rewrite|redo|rework|shorten|condense|expand|simplify|resubmit|resend|redraft|reformat|rephrase|replace|edit|update|change)\b/.test(en) ||
     /^(?:add|include|attach|append|supply|provide|submit|send)\b.{0,64}\b(?:chart|image|screenshot|figure|diagram|attachment|file|report|version|draft|data|source|citation|illustration|table)s?\b/.test(en) ||
     /^(?:remove|drop|revoke|withdraw|cancel)\b.{0,30}\b(?:requirement|constraint|restriction)s?\b/.test(en)
 }
@@ -76,19 +89,21 @@ export function revisionIntent(text: string) {
   const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
     .replace(/^\s*>.*$|‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
   const inherit = inheritance.test(words) || /(?:保留|沿用|继承)(?:原有|已有|之前|原来|原先)?的?(?:图片|配图|截图|文件|附件|[^\s，。；]{1,240}\.(?:md|txt|html?))|\b(?:keep|retain|reuse) (?:the )?(?:existing|previous|original)\b/i.test(words)
-  const clauses = words.split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
+  const clauses = normalizeLengthLimits(words).split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
   const conditional = hypothetical.test(words)
   let blocked = !clauses.length || conditional || /(?:上条|上一条|原文|之前|上次|原话).{0,10}(?:写的|说的|写着|提到|说过|是).*…/.test(words)
   const request = !conditional && clauses.some(clause => {
     const inquiry = question.test(clause) && (!polite.test(clause) || removing.test(clause))
     const statement = /已|正在|完成|过了|\b(?:done|completed|submitted)\b/i.test(clause) && progressOnly(clause)
     const subject = clause.replace(/(?:进度|进展)(?=报告|表|简报|说明|统计|图|\.)/g,'…')
-    if (status.test(subject) || inquiry || statement) {
+    const lengthQuestion = /(?:字数|词数|篇幅|[十百千万零一二两三四五六七八九\d]\s*个?(?:字|词))/.test(subject) && /(?:多少|什么意思|是不是|要不要|能不能超过)/.test(subject)
+    if (status.test(subject) || inquiry || statement || lengthQuestion) {
       blocked = true
       return false
     }
     if (cancellationTarget(clause) || /^(?:请)?(?:取消|撤销|不再要求)(?:精简|缩短|压缩|扩写|扩充|字数|篇幅)(?:要求|限制)?$/.test(clause)) return true
-    if (negative.test(clause)) {
+    const deniedEdit = /^(?:请|务必|这次|本次|正文|全文|报告|\s)*(?:不得|不允许|禁止|不准|不能|不可|勿|别).{0,30}(?:精简|压缩|缩短|扩写|扩充|改成|改为|字数|词数)/.test(clause)
+    if (negative.test(clause) || deniedEdit) {
       blocked = true
       return false
     }

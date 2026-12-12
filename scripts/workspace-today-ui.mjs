@@ -9,8 +9,9 @@ const scope = 'synthetic-today'
 const at = '2026-11-25T08:00:00Z'
 const place = {workspaceId:'design', workspaceName:'设计审查', sessionId:'draft', orderId:'blog',orderTitle:'技术博客'}
 const question = {...place,id:'recipient',messageId:'g-12', question:'报告给哪一组同事使用？', sessionTitle:'报告草案',at,canContinue:true}
-const approvals = ['1','2'].map(id => ({...place,id,workOrderId:place.orderId,turnId:id,tool:'codex',command:'生成文件 ' + id,
-  cwd:'/',reason:'生成图表',sessionTitle:'报告草案',requestedAt:at,expiresAt:'2099-01-01T01:00:00Z'}))
+const approval = (id,minutes,workOrderId=place.orderId) => ({...place,id,workOrderId,turnId:id,tool:'codex',command:'生成文件 ' + id,
+  cwd:'/',reason:'生成图表',sessionTitle:'报告草案',traceId:'initial',requestedAt:new Date().toISOString(),
+  expiresAt:new Date(Date.now()+minutes*60_000).toISOString()})
 const old = {...place,id:'first',at,title:'技术博客稿',version:'a',delivery:1,read:true,kind:'report',attachments:[],supersededBy:'second'}
 const progress = Array.from({length:10}, (_,i) => ({...place,id:'progress'+i,at,title:'中间回报 '+i,version:String(i),read:false,kind:'partial',attachments:[]}))
 const before = '研究结论待核实。', after = '研究结论还缺一条来源。'
@@ -23,7 +24,8 @@ async function exercise(width,height,baseline) {
   page.on('pageerror',error => errors.push(error.message))
   const latest = {...place,id:'second',at,title:'技术博客稿',version:'b',delivery:2,read:false,kind:'report',
     attachments:[],previous:'first',messageId:'g-9',canRevise:true,preview:after}
-  let stale = false, answered = false
+  let stale = false, answered = false, denied = false
+  let approvals = [approval('1',120),approval('2',2)]
   const intercept = async route => {
     const req = route.request(), url = new URL(req.url())
     const send = body => route.fulfill({json:{scope,...body}})
@@ -39,7 +41,11 @@ async function exercise(width,height,baseline) {
     switch (path) {
       case '/v2/workspaces': return send({workspaces:[{id:'design',name:'设计审查',createdAt:at,goal:'',owner:'我'}]})
       case '/v2/history': return send({total:0,available:0,items:[],counts:{room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0}})
-      case '/v2/approvals': return send({approvals})
+      case '/v2/approvals': return denied ? route.fulfill({status:403,json:{error:'已撤回访问权限'}}) : send({approvals})
+      case '/v2/workspaces/design/orders/blog/approvals/2':
+        approvals = approvals.filter(row=>row.id!=='2')
+        return send({decided:true,order:{id:'blog',workspaceId:'design',sessionId:'draft',title:'技术博客',owner:'我',
+          promise:'提交报告',boundary:'',createdAt:at,status:'active',generation:1,remainingTurns:5}})
       case '/chat/unread': return send({unread:0})
       case '/v2/owner-actions': return send({items:answered ? [] : [question]})
       case '/v2/owner-actions/recipient/reply': answered=true; return send({ok:true})
@@ -66,6 +72,105 @@ async function exercise(width,height,baseline) {
     const field = page.getByRole('textbox',{name:'修改要求'})
     const open = baseline ? button(/技术博客稿 · 第 2 版/) : button('查看修改')
     await open.waitFor()
+    const choice = id => card.locator('[data-approval-id="'+id+'"]')
+    const visibleChoice = async id => {
+      const row = choice(id)
+      assert.ok(await row.isVisible(),width+'px 审批 '+id+' 未经展开即应可见')
+      assert.ok(await row.isEnabled())
+      assert.ok(await row.evaluate(node=>!node.closest('details:not([open])')))
+      await row.click({trial:true})
+    }
+    const inViewport = async id => {
+      const visible = await choice(id).evaluate(node=>{
+        const r=node.getBoundingClientRect()
+        const viewport = node.closest('.v2-page').getBoundingClientRect()
+        return r.top>=viewport.top && r.bottom<=viewport.bottom && r.left>=viewport.left && r.right<=viewport.right &&
+          node.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))
+      })
+      assert.ok(visible,width+'px 审批 '+id+' 应无需滚动即可点击')
+    }
+    if (!baseline) {
+      await choice('2').waitFor({state:'attached'})
+      await inViewport('2')
+      await visibleChoice('2')
+      assert.equal(await card.locator('[data-approval-id], [data-owner-action-id]').first().getAttribute('data-approval-id'),'2')
+      assert.match(await choice('2').innerText(),/过期|失效/)
+      assert.deepEqual(posts,[])
+
+      // Move this card and its two approvals while the owner is typing.
+      await card.getByRole('button',{name:'答复',exact:true}).click()
+      const reply = card.getByRole('textbox',{name:'答复这件事'})
+      await reply.fill('未发送的答复')
+      const order = ids => page.waitForFunction(expected=>Array.from(document.querySelectorAll('[data-approval-id]'),
+        node=>node.dataset.approvalId).join(',')===expected,ids,{timeout:15000})
+      const selected = approvals[1]
+      approvals = [selected,approval('3',1,'another'),approval('1',1.5)]
+      await order('3,1,2')
+      assert.equal(await reply.inputValue(),'未发送的答复')
+      assert.ok(await reply.evaluate(node=>node===document.activeElement))
+      await visibleChoice('1')
+      await visibleChoice('2')
+      await choice('2').click()
+      const dialog = page.getByRole('dialog',{name:'技术博客'})
+      const command = dialog.getByLabel('命令全文')
+      const focused = async locator => assert.ok(await locator.evaluate(node=>node===document.activeElement))
+      const today = page.getByRole('region',{name:'今天的事项'})
+      await command.waitFor()
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({state:'detached'})
+      await focused(choice('2'))
+      await choice('2').click()
+      assert.equal(await command.textContent(),'生成文件 2')
+      approvals = [approval('1',3),selected]
+      await order('2,1')
+      assert.equal(await command.textContent(),'生成文件 2')
+      assert.deepEqual(posts,[])
+      const allow = width===390
+      await dialog.getByRole('button',{name:allow?'批准':'拒绝',exact:true}).click()
+      await order('1')
+      await dialog.waitFor({state:'detached'})
+      await focused(today)
+      assert.deepEqual(posts.map(row=>row.path),['/v2/workspaces/design/orders/blog/approvals/2'])
+      assert.equal(posts[0].body.allow,allow)
+      assert.equal(posts[0].body.expectedTraceId,'initial')
+      assert.equal(await reply.inputValue(),'未发送的答复')
+      await choice('1').click()
+      assert.equal(await command.textContent(),'生成文件 1')
+      // A withdrawn request must not be replaced by an actionable new command in the open dialog.
+      await dialog.getByRole('button',{name:'批准',exact:true}).focus()
+      approvals = [approval('4',2)]
+      await order('4')
+      await dialog.waitFor({state:'detached'})
+      await focused(today)
+      if (width===390) {
+        await choice('4').click()
+        await command.waitFor()
+        // The same id with different command text is a different review.
+        approvals = [{...approvals[0],command:'更新后的命令'}]
+        await dialog.waitFor({state:'detached',timeout:12000})
+        await focused(today)
+        await choice('4').click()
+        assert.equal(await command.textContent(),'更新后的命令')
+        denied = true
+        const blocked = page.getByRole('heading',{name:'工作区暂不可读'})
+        await blocked.waitFor({timeout:12000})
+        await focused(blocked)
+        assert.equal(await dialog.count(),0)
+        assert.equal(await page.locator('[data-approval-id]').count(),0)
+        denied = false
+      }
+      assert.equal(posts.length,1)
+      posts.length = 0
+      approvals = [approval('0',-1),approval('1',3),approval('2',2)]
+      await page.reload()
+      await open.waitFor()
+      await order('2,1,0')
+      assert.ok(await choice('0').isDisabled())
+      await inViewport('2')
+      await inViewport('1')
+      approvals = approvals.filter(row=>row.id!=='0')
+      await order('2,1')
+    }
     const start = performance.now()
     let steps = 0
     const click = async item => { await item.click(); steps++ }
@@ -96,8 +201,7 @@ async function exercise(width,height,baseline) {
       await card.waitFor()
       assert.equal(await card.count(),1)
       assert.equal(await card.locator('[data-owner-action-id]').count(),1)
-      await card.getByText('其他待决定事项（2）').click()
-      assert.deepEqual(await card.locator('[data-approval-id]').evaluateAll(list=>list.map(node=>node.dataset.approvalId)),['1','2'])
+      assert.deepEqual(await card.locator('[data-approval-id]').evaluateAll(list=>list.map(node=>node.dataset.approvalId)),['2','1'])
       await card.getByText('其他回报（10）').click()
       assert.equal(await card.getByRole('button',{name:/中间回报/}).count(),10)
       await open.evaluate(node=>node.scrollIntoView({block:'center'}))

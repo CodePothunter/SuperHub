@@ -1,3 +1,4 @@
+import {canonicalFacts,effectiveText} from './workspace-evidence-context.ts'
 import {reportBody} from './workspace-publication.ts'
 import type {EngagementDecision} from '../core/workspace-engagement.ts'
 import {progressOnly} from './workspace-revision.ts'
@@ -56,12 +57,12 @@ function findings(sentence:string): string[] {
   return [sentence]
 }
 
-const normalize = (s:string) => s.replace(/[\s，。；,.;:：!！*_`#]/g,'').toLowerCase()
+const normalize = (s:string) => canonicalFacts(s).replace(/(?:为|是|:)(?=\s*[+-]?\d)/g,'').replace(/[\s，。；,;:：!！*_`#]/g,'').toLowerCase()
 
 /** Evidence from the model is advisory. Check it against the authorized lines again
  * at publication, including when replaying a previously persisted decision. */
 export function resultEvidence(decision:EngagementDecision, sources:readonly Contribution[], settledSeq:number,
-  previous?:string, shorten = false): string | undefined {
+  previous?:string, shorten = false,currentOnly=false): string | undefined {
   if (!decision.text || !sentences(decision.text).some(s => findings(s).length)) return
   const bySeq = new Map(sources.map(row => [row.seq,row]))
   const original = reportBody(previous ?? '')
@@ -91,7 +92,9 @@ export function resultEvidence(decision:EngagementDecision, sources:readonly Con
       const quote = sentences(e.quote)
       if (quote.length !== 1 || progressOnly(quote[0]!)) return
       const selected = quote[0]!
-      const context = sentences(row.text).filter(s => s.includes(selected))
+      const context = sentences(effectiveText(row.text,currentOnly)).filter(s => s.includes(selected))
+      // A repeated fragment may also have been withdrawn in another section.
+      if (context.length !== sentences(row.text).filter(s=>s.includes(selected)).length) return
       if (!context.length) return
       for (const sentence of context) {
         const whole = selected === sentence
@@ -115,7 +118,7 @@ export function resultEvidence(decision:EngagementDecision, sources:readonly Con
   const row = bySeq.get(settledSeq) ?? (previous === undefined ?
     sources.findLast(item => /^工单回报\s*\n/.test(item.text.trim())) : undefined)
   if (!row) return
-  const pieces = sentences(row.text).flatMap(findings).filter(changed)
+  const pieces = sentences(effectiveText(row.text,currentOnly)).flatMap(findings).filter(changed)
   if (!pieces.length) return
   if (previous !== undefined && !pieces.some(s => (extract.has(normalize(s)) || marker.test(s) || fact.test(s) || titled.test(s) ||
     /^(?:[+-]?\d+(?:\.\d+)?|通过|不通过|符合|不符合|是|否|未发现异常)$/i.test(s)) &&
