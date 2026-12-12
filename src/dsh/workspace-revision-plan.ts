@@ -1,3 +1,4 @@
+import {workspaceFingerprint} from './superhub-goals.ts'
 import {excludedFiles, type Agreement, type RevisionOperation} from './workspace-agreement.ts'
 import {requestedValues, type ValueChange} from './workspace-revision-values.ts'
 import {revisionEffects, type RevisionEffect} from './workspace-revision-effect.ts'
@@ -44,7 +45,9 @@ export function planRevision(prior:StoredResult, agreement:Agreement, text:strin
   const operations = combine(pending?.operations ?? [],agreement.operations ?? [])
   const keep = agreement.operations?.flatMap(op => op.target === 'files' && op.kind === 'keep' ? op.names ?? [] : []) ?? []
   const values = [...pending?.values ?? []].filter(change => !change.name || !agreement.change.removed.includes(change.name) && !keep.includes(change.name))
-  for (const change of requestedValues(text)) {
+  const targets = agreement.targets && agreement.instructionHash === workspaceFingerprint(text)
+    ? agreement.targets : requestedValues(text)
+  for (const change of targets) {
     const matching = values.filter(item => item.metric === change.metric && (change.body ? !item.name : !change.name || item.name === change.name))
     if (matching.length === 1) values.splice(values.indexOf(matching[0]!),1,{...matching[0],...change})
     else values.push(change)

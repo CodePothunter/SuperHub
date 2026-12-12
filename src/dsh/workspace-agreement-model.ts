@@ -1,10 +1,12 @@
 import type { Llm, ModelSelection } from './ports.ts'
+import {validMetricLabel} from './workspace-revision-values.ts'
 import {groundedChange} from './workspace-owner-grounding.ts'
 
 /** A suggestion grounded in one owner message. Only the host can change a work order. */
 export type AgreementProposal = {
   intent: 'query' | 'revise' | 'supplement' | 'clarify' | 'other'
   quote: string
+  metrics?: string[]
   add?: { names: string[]; minFiles: number; images: number }
   remove?: { names: string[]; files?: true; images?: true }
 }
@@ -24,6 +26,7 @@ const SYSTEM = `你只为 SuperHub 提议如何理解主人这一条消息里的
 仅 revise 或 supplement 可按需附加以下字段。没有明确增删就省略。不要猜测原文没有指明的文件名，不把未提及的旧要求当作取消。
 add 形如 {"names":[],"minFiles":0,"images":0}，依次为新增的明确文件名、要求的最低文件数和必要配图数。数量仅用 0 到 100 的整数，未指定填 0。每个名称和数量都必须在 quote 里有直接依据，份数和图数分别核实，不能从时长、页数、编号推算。主人说“再补两张”就只填追加的 2，说“共两张”就填总数 2。quote 保留“再补”或“共”等原话，不自行累加。
 remove 形如 {"names":[],"files":true,"images":true}，names 列出明确撤回的文件名。只有明确取消整类文件或配图要求时才写对应的 true，否则省略该标记。
+当主人明确要求修改某项指标时，可给出 metrics，原样列出 quote 中的指标名，例如 ["平均客单价","首屏绘制"]，最多八项。不要填数值、单位、编号、姓名或自行改写名词。区分提议修改和要求补充建议，后者不得抹去其他要求。
 每个 names 必须是数组，最多 32 项，每项为原文中的 .md、.txt、.htm 或 .html 交付文件名，不含目录，最长 255 字。不要添加其他字段、说明或代码围栏。`
 
 function fields(value: unknown, allowed: string[]): value is Record<string, unknown> {
@@ -41,12 +44,17 @@ function count(value: unknown): value is number {
 }
 
 function validate(source: string, value: unknown): AgreementProposal | undefined {
-  if (!fields(value, ['intent', 'quote', 'add', 'remove'])) return
-  const {intent, quote, add, remove} = value
+  if (!fields(value, ['intent', 'quote', 'add', 'remove', 'metrics'])) return
+  const {intent, quote, add, remove, metrics} = value
   if (intent !== 'query' && intent !== 'revise' && intent !== 'supplement' && intent !== 'clarify' && intent !== 'other') return
   if (typeof quote !== 'string' || !quote.trim() || quote.length > 2000 || !source.includes(quote)) return
-  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined)) return
+  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined || metrics !== undefined)) return
   const proposal: AgreementProposal = {intent, quote}
+  if (metrics !== undefined) {
+    if (!Array.isArray(metrics) || metrics.length > 8 || new Set(metrics).size !== metrics.length ||
+        !metrics.every(name => validMetricLabel(name) && quote.includes(name))) return
+    if (metrics.length) proposal.metrics = metrics
+  }
   if (add !== undefined) {
     if (!fields(add, ['names', 'minFiles', 'images']) || !names(add.names, source) || !count(add.minFiles) || !count(add.images)) return
     proposal.add = {names: add.names, minFiles: add.minFiles, images: add.images}

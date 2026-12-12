@@ -1,3 +1,4 @@
+import {checkClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
@@ -1353,10 +1354,14 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       const body = resultEvidence(draft,contributors,settled,prior?.text,revision?.shorten)
       const member = contributors.find(row=>row.seq === settled)?.text ?? ''
       const final = report
-      const submitted:ProofFile[] = checked.files.map(file => ({
-        name:basename(artifactLine(proofRows,{orderId:order.id},file.id)!.path),
+      const origins = checked.files.map(file=>artifactLine(proofRows,{orderId:order.id},file.id)!)
+      const submitted:ProofFile[] = checked.files.map((file,i) => ({
+        name:basename(origins[i]!.path),
         version:file.version,content:file.content,images:file.media?.map(asset => asset.id) ?? [],
       }))
+      const links=decision.claimLinks?.length ? checkClaimLinks(decision.claimLinks,contributors,
+        checked.files.map((file,i)=>({...file,name:submitted[i]!.name,seq:origins[i]!.line.seq})),report,order.title) : undefined
+      if (links) checked.issues.push(...links.issues)
       const changed = checked.files.some(file => !inherited.has(file.id) && !previous.some(old => old.version === file.version))
       const operations = revision?.operations ?? []
       if (revision) {
@@ -1373,6 +1378,15 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
             // from a history heading cannot satisfy a current value change.
             const current = resultEvidence(draft,contributors,settled,prior.text,revision.shorten,true)
             checked.issues.push(...publicationValueIssues(revision.values,submitted,current ?? '',final))
+            if (links?.excluded.length && !checked.issues.length) {
+              // Prove the current targets again without model-flagged history
+              // or withdrawn statements. Never alter the archived material.
+              const eligible=contributors.map(row=>({...row,text:withoutClaims(row.text,
+                links.excluded.filter(item=>item.file===undefined && item.seq===row.seq))}))
+              const docs=submitted.map((file,i)=>({...file,content:withoutClaims(file.content,links.excluded.filter(item=>item.file===i))}))
+              const fresh=resultEvidence(draft,eligible,settled,prior.text,revision.shorten,true)
+              checked.issues.push(...publicationValueIssues(revision.values,docs,fresh ?? '',final))
+            }
           }
           checked.issues.push(...effectIssues(revision,prior.text,member,final,previous,submitted))
         }
@@ -1386,7 +1400,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       if (!checked.issues.length) {
         presentation.push(...publicationIssues(draft,body,member,submitted,
           !revision && !decision.resultEvidence ? contributors.map(row=>row.text) : [],
-          {title:order.title,authors:contributors.map(row=>row.author),sources:contributors}))
+          {title:order.title,authors:contributors.map(row=>row.author),sources:contributors,settled,
+            fileSeqs:origins.map(origin=>origin.line.seq)}))
       }
     }
     if (cited.size && refs.length !== cited.size) checked.issues.push('本次引用的群消息不可用，请重新提交可核查的依据。')
@@ -1398,6 +1413,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       criteria,permission,boundaryHash,accessVersion,owner,staffId,
       revision && {...revision,requestId:undefined},settled,partial ? [decision.kind,decision.checkpoint,report] : report,decision.resultEvidence,
+      ...(decision.claimLinks ? [decision.claimLinks] : []),
       refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
     return {refs, inheritedRows:[...inheritedRows.values()], presentation, binding, ...checked}
   }

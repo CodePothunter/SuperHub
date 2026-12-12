@@ -34,9 +34,13 @@ node scripts/packaged-check.mjs pr
 ```sh
 node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample all --seed 82
 node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample semantic --propose --seed 82
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample context --seed 88
+node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route group --sample context --propose --seed 88
 ```
 
-`all` 覆盖两轮 56 个样本。`legacy` 选择原始 18 项，`semantic` 选择新增 38 项，也可以写 `--sample P04,F03,M04,L03`。种子用于稳定复现顺序。指定 `--trace` 和新文件名可仅保存脱敏的失败信息。每条路径单独统计误放和误拦。脚本强制重启并覆盖工作文件，核对归档、正文和版本关系。超时或缺失运行证据均不能算作成功拦截。
+`all` 覆盖三轮 86 个独立标注样本。`legacy` 选择原始 18 项，`semantic` 保留第二轮 38 项，`context` 选择 0.8.23 复核新增的 30 项。也可写 `--sample A06,B04,C,D03,E04` 组合指定样本和整组更正对照。种子用于稳定复现顺序。指定 `--trace` 和新文件名可仅保存脱敏的失败信息。每条路径单独统计误放和误拦。脚本强制重启并覆盖工作文件，核对归档、正文和版本关系。超时或缺失运行证据均不能算作成功拦截。
+
+`SUMMARY` 中的 `byFamily` 分列各组。新增组有 18 个应拦截样本和 12 个应放行样本。`clarifications` 统计关联待办，并不表示误拦。E04、M04、M05 还必须首次交回即成功且没有待办。结构化提案模式检查探针确实应答，并通过最终正文与归档核对处理结果。它不证明每个字段都被采用。宿主如何处理提议的指标名与来源关系另由路由和纯函数测试独立注入验证。
 
 ## 发布前
 

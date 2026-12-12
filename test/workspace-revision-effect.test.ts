@@ -139,3 +139,56 @@ describe('限字修订从原话到交付',()=>{
     expect(check(text,real,real,original)).toEqual([])
   })
 })
+
+describe('补充建议是独立的修订要求',()=>{
+  const request = '请修改正文，把超时率从7%改为8%，补充一句建议。'
+  const rate = '超时率为 8%。'
+  const answer = '超时率为 8%，建议检查网络。'
+  it('D04–D06 逗号、句号和附加要求一致，数值正确不能抵消遗漏的建议',()=>{
+    for (const text of [request,request.replace('%，','%。'),'请补充一句建议。','请给出一条改进建议。','Please add a recommendation.']) {
+      expect(revisionEffects(text)).toEqual([{recommendation:true}])
+      expect(check(text,rate,answer).join('')).toMatch(/成员正文.*建议/)
+      expect(check(text,answer,rate).join('')).toMatch(/正式正文.*建议/)
+      expect(check(text,answer)).toEqual([])
+    }
+  })
+  it('不将建议性的语气、转述、疑问、示例或可选要求升级为硬性条件',()=>{
+    for (const text of ['建议把超时率从7%改为8%。','我建议补充一句建议。','有人说“请补充一句建议”。',
+      '客户要求补充一句建议。','如果要补充建议，应该怎么写？','需要补充建议吗？','可选：补充一句建议。','请不要再补充建议。']) {
+      expect(revisionEffects(text),text).toEqual([])
+    }
+  })
+  it('建议可以单独取消，不丢失既有篇幅和其他文件要求',()=>{
+    const pending = revisionEffects('请精简正文并补充一句建议，最多30字。请修改报告.md，补充一句建议。')
+    const length = {direction:'shorten',unit:'characters',maximum:30}
+    const report = {name:'报告.md',recommendation:true}
+    expect(pending).toEqual([{...length,recommendation:true},report])
+    expect(revisionEffects('请再润色。',pending)).toEqual(pending)
+    expect(revisionEffects('撤销补充建议的要求。',pending)).toEqual([length,report])
+    expect(revisionEffects('取消报告.md的建议要求。',pending)).toEqual([{...length,recommendation:true}])
+    expect(revisionEffects('不要取消补充建议的要求。',pending)).toEqual(pending)
+    expect(revisionEffects('不再要求建议。',pending)).toEqual([length,report])
+    expect(revisionEffects('取消精简和字数限制。',pending)).toEqual([{recommendation:true},report])
+  })
+  it('点名文件只能由该归档的可见正文满足，不能拿封面或其他文件替代',()=>{
+    const effects = revisionEffects('请在「报告.md」中补充一条处理建议。')
+    expect(effects).toEqual([{name:'报告.md',recommendation:true}])
+    const verify = (content:string) => effectIssues({effects} as RevisionPlan,old,answer,answer,[file(old)],[file(content),file(answer,'其他.md')])
+    expect(verify(rate).join('')).toMatch(/报告.md.*建议/)
+    expect(verify(answer)).toEqual([])
+    expect(revisionEffects('Please add a recommendation to report.md.')).toEqual([{name:'report.md',recommendation:true}])
+    expect(revisionEffects('请修改报告.md，正文中补充一句建议。')).toEqual([{recommendation:true}])
+  })
+  it('可执行的自然表达可通过，空标题、承诺、转述、失效内容和隐藏内容不能充当建议',()=>{
+    for (const text of ['不妨先查网关日志。','应降低请求并发量。','优先排查网络。','建议将连接池调整为 10。','## 建议\n排查网关日志。','We recommend checking the gateway logs.']) {
+      expect(check(request,rate+'\n'+text),text).toEqual([])
+    }
+    for (const text of ['## 建议','建议如下：','请补充一条具体建议。','建议内容：','暂无建议。','建议待补充。','稍后将补充一句建议。','建议：超时率为 8%。',
+      '## 建议\n'+rate,'“建议检查网络。”','> 建议检查网络。','## 示例\n建议检查网络。',
+      '建议会在稍后补充。','检查结果正常。','应用通过验收。','转述，建议检查网络。','## 历史数据\n建议检查网络。',
+      '建议检查网络。上一句作废。','<!-- 建议检查网络。 -->','![建议检查网络](a.png)','**核对记录**\n建议检查网络。']) {
+      expect(check(request,rate+'\n'+text).join(''),text).toMatch(/建议/)
+    }
+    expect(check(request,answer,answer,'超时率为 7%，建议检查网络。').join('')).toMatch(/建议/)
+  })
+})

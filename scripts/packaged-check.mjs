@@ -72,7 +72,7 @@ try {
     run('workspace-agreement-acceptance', 18)
     run('workspace-proof-acceptance', 19)
     run('workspace-publication-acceptance', 18)
-    run('workspace-semantic-acceptance', 112, ['--route','both','--sample','all','--seed','82'])
+    run('workspace-semantic-acceptance', 172, ['--route','both','--sample','all','--seed','82'])
     run('workspace-native-report-acceptance', 1)
     run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)

@@ -66,6 +66,15 @@ export interface ResultExcerpt {
   quote: string
 }
 
+// Host-grounded, content-addressed relations inside a single contribution.
+export interface ClaimLink {
+  seq:number
+  file?:string
+  kind:'withdrawn'|'requires'|'historical'
+  claim:string
+  context:string
+}
+
 export interface EngagementDecision {
   kind: 'none' | 'continue' | 'ask' | 'deliver' | 'wait'
   text?: string
@@ -83,6 +92,7 @@ export interface EngagementDecision {
   sourceSeq?: number
   evidenceSeqs?: number[]
   resultEvidence?: ResultExcerpt[]
+  claimLinks?: ClaimLink[]
   /** Host only. Binds the reviewed proposal to the actual sources and the separate review record. */
   publication?: {digest:string; record?:string; equivalent?:true}
   /** Host only. A completed native review is bound to the exact publication evidence. */

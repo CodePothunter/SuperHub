@@ -1,0 +1,102 @@
+import {describe,expect,it} from 'vitest'
+import type {EngagementInput} from '../src/core/workspace-engagement.ts'
+import {parseEngagement} from '../src/dsh/workspace-engagement.ts'
+import {checkClaimLinks,withoutClaims} from '../src/dsh/workspace-claim-links.ts'
+import {publicationIssues} from '../src/dsh/workspace-publication.ts'
+
+const claim='南区验收通过。'
+const context='样本边界止于封闭试验场。'
+const other='北区已完成三项实测。'
+const link={seq:3,kind:'requires',claim,context}
+const source={seq:3,workOrderId:'task',text:claim+context+other,speakerId:'reader',author:'研究员'}
+const input:EngagementInput={
+  turn:'member',source,messages:[],members:[],pending:[],
+  order:{id:'task',title:'测量',promise:'请报告结果',original:'请报告结果'},
+}
+function read(raw:unknown, data=input, text=claim) {
+  return parseEngagement(JSON.stringify({kind:'deliver',text,claimLinks:[raw]}),data)
+}
+describe('DSH 在已有交接中指出主张依赖',()=>{
+  it('限制只约束所关联的结论，完整上下文和无关结论可以独立读回',()=>{
+    const decision=read(link)!
+    expect(decision.claimLinks).toHaveLength(1)
+    expect(JSON.stringify(decision.claimLinks)).not.toContain('试验场')
+    const eligible=(text:string)=>checkClaimLinks(decision.claimLinks!,[source],[],text,'测量').issues
+    expect(eligible(claim)).not.toEqual([])
+    expect(eligible('研究员结论：'+claim)).not.toEqual([])
+    expect(eligible(other+claim)).not.toEqual([])
+    expect(eligible(claim+context)).toEqual([])
+    expect(eligible(other)).toEqual([])
+    expect(eligible(context+claim)).not.toEqual([])
+  })
+  it('保留原有的主体、否定与单据授权检查，模型关系只能增加约束',()=>{
+    for (const wrong of [{seq:4},{claim:'结论相反。'},{kind:'verified'},{context:'我已核实。'},{file:'不存在'},{pass:true}]) {
+      expect(read({...link,...wrong})).toBeUndefined()
+    }
+    for (const row of [{workOrderId:'other'},{speakerId:'owner'},{speakerId:'host'}]) {
+      expect(read(link,{...input,source:{...source,...row}})).toBeUndefined()
+    }
+    const decision=read(link,input,'南区验收未通过。')!
+    expect(publicationIssues(decision,source.text,source.text,[],[source.text])).not.toEqual([])
+    expect(checkClaimLinks(decision.claimLinks!,[],[],claim,'测量').issues).not.toEqual([])
+  })
+  it('去掉撤回内容后，仍能引用正确的新结论，不能借引文重放撤回项',()=>{
+    const changed={...source,text:claim+'那行判定请划掉。'+other}
+    const links=read({...link,kind:'withdrawn',context:'那行判定请划掉。'},{...input,source:changed})!.claimLinks!
+    const frozen=JSON.parse(JSON.stringify(links))
+    const verdict=checkClaimLinks(frozen,[changed],[],claim,'测量')
+    expect(verdict.issues).not.toEqual([])
+    expect(withoutClaims(changed.text,verdict.excluded).trim()).toBe('那行判定请划掉。'+other)
+    expect(checkClaimLinks(frozen,[changed],[],other,'测量').issues).toEqual([])
+    expect(checkClaimLinks(frozen,[source],[],other,'测量').issues).not.toEqual([])
+  })
+  it('重新定位归档内的历史值，不信预览中的断句、同名附件或另一条消息',()=>{
+    const content='## 第一轮现场采集\n超时率为8%。\n## 复测\n超时率为7%。'
+    const data={...input,source:{...source,attachments:[{label:'表',excerpt:content}]}}
+    const raw={seq:3,kind:'historical',claim:'超时率为8%。',context:'第一轮现场采集',file:'表'}
+    const links=read(raw,data)!.claimLinks!
+    const file={seq:3,label:'表',name:'表.md',content}
+    const verdict=checkClaimLinks(links,[source],[file],'详见报告。','测量')
+    expect(verdict.issues).toEqual([])
+    expect(withoutClaims(content,verdict.excluded)).not.toContain('8%')
+    expect(withoutClaims(content,verdict.excluded)).toContain('7%')
+    for (const files of [[file,file],[{...file,seq:4}],[{...file,content:'超时率为8%。'}]]) {
+      expect(checkClaimLinks(links,[source],files,claim,'测量').issues).not.toEqual([])
+    }
+  })
+})
+
+it('附件的同名标题不会改变撤回与限定关系，隐藏注释不移动归档中的字节位置',()=>{
+  const text='# 核查\n<!-- 说明 -->\n'+claim+context
+  const data={...input,source:{...source,attachments:[{label:'核查',excerpt:text}]}}
+  const file={seq:3,label:'核查',name:'核查.md',content:text}
+  for (const kind of ['withdrawn','requires']) {
+    const links=read({...link,kind,file:'核查'},data)!.claimLinks!
+    const check=checkClaimLinks(links,[source],[file],claim,'测量')
+    expect(check.issues).not.toEqual([])
+    if (kind==='withdrawn') expect(withoutClaims(text,check.excluded)).toBe('# 核查\n<!-- 说明 -->\n\n'+context)
+  }
+})
+it('撤回小节不能作为有效结论摘出',()=>{
+  for (const label of ['撤回','已撤回','作废','retraction']) {
+    const text='## '+label+'\n'+claim
+    expect(publicationIssues({kind:'deliver',text:claim},claim,text,[],[])).not.toEqual([])
+  }
+})
+
+it('两项限制不能都被移动到第二项的结论后面',()=>{
+  const b={...link,claim:'北区验收通过。',context:'样本边界止于开放试验场。'}
+  const text=claim+context+b.claim+b.context
+  const row={...source,text}
+  const links=parseEngagement(JSON.stringify({kind:'deliver',text,claimLinks:[link,b]}),{...input,source:row})!.claimLinks!
+  const check=(value:string)=>checkClaimLinks(links,[row],[],value,'测量').issues
+  expect(check(claim+b.claim+context+b.context)).not.toEqual([])
+  expect(check(b.claim+b.context+claim+context)).toEqual([])
+})
+it('署名与来源一致时另一位成员撤回同文不影响独立的原话',()=>{
+  const otherAuthor={...source,seq:6,author:'钱工'}
+  const links=read({...link,kind:'withdrawn',seq:6},{...input,messages:[otherAuthor]})!.claimLinks!
+  const check=(author:string)=>checkClaimLinks(links,[source,otherAuthor],[],author+'结论：'+claim,'测量').issues
+  expect(check(source.author)).toEqual([])
+  expect(check('钱工')).not.toEqual([])
+})

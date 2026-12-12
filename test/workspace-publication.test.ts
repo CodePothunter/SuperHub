@@ -60,3 +60,26 @@ describe('核对面向主人的整份正文',()=>{
     expect(reducedFiles(ops,before,[report,file('附录.md')])).toBe(true)
   })
 })
+
+describe('成员署名绑定取材消息',()=>{
+  const claim='南区验收通过。'
+  const left={seq:1,speakerId:'a',author:'赵工',text:claim}
+  const right={seq:2,speakerId:'b',author:'钱工',text:'北区验收没有通过。'}
+  const sources=[left,right]
+  function checkByline(text:string, from=1, rows=sources) {
+    const decision:EngagementDecision={kind:'deliver',text,resultEvidence:[{seq:from,kind:'conclusion',quote:claim}]}
+    return publicationIssues(decision,claim,rows[0]!.text,[],[],
+      {title:'验收',authors:rows.map(row=>row.author),sources:rows,settled:from})
+  }
+  it('即使另一位在场成员有相同原话，也不能替换指定引文的署名',()=>{
+    expect(checkByline('赵工结论：'+claim)).toEqual([])
+    for (const prefix of ['','1. - ','- - ']) expect(checkByline(prefix+'钱工结论：'+claim)).not.toEqual([])
+    expect(checkByline('**钱工结论：**'+claim,1,[left,{...right,text:claim}])).not.toEqual([])
+    expect(checkByline('钱工结论：'+claim,2,[left,{...right,text:claim}])).toEqual([])
+  })
+  it('同名不同成员不自动代署，未署名的独立原句可以交付',()=>{
+    const rows=[left,{...right,author:left.author}]
+    expect(checkByline('赵工结论：'+claim,1,rows)).not.toEqual([])
+    expect(checkByline(claim,1,rows)).toEqual([])
+  })
+})
