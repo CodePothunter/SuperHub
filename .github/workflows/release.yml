@@ -1,46 +1,35 @@
-name: Publish verified SuperHub package
+name: Stage verified SuperHub package
 
 on:
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: Full commit SHA on main to release
-        required: true
-        type: string
-      version:
-        description: Package version without the v prefix
-        required: true
-        type: string
-      notes:
-        description: Release notes in Markdown
-        required: true
-        type: string
+  push:
+    branches: ['release-assets/v*']
 
 permissions: {}
 concurrency:
-  group: release-${{ inputs.version }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      COMMIT: ${{ inputs.commit }}
-      VERSION: ${{ inputs.version }}
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify merge and package version
+        id: metadata
         run: |
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git merge-base --is-ancestor "$COMMIT" HEAD
-          git checkout --detach "$COMMIT"
+          VERSION=${GITHUB_REF_NAME#release-assets/v}
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor HEAD origin/main
           test "$(jq -r .version package.json)" = "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -68,7 +57,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
+  upload:
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -77,14 +66,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: verified-package
-      - name: Publish the tested archive
+      - name: Attach to the matching draft only
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ inputs.commit }}
-          VERSION: ${{ inputs.version }}
-          NOTES: ${{ inputs.notes }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           sha256sum -c "SuperHub-$VERSION.sha256"
-          gh release create "v$VERSION" "SuperHub-$VERSION.tgz" "SuperHub-$VERSION.sha256" \
-            --target "$COMMIT" --title "SuperHub $VERSION" --notes "$NOTES"
+          gh release view "v$VERSION" --json isDraft,targetCommitish,assets | \
+            jq -e --arg commit "$GITHUB_SHA" '.isDraft and .targetCommitish == $commit and (.assets | length == 0)'
+          gh release upload "v$VERSION" "SuperHub-$VERSION.tgz" "SuperHub-$VERSION.sha256"
