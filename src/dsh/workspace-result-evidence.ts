@@ -1,0 +1,55 @@
+import type {EngagementDecision, ResultExcerpt} from '../core/workspace-engagement.ts'
+import {progressOnly} from './workspace-revision.ts'
+
+interface Contribution {seq:number; text:string}
+
+// A quote must be inside a substantive sentence. Quoting just "8%" from
+// "I will check whether the rate is 8%" does not turn a plan into a finding.
+function sentences(text:string) {
+  return text.replace(/^\s*>.*$/gm,'').replace(/!?\[[^\]\n]*\]\([^\n)]*\)/g,'')
+    .replace(/[*_`#]/g,'').split(/[。！？!?；;\n]|\.(?=\s|$)/).map(s => s.trim()).filter(Boolean)
+}
+const prospective = /尚未|还没|没(?:有)?开始|未(?:开始|完成|交付|提交|写完|整理完)|正在|还在|仍在|处理中|核查中|完成后|稍后|待会|明天(?:再|会|交|发)|预计|等我|争取|尽快|正在等|即将|将会|之后(?:会|发|交)|\b(?:will|going to|not yet|still working|in progress|haven['’]t|tomorrow|later|once done)\b/i
+const marker = /(?:^|[，, ])(?:正文|简报|报告|初稿|定稿|修订稿|改稿|终稿|摘要|答复|答案|结果|结论|发现|建议|数据|(?:answer|result|finding|summary|draft))[：:]\s*\S/i
+const fact = /(?:\d+(?:\.\d+)?\s*(?:[%％]|[年月日时分秒项人个条份次元天]|ms\b|GB\b)|(?:达标|通过|失败|不一致|一致|无异常|未发现|增至|降至|高于|低于)|[一二两三四五六七八九十]+[项人个条次天])/i
+const titled = /^(?:第[一二三四五六七八九十\d]+|首|初|新|正式|精简|修订|最终|改后|短)(?:版|稿|修订稿|文稿|简报|正文)/
+
+function eligible(sentence:string) {
+  return !!sentence && !progressOnly(sentence) && !prospective.test(sentence) &&
+    !/^(?:工单回报|成果|进度|回执|状态|附件|见附件|已附上|请查收|提交如下|已完成)[：:]?$/.test(sentence)
+}
+
+const normalize = (s:string) => s.replace(/[\s，。；,.;:：!！*_`#]/g,'').toLowerCase()
+
+/** Evidence from the model is advisory. Check it against the authorized lines again
+ * at publication, including when replaying a previously persisted decision. */
+export function resultEvidence(decision:EngagementDecision, sources:readonly Contribution[], settledSeq:number,
+  previous?:string): string | undefined {
+  if (!decision.text || !sentences(decision.text).some(eligible)) return
+  const old = previous && normalize(previous.split('**核对记录**')[0]!)
+  const changed = (piece:string) => !old || !old.includes(normalize(piece))
+  const bySeq = new Map(sources.map(row => [row.seq,row]))
+  const excerpts = decision.resultEvidence
+  if (excerpts !== undefined) {
+    const valid = (e:ResultExcerpt) => {
+      const row = bySeq.get(e.seq)
+      if (!row || !e.quote.trim() || !row.text.includes(e.quote)) return false
+      // Require whole-sentence context. A substring of a promise is still a promise.
+      return sentences(row.text).some(s => eligible(s) && s.includes(e.quote.trim().replace(/[。.!！]$/,''))) &&
+        sentences(e.quote).some(eligible)
+    }
+    if (!excerpts.length || !excerpts.every(valid) ||
+        !excerpts.some(e => e.kind !== 'support' && changed(e.quote) && (!previous || e.seq === settledSeq))) return
+    return excerpts.map(e => e.quote).join('\n')
+  }
+  // Old coordinators can return the author's actual answer directly. A new
+  // summary invented by the coordinator is never the evidence for a revision.
+  const row = bySeq.get(settledSeq)
+  if (!row) return
+  const pieces = sentences(row.text).filter(eligible).filter(changed)
+  if (!pieces.length) return
+  if (previous !== undefined && !pieces.some(s => (marker.test(s) || fact.test(s) || titled.test(s) ||
+    /^(?:[+-]?\d+(?:\.\d+)?|通过|不通过|符合|不符合|是|否|未发现异常)$/i.test(s)) &&
+    normalize(decision.text!).includes(normalize(s)))) return
+  return pieces.join('\n')
+}

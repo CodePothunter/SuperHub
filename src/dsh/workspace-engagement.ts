@@ -45,6 +45,19 @@ export function parseEngagement(text: string, input: EngagementInput): Engagemen
       rows.some(row => row.seq === seq && row.speakerId !== 'owner' && (!input.order || row.workOrderId === input.order.id)))) return
     result.evidenceSeqs = [...new Set<number>(value.evidenceSeqs)]
   }
+  if (value.resultEvidence !== undefined) {
+    if (result.kind !== 'deliver' || !Array.isArray(value.resultEvidence) || value.resultEvidence.length > 12) return
+    result.resultEvidence = []
+    for (const item of value.resultEvidence) {
+      if (!item || !['body','conclusion','support'].includes(item.kind) || !Number.isSafeInteger(item.seq) ||
+          typeof item.quote !== 'string' || !item.quote.trim() || item.quote.length > 1200) return
+      const line = [input.source,...input.messages].find(row => row.seq === item.seq)
+      if (!line || line.speakerId === 'owner' || line.speakerId === 'host' ||
+          input.order && line.workOrderId !== input.order.id || !line.text.includes(item.quote) ||
+          result.evidenceSeqs && !result.evidenceSeqs.includes(item.seq)) return
+      result.resultEvidence.push({seq:item.seq,kind:item.kind,quote:item.quote})
+    }
+  }
   if (value.memberIds !== undefined) {
     if (!Array.isArray(value.memberIds) || !value.memberIds.every(id => typeof id === 'string' && input.members.some(member => member.id === id))) return
     result.memberIds = [...new Set<string>(value.memberIds)]
@@ -71,6 +84,7 @@ continue：授权范围内还有可做的工作，text 是发给执行者的具�
 ask：下一步只有主人能提供必需信息、做决定、改变范围或提供现有授权。text 是面向主人的具体问题及可选下一步。可选建议、对成员的提问和执行者自行能做的调查留在团队。sourceSeq 可指向上下文中已公开说出此问题的接口人消息。相同问题即使措辞不同也要填写原待办的消息序号，沿用原事项；答复不充分时继续等待。
 order.agreement 是主人当前生效的交付材料约定，优先于旧简介。names 是全部必交文件名，minFiles 是最少文件数，images 是最少归档配图数。进度回复和完成声明不能当成果。
 deliver：有可核对的实质结果，且当前约定的发布节点已达标，text 是面向主人的完整摘要和证据索引。整单最终交付填写 final:true；阶段交付填写 final:false 和稳定 checkpoint。提供 evidenceSeqs 列出用于本次成果的相关输入消息序号，含所引用附件的消息；continue 附带 report 时同样填写。证据不足时不要把缺失内容写成已交付。待主人确认收单时交付成果仍由主人决定。
+正文交付时请在 resultEvidence 数组逐条摘录执行成员本轮已经给出的实际正文、结论或依据。每项包含消息序号 seq、类别 kind（body 正文、conclusion 结论、support 依据）与该消息中逐字连续的原话 quote（单句，不超过 1200 字，最多 12 项）。至少一条正文或结论须来自当前 source。保留否定词和上下文。进度、未来计划、将要核查的数值、仅声称完成均不能摘作成果。没有实质成果则继续办理或请求澄清。交付附件时可省略该数组。
 wait：只能等外部依赖、正在执行的成员或约定时间，提供 reason 和下一次复核时间 reviewAt（ISO 时间，参考输入的现在）。如在等待本群成员交回，填写该成员的 waitForMember ID。reason 写明等待条件和谁负责跟进。能在范围内取得新证据就继续；反复补做仍是原缺口且无新证据时，说明尝试过的动作和有意义的选择。禁止无限重试。
 reporting 可为 final（最终汇总）、milestone（约定的阶段）或 each（逐项）。新正式交办的缺省是 final；只有主人明确改变汇报节点时才为已有工单修改此字段。汇报节奏不改变执行顺序。临时查进度不会改约。汇总模式下逐项写入证据，直到约定工作齐备才 deliver。
 群里首次承接主人明确交给团队的工作时可以提供 title、promise 和 sourceSeq（对应主人原话）；如果只是问答或可由接口人当轮回答，不登记工单。工单存在时参考本轮和已经交回的证据，步骤数量可以未知。只有在确有需要时才填写可选字段。`
