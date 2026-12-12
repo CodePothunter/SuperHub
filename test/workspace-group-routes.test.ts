@@ -1384,6 +1384,70 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     return { ws, job, dir: f.host().workDir(job.session) }
   }
 
+  it.each(['无附件', '空链接', '缺图', '错名', '未配图', '归档损坏', '引用不存在'])('宿主验收：%s 时只追缺件，补齐后重启仍只有一份终稿', async fault => {
+    const promise = '必须提交一份名为报告.md的验收文件' + (fault === '未配图' ? '，必须配图' : '')
+    const previews: string[] = []
+    const f = fixture({coordinate: async ({source}) => {
+      previews.push(source.attachments?.[0]?.excerpt ?? '')
+      if (fault === '归档损坏' && previews.length === 1) {
+        const dir = join(f.host().paths(job.session).dir, 'results')
+        writeFileSync(join(dir, readdirSync(dir)[0]!), '{}')
+      }
+      return {kind:'deliver', final:true, text:'终稿，报告已附上。', ...fault === '引用不存在' && previews.length === 1 && {evidenceSeqs:[999]}}
+    }})
+    const ws = await f.workspace()
+    const job = f.route().assign('check-files', promise, undefined, ws.id, undefined, {title:'核对', promise}, 'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    const dir = f.host().workDir(job.session)
+    const name = fault === '错名' ? '无关.md' : '报告.md'
+    if (fault !== '空链接') writeFileSync(join(dir, name), fault === '缺图' ? '![图](截图.png)' : '旧稿')
+    f.dsh.answer('researcher', fault === '无附件' ? '报告已附上' : '工单回报\n[报告](' + name + ')', false)
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.dsh.last('researcher').call.prompt).toContain('待补齐')
+    expect((await notices(f)).data.items).toEqual([])
+    writeFileSync(join(dir, '截图.png'), readFileSync(new URL('../screenshots/superhub/today.png', import.meta.url)))
+    writeFileSync(join(dir, '报告.md'), '正文'.repeat(500) + '尾注：验收失败原因已修正\n![图](截图.png)')
+    f.dsh.answer('researcher', '工单回报\n[报告](报告.md)', false)
+    await vi.waitFor(async () => expect((await notices(f)).data.items).toHaveLength(1))
+    expect(previews.at(-1)).toContain('尾注')
+    f.restart()
+    expect((await notices(f)).data.items).toMatchObject([{kind:'report', attachments:[{label:'报告'}]}])
+  })
+
+  it('宿主验收：独立审查读取正文尾注并阻止错误终稿', async () => {
+    const f = fixture({review:[{verdict:'gap', message:'未通过', gaps:['尾注表明验收失败']}],
+      coordinate:async () => ({kind:'deliver', text:'已通过'})})
+    const {dir} = await assigned(f)
+    writeFileSync(join(dir, '报告.md'), '正常'.repeat(500) + '尾注：验收失败')
+    f.dsh.answer('researcher', '[报告](报告.md)')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.review).toHaveBeenCalledWith(expect.objectContaining({results:expect.stringContaining('尾注：验收失败')}), expect.anything())
+    expect((await notices(f)).data.items).toEqual([])
+  })
+
+  it('宿主验收：旧群缺少指定文件时只登记部分成果', async () => {
+    const f = fixture({review:[{verdict:'pass', message:'通过', gaps:[]}]})
+    const ws = await f.workspace()
+    f.route().assign('legacy-missing', '提交报告.md', undefined, ws.id, undefined, {title:'报告', promise:'提交报告.md'}, 'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '工单回报\n报告已附上。')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect((await notices(f)).data.items).toMatchObject([{kind:'partial'}])
+    expect(f.review).not.toHaveBeenCalled()
+  })
+
+  it('宿主验收：旧群的缺图不能被审查通过覆盖', async () => {
+    const f = fixture({review:[{verdict:'pass', message:'通过', gaps:[]}]})
+    const {job, dir} = await assigned(f)
+    writeFileSync(join(dir, '报告.md'), '![图](截图.png)')
+    f.dsh.answer('researcher', '工单回报\n[报告](报告.md)')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
+    expect(f.dsh.last('researcher').call.prompt).toContain('截图.png')
+    expect(f.reminders.some(row => row.key.startsWith('workspace-done:'))).toBe(false)
+    expect((await notices(f)).data.items).toMatchObject([{kind:'partial'}])
+    expect((await f.view(job.session)).data.messages.at(-1)?.actions).toBeUndefined()
+  })
+
   it('同一图文版本经对话、工单、私聊回执和提醒查询；只改图生成新版，重启可读旧图', async () => {
     const f = fixture()
     const {ws, job, dir} = await assigned(f)

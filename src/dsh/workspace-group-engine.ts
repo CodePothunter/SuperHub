@@ -193,7 +193,7 @@ const GROUP_FILE_MAX = 512 * 1024
  * 成员发言里明确链接的文件（`[名字](相对路径)`，与编程会话的交付链接同一写法）：在工作目录之内、真实存在的普通文件，
  * 不经符号链接、不进隐藏目录。附件只记名字与路径，读取时再按当时的工作目录核对一次。
  */
-export function linkedGroupFiles(text: string, workDir: string): GroupAttachment[] {
+export function linkedGroupFiles(text: string, workDir: string, missing?: string[]): GroupAttachment[] {
   const files: GroupAttachment[] = []
   let base: string
   try { base = realpathSync(workDir) } catch { return files }
@@ -205,11 +205,12 @@ export function linkedGroupFiles(text: string, workDir: string): GroupAttachment
     if (!(GROUP_FILE_TYPES as readonly string[]).includes(extname(path).toLowerCase())) continue
     try {
       const full = resolve(base, path), rel = relative(base, full)
-      if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith('.')) || realpathSync(full) !== full) continue
+      if (!rel || isAbsolute(rel) || rel.split(sep).some(part => part.startsWith('.'))) continue
+      if (realpathSync(full) !== full) throw new Error('链接不可用')
       const stat = lstatSync(full)
-      if (!stat.isFile() || stat.size > GROUP_FILE_MAX) continue
+      if (!stat.isFile() || stat.size > GROUP_FILE_MAX) throw new Error('文件不可用')
       if (!files.some(file => file.path === full)) files.push({ name: link[1]!.trim() || basename(full), path: full, size: stat.size })
-    } catch { /* missing or out of reach: the link stays plain text */ }
+    } catch { if (missing && missing.length < 12) missing.push(redactSecrets('「' + basename(path).slice(0, 120) + '」链接的文件不可读，请补交。')) }
   }
   return files
 }
@@ -805,8 +806,9 @@ export class GroupEngine {
     if (input.kind === 'event' || input.ref !== undefined || input.attachments?.length || !this.kinds.has(input.speakerId)) return input
     let workDir: string
     try { workDir = this.options.workDir() } catch { return input }
-    const links = linkedGroupFiles(input.text, workDir)
-    if (!links.length) return input
+    const missing: string[] = []
+    const links = linkedGroupFiles(input.text, workDir, input.workOrderId && this.options.archiveFiles ? missing : undefined)
+    if (!links.length) return missing.length ? {...input, deliveryIssues:missing} : input
     if (input.memberCallId) this.markFiles(links.map(file => file.path), input.memoryRefs ?? [], this.sourcesOf(input.memberCallId))
     if (!this.options.archiveFiles) return {...input, attachments: links}
     const trigger = input.replyTo
@@ -815,7 +817,9 @@ export class GroupEngine {
     const materials = input.memberCallId && trigger !== undefined && this.ledger.hasInputs
       ? this.inputsFor(input.speakerId, input.workOrderId, trigger, this.ledger.all().filter(line => line.seq <= visibleThrough)).materials : {}
     const images = new Set([...materials.inputAttachments ?? [], ...materials.readAttachments ?? []].filter(file => file.kind === 'image').map(file => file.id))
-    return {...input, ...this.options.archiveFiles(links, workDir, input, images)}
+    const archived = this.options.archiveFiles(links, workDir, input, images)
+    const issues = [...archived.deliveryIssues ?? [], ...missing].slice(0, 12)
+    return {...input, ...archived, ...issues.length && {deliveryIssues:issues}}
   }
 
   /** 盖章：用到记忆的群行在产物表里登记（④ 按产物 ID 查回）。 */
