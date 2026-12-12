@@ -5,7 +5,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import type {V2Delegation} from '../src/core/workspace-v2.ts'
 import type {HostContext, SubagentResult} from '../src/dsh/ports.ts'
 import type {GroupLine} from '../src/dsh/workspace-group-ledger.ts'
-import {nativeTurn, WorkspaceReportChecks} from '../src/dsh/workspace-native-report.ts'
+import {nativeTurn, WorkspaceReportChecks, requestedReview} from '../src/dsh/workspace-native-report.ts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -113,4 +113,39 @@ describe('工单独立核查', () => {
     expect(await checks.collect(input)).toBeUndefined()
     expect(f.calls).toEqual([])
   })
+})
+
+it('独立核实明确交办后，不能把空交付当成已验收', async () => {
+  const f = fixture()
+  expect((await f.open().collect({...f.input,files:[]}))?.blocked).toContain('文件')
+  expect(f.calls).toHaveLength(0)
+})
+
+it('按顺序解释主人核查要求，不让另一句否定、引用或示例扩大权限', () => {
+  expect(requestedReview('请另两位成员独立核查，不要重复发布。')).toBe(true)
+  expect(requestedReview('请两名同事独立复核。取消独立核查。')).toBe(false)
+  expect(requestedReview('要求：请两人独立核实。')).toBe(true)
+  expect(requestedReview('示例：请两人独立核实。')).toBe(false)
+  expect(requestedReview('是否请两人独立核实？')).toBe(false)
+})
+
+it('核查中撤回授权后不再允许模型进入下一步，迟到结果不写入', async () => {
+  const f = fixture()
+  const hooks = new Map<string,Function>()
+  const ctx = {...f.ctx,on:(key:string,callback:Function) => {hooks.set(key,callback); return () => hooks.delete(key)}} as HostContext
+  const service = new WorkspaceReportChecks(ctx)
+  let allowed = true
+  const pending = service.collect({...f.input,current:()=>allowed})
+  await vi.waitFor(()=>expect(f.calls).toHaveLength(2))
+  const agent = {id:f.calls[0]!.childId,ctx:{tools:{restrict:vi.fn()}}}
+  hooks.get('agent/created')!({agent})
+  const next = vi.fn(async () => {allowed = false; return {kind:'continue'}})
+  expect(await hooks.get('agent/pre-step')!({agent},next)).toEqual({kind:'reject'})
+  expect(await hooks.get('agent/pre-step')!({agent},next)).toEqual({kind:'reject'})
+  expect(next).toHaveBeenCalledOnce()
+  f.finish(0,'撤权后返回的材料')
+  f.finish(1,'撤权后返回的材料')
+  expect((await pending)?.blocked).toBeTruthy()
+  expect(readFileSync(join(f.dir,readdirSync(f.dir)[0]!),'utf8')).not.toContain('撤权后返回的材料')
+  service.dispose()
 })

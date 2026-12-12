@@ -58,12 +58,23 @@ interface ReportInput {
 interface ReportReceipt { record: string; blocked?: string }
 const prefix = 'chief-workspace-check-'
 const plain = (text: string) => redactSecrets(text).replace(/[\r\n]+/g, ' ').replace(/[@<>\[\]`]/g, ' ').slice(0, 500)
-const requested = (text: string) => text.split(/[。；\n]/).some(clause =>
-  !/无需|不必|不用|不要|取消|不要求|不需要|例如|如果|比如|可以不/.test(clause) && /(?:两|二|2)(?:位|名|人|个|项|组).{0,16}独立(?:核查|核实|复核|审查)/.test(clause))
+// Apply the owner's instructions in order. A later cancellation supersedes
+// consent, while an ordinary revision does not silently change it.
+export function requestedReview(words: string) {
+  let required = false
+  for (const clause of words.split(/[。，,；;\n]/)) {
+    if (/例如|比如|示例|如果|是否|[?？]/.test(clause)) continue
+    if (!/独立(?:核查|核实|复核|审查)/.test(clause)) continue
+    if (/无需|不必|不用|不要|取消|不要求|不需要|可以不|停止|撤销/.test(clause)) required = false
+    else if (/(?:两|二|2)(?:位|名|人|个|项|组).{0,16}独立(?:核查|核实|复核|审查)/.test(clause)) required = true
+  }
+  return required
+}
 
 /** Called only on the existing delivery path, after the host has checked the archived versions and permissions. */
 export class WorkspaceReportChecks {
-  private readonly active = new Set<string>()
+  private readonly active = new Map<string, () => boolean>()
+  private readonly shutdown = new AbortController()
   private readonly restricted = new WeakSet<Agent>()
   private readonly running = new Map<string, Promise<RoomCheck>>()
   private readonly release: (() => void)[] = []
@@ -79,15 +90,19 @@ export class WorkspaceReportChecks {
     })
     const step = ctx.on?.('agent/pre-step', async ({agent}, next) => {
       if (!agent.id.startsWith(prefix)) return next()
-      if (!this.active.has(agent.id) || !this.restricted.has(agent)) return {kind:'reject'}
+      if (!this.active.get(agent.id)?.() || !this.restricted.has(agent)) return {kind:'reject'}
       const decision = await next()
-      return this.active.has(agent.id) ? decision : {kind:'reject'}
+      return this.active.get(agent.id)?.() ? decision : {kind:'reject'}
     }, {prepend:true})
     this.enabled = !!guard && !!attach && !!step
     for (const off of [guard, attach, step]) if (off) this.release.push(off)
   }
 
-  dispose() { for (const off of this.release) off() }
+  dispose() {
+    this.shutdown.abort()
+    this.active.clear()
+    for (const off of this.release) off()
+  }
 
   private async changes(turn: NativeTurn, path: string, signal: AbortSignal) {
     const missing = '改动证据缺失'
@@ -109,7 +124,8 @@ export class WorkspaceReportChecks {
     const {order, refs, files, traceId, signal} = input
     const mode = reportMode(order.workspaceId)
     // Observation records native coordinates beside the original group reply only.
-    if (mode !== 'check' || !files.length) return
+    if (mode !== 'check') return
+    if (!files.length) return requestedReview(input.words) ? {record:'',blocked:'缺少可核查的归档文件，请补交文件后再独立核实。'} : undefined
     const revoked = {record:'', blocked:'工单或材料授权已变化，请重新核对。'}
     if (!input.current() || signal.aborted) return revoked
     const records = ['**执行依据** · 工单 ' + order.id + ' · 第 ' + order.generation + ' 版 · 会话分支 ' + traceId]
@@ -138,7 +154,7 @@ export class WorkspaceReportChecks {
     }
     const record = records.join('\n')
     if (!input.current() || signal.aborted) return revoked
-    if (!requested(input.words)) return {record}
+    if (!requestedReview(input.words)) return {record}
     if (!eligible || !parentId) return {record, blocked:'部分材料缺少本轮来源或涉及个人记忆和经验，请人工核查。'}
     const source = receiptId(order.workspaceId, order.sessionId, order.id, traceId, String(order.generation), ...sources)
     const material = files.map(file => file.id + ' ' + file.label + '（已归档配图 ' + (file.media?.length ?? 0) + ' 张）\n' + file.content).join('\n')
@@ -186,7 +202,7 @@ export class WorkspaceReportChecks {
     }
     if (parent?.id !== request.caller) throw Error('原生会话不可用')
     const timeout = AbortSignal.timeout(90_000)
-    const signal = AbortSignal.any([input.signal, timeout])
+    const signal = AbortSignal.any([input.signal, timeout, this.shutdown.signal])
     do {
       signal.throwIfAborted()
       if (!input.current()) throw Error('材料授权已变化')
@@ -195,7 +211,7 @@ export class WorkspaceReportChecks {
       for (const branch of check.branches) if (branch.status === 'pending') branch.childId = prefix + branch.childId
       attempts.push(check)
       save(check)
-      for (const branch of check.branches) if (branch.status === 'pending') this.active.add(branch.childId)
+      for (const branch of check.branches) if (branch.status === 'pending') this.active.set(branch.childId,() => !signal.aborted && input.current())
       try {
         await runChecks(this.ctx, parent, check, request.prompts, signal, result => {
           if (signal.aborted || !this.active.delete(result.childId) || !input.current()) return

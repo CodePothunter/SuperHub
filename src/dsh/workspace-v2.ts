@@ -15,6 +15,7 @@ import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEng
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
 import {latestFinal} from './workspace-revision.ts'
+import { reportMode, requestedReview } from './workspace-native-report.ts'
 import { checkDelivery, deliveryPreview } from './workspace-delivery-check.ts'
 import { GROUP_RESULTS_DIR, keepGroupFile, readGroupFile, readKeptGroupFile } from './workspace-group-files.ts'
 import { INITIAL_WORKSPACE_TRACE, type WorkspaceDialogueEdit } from './workspace-dialogue-trace.ts'
@@ -1199,6 +1200,23 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     return order.promise
   }
 
+  // Only the owner's actual words on this order can authorize an independent
+  // review. Member text, model rewrites and connector supplements are evidence.
+  function reportWords(order: V2Delegation, engine: GroupEngine) {
+    if (reportMode(order.workspaceId) !== 'check') return ''
+    const words = [store.ownerReportWords(order)]
+    for (const row of engine.ledger.all()) {
+      if (row.workOrderId !== order.id || row.kind !== 'message') continue
+      if (row.speakerId === OWNER_ID && row.requestId) words.push(row.text)
+      else if (row.speakerId === LIAISON_MEMBER_ID && row.ref && row.quote && store.ownerSupplement(row.ref)) words.push(row.quote.text)
+    }
+    return words.join('\n')
+  }
+
+  function reviewVersion(order: V2Delegation, engine: GroupEngine, files: {id:string; version:string}[]) {
+    return workspaceFingerprint([order.id, order.generation, engine.traceId ?? INITIAL_WORKSPACE_TRACE, files.map(f => [f.id,f.version])])
+  }
+
   function deliveryEvidence(session: V2Session, engine: GroupEngine, order: V2Delegation, trigger: number, decision: EngagementDecision) {
     const cited = new Set(decision.evidenceSeqs)
     const visible = engine.projectLiaisonHistory(engine.ledger.all(), trigger, order.id)
@@ -1335,19 +1353,25 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const modelAsk = decision.kind === 'ask' ? decision : undefined
       const selected = new Set(engine.members().map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
-      if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && !pending.length) {
+      delete decision.nativeReview
+      if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && pending.every(row => row.id === answered?.id)) {
         const {issues, refs, files} = deliveryEvidence(session, engine, order, triggerSeq, decision)
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
-        if (!issues.length && files.length && review) {
-          const current = () => !disposed && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() &&
+        const words = reportWords(order,engine)
+        const required = requestedReview(words)
+        if (!issues.length && required && (!files.length || !review || !reportChecks)) {
+          decision = {kind:'ask', text: !files.length ? '缺少可独立核查的归档文件，请补交文件或人工核对。' :
+            '独立核查不可用，已保留原始交付。请人工核对或重新安排。'}
+        } else if (!issues.length && files.length && review) {
+          const current = () => !disposed && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() && reportWords(order,engine) === words &&
             engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) && memoryReadable(readRefs, liaisonReader(session.workspaceId))
           const proof = await reportChecks?.collect({dir:groups!.paths(session).dir, traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
-            order, refs, files, words:order.generation === 1 ? original || order.promise : order.promise, signal:reviews.signal, current})
+            order, refs, files, words, signal:reviews.signal, current})
           if (!current()) return
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
-          if (proof?.blocked) decision = {kind:'ask', text:proof.blocked}
+          if (proof?.blocked || required && !proof) decision = {kind:'ask', text:proof?.blocked ?? '独立核查未完成，请人工核对。'}
           else try {
             if (proof) {
               material.unshift(deliveryPreview(proof.record, 2200))
@@ -1356,6 +1380,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
             const verdict = await review({title:order.title, promise:order.promise, original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
               results:deliveryPreview(material.join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
             if (verdict.verdict === 'gap') issues.push(...verdict.gaps)
+            else if (required && proof) decision.nativeReview = reviewVersion(order,engine,files)
           } catch {
             decision = {kind:'ask', text:'已收到文件，但内容核查未完成。请决定是否重试或自行核对。'}
           }
@@ -1461,6 +1486,9 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       const id = workspaceFingerprint([scope, session.id, order.id, order.generation, checkpoint, ...traceId === INITIAL_WORKSPACE_TRACE ? [] : [traceId]])
       const {refs, inheritedRows, files, issues} = deliveryEvidence(session, engine, order, triggerSeq, decision)
       // A durable decision may be replayed after a restart or after access to the evidence was revoked.
+      if (final && requestedReview(reportWords(order,engine)) && decision.nativeReview !== reviewVersion(order,engine,files)) {
+        issues.push('当前版本缺少独立核查依据，请重新核查或人工确认。')
+      }
       if (final && issues.length) {
         const reason = '交付待补齐：' + issues.slice(0, 8).join('；')
         stalled(session.workspaceId, order.id, job.id, reason)
@@ -3093,7 +3121,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
       // The session's issue and the delegation's stored reason are the user-facing failure record.
     })
   }
-  async function follow(sourceId:string, text:string, workspaceId:string, workOrderId:string, handoff?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[]) {
+  async function follow(sourceId:string, text:string, workspaceId:string, workOrderId:string, handoff?: string, refs?: ChatInputAttachment[], reporting?: EngagementReporting, memoryRefs?: readonly MemoryRef[], ownerWords?:true) {
     current()
     if (refs?.length) inputAttachments?.assertReferenceScope?.(workspaceId,refs)
     if (memoryRefs?.length && !ordersMemory()) return workspaceError(409, '这一轮用到了主人的个人记忆，补充里不能带上，请主人在新对话里重新说一次。')
@@ -3103,7 +3131,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
     if (plan.handoff) handoff = undefined
     if (roster(session)) {
       const nextReporting = reporting ?? (coordinate && !delegation.reporting ? 'each' : undefined)
-      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note)
+      const state = store.groupFollow(sourceId, text, workspaceId, workOrderId, handoff, refs, nextReporting, plan.refs, plan.note, undefined, ownerWords)
       if (store.delegation(workspaceId, workOrderId).generation !== delegation.generation) groups?.loaded(session.id)?.stopOrder(workOrderId, '主人更新了工单约定，按新约定继续。')
       void postGroupStarts(session.id)
       return {workspace:store.workspace(workspaceId), delegation, session, state, ...plan.note && {memoryRedraft: {receiver: plan.note.receiver}}}
