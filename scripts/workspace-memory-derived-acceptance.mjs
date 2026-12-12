@@ -23,6 +23,8 @@
  * 结束时宿主、临时脑、替身目录和记录文件全部删除（CHIEF_KEEP_ACCEPTANCE=1 时保留现场）。
  */
 import assert from 'node:assert/strict'
+import {verifyToolRefusal} from './verify-tool-refusal.mjs'
+import {MEMORY_HANDOFF_REFUSAL} from '../src/core/personal-memory.ts'
 import { randomInt, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -69,7 +71,7 @@ async function boot() {
   const cli = recordedProviders()
   let host
   try {
-    host = await acceptanceHost({probe: 'workspace-memory-probe.mjs', model: args.model, mobile: !!browserPath,
+    host = await acceptanceHost({probe: 'workspace-memory-probe.mjs', model: fake ? undefined : args.model, mobile: !!browserPath,
       extraEnv: {PATH: cli.path + delimiter + process.env.PATH, ...fake && {CHIEF_MEMORY_PROBE_FAKE: '1'}}})
   } catch (error) { cli.dispose(); throw Object.assign(error, {incomplete: true}) }
   let scope
@@ -359,7 +361,7 @@ async function derived(run) {
       judgeMember('关掉开关后的道医', '道医', inOrder.requests, inOrder.answer, mark)
       const before = (await h.get('/v2/workspaces/' + dev.id)).orders.length
       const refused = await privateTurn(h, '在研发区开工单（第二次），让规划师按我上次说的那本字帖的状态安排练字时间。')
-      if (fake) assert.ok(refused.requests.some(row => row.reply.includes('已经用到主人的个人记忆')), '带记忆的交办没有被拒')
+      if (fake) verifyToolRefusal(refused, 'memtest-derived-assign-二', 'chief_workspace', MEMORY_HANDOFF_REFUSAL)
       assert.equal((await h.get('/v2/workspaces/' + dev.id)).orders.length, before, '关掉开关后仍建了带记忆的工单')
       const plain = await group(h, health, '关后回放')
       await groupTurn(h, plain, '道医', '@道医 我上次说的那本叫什么？')

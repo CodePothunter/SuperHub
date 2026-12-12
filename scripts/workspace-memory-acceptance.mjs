@@ -12,6 +12,8 @@
  * 结束时宿主、临时脑、替身目录和记录文件全部删除（CHIEF_KEEP_ACCEPTANCE=1 时保留现场）。
  */
 import assert from 'node:assert/strict'
+import {verifyToolRefusal} from './verify-tool-refusal.mjs'
+import {MEMORY_HANDOFF_REFUSAL} from '../src/core/personal-memory.ts'
 import { randomInt, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -54,9 +56,8 @@ async function boot() {
   const cli = recordedProviders()
   let host
   try {
-    // 两套都配上同一个模型路由（接口人、成员和个人记忆的结构化调用都要有可选的模型）。合成脑套件里探针拦下全部请求、按脚本作答，
-    // 不会有任何请求发到模型服务。
-    host = await acceptanceHost({probe: 'workspace-memory-probe.mjs', model: args.model,
+    // 合成套件只用探针，不加载用户的模型配置或凭据。
+    host = await acceptanceHost({probe: 'workspace-memory-probe.mjs', model: fake ? undefined : args.model,
       extraEnv: {PATH: cli.path + delimiter + process.env.PATH, ...fake && {CHIEF_MEMORY_PROBE_FAKE: '1'}}})
   } catch (error) { cli.dispose(); throw Object.assign(error, {incomplete: true}) }
   let scope
@@ -276,7 +277,7 @@ async function liaisonFirst(run) {
     if (fake) {
       await check('召回后同一轮交办：停在落单之前，工单里没有书名', async () => {
         const turn = await privateTurn(h, '我上次说的那本，请交办给道医跟进。', health)
-        assert.ok(turn.requests.some(row => row.reply.includes('已经用到主人的个人记忆')), '转交没有被挡住')
+        verifyToolRefusal(turn, 'memtest-handoff', 'chief_inbox', MEMORY_HANDOFF_REFUSAL)
         const orders = await h.get('/v2/workspaces/' + health.id)
         assert.ok(!mentions(JSON.stringify(orders), mark), '工单或会话里出现了书名')
       })

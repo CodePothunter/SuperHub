@@ -134,7 +134,7 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
     const token = await until(() => {
       if (child.exitCode !== null) throw Error(`隔离 DSH 启动失败（${child.exitCode}）`)
       return [...log.matchAll(/[?&]token=([A-Za-z0-9_-]+)/g)].at(-1)?.[1]
-    }, '隔离宿主登录地址')
+    }, '隔离宿主登录地址', 90_000)
     const response = await fetch(base + '/?token=' + token, { redirect: 'manual' })
     cookie = response.headers.getSetCookie().map(row => row.split(';')[0]).join('; ')
     assert.ok(cookie)

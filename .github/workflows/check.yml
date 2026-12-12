@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,8 +12,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -21,4 +25,33 @@ jobs:
           version: '11.25.0'
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - name: Verify private and standard file permissions
+        run: |
+          (umask 077 && pnpm test test/acceptance-traces.test.ts)
+          (umask 022 && pnpm test test/acceptance-traces.test.ts)
       - run: node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
+      - name: Install the pinned DSH and pack the checked build once
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/dsh" --no-fund --no-audit "@deepseek-ai/dsh@$(node -p "require('./package.json').engines.dsh")"
+          echo "$RUNNER_TEMP/dsh/bin" >> "$GITHUB_PATH"
+          pkg=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
+          test -s "$RUNNER_TEMP/$pkg"
+          echo "CHIEF_ACCEPTANCE_PACKAGE=$RUNNER_TEMP/$pkg" >> "$GITHUB_ENV"
+      - name: Packaged plugin on DSH Web
+        run: node scripts/packaged-check.mjs pr
+      - name: Prepare Chromium for release verification
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --no-fund --no-audit playwright@1.62.1
+          echo "CHIEF_PLAYWRIGHT_PATH=$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Release verification on the same package
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          status=0
+          for suite in rooms memory connectors; do
+            node scripts/packaged-check.mjs "$suite" || status=1
+          done
+          exit "$status"

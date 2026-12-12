@@ -206,6 +206,7 @@ describe('cleanup-acceptance-traces', () => {
 
   it('deletes our test threads (archived ones too), removes Claude test directories, and drops only temporary trust entries', () => {
     const env = environment()
+    const originalMode = mode(join(env.codexHome, 'config.toml'))
     const {status, out} = run(env, '--apply')
     expect(out).toContain('清理完成')
     expect(status).toBe(0)
@@ -231,7 +232,7 @@ describe('cleanup-acceptance-traces', () => {
     expect(bak).toMatch(/^config\.toml\.bak-\d{8}T\d{6}Z$/)
     expect(readFileSync(join(env.codexHome, bak), 'utf8')).toBe(env.config)
     expect(mode(join(env.codexHome, bak))).toBe(0o600)
-    expect(mode(join(env.codexHome, 'config.toml'))).toBe(0o644)
+    expect(mode(join(env.codexHome, 'config.toml'))).toBe(originalMode)
     expect(readFileSync(join(env.codexHome, 'config.toml'), 'utf8')).toBe([
       '# owner settings',
       'model = "gpt-6.2-sol"',

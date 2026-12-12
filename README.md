@@ -30,10 +30,10 @@ SuperHub 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ### 1. 安装 SuperHub
 
-从发布页下载 `SuperHub-0.8.9.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
+从发布页下载 `SuperHub-0.8.10.tgz`。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[下载最新版](https://github.com/CodePothunter/SuperHub/releases/latest)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.9.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.10.tgz
 dsh web
 ```
 
@@ -293,6 +293,7 @@ pnpm smoke
 - [src/client](src/client) 与 [src/mobile](src/mobile) 包含桌面和手机页面。
 - [site](site) 包含独立静态落地页和通用演示素材。
 - [注意力设计](docs/attention.md) · [后台模型](docs/models.md) · [CI 回归入口](.github/workflows/check.yml)
+- [打包插件与发布前验收](docs/packaged-check.md)
 
 ## 许可
 
