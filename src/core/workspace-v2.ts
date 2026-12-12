@@ -325,8 +325,8 @@ export interface V2WorkspaceView {
 export interface V2SessionView extends V2Transcript { scope: string; session: V2Session; portraits?: SpeakerPortraits; observedAt?: number }
 
 /** Tier for commands of one work order: ask the owner, let a reviewer decide, or run everything (default). */
-export type V2CodingPermission = 'ask' | 'approve-for-me' | 'full-access'
-export const CODING_PERMISSIONS: readonly V2CodingPermission[] = ['ask', 'approve-for-me', 'full-access']
+export type V2CodingPermission = 'read-only' | 'ask' | 'approve-for-me' | 'full-access'
+export const CODING_PERMISSIONS: readonly V2CodingPermission[] = ['ask', 'approve-for-me', 'full-access', 'read-only']
 export const codingPermission = (order: Pick<V2Delegation, 'permission'> | undefined): V2CodingPermission => order?.permission ?? 'full-access'
 export type V2CommandDecision = 'auto' | 'allowed' | 'rejected' | 'expired' | 'reviewer-allowed' | 'reviewer-denied' | 'gate-unavailable'
 

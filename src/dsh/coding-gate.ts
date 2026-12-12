@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { classifyToolCall, commandBody, type CodingRisk } from '../core/coding-risk.ts'
 import { redactSecrets } from '../core/redact.ts'
+import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { codingPermission, type V2CodingPermission, type V2CommandDecision, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { PendingCommand } from './approvals.ts'
 import type { ApprovalOutcome, Llm, Logger, ModelSelection } from './ports.ts'
@@ -12,10 +13,11 @@ import type { GateLine } from './workspace-command-log.ts'
 import { commandText, toolUseText, type CodingTool } from './workspace-v2-coding.ts'
 
 /**
- * SuperHub command gate for coding sessions that run as the owner (full access, no sandbox). Every tool use asks
+ * SuperHub command gate for coding sessions that run as the owner. Every tool use asks
  * through a PreToolUse hook (`lib/coding-gate-hook.js`) over a private unix socket. The gate reads the work order's
  * current tier on every request, so a change takes effect from the next command:
  *
+ * - read-only: only bounded reader tools, regardless of risk classification;
  * - normal risk, or tier `full-access`: allow (`auto`);
  * - high risk + `ask`: the owner decides through the command approval window;
  * - high risk + `approve-for-me`: a one-shot model review decides; when it is unavailable, times out or answers
@@ -89,6 +91,8 @@ export interface CodingGateOptions {
   node?: string
 }
 export interface GateLease {
+  /** Restrictions are monotonic within a launch, even if the owner expands the order for the next turn. */
+  readonly readOnly?: boolean
   env: Record<string, string>
   /** Tool arguments that install the hook. */
   args: string[]
@@ -106,7 +110,7 @@ export interface GateLease {
 const ASKED_LIMIT = 4000
 /** One hook question not yet matched by a run: the asked text and its body without one shell wrapper. */
 interface Asked { text: string; body: string }
-interface OpenTurn { turn: GateTurn; record: (line: GateLine) => void; controller: AbortController; asked: Asked[]; asks: number; observer?: GateObserver }
+interface OpenTurn { restricted: boolean; turn: GateTurn; record: (line: GateLine) => void; controller: AbortController; asked: Asked[]; asks: number; observer?: GateObserver }
 const spaced = (text: string) => text.replace(/\s+/g, ' ').trim()
 const bodyOf = (text: string) => { try { return commandBody(text) } catch { return spaced(text) } }
 /**
@@ -236,11 +240,18 @@ export class CodingGate {
     if (this.disposed) throw new Error('SuperHub 命令把关服务已停止。')
     if (turn.tool !== 'dsh' && (!isAbsolute(this.options.hookScript) || !existsSync(this.options.hookScript))) throw new Error('SuperHub 命令把关钩子缺失，未启动编程工具。')
     const token = randomBytes(24).toString('base64url')
-    const entry: OpenTurn = {turn, record: write, controller: new AbortController(), asked: [], asks: 0, ...(observer && {observer})}
+    const entry: OpenTurn = {restricted:false, turn, record: write, controller: new AbortController(), asked: [], asks: 0, ...(observer && {observer})}
+    const restricted = () => {
+      if (!turn.orderId) return false
+      try { return entry.restricted ||= codingPermission(this.options.order(turn.workspaceId, turn.orderId)) === 'read-only' }
+      catch { return entry.restricted = true }
+    }
+    restricted()
     this.turns.set(token, entry)
     const command = shellQuote(this.options.node ?? process.execPath) + ' ' + shellQuote(this.options.hookScript)
     return {
-      env: turn.tool === 'dsh' ? {} : {[GATE_SOCKET_ENV]: this.socketPath, [GATE_TOKEN_ENV]: token, [GATE_DEADLINE_ENV]: String(this.approvalMs + HOOK_SLACK_MS)},
+      get readOnly() { return restricted() },
+      env: turn.tool === 'dsh' ? {} : {[GATE_SOCKET_ENV]: this.socketPath, [GATE_TOKEN_ENV]: token, [GATE_DEADLINE_ENV]: String(this.approvalMs + HOOK_SLACK_MS), ...turn.orderId && {SUPERHUB_GATE_REQUIRE_ORDER:'1'}},
       args: turn.tool === 'dsh' ? [] : hookArguments(turn.tool, command, Math.ceil(this.approvalMs / 1000) + TOOL_SLACK_SECONDS),
       asked: reported => takeAsked(entry.asked, reported),
       heard: () => entry.asks > 0,
@@ -288,14 +299,26 @@ export class CodingGate {
       } catch (error) { this.options.logger?.warn('命令把关记录写入失败：%s', String(error)) }
       return {decision: allow ? 'allow' : 'deny', reason: toTool}
     }
-    const refuseExecution = () => {
+    const refuseExecution = (recheck = true) => {
       const reason = this.options.executionRefusal?.(turn)
       if (reason) return finish('rejected', 'gate', reason, 'SuperHub：' + reason + '，本次工具调用没有执行。' + carryOn)
+      // Re-read after a reviewer or owner decision. A pending approval cannot restore withdrawn access.
+      if (orderIssue) return finish('gate-unavailable', 'gate', orderIssue, 'SuperHub 把关服务' + orderIssue + '，本次工具调用没有执行。' + carryOn)
+      if (turn.orderId) {
+        try {
+          const current = recheck ? codingPermission(this.options.order(turn.workspaceId, turn.orderId)) : tier
+          if (current === 'read-only') entry.restricted = true
+          if (entry.restricted) {
+            tier = 'read-only'
+            const reader = turn.tool === 'claude-code' ? ['Read','Glob','Grep'] : ['read_file','list_dir','grep_files']
+            if (!reader.includes(toolName)) return finish('rejected', 'policy', READ_ONLY_SCOPE, READ_ONLY_SCOPE)
+          } else if (current !== tier) return finish('rejected','policy','审批期间命令档位已变化','工单权限已变化，请按当前权限重新提交。')
+        } catch { return finish('gate-unavailable','gate','工单不可用','工单不可用，工具未执行。') }
+      }
     }
-    const refused = refuseExecution()
+    const refused = refuseExecution(false)
     if (refused) return refused
     if (risk.risk === 'normal') return finish('auto', 'policy', risk.reason, 'SuperHub：普通命令，直接执行。')
-    if (orderIssue) return finish('gate-unavailable', 'gate', orderIssue, 'SuperHub 把关服务' + orderIssue + '，高危命令（' + risk.reason + '）没有执行。' + carryOn)
     if (tier === 'full-access') return finish('auto', 'policy', '完全访问：' + risk.reason, 'SuperHub：完全访问档，直接执行并留痕。')
     if (shown.length > APPROVAL_COMMAND_LIMIT) {
       return finish('rejected', 'gate', '命令超过 ' + APPROVAL_COMMAND_LIMIT + ' 字，无法完整交给主人或审查判断',

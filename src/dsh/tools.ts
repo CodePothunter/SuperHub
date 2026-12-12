@@ -1,3 +1,4 @@
+import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 /**
  * 聊天里的工具（手机上用 dsh-go 聊天也能用）：
  *   chief_inbox   投递一件事给幕僚团
@@ -737,7 +738,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         offset: { type: 'integer', minimum:0, description:'list_orders 或 list_sessions 继续读取时使用上一次返回的 nextOffset。' },
         executor: { type: 'string', enum: ['dsh', 'codex', 'claude-code'], description: '已废弃，不用填：工单在工作区群聊里办，由接口人在群里按分工 @ 幕僚，填了也会被忽略。' },
         handoff: { type: 'string', maxLength: HANDOFF_LIMIT, description: '可选的接口人转交说明，用自己的话讲清工作、问题或注意事项。不要照抄主人原话，宿主会自动附上可核对的引用。' },
-        permission: { type: 'string', enum: ['ask', 'approve-for-me', 'full-access'], description: 'assign 可选，这张工单的命令档位：群里成员（Codex、Claude Code 或 DSH 幕僚）为它执行高危命令时怎么把关。只在主人本轮明确要求“先问我”时填 ask（删除、推送、安装等高危命令逐条请主人批准），明确要求“替我把关”或“代为批准”时填 approve-for-me（由自动审查按工单目标代为决定）；省略即完全访问。' },
+        permission: { type: 'string', enum: ['read-only', 'ask', 'approve-for-me', 'full-access'], description: 'assign 可选，这张工单的命令档位：群里成员（Codex、Claude Code 或 DSH 幕僚）为它执行高危命令时怎么把关。只读评审填 read-only。只在主人本轮明确要求“先问我”时填 ask（删除、推送、安装等高危命令逐条请主人批准），明确要求“替我把关”或“代为批准”时填 approve-for-me（由自动审查按工单目标代为决定）；省略即完全访问。' },
         goal: { type: 'string', maxLength: 4000, description: 'create 或 update_workspace 使用主人给出的目标。update_workspace 留空字符串时须有 clear_goal_quote。' },
       } },
       output: workspaceOutput,
@@ -1117,7 +1118,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           const currentSession = focus && focus.workspace.id === selected ? focus.session?.id : undefined
           const brief = ownerOnlyHandoff.has(args) && !args.promise ? undefined
             : {title:str(args.title),promise:str(args.promise),sessionTitle:str(args.session_title)}
-          if (args.permission !== undefined && args.permission !== 'ask' && args.permission !== 'approve-for-me' && args.permission !== 'full-access') throw new Error('命令档位只能是 ask、approve-for-me 或 full-access。')
+          if (args.permission !== undefined && args.permission !== 'read-only' && args.permission !== 'ask' && args.permission !== 'approve-for-me' && args.permission !== 'full-access') throw new Error('命令档位只能是 read-only、ask、approve-for-me 或 full-access。')
           const orderMode = args.order_mode ?? 'explicit'
           const authorizationQuote = str(args.order_quote)
           if (orderMode !== 'explicit' && orderMode !== 'fallback') throw new Error('请选择主人明确要单，或只把工单用作已获允许的备用方式。')
@@ -1156,7 +1157,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
               workspaceActionOrigin, ...(tier && {permission:tier}),
               ...(place?.path && {directory:{source:place.source,path:place.path}}),
               message:'已在工作区群聊「' + session.title + '」登记工单。' + (named ? '交办将指定 @' + named.name + '。' : '接口人会在群里按分工 @ 幕僚。')
-                + (tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
+                + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '')
                 + (place?.path ? '群里的成员在' + DIRECTORY_SOURCE_LABEL[place.source] + '目录 ' + place.path + ' 干活。' : '') + '可打开工单查看群聊、进展与成果。'
                 + '主人接着对这张单补充或改要求时（中间又交办了别的事也一样），用 follow_order，work_order_id 为本回执的 order.id。'
                 + memoryRedraftMessage(memoryRedraft) }
@@ -1167,7 +1168,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             : '本单在 SuperHub 工作目录运行；工作区未绑定项目目录。'
           return { workspace: {id:workspace.id,name:workspace.name}, order, delegation:order, workspaceActionOrigin,
             executor:session.executor, ...(tier && {permission:tier}), ...(place?.path && {directory:{source:place.source,path:place.path}}),
-            message:'接口人已接手。' + (tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
+            message:'接口人已接手。' + (tier === 'read-only' ? READ_ONLY_SCOPE : tier === 'ask' ? '高危命令会逐条请主人批准。' : tier === 'approve-for-me' ? '高危命令由自动审查代为把关。' : '') + where + '可打开工单查看负责会话、进展与成果。'
               + memoryRedraftMessage(memoryRedraft) }
         }
         if (args.action !== 'create') throw new Error('请选择查询工作区或工单、创建工作区、绑定项目目录或接手工单。')

@@ -74,6 +74,13 @@ describe('SuperHub structured intake', () => {
   const understood = (requestId: string, text: string, fields: Partial<LiaisonRequest> = {}): LiaisonRequest =>
     ({ source: { requestId, messageId: `message-${requestId}`, text }, sessionId: 'hq', brief: text, operation: 'read', ...fields })
 
+  it('只读范围在排队时写入，重启后首轮及插话仍然保留', async () => {
+    const f = fixture()
+    const message = input('read-only', '请只读检查，不要改')
+    await f.intake.submit(message, {channel:'chat', sessionId:'hq'})
+    expect(fixture(f.directory).intake.ownerTurnOrigin(message)).toMatchObject({operation:'read'})
+  })
+
   it('records the complete original without interpreting it and links what the liaison registered', async () => {
     const f = fixture()
     const text = '  记一下今天聊到的目标地图，另外让研究员分别比较一下两种协作机制；不要改代码  '

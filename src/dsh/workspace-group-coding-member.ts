@@ -203,8 +203,10 @@ export class CodingMemberRunner implements MemberRunner {
         const seen = resume ? known?.experienceSeen : undefined
         const sent = selection ? experienceDelta(selection, seen) : []
         const prompt = selection ? experiencePrompt(selection, sent) + '\n\n' + body : body
+        const readOnly = lease?.readOnly ?? (!!call.workOrderId && !lease)
         let currentSession: string | undefined, submitting = false
         const current = () => {
+          if (!readOnly && lease?.readOnly) throw new Error('工单已收窄为只读，请按新范围重启本轮。')
           if (!selection || !access) return
           try {
             access.assertExperienceCurrent(selection)
@@ -225,7 +227,7 @@ export class CodingMemberRunner implements MemberRunner {
         }
         return await codingTurn(subprocess, tool, binary, call.group.workDir, prompt, signal, {
           inputAttachments: inputs,
-          launch: { ...tool === 'codex' && this.options.model && { model: this.options.model }, ...resume && { resume }, ...lease && { extraArgs: lease.args },
+          launch: { readOnly, ...tool === 'codex' && this.options.model && { model: this.options.model }, ...resume && { resume }, ...lease && { extraArgs: lease.args },
             name: [call.group.workspaceName, call.group.title, call.member.name].filter(Boolean).join(' · ') },
           ...lease && { env: lease.env },
           ...lease && tool === 'codex' && { gate: lease, ...this.options.trustWaitMs !== undefined && { trustWaitMs: this.options.trustWaitMs } },

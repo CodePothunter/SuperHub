@@ -90,14 +90,14 @@ const pending: V2PendingApproval = {id:'a-1', workspaceId:'space', sessionId:'se
   requestedAt:at, expiresAt:'2026-11-20T08:40:00Z'}
 
 describe('命令档位与审批', () => {
-  it('shows the three tiers with the current one pressed, saves a change and refreshes the order', async () => {
+  it('shows the four tiers with the current one pressed, saves a change and refreshes the order', async () => {
     const posts = writer()
     let refreshed = 0
     const html = renderToStaticMarkup(<OrderPermission base="/v2/workspaces/space" job={job} changed={async () => { refreshed++ }}/>)
     for (const label of ['命令档位', '下一条命令起生效', '请求批准', '代为批准', '完全访问', '所有命令直接执行']) expect(html).toContain(label)
     expect(html).toMatch(/aria-pressed="true"[^>]*>完全访问/)
     const buttons = elements(OrderPermission({base:'/v2/workspaces/space', job, changed:async () => { refreshed++ }})).filter(el => el.type === 'button')
-    expect(buttons.map(button => [text(button.props.children as ReactNode), button.props['aria-pressed']])).toEqual([['请求批准', false], ['代为批准', false], ['完全访问', true]])
+    expect(buttons.map(button => [text(button.props.children as ReactNode), button.props['aria-pressed']])).toEqual([['请求批准', false], ['代为批准', false], ['完全访问', true], ['只读', false]])
     await (buttons[0]!.props.onClick as () => Promise<void>)()
     await vi.waitFor(() => expect(refreshed).toBe(1))
     expect(posts).toEqual([['/v2/workspaces/space/orders/order/permission', {permission:'ask'}]])
@@ -106,7 +106,7 @@ describe('命令档位与审批', () => {
     const asked = renderToStaticMarkup(<OrderPermission base="/v2/workspaces/space" job={{...job, permission:'ask', permissionChangedAt:at}} changed={async () => {}}/>)
     expect(asked).toMatch(/aria-pressed="true"[^>]*>请求批准/)
     expect(asked).toContain('高危命令逐条等你批准')
-    expect(renderToStaticMarkup(<OrderPermission base="/v2/workspaces/space" job={{...job, status:'closed'}} changed={async () => {}}/>).match(/disabled=""/g)).toHaveLength(3)
+    expect(renderToStaticMarkup(<OrderPermission base="/v2/workspaces/space" job={{...job, status:'closed'}} changed={async () => {}}/>).match(/disabled=""/g)).toHaveLength(4)
   })
 
   it('shows the full command, absolute directory, reason and expiry, and posts the owner\'s decision to the order', async () => {

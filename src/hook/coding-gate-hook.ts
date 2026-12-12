@@ -6,11 +6,11 @@
  *
  * - deny: prints `hookSpecificOutput.permissionDecision = "deny"` with a non-empty reason (both tools honour it);
  * - allow: prints nothing and exits 0. Codex 0.170 rejects `permissionDecision: "allow"` as unsupported, and an
- *   empty answer lets both tools run the call in their own (full-access) mode.
+ *   empty answer lets both tools run the call in their configured mode.
  *
  * Codex runs a command when its hook times out or dies, so this script answers `deny` itself at
  * `SUPERHUB_GATE_DEADLINE_MS` (approval window + 30 s), before the tool's own timeout (window + 90 s).
- * When the gate cannot be reached or refuses the token, the shared classifier decides locally:
+ * When the gate cannot be reached or refuses the token, order-bound turns are denied. For unbound discussions:
  * high risk is denied, everything else runs.
  */
 import { connect } from 'node:net'
@@ -48,6 +48,7 @@ function readInput(): Promise<string> {
 }
 
 function local(input: Record<string, unknown>, why: string) {
+  if (process.env.SUPERHUB_GATE_REQUIRE_ORDER === '1') return answer('deny', 'SuperHub 把关服务不可用（' + why + '），无法核对工单权限，本次工具调用没有执行。' + CARRY_ON)
   let high = true, reason = '无法可靠解析的写法'
   try {
     const risk = classifyToolCall(typeof input.tool_name === 'string' ? input.tool_name : 'Bash', input.tool_input)

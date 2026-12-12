@@ -118,6 +118,32 @@ describe('编程成员收到的聊天材料', () => {
   })
 })
 
+describe('只读范围', () => {
+  it.each(['codex','claude-code'] as const)('%s 以只读参数启动并拒绝写入，保留正文回报', async tool => {
+    const t = setup(async (spec, _prompt, {say}) => {
+      const decision = await t.gate.decide({token:spec.env![GATE_TOKEN_ENV],tool_name:'Write',tool_input:{file_path:'input.md'}})
+      if (decision.decision === 'allow') writeFileSync(join(t.dir,'input.md'), '已改')
+      if (tool === 'codex') {
+        say({type:'item.completed',item:{id:'m',type:'agent_message',text:'核查报告'}})
+        say({type:'turn.completed'})
+      } else say({type:'result',subtype:'success',num_turns:1,session_id:'native-1',result:'核查报告'})
+      return 0
+    }, {tier:'read-only', tool})
+    writeFileSync(join(t.dir,'input.md'), '原件')
+    const s = sinkLog()
+    await t.runner.run(t.call('review'), s.sink)
+    await s.done
+    expect(readFileSync(join(t.dir,'input.md'),'utf8')).toBe('原件')
+    expect(s.finished[0]?.text).toContain('核查报告')
+    expect(t.h.calls[0]!.prompt).toContain('只读')
+    if (tool === 'codex') expect(t.h.calls[0]!.thread).toMatchObject({sandbox:'read-only',approvalPolicy:'never'})
+    else {
+      expect(t.h.calls[0]!.spec.argv).not.toContain('bypassPermissions')
+      expect(t.h.calls[0]!.spec.argv).toContain('Read,Glob,Grep')
+    }
+  })
+})
+
 describe('Codex 成员', () => {
   it('首次带身份开新 thread，之后续接收增量和当前交付指引；中途的话与最终回复分开报', async () => {
     let gate!: CodingGate

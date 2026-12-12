@@ -6,6 +6,7 @@ import type { MessageReply } from '../core/message-reply.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
+import { requestsReadOnly } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS, ORDER_ACTIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
 import { isWorkspaceColor, WORKSPACE_COLORS, type WorkspaceColor } from '../core/workspace-colors.ts'
@@ -270,6 +271,7 @@ function recordInterjection(board: Board, mutation: Mutation, session: V2Session
     const d = findDelegation(board, session.workspaceId, workOrderId)
     if (d.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
     if (orderEnded(d) || d.paused) return workspaceError(409, stoppedReason(d))
+    narrowAccess(d, text)
     generation = d.generation
   }
   const receipt: Interjected = {kind: 'interject', hash: mutation.hash, sessionId: session.id, ...(parent && {parent}), workOrderId: workOrderId ?? null,
@@ -763,12 +765,21 @@ export const isRosterGroup = (session: Pick<V2Session, 'engine'>) => session.eng
 export function permissionOf(value: unknown): V2CodingPermission | undefined {
   if (value === undefined) return
   if (typeof value === 'string' && (CODING_PERMISSIONS as readonly string[]).includes(value)) return value as V2CodingPermission
-  return workspaceError(400, '请选择请求批准、代为批准或完全访问')
+  return workspaceError(400, '请选择只读、请求批准、代为批准或完全访问')
+}
+
+function narrowAccess(order: V2Delegation, text: string) {
+  if (order.permission !== 'read-only' && requestsReadOnly(text)) {
+    order.permission = 'read-only'
+    order.permissionChangedAt = now()
+  }
 }
 
 function makeDelegation(workspace: V2Workspace, sessionId: string, body: Body, turns: number, directory?: string): V2Delegation {
   const title = field(body.title, '工单名称', 500)
-  const permission = permissionOf(body.permission)
+  const chosen = permissionOf(body.permission)
+  const permission = [title, body.promise, body.boundary, body.text].some(value => typeof value === 'string' && requestsReadOnly(value))
+    ? 'read-only' : chosen
   return {
     ...(permission && {permission}), ...(directory && {directory}),
     id: randomUUID(), workspaceId: workspace.id, sessionId, title, owner: field(body.owner, '负责人', 160, workspace.owner),
@@ -2386,7 +2397,7 @@ export class WorkspaceV2Store {
         session = newSession(workspace.id,brief.sessionTitle ?? brief.title,executor as V2Executor)
         board.sessions.push(session)
       }
-      const delegation = makeDelegation(workspace, session.id, { title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, ...(permission && {permission}) }, this.turnLimit, directory)
+      const delegation = makeDelegation(workspace, session.id, { text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, ...(permission && {permission}) }, this.turnLimit, directory)
       if (staff) delegation.staffId = staff.id
       delegation.hasOriginal = true
       const originals = board.originals ??= {}
@@ -2429,7 +2440,7 @@ export class WorkspaceV2Store {
       session = rosterSession(workspace.id, brief.sessionTitle ?? brief.title, directory)
       board.sessions.push(session)
     }
-    const delegation = makeDelegation(workspace, session.id, { title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, reporting, ...(permission && {permission}) }, this.turnLimit, directory)
+    const delegation = makeDelegation(workspace, session.id, { text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, reporting, ...(permission && {permission}) }, this.turnLimit, directory)
     if (staff) delegation.staffId = staff.id
     delegation.hasOriginal = true
     const originals = board.originals ??= {}
@@ -2521,6 +2532,7 @@ export class WorkspaceV2Store {
       const said = handoff ?? followHandoff(job.title)
       ;(board.liaisonTurns ??= {})[requestId] = {handoff: said}
       const order = findDelegation(board, workspaceId, job.id)
+      narrowAccess(order, text)
       delete order.autoFollowUps
       if (reporting) order.reporting = reporting
       if (order.reporting) beginRevision(board, order, requestId, text, revision ? 'result' : 'follow', revision?.from)
@@ -2538,7 +2550,7 @@ export class WorkspaceV2Store {
    * Owner words in a roster group (`mutation` is the owner's request): recorded before the line is written, so a retry
    * finds the same line instead of saying it twice. Checked like a turn: the session is open, the order can take words.
    */
-  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply, owner?: {text:string; refs?:ChatInputAttachment[]}) {
+  recordGroupSay(mutation: Mutation, session: V2Session, workOrderId?: string, replySource?: MessageReply, owner?: {text:string; refs?:ChatInputAttachment[]; allowRevision?:boolean}) {
     const traceId = this.assertActiveTrace(session, session.traceId)
     if (workOrderId) this.delegation(session.workspaceId, workOrderId)
     const saved = this.receipt(mutation)
@@ -2555,7 +2567,8 @@ export class WorkspaceV2Store {
         const order = findDelegation(board, session.workspaceId, workOrderId)
         if (order.sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话')
         if (orderEnded(order) || order.paused) return workspaceError(409, stoppedReason(order))
-        if (owner && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
+        if (owner) narrowAccess(order, owner.text)
+        if (owner?.allowRevision && order.reporting && beginRevision(board, order, mutation.id, owner.text, 'group')) {
           revision = order.generation
           ;(board.groupStarts ??= []).push({kind:'revision', requestId:mutation.id, workspaceId:session.workspaceId,
             sessionId:session.id, orderId:order.id, generation:revision, handoff:owner.text, inputAttachments:owner.refs, replySource})
@@ -2751,7 +2764,7 @@ export class WorkspaceV2Store {
       writable(board, workspaceId)
       const delegation = findDelegation(board, workspaceId, id)
       if (orderEnded(delegation)) return workspaceError(409, delegation.status === 'done' ? '这张工单已经完成' : '这张工单已经关闭')
-      const to = permissionOf(body.permission) ?? workspaceError(400, '请选择请求批准、代为批准或完全访问')
+      const to = permissionOf(body.permission) ?? workspaceError(400, '请选择只读、请求批准、代为批准或完全访问')
       const from = codingPermission(delegation)
       if (from === to) return { delegation }
       delegation.permission = to
@@ -2853,7 +2866,9 @@ export class WorkspaceV2Store {
       const liaisonTurns = board.liaisonTurns ??= {}
       liaisonTurns[requestId] = {handoff: handoff ?? followHandoff(job.title)}
       // A supplement changes the terms: the liaison may follow up once more.
-      delete findDelegation(board, workspaceId, job.id).autoFollowUps
+      const order = findDelegation(board, workspaceId, job.id)
+      narrowAccess(order, text)
+      delete order.autoFollowUps
       return 'queued' as const
     })
   }

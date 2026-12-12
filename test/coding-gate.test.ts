@@ -60,6 +60,18 @@ describe('命令把关：档位 × 风险', () => {
     expect(t.asked).toHaveLength(0)
     expect(t.lines.map(row => row.decision)).toEqual(['rejected','rejected'])
   })
+  it('只读范围：工具调用优先检查本单范围，等待中的审查不得覆盖已收窄的档位', async () => {
+    const review = Promise.withResolvers<ReviewVerdict>()
+    const t = setup({tier:'approve-for-me', review:async () => review.promise})
+    const pending = t.ask('rm probe.txt')
+    t.state.tier = 'read-only'
+    review.resolve({decision:'allow',reason:'上轮曾授权'})
+    await expect(pending).resolves.toMatchObject({decision:'deny'})
+    await expect(t.ask('ls')).resolves.toMatchObject({decision:'deny'})
+    await expect(t.ask('update', {tool_name:'Edit'})).resolves.toMatchObject({decision:'deny'})
+    expect(t.asked).toHaveLength(0)
+  })
+
   it('普通命令在三档下都直接放行并留痕', async () => {
     for (const tier of [undefined, 'ask', 'approve-for-me', 'full-access'] as const) {
       const review = vi.fn<Reviewer>()
@@ -193,11 +205,11 @@ describe('命令把关：档位 × 风险', () => {
     expect(t.lines.map(line => [line.tier, line.decision])).toEqual([['full-access', 'auto'], ['ask', 'rejected']])
   })
 
-  it('读不到工单档位时高危命令拒绝，普通命令照常执行', async () => {
+  it('只读范围无法核实时普通命令也不能放行', async () => {
     const t = setup({tier: 'full-access', missing: true})
-    await expect(t.ask('ls')).resolves.toMatchObject({decision: 'allow'})
+    await expect(t.ask('ls')).resolves.toMatchObject({decision: 'deny'})
     await expect(t.ask('rm x')).resolves.toMatchObject({decision: 'deny'})
-    expect(t.lines.map(line => line.decision)).toEqual(['auto', 'gate-unavailable'])
+    expect(t.lines.map(line => line.decision)).toEqual(['gate-unavailable', 'gate-unavailable'])
   })
 
   it('会话讨论没有工单，按完全访问处理', async () => {
@@ -272,7 +284,7 @@ describe('把关服务的通道与钩子参数', () => {
     expect(claude[0]).toBe('--settings')
     expect(JSON.parse(claude[1]!)).toEqual({disableAllHooks: false, hooks: {PreToolUse: [{matcher: '*', hooks: [{type: 'command', command, timeout: 1890}]}]}})
     expect(t.lease.args.join(' ')).not.toContain('timeout_secs')
-    expect(Object.keys(t.lease.env).sort()).toEqual([GATE_DEADLINE_ENV, GATE_SOCKET_ENV, GATE_TOKEN_ENV].sort())
+    expect(Object.keys(t.lease.env).sort()).toEqual([GATE_DEADLINE_ENV, GATE_SOCKET_ENV, GATE_TOKEN_ENV, 'SUPERHUB_GATE_REQUIRE_ORDER'].sort())
   })
 
   it('记住本回合问过的每条命令，工具上报的运行逐条核销', async () => {
@@ -372,7 +384,7 @@ describe('钩子脚本', () => {
     expect(denial(result)).toContain('SuperHub 把关服务不可用')
   })
 
-  it('经真实 socket 询问把关服务；凭据作废后按本地规则兜底', async () => {
+  it('经真实 socket 询问把关服务；只读范围在凭据作废后不能降级放行', async () => {
     const t = setup({tier: 'ask'})
     await t.gate.start()
     const env = {...t.lease.env}
@@ -383,7 +395,7 @@ describe('钩子脚本', () => {
     expect(denial((await asked).stdout)).toContain('主人拒绝')
     t.lease.close()
     expect(denial((await runHook(request('rm probe.txt'), env)).stdout)).toMatch(/SuperHub 把关服务不可用（这个回合的把关凭据无效或已作废）/)
-    await expect(runHook(request('ls'), env)).resolves.toEqual({code: 0, stdout: ''})
+    expect(denial((await runHook(request('ls'), env)).stdout)).toContain('无法核对工单')
     expect(t.lines.map(line => line.decision)).toEqual(['auto', 'rejected'])
   })
 
