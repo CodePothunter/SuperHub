@@ -253,6 +253,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       }
       if (evidence.kind === 'delivery' && evidence.version) {
         return workspaceStore.resultNotices().some(row=>row.id === evidence.id && row.workspaceId === workspaceId
+          && !row.supersededBy && !row.incomplete && !row.memoryRefs?.length
+          && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === workspaceStore.traceState(session).active
           && row.sessionId === sessionId && row.orderId === orderId && row.messageId === evidence.messageId && row.version === evidence.version
           && (row.traceId ?? INITIAL_WORKSPACE_TRACE) === (traceId ?? INITIAL_WORKSPACE_TRACE))
       }
@@ -328,6 +330,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         sync: legacySync(personalMemory, legacyPaths(root, brainScope).staff),
         // 名册仍由旧 staff 存储管：已移出、已退役的成员和归档区，与旧选择器一样拒绝。
         admit: query => staffStore.admitExperienceQuery(query),
+        recordChecks: staffStore.recordMappedChecks.bind(staffStore),
         memberActive: (staffId, workspaceId) => staffStore.experienceMemberActive(staffId, workspaceId),
         executor: (workspaceId, staffId) => {
           if (!workspaceId) return undefined

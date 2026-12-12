@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
 import { isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
-import { EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerConfirmedExperience, relevantExperience,
+import { checkApplies, EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerCheckTask, ownerConfirmedExperience, relevantExperience,
   type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
   type ExperienceMemory, type ExperienceQuery, type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection,
 } from '../core/workspace-experience.ts'
@@ -1057,7 +1057,10 @@ export class WorkspaceStaffStore {
       // A derived entry keeps the audience and purpose restrictions of its entire share dependency chain.
       if (!this.permitsDependencyUse(db,memory,query)) continue
       const {id,version,text,workspaceId,staffId,situation,boundary,evidence,domains,taskTypes} = memory
-      entries.push({id,version,text,workspaceId,staffId,situation,boundary,evidence,domains,taskTypes,purpose})
+      const checkTask = workspaceId && memory.source === 'owner' && (!staffId || staffId === query.staffId) && ownerCheckTask(text)
+      const unverified = memory.source === 'suggestion' && !evidence?.some(row => ['artifact','tool','test'].includes(row.kind))
+      entries.push({id,version,text,workspaceId,staffId,situation,boundary,evidence,domains,taskTypes,purpose,
+        ...checkTask && {checkTask}, ...unverified && {unverified:true}})
     }
     for (const share of db.shares) {
       const version = share.sourceVersion
@@ -1087,6 +1090,7 @@ export class WorkspaceStaffStore {
     const db = this.read()
     const authority = this.authorityFor(db,query.workspaceId,query.staffId)
     const entries = this.authorizedExperience(db,query)
+      .filter(entry => !query.task && query.purposeTask === undefined || checkApplies(entry,query))
     return {query:structuredClone(query),entries:relevantExperience(entries,query),
       authorized:entries.map(({id,version})=>({id,version})),scope:this.scope,authority}
   }
@@ -1130,15 +1134,31 @@ export class WorkspaceStaffStore {
     if (selection.scope!==this.scope) return workspaceError(409,'经验归属已经变化')
     if (!entries.length) return
     const {workspaceId} = selection.query
-    const key = workspaceFingerprint([workspaceId ?? null,target.sessionId,target.nativeSessionId ?? null,target.executorId,target.turnId])
-    const db = this.read()
-    const previous = db.deliveries[key]
     const delivered = entries.map(entry=>{
       const original = selection.entries.find(ref=>sameRef(ref,entry))
       if (!original) return workspaceError(409,'送达内容超出本轮选择')
       const {id,version,shareId} = original
-      return {id,version,...(shareId && {shareId})}
+      return {id,version,...(shareId && {shareId}), ...original.checkTask && {check:true as const}}
     })
+    this.saveDelivery(this.read(),workspaceId,target,delivered)
+  }
+
+  /** The memory provider has already delivered the entry. Only retain exact, still-live local owner check IDs. */
+  recordMappedChecks(workspaceId:string, staffId:string|undefined, target: ExperienceDeliveryTarget, refs: ExperienceRef[]) {
+    if (!refs.length || !target.orderId) return
+    this.admitExperienceQuery({workspaceId,staffId})
+    const db = this.read()
+    const delivered = refs.flatMap(ref => {
+      const memory = db.memories.find(item => sameRef(item,ref) && item.workspaceId === workspaceId && item.source === 'owner')
+      if (!memory || memory.staffId && memory.staffId !== staffId || !this.live(db,memory) || !ownerCheckTask(memory.text)) return []
+      return [{id:ref.id,version:ref.version,check:true as const}]
+    })
+    this.saveDelivery(db,workspaceId,target,delivered)
+  }
+
+  private saveDelivery(db: StaffState, workspaceId: string|undefined, target: ExperienceDeliveryTarget, delivered: ExperienceDelivery['entries']) {
+    const key = workspaceFingerprint([workspaceId ?? null,target.sessionId,target.nativeSessionId ?? null,target.executorId,target.turnId])
+    const previous = db.deliveries[key]
     const additional = delivered.filter((entry,index)=>!previous?.entries.some(ref=>sameRef(ref,entry))
       && delivered.findIndex(ref=>sameRef(ref,entry))===index)
     if (!additional.length) return

@@ -43,11 +43,11 @@ export function deliveryPreview(content: string, limit: number) {
 }
 
 /** Never substitute the working copy or the link label for the version the member actually submitted. */
-export function checkDelivery(root: string, dir: string, terms: string, lines: readonly GroupLine[], include?: ReadonlySet<string>) {
+export function checkDelivery(root: string, dir: string, terms: string, lines: readonly GroupLine[], include?: ReadonlySet<string>, ownerChecks: readonly string[] = []) {
   const issues = new Set<string>()
   const files: (V2Attachment & {version: string})[] = []
   const names = new Set<string>()
-  const required = deliveryTerms(terms)
+  const required = deliveryTerms([terms,...ownerChecks].join('\n'))
   for (const line of lines) {
     for (const issue of line.deliveryIssues ?? []) issues.add(issue)
     for (const [index, file] of (line.attachments ?? []).entries()) {
@@ -71,5 +71,13 @@ export function checkDelivery(root: string, dir: string, terms: string, lines: r
   if (required.file && !files.length && !required.names.size) issues.add('缺少约定的可读文件，请提交文件并链接。')
   const images = new Set(files.flatMap(file => file.media?.map(asset => asset.id) ?? []))
   if (required.images > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (required.images - images.size) + ' 张可读的本地图片。')
+  if (ownerChecks.some(check => /(?:附上|提供|包含|带上|提交)可复现实验/.test(check))) {
+    // This checks the presence of materials only. Never run a command from a document.
+    const sources = files.length ? files.map(file => file.content) : lines.map(line => line.text)
+    if (!sources.some(text => /(?:复现步骤|实验步骤|复现命令|实验命令)[：:\s]+\S+/u.test(text)
+      && /(?:预期结果|观察结果|实验结果|预期输出)[：:\s]+\S+/u.test(text))) {
+      issues.add('缺少可复现实验材料，请附上实验步骤或命令，以及预期结果或实际结果。')
+    }
+  }
   return {files, issues:[...issues]}
 }

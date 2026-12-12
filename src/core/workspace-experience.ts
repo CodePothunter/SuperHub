@@ -57,6 +57,7 @@ export interface ExperienceMemory extends ExperienceRef {
   discoveredBy?: string
   reason?: string
   feedback?: ExperienceFeedback[]
+  impact?: ExperienceImpact
   previousVersions?: number[]
   expiresAt?: string
   maintenance?: ExperienceMaintenance
@@ -90,6 +91,9 @@ export interface ExperienceQuery {
 }
 
 export interface ExperienceEntry extends ExperienceRef {
+  /** Verified owner instruction, qualified by task type before selection. */
+  checkTask?: string
+  unverified?: true
   text: string
   workspaceId?: string
   staffId?: string
@@ -121,7 +125,7 @@ export interface ExperienceDeliveryTarget {
 
 export interface ExperienceDelivery extends ExperienceDeliveryTarget {
   workspaceId?: string
-  entries: (ExperienceRef & { shareId?: string })[]
+  entries: (ExperienceRef & { shareId?: string; check?: true })[]
   at: string
 }
 
@@ -203,6 +207,8 @@ const experienceLine = (entry: ExperienceEntry) => JSON.stringify({
   workspaceId: entry.workspaceId ?? null,
   audience: entry.staffId ? 'staff' : 'shared',
   text: entry.text,
+  ...(entry.checkTask && {check:'交付前核对，主人本次有不同要求时以本次为准'}),
+  ...(entry.unverified && {status:'仅供参考，尚无原件核实成效'}),
   situation: entry.situation,
   boundary: entry.boundary,
   purpose: entry.purpose,
@@ -239,7 +245,9 @@ export function relevantExperience(entries: readonly ExperienceEntry[], query: E
     const declaresScope = !!(entry.taskTypes?.length || entry.domains?.length)
     const queryTagged = !!(query.taskTypes?.length || query.domains?.length)
     const outsideDeclaredScope = declaresScope && !taskTypeMatch && !domainMatch && (queryTagged || contentMatch < 2)
-    const score = outsideDeclaredScope ? 0 : contentMatch + (taskTypeMatch ? 8 : 0) + (domainMatch ? 3 : 0)
+    // A generated hand-off cannot make a recurring instruction applicable to a new type of task.
+    if (!checkApplies(entry, query)) return {entry,score:0}
+    const score = outsideDeclaredScope ? 0 : (entry.checkTask ? 50 : 0) + contentMatch + (taskTypeMatch ? 8 : 0) + (domainMatch ? 3 : 0)
     return {entry, score}
   }).filter(item => item.score > 0)
     .sort((a, b) => b.score - a.score || Number(!!b.entry.workspaceId) - Number(!!a.entry.workspaceId)
@@ -262,4 +270,62 @@ export function relevantExperience(entries: readonly ExperienceEntry[], query: E
 export function renderExperience(selection: ExperienceSelection, entries: readonly ExperienceEntry[] = selection.entries): string {
   const experience = entries.length ? [contextHeading, ...entries.map(experienceLine)].join('\n') : ''
   return [selection.behavior,experience].filter(Boolean).join('\n\n')
+}
+
+/** Extract a task type only from the owner's own, explicitly recurring instruction in this workspace. */
+export function ownerCheckTask(text: string): string | undefined {
+  if (/例如|比如|假设|能否|是否|不要记|不必记|[?？]/u.test(text)) return
+  return /^(?:请记住[，,：:]?\s*)?(?:以后|今后|往后)(?:这个工作区|本工作区|本区|这里)?(?:的)?(?:每篇|每份|每次写)?([^，,。；;\n]{2,30}?)(?:都要|都需|都|必须|务必)(?=.{2})/u.exec(text.trim())?.[1]?.trim()
+}
+
+export function checkApplies(entry: ExperienceEntry, query: ExperienceQuery): boolean {
+  if (!entry.checkTask) return true
+  const current = query.purposeTask ?? query.task
+  return current.includes(entry.checkTask) && !/(?:本次|这次|这篇|这一篇).{0,12}(?:不必|不用|不需要|无需|不附)/.test(current)
+}
+
+/** A projection only. Counters never store quotes, recipients, or the words of a private correction. */
+export interface ExperienceImpact {
+  tasks: number
+  adopted: number
+  correctedAgain: number
+  misapplied: number
+  changed: number
+  firstPass: number
+  unknown: number
+}
+
+export function experienceImpact(workspaceId: string, memoryId: string, deliveries: readonly ExperienceDelivery[],
+  feedback: readonly ExperienceFeedback[], verify: (proof: ExperienceEvidence) => 'first-pass' | 'adopted' | undefined): ExperienceImpact {
+  const tasks = new Set<string>(), turns = new Map<string, string>()
+  const key = (session: string, turn: string, version: number) => JSON.stringify([session,turn,version])
+  for (const row of deliveries) {
+    if (row.workspaceId !== workspaceId || !row.orderId) continue
+    for (const ref of row.entries) if (ref.id === memoryId && ref.check && !ref.shareId) {
+      tasks.add(row.orderId)
+      turns.set(key(row.sessionId,row.turnId,ref.version),row.orderId)
+    }
+  }
+  const adopted = new Set<string>(), corrected = new Set<string>(), misplaced = new Set<string>()
+  const changed = new Set<string>(), passed = new Set<string>()
+  for (const item of feedback) {
+    if (!item.sessionId || !item.turnId || item.memory.id !== memoryId) continue
+    const order = turns.get(key(item.sessionId,item.turnId,item.memory.version))
+    const proof = item.evidence
+    if (!order || proof.workspaceId !== workspaceId || proof.orderId !== order || proof.sessionId !== item.sessionId) continue
+    if (item.kind === 'owner-correction' && proof.kind === 'owner' && proof.quote) {
+      if (/(?:不是|并非|没有|未曾)(?:误用|错误套用|套错|再次忘|又忘)/.test(proof.quote)) continue
+      if (/改主意|改变主意|改了主意|需求变了|现在改成/.test(proof.quote)) changed.add(order)
+      else if (/误用|错误套用|不该套用|套错/.test(proof.quote)) misplaced.add(order)
+      else if (/(?:再次|又|还是|仍然).{0,8}(?:忘|漏|缺|没有|没按|出错|纠正)/.test(proof.quote)) corrected.add(order)
+    } else if (item.kind === 'supported' && ['artifact','tool','test'].includes(proof.kind)) {
+      const outcome = verify(proof)
+      if (outcome) adopted.add(order)
+      if (outcome === 'first-pass') passed.add(order)
+    }
+  }
+  const observed = new Set([...adopted,...corrected,...misplaced,...changed])
+  return {tasks:tasks.size, adopted:adopted.size, correctedAgain:corrected.size, misapplied:misplaced.size,
+    changed:changed.size, firstPass:[...passed].filter(id => !corrected.has(id) && !misplaced.has(id) && !changed.has(id)).length,
+    unknown:tasks.size-observed.size}
 }

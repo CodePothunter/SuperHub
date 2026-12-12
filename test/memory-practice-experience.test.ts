@@ -32,7 +32,7 @@ function migrated() {
   dirs.push(root)
   const executors: Record<string, 'codex' | 'dsh'> = {engineer: 'codex', daoyi: 'dsh', retriever: 'dsh', planner: 'dsh'}
   const port = practiceExperience({memory, scope, sync: legacySync(memory, paths.staff, now), executor: (_workspace, staffId) => executors[staffId],
-    admit: query => legacy.admitExperienceQuery(query), memberActive: (staffId, workspaceId) => legacy.experienceMemberActive(staffId, workspaceId)})
+    admit: query => legacy.admitExperienceQuery(query), recordChecks:legacy.recordMappedChecks.bind(legacy), memberActive: (staffId, workspaceId) => legacy.experienceMemberActive(staffId, workspaceId)})
   return {root, scope, paths, legacy, memory, port}
 }
 const keys = (entries: {id: string; version: number}[]) => entries.map(entry => `${entry.id}:${entry.version}`).sort()
@@ -47,6 +47,28 @@ const QUERIES: ExperienceQuery[] = [
 ]
 
 describe('新库的做法入口', () => {
+  it('经验核对：新库只对同区的主人原话附加检查，停用后旧选择也失效', () => {
+    const {legacy, port, memory} = migrated()
+    try {
+      const text = '以后这个工作区的技术文章都附上可复现实验'
+      const chosen = legacy.apply(DEV,{requestId:'require',action:'learn',audience:'shared',text})
+        .sharedExperiences!.find(item => item.text === text)!
+      const query = {workspaceId:DEV,task:'写一篇技术文章'}
+      const first = port.selectExperience(query)
+      expect(first.entries.find(row => row.text === text)?.checkTask).toBe('技术文章')
+      expect(port.selectExperience({...query,workspaceId:HEALTH}).entries.some(row => row.text === text)).toBe(false)
+      const target = {turnId:'check',executorId:'writer',sessionId:'session',orderId:'order'}
+      port.recordExperienceDelivery(first,target)
+      port.recordExperienceDelivery(first,target)
+      expect(legacy.experienceDeliveries({workspaceId:DEV,turnId:'check'})).toEqual([expect.objectContaining({
+        entries:[{id:chosen.id,version:chosen.version,check:true}],
+      })])
+      legacy.apply(DEV,{requestId:'revoke',action:'retire',audience:'shared',memoryId:chosen.id,version:chosen.version})
+      expect(() => port.assertExperienceCurrent(first)).toThrow('授权已经变化')
+      expect(port.selectExperience(query).entries.some(row => row.text === text)).toBe(false)
+    } finally { memory.close() }
+  })
+
   it('在夹具上与旧选择器选出同样的条目（按旧身份比较），授权里同时给出旧 ID', () => {
     const {legacy, port, memory} = migrated()
     try {

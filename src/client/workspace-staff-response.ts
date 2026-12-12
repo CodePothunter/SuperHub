@@ -29,6 +29,8 @@ const experienceFields = (v:Record<string,unknown>) => fields(v,'id','text','at'
   && (v.lastUsed === undefined || row(v.lastUsed) && fields(v.lastUsed,'workspaceId','orderId','at') && optional(v.lastUsed.orderDeletedAt))
   && (v.expiresAt === undefined || timestamp(v.expiresAt))
   && (v.maintenance === undefined || maintenance(v.maintenance))
+  && (v.impact === undefined || row(v.impact) && ['tasks','adopted','correctedAgain','misapplied','changed','firstPass','unknown']
+    .every(key => row(v.impact) && Number.isSafeInteger(v.impact[key]) && Number(v.impact[key]) >= 0))
   && optional(v.pendingReason)
   && (v.reviewNote === undefined || row(v.reviewNote) && timestamp(v.reviewNote.at) && typeof v.reviewNote.reason === 'string')
   && (v.reviewSuggested === undefined || typeof v.reviewSuggested === 'boolean')

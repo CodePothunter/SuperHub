@@ -26,7 +26,7 @@ export function verifyCommandExperience(evidence: ExperienceEvidence, commands: 
     orderId: evidence.orderId, turnId: command.turnId, staffId,
   }, command.id, {...command, exitCode: command.exitCode})
   if (verified.kind !== evidence.kind || verified.quote !== evidence.quote.trim()) return
-  return {origin: workspaceFingerprint(['command', evidence.workspaceId, evidence.sessionId, command.turnId, command.id])}
+  return {origin: workspaceFingerprint(['command', evidence.workspaceId, evidence.sessionId, command.turnId, command.id]), authoritative:command.exitCode === 0 && !command.failed}
 }
 
 /** Where the host keeps the original behind each kind of reference. Each reader returns undefined when it is gone. */

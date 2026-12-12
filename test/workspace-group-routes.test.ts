@@ -1858,6 +1858,43 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await readOutputs()).data.outputs).toHaveLength(2)
   })
 
+  it('经验核对：同区技术文章检查归档的实验材料，其他工作区不继承，停用后不套用', async () => {
+    const f = fixture()
+    const same = await f.workspace(), other = await f.workspace()
+    const check = '以后这个工作区的技术文章都附上可复现实验'
+    const memory = f.staff().apply(same.id,{action:'learn',requestId:f.id(),audience:'shared',text:check}).sharedExperiences![0]!
+    const write = async (ws: V2Workspace, expected:boolean) => {
+      const count = f.dsh.count('researcher')
+      const job = f.route().assign(f.id(),'写一篇技术文章',undefined,ws.id,undefined,
+        {title:'缓存技术文章',promise:'交回技术文章'},'researcher')
+      await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(count + 1),{timeout:4000})
+      const {call} = f.dsh.last('researcher')
+      expect(call.experience?.entries.some(entry => entry.checkTask === '技术文章')).toBe(expected)
+      if (call.experience) f.staff().recordExperienceDelivery(call.experience,{sessionId:job.session.id,orderId:job.delegation.id,
+        turnId:call.callId,executorId:'researcher'})
+      const file = join(f.host().workDir(job.session),'文章.md')
+      writeFileSync(file,'# 缓存优化\n已附实验。')
+      f.dsh.answer('researcher','工单回报\n[文章](文章.md)')
+      const latest = () => f.store().resultNotices().filter(row => row.orderId === job.delegation.id).at(-1)
+      await vi.waitFor(() => expect(latest()?.kind).toBe(expected ? 'partial' : 'report'),{timeout:4000})
+      if (expected) {
+        expect(latest()?.text).toContain('可复现实验')
+        await f.say(job.session,'@研究员 补上实验再发',{workOrderId:job.delegation.id})
+        await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(count + 2),{timeout:4000})
+        writeFileSync(file,'# 缓存优化\n实验步骤：读取合成样本两次。\n预期结果：命中缓存。')
+        f.dsh.answer('researcher','工单回报\n[文章](文章.md)')
+        await vi.waitFor(() => expect(latest()?.kind).toBe('report'),{timeout:4000})
+      }
+    }
+    await write(same,true)
+    const path = '/' + same.id + '/staff?experience=shared'
+    const projected = (await f.call<StaffView>(path)).data.sharedExperiences![0]!
+    expect(projected.impact).toMatchObject({tasks:1, firstPass:0, unknown:1})
+    await write(other,false)
+    f.staff().apply(same.id,{action:'retire',requestId:f.id(),audience:'shared',memoryId:memory.id,version:1})
+    await write(same,false)
+  })
+
   it('交付附件经整理模型判断后采纳同区做法，未采纳的不留候选，下一张工单收到采纳的版本；Dream 读得到附件原文', async () => {
     const method = '访谈逐字稿保留时间戳，方便复核引文'
     const condition = '适用于受访者已同意录音的访谈'
@@ -1943,6 +1980,8 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     writeFileSync(file, oldText)
     f.dsh.answer('researcher', '正式交付：[引用模板](引用模板.md)')
     await vi.waitFor(() => expect(get()).toMatchObject({status:'active', text:oldText, version:1}))
+    const oldProof = get()!.premise!
+    expect(f.route().verifyLearningOriginal(oldProof,{})).toMatchObject({current:true,authoritative:true})
     await f.route().follow('template-update', '项目引用模板改用段号', ws.id, job.delegation.id, '更新原引用模板并交付。')
     await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(2))
     const {call, sink} = f.dsh.last('researcher')
@@ -1953,6 +1992,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     writeFileSync(file, newText)
     f.dsh.answer('researcher', '正式交付更新版：[引用模板](引用模板.md)')
     await vi.waitFor(() => expect(get()).toMatchObject({text:oldText, replacementPending:true}))
+    expect(f.route().verifyLearningOriginal(oldProof,{})).toMatchObject({current:false})
     expect(f.staff().selectExperience({workspaceId:ws.id, task:'访谈引文核对'}).entries).toEqual([])
     finish()
     await vi.waitFor(() => expect(get()).toMatchObject({text:newText, status:'active', version:2,

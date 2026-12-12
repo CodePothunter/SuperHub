@@ -8,7 +8,7 @@
  * 旧 experienceRefs（群行、原生会话里的版本标记）记的是旧 ID：新库的选择结果在 `authorized` 和 `staffOwnExperience`
  * 里同时给出新 ID 和映射表里的旧 ID，回放核对和“授权变了没有”的判断不用改调用方。
  */
-import { matchesExperiencePurpose, relevantExperience, type ExperienceEntry, type ExperienceQuery, type ExperienceRef,
+import { checkApplies, type ExperienceDeliveryTarget, matchesExperiencePurpose, ownerCheckTask, relevantExperience, type ExperienceEntry, type ExperienceQuery, type ExperienceRef,
   type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { MemoryExecutor, MemoryMode, MemoryPractice, MemoryRef } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
@@ -33,6 +33,7 @@ export interface PracticeExperienceOptions {
    * 新库只记做法的受众，不知道谁已离开工作区，所以名册判断必须在这里补上。
    */
   admit?: (query: ExperienceQuery) => void
+  recordChecks?: (workspaceId:string, staffId:string|undefined, target:ExperienceDeliveryTarget, refs:ExperienceRef[]) => void
   /** 成员是否仍在该区（转交来源、成员本人专属做法用）。不给时视为在册。 */
   memberActive?: (staffId: string, workspaceId?: string) => boolean
   problem?: (error: unknown) => void
@@ -78,6 +79,11 @@ export function practiceExperience(options: PracticeExperienceOptions): Practice
     if (row.evidence?.length) entry.evidence = [...row.evidence]
     if (row.domains?.length) entry.domains = row.domains
     if (row.taskTypes?.length) entry.taskTypes = row.taskTypes
+    if (workspaceId && !share && row.sourceLabel === 'owner' && (!entry.staffId || entry.staffId === query.staffId)) {
+      const scope = ownerCheckTask(row.text)
+      if (scope) entry.checkTask = scope
+    }
+    if (row.sourceLabel === 'model-evidenced' && !row.evidence?.some(item => ['artifact','tool','test'].includes(item.kind))) entry.unverified = true
     return entry
   }
 
@@ -111,6 +117,7 @@ export function practiceExperience(options: PracticeExperienceOptions): Practice
       ...query.staffId ? {staffId: query.staffId} : {}, ...query.purposeTask !== undefined ? {purposeTask: query.purposeTask} : {}})
     const taken = new Set(rows.map(row => row.factId))
     const authorizedEntries = [...rows.map(row => entryOf(row, query)), ...delegated(query, taken)]
+      .filter(entry => !query.task && query.purposeTask === undefined || checkApplies(entry,query))
     // 排序沿用旧的 relevantExperience；并列时按旧 ID 比较，结果与旧选择器一致。
     const byRank = new Map(authorizedEntries.map(entry => [rankId(entry), entry]))
     const ranked = relevantExperience(authorizedEntries.map(entry => ({...entry, id: rankId(entry)})), query).flatMap(entry => byRank.get(entry.id) ?? [])
@@ -145,6 +152,14 @@ export function practiceExperience(options: PracticeExperienceOptions): Practice
           executorId: `${executor}:${target.executorId}`, sessionId: target.sessionId, ...target.nativeSessionId ? {nativeSessionId: target.nativeSessionId} : {}}] : []
       })
       db.recordDelivery(rows)
+      const workspace = selection.query.workspaceId
+      if (workspace && options.recordChecks && target.orderId && !entries.some(entry => entry.shareId)) {
+        const checks = selection.entries.flatMap(entry => entry.checkTask && entries.some(row => same(entry,row)) ? aliases(entry) : [])
+        if (checks.length) {
+          try { options.recordChecks(workspace,staffId,target,checks) }
+          catch (error) { options.problem?.(error) }
+        }
+      }
     },
     staffOwnExperience(workspaceId, staffId) {
       // 已离群的成员没有“本人专属”可言：接口人读它的旧成果时换成宿主说明行（与旧选择器相同）。
