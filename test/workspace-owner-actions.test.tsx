@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../src/client/workspace-v2-api.ts'
-import { isOwnerActionList, OwnerActionRows } from '../src/client/workspace-owner-actions.tsx'
+import { isOwnerActionList, OwnerActionRows, OwnerActionReply } from '../src/client/workspace-owner-actions.tsx'
 import { WorkspaceV2 } from '../src/client/workspace-v2.tsx'
 
 const at = '2026-11-25T08:00:00.000Z'
@@ -40,6 +40,15 @@ describe('跨工作区待回应', () => {
     const degraded = renderToStaticMarkup(<WorkspaceV2 scope="brain" configure={false} reloadBrain={async () => {}}/>)
     expect(degraded).toContain('aria-label="一句话交办，7 条未读，1 件待回应"')
     expect(degraded).toContain('data-owner-action-id="needs-input"')
+  })
+
+  it('offers one-tap continuation only for a recoverable order interruption', () => {
+    const interruption = {...action, orderId:'work', canContinue:true as const}
+    expect(isOwnerActionList({scope:'brain', items:[{...action, canContinue:true}]})).toBe(false)
+    expect(isOwnerActionList({scope:'brain', items:[interruption]})).toBe(true)
+    const html = (item: typeof action) => renderToStaticMarkup(<OwnerActionReply item={item} changed={async () => {}} showQuestion />)
+    expect(html(action)).not.toContain('继续核查')
+    expect(html(interruption)).toContain('继续核查')
   })
 
   it('hands navigation the exact source for each item', () => {

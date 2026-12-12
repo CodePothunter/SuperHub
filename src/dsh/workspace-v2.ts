@@ -1196,6 +1196,34 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     return {refs, ...checked}
   }
 
+  /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
+  function reconcileProgress(engine: GroupEngine, orderId: string) {
+    if (disposed || !coordinate || engine.readOnly || engine.busyOrders().has(orderId)) return
+    const [job] = store.unattendedEngagements(orderId)
+    if (!job || (job.traceId ?? INITIAL_WORKSPACE_TRACE) !== engine.traceId ||
+      approvals?.pending({workspaceId:job.workspaceId, sessionId:job.sessionId, orderId}).some(currentApproval)) return
+    const decision = job.decision!
+    const reason = decision.kind === 'wait' && decision.reason ? clipped(decision.reason)
+      : decision.kind === 'deliver' && decision.final === false ? '阶段成果已记录，后续工作未安排' : '本轮已结束，尚未确定下一步'
+    const limit = (job.attempts ?? 0) >= 2 ? '已完成两次复核，' : ''
+    const choice = store.delegation(job.workspaceId, orderId).remainingTurns
+      ? '请回复要继续核查的内容或时间，或请接口人先汇总已有材料。也可在工单中暂停。'
+      : '执行额度已用完，请查看现有材料后决定收单，或另行交办。'
+    const note = engine.note({speaker:'liaison', workOrderId:orderId, ref:'interruption-' + job.id,
+      text:limit + reason + '。' + choice, experienceRefs:decision.experienceRefs, memoryRefs:decision.memoryRefs})
+    store.interruptEngagement(job, note)
+  }
+
+  async function recoverProgress(orderId?: string) {
+    if (!coordinate || disposed || !groups) return
+    for (const job of store.unattendedEngagements(orderId)) {
+      try {
+        const engine = await groupEngine(store.session(job.workspaceId, job.sessionId))
+        reconcileProgress(engine, job.orderId!)
+      } catch { /* retry on the next recovery */ }
+    }
+  }
+
   async function processEngagement(job: EngagementJob) {
     if (!store.engagementActive(job.id)) { store.closeEngagement(job.id); return }
     const session = store.session(job.workspaceId, job.sessionId)
@@ -1339,7 +1367,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       }
       if (decision.kind === 'none' && order && job.turn !== 'owner' && !busy.length &&
         !store.engagementCheckpoints(order.id, order.generation, job.traceId).includes('final') && !pending.length) {
-        decision = {kind: 'wait', reason: '本轮已有记录，接口人尚未确定下一执行步骤或验收条件。请在原会话补充要求或继续。'}
+        decision = {kind: 'wait', reason: '本轮已有记录，接口人尚未确定下一执行步骤或验收条件。'}
       }
       // The same unreadable results after the owner already answered: no owner reply can lift them, so the host says so once.
       let gapNote: string | undefined
@@ -1353,7 +1381,11 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
             gaps.map(gap => '- ' + gap.author + '（群消息 #' + gap.seq + '）：' + liaisonGapReason(gap)).join('\n') +
             '\n可以请这些成员不依赖这条经验重新交回，或先汇总可读部分并注明缺失。'
           // An answered item still hands the reply to the liaison, which now reads the host notes in place of the results.
+          const retry = !history.some(row => row.seq > answeredSeq && row.ref?.endsWith('-gap')) &&
+            gaps.find(gap => selected.has(gap.speakerId))
           decision = answer ? {kind: 'none', resolved: [answer.id]} :
+            retry && !busy.length && order.remainingTurns ? {kind:'continue', memberIds:[retry.speakerId],
+              text:'请不依赖原有经验，重新交回接口人可核对的材料。'} :
             {kind: 'wait', reason: '部分成员成果接口人读不到原文，等待成员重新交回或先汇总可读部分。', resolved: decision.resolved}
         }
       }
@@ -1424,6 +1456,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       engine.note({speaker: 'liaison', text: decision.reason ?? decision.text ?? '等待依赖更新后继续。', ref: job.id + '-wait', experienceRefs:decision.experienceRefs, memoryRefs: decision.memoryRefs})
     }
     store.closeEngagement(job.id, result, waitUntil, decision.waitForMember)
+    if (order && !final) reconcileProgress(engine, order.id)
     if (result && store.resultNotices().some(row => row.id === result.id)) learnResult(result)
   }
 
@@ -1440,7 +1473,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
         if (coordinate && !session.closed) queueEngagement(session, lines)
       } catch { /* the ledger remains available to inspect and retry */ }
     }
-    if (coordinate) runEngagement()
+    if (coordinate) { runEngagement(); void recoverProgress() }
   }
 
   /** Files a group line links (inside the group's working directory), as the liaison reads them for its review. */
@@ -2503,6 +2536,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
       if (deleted) return workspaceError(410, deleted)
       if (pending && !currentApproval(pending)) return workspaceError(409, '这条命令来自先前的对话记录，请刷新后继续')
       if (!approvals?.answer(id, allow, where)) return workspaceError(409, '这条命令已处理或已过期，请刷新执行记录')
+      if (pending?.workOrderId) void recoverProgress(pending.workOrderId)
     }
     if ((!listing || queryScope !== null) && queryScope !== scope || body.scope !== undefined && body.scope !== scope) {
       return workspaceError(409, '第二大脑已切换，请重新打开工作区')

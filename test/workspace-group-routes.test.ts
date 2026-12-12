@@ -81,7 +81,7 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   if (!options.root) cleanup.push(() => rmSync(root, { recursive: true, force: true }))
@@ -116,7 +116,7 @@ function fixture(options: { turnLimit?: number; review?: AcceptanceVerdict[] | '
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -716,6 +716,116 @@ describe('工作交接', () => {
     f.codex.answer('engineer', '版式已经定稿', false)
     await waitFor(async () => expect((await f.call<ResultNoticeList>('/notices', undefined, true)).data.items).toHaveLength(1))
     expect(await pending()).toEqual([])
+  })
+
+  it.each(['none', 'wait', 'partial'])('协调中断 %s：只有一个待回应，重启后可从原会话继续到终稿', async kind => {
+    let clock = Date.now(), checks = 0
+    const f = fixture({now: () => new Date(clock), coordinate: async ({turn, source}) => {
+      if (turn === 'owner') return {kind:'none'}
+      if (source.text === '已补齐') return {kind:'deliver', text:'材料已核对'}
+      checks++
+      if (kind === 'wait') return {kind:'wait', reason:'等外部数据', reviewAt:new Date(clock + 60_000).toISOString()}
+      if (kind === 'partial') return {kind:'deliver', text:'已完成初稿', final:false, checkpoint:'draft'}
+      return {kind:'none'}
+    }})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign('stall', '核对并汇报', undefined, ws.id, session.id,
+      {title:'核对', promise:'核对并汇报'}, 'researcher', undefined, undefined, undefined, undefined, kind === 'partial' ? 'milestone' : 'final')
+    await waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '工单回报\n当前资料', false)
+    if (kind === 'wait') {
+      for (let attempts = 1; attempts <= 2; attempts++) {
+        await waitFor(() => expect(f.store().pendingEngagement()[0]?.attempts).toBe(attempts))
+        expect(await globalPending(f)).toEqual([])
+        clock += 60_000
+        f.restart()
+      }
+    }
+    await waitFor(() => expect(f.store().pendingEngagement()).toEqual([]))
+    expect(checks).toBe(kind === 'wait' ? 3 : 1)
+    const actions = await globalPending(f)
+    expect(actions).toMatchObject([{orderId:delegation.id, sessionId:session.id, canContinue:true, question:expect.stringContaining('继续')}])
+    if (kind === 'wait') expect(actions[0]!.question).toContain('等外部数据')
+    f.restart()
+    expect(await globalPending(f)).toEqual(actions)
+    const {id, messageId} = actions[0]!
+    const reply = {requestId:f.id(), text:'继续核对资料'}
+    for (let i = 0; i < 2; i++) expect((await f.call('/owner-actions/' + id + '/reply', reply, true)).status).toBe(200)
+    await waitFor(() => expect(f.dsh.count('liaison')).toBe(1))
+    expect(await globalPending(f)).toEqual([])
+    f.dsh.answer('liaison', '已补齐', false)
+    await waitFor(() => expect(f.store().engagementCheckpoints(delegation.id, delegation.generation)).toContain('final'))
+    f.restart()
+    const messages = (await f.view(session)).data.messages
+    expect(messages.filter(line => line.id === messageId || line.text === actions[0]!.question)).toHaveLength(1)
+    expect(messages.filter(line => line.text === reply.text)).toHaveLength(1)
+    expect(await globalPending(f)).toEqual([])
+  })
+
+  it('协调中断：已有审批时不追问，恢复时补记无后续的工单，暂停后不再出现', async () => {
+    const f = fixture({coordinate:async () => ({kind:'none'})})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign('approval', '核对', undefined, ws.id, session.id, {title:'核对', promise:'核对'}, 'researcher')
+    await waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.pending.push({id:'pending', workspaceId:ws.id, sessionId:session.id, workOrderId:delegation.id, turnId:'c1.1',
+      tool:'dsh', memberId:'researcher', command:'ls', cwd:'/tmp', reason:'核查', requestedAt:new Date().toISOString(),
+      expiresAt:new Date(Date.now() + 60_000).toISOString()})
+    f.dsh.answer('researcher', '正在核查', false)
+    await waitFor(() => expect(f.store().pendingEngagement()).toEqual([]))
+    expect(await globalPending(f)).toEqual([])
+    f.pending.length = 0
+    f.restart()
+    await waitFor(async () => expect(await globalPending(f)).toHaveLength(1))
+    const path = '/' + ws.id + '/orders/' + delegation.id + '/action'
+    expect((await f.call(path, {requestId:f.id(), action:'pause'})).status).toBe(200)
+    f.restart()
+    expect(await globalPending(f)).toEqual([])
+  })
+
+  it('协调中断：后续成员交回的成果自行解除中断，不再等待主人', async () => {
+    const f = fixture({coordinate:async ({source}) => source.text === '材料已补齐'
+      ? {kind:'deliver', text:'已核对'} : {kind:'none'}})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign('late-result', '核对', undefined, ws.id, session.id, {title:'核对', promise:'核对'}, 'researcher')
+    await waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '待补资料', false)
+    await waitFor(async () => expect(await globalPending(f)).toHaveLength(1))
+    const engine = f.host().loaded(session.id)!
+    engine.dispatchEngagement('later', ['engineer'], '核对补充资料', delegation.id)
+    await waitFor(() => expect(f.codex.count('engineer')).toBe(1))
+    f.codex.answer('engineer', '材料已补齐', false)
+    await waitFor(() => expect(f.store().engagementCheckpoints(delegation.id, delegation.generation)).toEqual(['final']))
+    f.restart()
+    expect(await globalPending(f)).toEqual([])
+  })
+
+  it('协调中断：成员仍在执行时不追问，最后一次复核期间收到有效结果直接交付', async () => {
+    let clock = Date.now(), checks = 0
+    const started = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>()
+    const f = fixture({now:() => new Date(clock), coordinate:async ({turn, source}) => {
+      if (turn === 'liaison') return {kind:'continue', memberIds:['engineer','researcher'], text:'各自核查'}
+      if (source.text === '已补齐') return {kind:'deliver', text:'核实完毕'}
+      if (++checks === 3) { started.resolve(); await hold.promise }
+      return {kind:'wait', waitForMember:'engineer', reviewAt:new Date(clock + 60_000).toISOString(), reason:'等待工程师'}
+    }})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign('race', '核对', undefined, ws.id, session.id, {title:'核对', promise:'核对'})
+    await waitFor(() => expect(f.dsh.count('liaison')).toBe(1))
+    f.dsh.answer('liaison', '并行核查', false)
+    await waitFor(() => expect(f.codex.count('engineer')).toBe(1))
+    f.dsh.answer('researcher', '等工程师', false)
+    for (let attempts = 1; attempts <= 2; attempts++) {
+      await waitFor(() => expect(f.store().pendingEngagement()[0]?.attempts).toBe(attempts))
+      expect(await globalPending(f)).toEqual([])
+      clock += 60_000
+      f.route().recover()
+    }
+    await started.promise
+    f.codex.answer('engineer', '已补齐', false)
+    hold.resolve()
+    await waitFor(() => expect(f.store().engagementCheckpoints(delegation.id, delegation.generation)).toEqual(['final']))
+    expect(await globalPending(f)).toEqual([])
+    expect((await f.view(session)).data.messages.some(row => row.text.includes('复核次数'))).toBe(false)
   })
 
   it('默认团队工单自行开始，计时复核后继续未知步数的调查', async () => {
