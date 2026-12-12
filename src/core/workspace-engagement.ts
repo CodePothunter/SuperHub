@@ -75,6 +75,9 @@ export interface ClaimLink {
   context:string
 }
 
+/** A verified relationship tied to the speaker and complete source, not its path. */
+export type ClaimConstraint = Pick<ClaimLink,'kind'|'claim'|'context'> & {basis:string}
+
 export interface EngagementDecision {
   kind: 'none' | 'continue' | 'ask' | 'deliver' | 'wait'
   text?: string
@@ -93,6 +96,8 @@ export interface EngagementDecision {
   evidenceSeqs?: number[]
   resultEvidence?: ResultExcerpt[]
   claimLinks?: ClaimLink[]
+  /** Host only. Survives a rejected handoff even when its next action changes. */
+  claimConstraints?: ClaimConstraint[]
   /** Host only. Binds the reviewed proposal to the actual sources and the separate review record. */
   publication?: {digest:string; record?:string; equivalent?:true}
   /** Host only. A completed native review is bound to the exact publication evidence. */

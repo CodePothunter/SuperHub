@@ -1,7 +1,7 @@
 import {describe,expect,it} from 'vitest'
 import type {EngagementInput} from '../src/core/workspace-engagement.ts'
 import {parseEngagement} from '../src/dsh/workspace-engagement.ts'
-import {checkClaimLinks,withoutClaims} from '../src/dsh/workspace-claim-links.ts'
+import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from '../src/dsh/workspace-claim-links.ts'
 import {publicationIssues} from '../src/dsh/workspace-publication.ts'
 
 const claim='南区验收通过。'
@@ -46,6 +46,8 @@ describe('DSH 在已有交接中指出主张依赖',()=>{
     const frozen=JSON.parse(JSON.stringify(links))
     const verdict=checkClaimLinks(frozen,[changed],[],claim,'测量')
     expect(verdict.issues).not.toEqual([])
+    // A withdrawal cannot become valid by printing the withdrawal with it.
+    expect(checkClaimLinks(frozen,[changed],[],changed.text,'测量').issues).not.toEqual([])
     expect(withoutClaims(changed.text,verdict.excluded).trim()).toBe('那行判定请划掉。'+other)
     expect(checkClaimLinks(frozen,[changed],[],other,'测量').issues).toEqual([])
     expect(checkClaimLinks(frozen,[source],[],other,'测量').issues).not.toEqual([])
@@ -99,4 +101,35 @@ it('署名与来源一致时另一位成员撤回同文不影响独立的原话'
   const check=(author:string)=>checkClaimLinks(links,[source,otherAuthor],[],author+'结论：'+claim,'测量').issues
   expect(check(source.author)).toEqual([])
   expect(check('钱工')).not.toEqual([])
+})
+
+describe('退回补交时保留已核实的来源关系',()=>{
+  it('同一内容换消息序号或重复提议不丢失限制，也不传播给其他成员或修改后的原文',()=>{
+    const first=read(link)!.claimLinks!
+    const constraints=checkClaimLinks(first,[source],[],claim,'测量').constraints
+    expect(constraints).toHaveLength(1)
+    expect(JSON.stringify(constraints)).not.toContain('试验场')
+    const retry={...source,seq:7,text:source.text+'\r\n'}
+    const expected={...first[0]!,seq:7}
+    for (const proposed of [[],[expected]]) {
+      expect(reapplyClaimLinks(proposed,constraints,[retry],[])).toEqual([expected])
+    }
+    expect(reapplyClaimLinks([],constraints,[{...retry,speakerId:'other'}],[])).toEqual([])
+    expect(reapplyClaimLinks([],constraints,[{...retry,text:other}],[])).toEqual([])
+    expect(checkClaimLinks(first,[{...source,text:claim}],[],claim,'测量').constraints).toEqual([])
+  })
+
+  it('相同附件换标签后按实际内容重新定位，不读同名工作副本',()=>{
+    const original={seq:3,label:'初稿',name:'初稿.md',content:source.text}
+    const data={...input,source:{...source,attachments:[{label:'初稿',excerpt:source.text}]}}
+    const first=read({...link,file:'初稿'},data)!.claimLinks!
+    const {constraints}=checkClaimLinks(first,[source],[original],claim,'测量')
+    const next={...original,label:'新稿',name:'新稿.md',seq:8}
+    const reader={...source,seq:8}
+    const effective=reapplyClaimLinks([],constraints,[reader],[next])
+    expect(effective).toHaveLength(1)
+    expect(checkClaimLinks(effective,[reader],[next],claim,'测量').issues).not.toEqual([])
+    expect(checkClaimLinks(effective,[reader],[next],claim+context,'测量').issues).toEqual([])
+    expect(reapplyClaimLinks([],constraints,[reader],[{...next,content:other}])).toEqual([])
+  })
 })

@@ -1738,6 +1738,66 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     })
 
     describe('结构化条件与来源归属',()=>{
+      async function restartDuringRetry(t:Awaited<ReturnType<typeof start>>) {
+        const {callId}=t.f.dsh.last('researcher').call
+        t.f.dsh.alive.add(callId)
+        t.f.restart()
+        await t.wait(()=>expect(t.f.dsh.reattached).toContain(callId))
+      }
+
+      it.each([false,true])('相邻补交省略历史关系，原文件仍不能证明本期，补入本期实测才可交付 sqlite=%s',async sqlite=>{
+        const claim='超时率为8%。'
+        const context='首批试车'
+        const history='## '+context+'\n'+claim
+        const text='工单回报\n[报告](报告.md)'
+        let attempts=0
+        const t=await start('请提交报告.md。',undefined,{sqlite,coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          if (input.order?.generation!==2) return {kind:'deliver',text,final:true}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',text,final:true,...attempts===1 && {
+            claimLinks:[{seq:input.source.seq,kind:'historical',claim,context,file:'报告'}],
+          }}),input)!
+        }})
+        t.put('报告.md','超时率为7%。')
+        t.send(text)
+        const prior=await t.latest(1)
+        await t.say('请修改报告.md，把超时率从7%改为8%。')
+        t.put('报告.md',history)
+        await t.retry(text,/超时率/,prior)
+        await restartDuringRetry(t)
+        await t.retry(text,/\S/,prior)
+        const corrected=history+'\n## 本期\n超时率为8.0%。'
+        t.put('报告.md',corrected)
+        t.send(text)
+        const current=await t.latest(2)
+        expect((await t.archived(current)).content).toBe(corrected)
+        expect((await t.archived(prior)).content).toBe('超时率为7%。')
+        expect(attempts).toBe(3)
+      })
+
+      it.each([false,true])('相邻补交省略撤回关系，不能重发旧结论，仍可交付独立结论 sqlite=%s',async sqlite=>{
+        const claim='南区验收通过。'
+        const context='那行结论请划掉。'
+        const other='北区已完成三项实测。'
+        const reply=claim+context+other
+        let attempts=0
+        const t=await start('提供简报正文',undefined,{sqlite,coordinate:async input=>{
+          if (input.turn!=='member') return {kind:'none'}
+          attempts++
+          return parseEngagement(JSON.stringify({kind:'deliver',final:true,text:attempts<3 ? claim : other,
+            ...attempts===1 && {claimLinks:[{seq:input.source.seq,kind:'withdrawn',claim,context}]},
+          }),input)!
+        }})
+        await t.retry(reply,/撤回/)
+        await restartDuringRetry(t)
+        await t.retry(reply,/\S/)
+        t.send(reply)
+        const current=await t.latest(1)
+        expect(t.f.store().resultNotice(current.id).text.split('**核对记录**')[0]!.trim()).toBe(other)
+        expect(attempts).toBe(3)
+      })
+
       it.each([false,true])('新术语只定位主人原话，跨重启要求与精度不变 sqlite=%s', async sqlite=>{
         const edit='请修改正文，把平均客单价从50元改为68元，显示两位小数。'
         const agreementReader=vi.fn<AgreementReader>(async ({text})=>text.includes(edit) ?

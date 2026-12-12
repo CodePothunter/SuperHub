@@ -1,4 +1,4 @@
-import type {ClaimLink, EngagementInput} from '../core/workspace-engagement.ts'
+import type {ClaimConstraint, ClaimLink, EngagementInput} from '../core/workspace-engagement.ts'
 import {workspaceFingerprint as digest} from './superhub-goals.ts'
 import {evidenceSpans, type EvidenceSpan} from './workspace-evidence-context.ts'
 import {authorOf,claimKey,publicationDocument} from './workspace-publication.ts'
@@ -27,11 +27,47 @@ export function parseClaimLinks(raw:unknown,input:EngagementInput,selected?:numb
   return links
 }
 
-interface Source {seq:number;text:string;author:string}
+interface Source {seq:number;text:string;author:string;speakerId?:string}
 interface Document {seq:number;label:string;name:string;content:string}
 interface Restriction {seq:number;file?:number;span:EvidenceSpan}
 
 const unavailable='结论所依赖的原句无法在本轮授权材料中唯一定位，请核对出处和适用条件。'
+
+// An archive can be relinked under a new label and a message can be sent
+// again. Neither gives the coordinator permission to drop known limitations.
+// A different contributor, document body or generation starts afresh.
+function basis(row:Source,file?:Document) {
+  // Retain indentation (list ownership) while ignoring a final newline
+  // or a change in line-ending convention.
+  const content=(file?.content ?? row.text).replace(/\r\n/g,'\n').trimEnd()
+  return digest([row.speakerId ?? row.author,file ? 'file' : 'message',content])
+}
+
+export function reapplyClaimLinks(proposed:readonly ClaimLink[],prior:readonly ClaimConstraint[],
+  sources:readonly Source[],files:readonly Document[]) {
+  if (!prior.length) return proposed
+  const bySource=new Map<string,ClaimConstraint[]>()
+  for (const item of prior) {
+    if (!bySource.has(item.basis)) bySource.set(item.basis,[])
+    bySource.get(item.basis)!.push(item)
+  }
+  const result=[...proposed]
+  const key=({seq,kind,file,claim,context}:ClaimLink)=>JSON.stringify([seq,kind,file,claim,context])
+  const seen=new Set(result.map(key))
+  function add(row:Source,file?:Document) {
+    for (const {kind,claim,context} of bySource.get(basis(row,file)) ?? []) {
+      const link={seq:row.seq,kind,claim,context,...file && {file:digest(file.label)}}
+      const id=key(link)
+      if (!seen.has(id)) { result.push(link); seen.add(id) }
+    }
+  }
+  for (const row of sources) add(row)
+  for (const file of files) {
+    const row=sources.find(s=>s.seq===file.seq)
+    if (row) add(row,file)
+  }
+  return result
+}
 
 /** Re-resolve against the complete selected originals, never the preview.
  * The original proof must pass independently. These constraints can only
@@ -40,6 +76,7 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
   text:string,title:string) {
   const issues=new Set<string>()
   const excluded:Restriction[]=[]
+  const constraints:ClaimConstraint[]=[]
   const output=evidenceSpans(text,true)
   const attribution={title,authors:sources.map(s=>s.author)}
   const key=(s:EvidenceSpan)=>claimKey(s,attribution)
@@ -60,6 +97,7 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
     const details=spans.filter(s=>anchor(s.text)===link.context)
     const context=details[0]
     if (!heading && (!context || details.length!==1)) { issues.add(unavailable); continue }
+    constraints.push({basis:basis(row,file===undefined ? undefined : files[file]),kind,claim:link.claim,context:link.context})
     if (kind==='withdrawn' || kind==='historical') excluded.push({seq,file,span:claim})
     // A heading is already bound by sectionKey, except for presentation
     // labels. Preserve even those if the model says they carry meaning.
@@ -84,7 +122,7 @@ export function checkClaimLinks(links:readonly ClaimLink[],sources:readonly Sour
       }
     }
   }
-  return {issues:[...issues],excluded}
+  return {issues:[...issues],excluded,constraints}
 }
 
 /** Keep source offsets independent of the order of proposed links. */

@@ -1,4 +1,4 @@
-import {checkClaimLinks,withoutClaims} from './workspace-claim-links.ts'
+import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
 import type { SavedOrderResults } from '../core/workspace-notices.ts'
@@ -1257,8 +1257,15 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
 
   function engagementMessage(session: V2Session, line: GroupLine, evidence: ReadonlyMap<string, StoredResult>, full = true): EngagementMessage {
     const saved = evidence.get(lineId(line.seq))
-    const files = full ? (saved ? saved.attachments.flatMap(ref => groupResultFile(saved, ref.id) ?? []) :
-      line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: deliveryPreview(file.content, Math.max(600, Math.floor(RESULTS_LIMIT / (line.attachments?.length || 1))))})) :
+    // Notices deduplicate already-seen versions. An authorized retry
+    // still needs the original bytes. Only recover omitted attachments
+    // which have a version pinned by the ledger.
+    const omitted = saved && line.attachments?.filter((file,i)=>file.version &&
+      !saved.attachments.some(ref=>ref.id===lineId(line.seq)+'-'+i))
+    const files = full ? (saved ? [
+      ...saved.attachments.flatMap(ref => groupResultFile(saved, ref.id) ?? []),
+      ...omitted?.length ? groupFiles(session,[{...line,attachments:omitted}]) : [],
+    ] : line.attachments?.length ? groupFiles(session, [line]) : []).map(file => ({label: file.label, excerpt: deliveryPreview(file.content, Math.max(600, Math.floor(RESULTS_LIMIT / (line.attachments?.length || 1))))})) :
       saved?.attachments.map(file => ({label: file.label})) ?? []
     const text = [line.text, line.quote && '〔主人原话〕' + line.quote.text, deliveryIssuesText(line.deliveryIssues)].filter(Boolean).join('\n')
     const replyContext = full && messageReplyContext(line.replySource)
@@ -1344,6 +1351,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     const selected = new Set([...currentFiles.values(), ...inherited])
     const proofRows = [...refs, ...inheritedRows.values()]
     const presentation: string[] = []
+    let activeLinks: Readonly<EngagementDecision['claimLinks']> = decision.claimLinks
+    let constraints:EngagementDecision['claimConstraints']
     // A checkpoint need not contain every promised document. Its claims and
     // every file it does show must be backed by this authorized submission.
     const checked = checkDelivery(store.root,dir,partial ? '' : deliveryWords(order),proofRows,selected,partial ? [] : deliveryChecks(order))
@@ -1359,9 +1368,16 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
         name:basename(origins[i]!.path),
         version:file.version,content:file.content,images:file.media?.map(asset => asset.id) ?? [],
       }))
-      const links=decision.claimLinks?.length ? checkClaimLinks(decision.claimLinks,contributors,
-        checked.files.map((file,i)=>({...file,name:submitted[i]!.name,seq:origins[i]!.line.seq})),report,order.title) : undefined
-      if (links) checked.issues.push(...links.issues)
+      const priorLinks=store.claimConstraints(order.id,order.generation,settled,engine.traceId)
+      const documents=checked.files.map((file,i)=>({...file,name:submitted[i]!.name,seq:origins[i]!.line.seq}))
+      activeLinks=reapplyClaimLinks(decision.claimLinks ?? [],priorLinks,contributors,documents)
+      const links=activeLinks.length ? checkClaimLinks(activeLinks,contributors,documents,report,order.title) : undefined
+      if (links) {
+        checked.issues.push(...links.issues)
+        // Save only new, uniquely resolved links, never an invented relation.
+        const seen=new Set(priorLinks.map(item=>workspaceFingerprint(item)))
+        constraints=links.constraints.filter(item=>!seen.has(workspaceFingerprint(item)))
+      }
       const changed = checked.files.some(file => !inherited.has(file.id) && !previous.some(old => old.version === file.version))
       const operations = revision?.operations ?? []
       if (revision) {
@@ -1413,9 +1429,9 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     const binding = workspaceFingerprint([order.id,order.generation,engine.traceId ?? INITIAL_WORKSPACE_TRACE,
       criteria,permission,boundaryHash,accessVersion,owner,staffId,
       revision && {...revision,requestId:undefined},settled,partial ? [decision.kind,decision.checkpoint,report] : report,decision.resultEvidence,
-      ...(decision.claimLinks ? [decision.claimLinks] : []),
+      ...(activeLinks?.length ? [activeLinks] : []),
       refs.map(row=>[row.seq,row.speakerId,row.text]),checked.files.map(file=>[file.id,file.version])])
-    return {refs, inheritedRows:[...inheritedRows.values()], presentation, binding, ...checked}
+    return {refs, inheritedRows:[...inheritedRows.values()], presentation, binding, constraints, ...checked}
   }
 
   /** Check after dispatch and again after restoring the scheduler. An idle group alone does not imply a stalled order. */
@@ -1526,6 +1542,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       delete decision.nativeReview
       delete decision.publication
+      delete decision.claimConstraints
+      let constraints:EngagementDecision['claimConstraints']
       if (order && decision.kind === 'deliver' && decision.final !== false &&
         store.engagementCheckpoints(order.id,order.generation,job.traceId).includes('final')) decision = {kind:'none'}
       if (order && decision.kind === 'deliver' && decision.final !== false && !busy.length && pending.every(row => row.id === answered?.id)) {
@@ -1559,6 +1577,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
             }
           }
         }
+        constraints=proof.constraints
         const {issues, refs, files, presentation, binding} = proof
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
@@ -1621,6 +1640,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
           else decision.text = source.text
           proof = check()
         }
+        constraints=proof.constraints
         if (!proof.issues.length && !proof.presentation.length) {
           decision.evidenceSeqs = proof.refs.map(row=>row.seq)
           decision.publication = {digest:publicationDigest(proof.binding)}
@@ -1703,6 +1723,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       const question = decision.kind === 'ask' && decision.text && !existingQuestion ? sameMessage ? line :
         engine.note({speaker: 'liaison', text: decision.text, workOrderId: job.orderId, ref: job.id + '-question', experienceRefs, memoryRefs}) : undefined
       const revised = order && ownerSource?.requestId && !store.groupQuery(ownerSource.requestId) && job.turn === 'liaison' ? {reporting: decision.reporting, promise: decision.promise} : undefined
+      if (constraints?.length) decision.claimConstraints=constraints
       const recorded = store.recordEngagement(job, {...decision, experienceRefs, ...memoryRefs.length && {memoryRefs}}, question, intake && {...intake,initial}, answer, revised,
         job.turn === 'owner' && line.speakerId === OWNER_ID && line.kind === 'message' ? line.text : undefined)
       if (!recorded) return
