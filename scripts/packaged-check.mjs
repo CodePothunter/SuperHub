@@ -103,6 +103,7 @@ try {
     run('workspace-native-report-acceptance', 1)
     run('workspace-execution-acceptance', 1)
     run('workspace-integrated-acceptance', 5)
+    run('workspace-plan-acceptance', 6)
     run('workspace-fact-matrix', 57, ['--sample','all','--seed','93'])
     run('liaison-unread-acceptance', 1)
     run('liaison-file-acceptance', 5)
