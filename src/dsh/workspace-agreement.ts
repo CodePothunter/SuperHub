@@ -59,7 +59,7 @@ const files = /^(?:所有|全部|原有|原来的|原先的)?(?:文件|附件|fi
 const replacement = /^(?:改为|改成|换为|换成|替换为|替换成|变更为|更名为|重命名为|→|with\s+)\s*(.+)$/i
 const fileName = /^[^\s\/\\:：<>]{1,240}\.(?:md|txt|html?)$/i
 const split = (text:string) => text
-  .replace(/^\s*>.*$|“[^”\n]*”|「[^」\n]*」|《[^》\n]*》|"[^"\n]*"|`[^`\n]*`/gm,
+  .replace(/^\s*>.*$|‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|《[^》\n]*》|"[^"\n]*"|`[^`\n]*`/gm,
     quote => fileName.test(quote.slice(1,-1)) ? quote : '…')
   .replace(/^\s*@[^\s，,。]+\s*/u,'').split(/[，,。；;！!\n]/).map(s=>s.trim()).filter(Boolean)
 
@@ -99,7 +99,12 @@ export function evolve(previous:DeliveryRequirements, text:string, proposal?:Agr
       if (count > 0 && files.test(revised[1]!)) current.minFiles = Math.max(current.names.length,count)
     }
   }
-  return union(current, additions(text,proposal))
+  const next = union(current, additions(text,proposal))
+  // Naming a file as the target of an edit makes its new version mandatory,
+  // even if the first delivery included that file voluntarily.
+  for (const name of editTargets(text)) if (!next.names.includes(name)) next.names.push(name)
+  next.minFiles = Math.max(next.minFiles,next.names.length)
+  return next
 }
 
 // Unconfirmed removal proposals never silently relax a live contract.
@@ -112,15 +117,21 @@ export function unsupportedRemoval(before:DeliveryRequirements, text:string, pro
     remove.names.some(name => before.names.includes(name) && after.names.includes(name)))
 }
 
-export function excludedFiles(agreement:Agreement, text:string) {
-  const changed = new Set(agreement.change.removed)
+function editTargets(text:string) {
+  const changed = new Set<string>()
   for (const clause of split(text)) {
-    const action = clause.split(/(?:并|且|同时)?(?:沿用|保留|不变|照旧|不动|\b(?:keep|retain|reuse)\b)/i)[0]!
-    if (action !== clause && !/修改|替换|更新|换成|重做|改写|\b(?:edit|replace|rewrite|update)\b/i.test(action)) continue
-    for (const name of agreement.criteria.names) if (action.includes(name)) changed.add(name)
-    // The previous final may also contain optional files that were not required by name.
-    const named = action.match(/(?:修改|更新|替换|改写|重做|\b(?:edit|replace|rewrite|update)\s+)\s*[「“《"`]?([^\s/\\:：<>]{1,240}?\.(?:md|txt|html?))\b/i)
-    if (named) changed.add(named[1]!)
+    if (/[?？]|例如|示例|不必|不需|别改|不要|不用|参考/.test(clause)) continue
+    const actions = clause.matchAll(/(?:修改|更新|改写|重做|\b(?:edit|rewrite|update)\s+)\s*[「“《"`]?([^\s/\\:：<>]{1,240}?\.(?:md|txt|html?))\b/gi)
+    for (const action of actions) changed.add(action[1]!)
+  }
+  return changed
+}
+
+export function excludedFiles(agreement:Agreement, text:string) {
+  const changed = new Set([...agreement.change.removed,...editTargets(text)])
+  for (const clause of split(text)) {
+    if (/沿用|保留|不变|照旧|不动|\b(?:keep|retain|reuse)\b/i.test(clause)) continue
+    for (const name of agreement.criteria.names) if (clause.includes(name)) changed.add(name)
   }
   return [...changed]
 }

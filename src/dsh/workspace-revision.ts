@@ -5,12 +5,12 @@ import {INITIAL_WORKSPACE_TRACE} from './workspace-dialogue-trace.ts'
 // figure is still a deliverable, even when the finding is only a few characters.
 function statusClause(clause: string) {
   const words = clause.trim().replace(/^(?:工单回报|阶段回报|成果|进度|状态|status|progress)\s*[：:]?\s*/i, '')
-  if (!words || /^(?:好的?|明白|收到|了解|请稍(?:等|候|后)|请查收|(?:详?见|请看)附件)(?:了|一下)?$/.test(words)) return true
+  if (!words || /^(?:好的?|明白|已?收到|了解|请(?:耐心)?等待|请稍(?:等|候|后)(?:片刻)?|请查收|(?:详?见|请看)附件)(?:了|一下)?$/.test(words)) return true
   const zh = words.replace(/^(?:我(?:们)?|这边|目前|现在|当前|报告|稿件|文档|任务|工作|修订稿|文件|附件)/, '')
     .replace(/^(?:已经?|按要求|现已|还在|正在|仍在|还|仍|正|在|继续|刚刚?|开始|将会?|会|预计|打算|尚未|还没(?:有)?)+/, '')
     .replace(/^(?:稍后|晚点|很快|一会儿?|马上|尽快|明天|今天|今晚|早上|上午|中午|下午|傍晚|晚上|待会儿?|随后|弄好后|完成后|改好后|整理好后|重新|再|会)+/, '')
     .replace(/(?:并(?:重新)?(?:提交|交付|重交))?了?呢?$/, '')
-  if (/^(?:接单|处理|整理|准备|制作|编写|写|撰写|修改|修订|重写|改|做|完成|提交|交付|交稿|重交|发给你|发出|发送|返工|生成)(?:了?(?:报告|文档|稿件|终稿|初稿|定稿|文件|附件|任务|工作))?(?:中|过|完毕|好了?|完成|完)?$/.test(zh)
+  if (/^(?:接单|附上|处理|整理|准备|制作|编写|写|撰写|修改|修订|重写|改|做|完成|提交|交付|交稿|重交|发给你|发出|发送|返工|生成)(?:了?(?:报告|文档|稿件|终稿|初稿|定稿|文件|附件|任务|工作))?(?:中|过|完毕|好了?|完成|完)?$/.test(zh)
     || /^(?:完成(?:修订|修改|重写|整理)|(?:修改|修订|重交|重写)已经?完成|好了?)$/.test(zh)) return true
 
   const en = words.toLowerCase().replace(/’/g,"'")
@@ -69,7 +69,7 @@ function revisionClause(clause: string) {
 export function revisionIntent(text: string) {
   // Quoted examples and source excerpts are not instructions from this turn.
   const words = text.replace(/(^|\s)@[^\s，。；！？,;:：!?]+/g,' ')
-    .replace(/^\s*>.*$|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
+    .replace(/^\s*>.*$|‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/gm,'…').trim()
   const inherit = inheritance.test(words)
   const clauses = words.split(/[，,。；;！!\n]|(?<=[?？])|\.(?=\s|$)/).map(part => part.trim()).filter(Boolean)
   const conditional = hypothetical.test(words)

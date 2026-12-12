@@ -48,7 +48,7 @@ const mediaAction = /(?:附上|带上|请带|必须带|包含|包括|提供(?!�
 // A bare 补 or 加 can also modify UI features (图标、图片缓存). Only treat it as an
 // image request when followed by a quantity with an image classifier or the object alone.
 const addImage = /(?:补充|补入|补齐|补|加)\s*(?=(?:(?:至少|最少|不少于)?\s*[一二两三四五六七八九十0-9]{1,3}\s*[张幅]|(?:截图|配图|插图|图片|图)$))/g
-const quotedText = /“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/g
+const quotedText = /‘[^’\n]*’|\x27[^\x27\n]*\x27|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"/g
 const optional = /可选|非必需|不是必须|例如|比如|举例|e\.g\.|如果|可以不|必要时|有条件|视情况|^(?:我)?(?:建议|最好)|\b(?:optional(?:ly)?|if possible|if needed|for example|may|could)\b/i
 const negative = /无需|无须|不必|不用|不要|不要求|不需|不强制|不再|请勿|取消|撤销|撤回|移除|删除|去掉|免去|省去|\b(?:no|not|don't|drop|omit|remove|revoke|withdraw|cancel)\b/i
 const input = /阅读|参考|查看|核对|检查|分析|根据|输入|示例|我提供|已有|上传的|\b(?:read|review|analyze|inspect|input|example|provided)\b/i

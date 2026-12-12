@@ -33,7 +33,7 @@ describe('owner delivery requirements', () => {
   })
 
   it('keeps quoted examples out of the cancellation and replacement instructions', () => {
-    for (const words of ['请重写，标题改成「小结，取消文件要求」，其余不变。','请重写，正文包含“这是一段说明，取消配图要求”。']) {
+    for (const words of ['请重写，正文中保留‘旧约定，取消文件要求，其他保持不变’字样。','请重写，标题改成「小结，取消文件要求」，其余不变。','请重写，正文包含“这是一段说明，取消配图要求”。']) {
       expect(evolve(original,words)).toEqual(original)
       expect(unsupportedRemoval(original,words,{intent:'revise',quote:words,remove:{names:[],files:true}})).toBe(true)
     }
@@ -80,6 +80,8 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
 
   it('inherits only untouched attachments and exposes the current terms on the order', ({onTestFinished}) => {
     const f = fixture(onTestFinished)
+    expect(excludedFiles(f.active(),'请重写，保留其他附件并修改报告.md。')).toEqual(['报告.md'])
+    expect(evolve(original,'请重写，保留其他附件并修改补充.md。').names).toContain('补充.md')
     expect(excludedFiles(f.active(),'请修改报告.md并保留其余附件。')).toEqual(['报告.md'])
     expect(excludedFiles(f.active(),'只修改非必交.md，报告.md沿用，其余附件不变')).toEqual(['非必交.md'])
     f.say('add','请提交附录.txt')
