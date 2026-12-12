@@ -89,6 +89,12 @@ describe('原文语境',()=>{
     expect(supports('上期超时率为 7%，本期超时率为 8%。','超时率上期 7%，本期 8%。')).toBe(true)
     expect(supports('上期超时率为 7%，本期超时率为 8%。','超时率上期 8%，本期 7%。')).toBe(false)
   })
+  it('中性标题不切断更正关系，切换主体后不影响其他方案',()=>{
+    for (const update of ['## 更正\n上一句作废，最终验收未通过。','## 说明\n上一句作废。','## 更正\n验收未通过。','## 限制\n仅在测试环境下成立。']) {
+      expect(supports(passed+'\n'+update,passed,passed)).toBe(false)
+    }
+    expect(supports(first+'\n'+second+'\n#### 更正\n上一句作废。',first,passed)).toBe(true)
+  })
   it('同一数值的不同形式也必须保留对象、单位和时期',()=>{
     for (const proposed of ['响应率为8.0%。','超时率为8.0‰。','上期超时率为8.0%。','超时率为80%。']) {
       expect(supports(rate,proposed,rate)).toBe(false)

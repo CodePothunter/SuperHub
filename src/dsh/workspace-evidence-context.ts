@@ -12,7 +12,7 @@ export interface EvidenceSpan {
 }
 
 const illustrative = /^(?:错误(?:示例|案例|样例|演示|写法)?|反例|假设|示例|举例|假想|原稿|旧稿|作废|已撤回|仅供参考|举例说明|(?:bad |invalid )?example\b|counterexample\b)/i
-const presentation = /^(?:本次|最终|实际|本轮)?(?:实际|实测|结论|结果|实测结果|验收结果|报告|正文|简报|摘要|核查结果|修订稿|终稿|核查结论|更正|说明|results?|summary)$/i
+const presentation = /^(?:本次|最终|实际|本轮)?(?:实际|实测|结论|结果|实测结果|验收结果|报告|正文|简报|摘要|核查结果|修订稿|终稿|核查结论|更正|修正|勘误|说明|补充说明|适用范围|限制|results?|summary)$/i
 const invalid = /(?:^|[,，(（])错(?:[,，)）]|$)|作废|撤[销回]|无效|有误|错误(?!率|数|码|次数)|不(?:能|可|应|宜)采(?:用|信)|(?:请勿|切勿|勿|莫)采(?:用|信)|不要采(?:用|信)|不(?:属实|成立|准确|可信)|并非事实|已被推翻|\b(?:retracted|withdrawn|incorrect|invalid|disregard)\b/i
 const reference = /^(?:此(?:数值|说法|数据|结论|结果|值|项)|这(?:一|个|条|个数)?(?:说法|数字|数值|结论|数据|结果)|以上(?:数据|结果|结论)?|上(?:一|个)?(?:句|条|述|文|面|项|段)|前(?:一|面)?(?:句|条|述|文|项|段)|原(?:结论|数据|值)|该(?:数字|数值|结论|数据|结果|说法)|previous\b|the (?:previous|above)\b)/i
 const correction = /^(?:更正|修正|勘误|纠正|撤回|作废|correction\b|retraction\b)\s*[:：,，]?\s*/i
@@ -83,17 +83,23 @@ export function evidenceSpans(value:string, display=false) {
       if (display && lastTitle>=0 && headings.at(-1)!.depth>=heading.depth) excluded(lastTitle,value.slice(lastTitle,row.index))
       if (underline) setextEnd=next+underline[0].length
       lastTitle=row.index
-      topics.clear()
+      const before=sectionKey(section)
       while (headings.length && headings.at(-1)!.depth >= heading.depth) headings.pop()
       headings.push(heading)
       section = headings.map(h=>h.name)
-      previous = undefined
+      // A neutral subheading can contain a correction or a qualification
+      // of the preceding sentence. Only a change of subject resets it.
+      if (before !== sectionKey(section)) {
+        topics.clear()
+        previous = undefined
+      }
       continue
     }
     const example = section.some(name=>illustrative.test(name))
     for (const span of line.matchAll(/.+?(?:[。！!；;]|\.(?=\s|$)|$)/gu)) {
       const raw=span[0], text=raw.replace(/[。！!；;.]$/,'').trim()
       if (!text || !words(text)) continue
+      const correctionHeading=lastTitle>=0 && /^(?:更正|修正|勘误)$/.test(section.at(-1) ?? '')
       lastTitle=-1
       const start=row.index + span.index
       const item:EvidenceSpan={start,end:start+raw.length,text,section,paragraph,limits:[]}
@@ -103,7 +109,7 @@ export function evidenceSpans(value:string, display=false) {
         item.inactive='example'
         continue
       }
-      const corrected=correction.test(clean)
+      const corrected=correctionHeading || correction.test(clean)
       const rest=clean.replace(correction,'')
       const refers=reference.test(rest)
       const topic=subject(rest)
