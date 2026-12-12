@@ -1,4 +1,5 @@
 import type {ComparisonClock} from '../core/workspace-comparison.ts'
+import {gapIdentity, reserveReview, verification, type ReviewMeter} from './workspace-verification.ts'
 import {BoardDatabase, databasePath, draftBoard} from './workspace-board-database.ts'
 import { isEngagementReporting, type EngagementDecision, type EngagementReporting, type OwnerAction } from '../core/workspace-engagement.ts'
 import { mergeMemoryRefs, type MemoryRef } from '../core/personal-memory.ts'
@@ -165,6 +166,7 @@ export interface LiaisonTurn { handoff?: string }
  * `posted` records that it reached the conversation, so a restart posts it once.
  */
 export interface AcceptanceRecord {
+  verification?: ReviewMeter
   /** Absent on older boards, where only the initial conversation can be assumed. */
   traceId?: string
   workspaceId: string; sessionId: string; orderId: string; generation: number; at: string
@@ -502,6 +504,7 @@ interface RetiredOrders {
   sessions: V2Session[]
 }
 export interface EngagementJob {
+  verification?: ReviewMeter
   id: string
   workspaceId: string
   sessionId: string
@@ -1641,14 +1644,39 @@ export class WorkspaceV2Store {
     })
   }
 
-  repeatedEngagement(orderId: string, generation: number, decision: EngagementDecision, evidence: string,
-    evidenceAt: (seq: number) => string | undefined, traceId = INITIAL_WORKSPACE_TRACE): boolean {
-    const same = (left: string | undefined, right: string | undefined) => left?.trim().replace(/\s+/g, ' ') === right?.trim().replace(/\s+/g, ' ')
-    const recipients = [...decision.memberIds ?? []].sort().join(',')
-    return Object.values(this.board.engagementJobs ?? {}).filter(row => row.done && row.orderId === orderId && row.generation === generation &&
-      (row.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId &&
-      row.decision?.kind === 'continue' && same(row.decision.text, decision.text) &&
-      [...row.decision.memberIds ?? []].sort().join(',') === recipients && same(evidenceAt(row.seq), evidence)).length >= 2
+  /** The handoff and its budget share the same transaction in either store.
+   * Persist reservations before dispatch, even when the provider never returns. */
+  verification(id:string, parent:AbortSignal, legacy=false) {
+    const entry=(board:Board)=>legacy ? board.acceptances?.[id] : board.engagementJobs?.[id]
+    return verification(parent,charge=>{
+      parent.throwIfAborted()
+      const row=entry(this.board)
+      if (!row || ('state' in row ? row.state!=='pending' : !this.engagementActive(id))) throw Error('本次核查已失效')
+      const generation=row.orderId ? [...Object.values(this.board.engagementJobs ?? {}),...Object.values(this.board.acceptances ?? {})]
+        .filter(other=>other.orderId===row.orderId && other.sessionId===row.sessionId && other.generation===row.generation &&
+          (other.traceId ?? INITIAL_WORKSPACE_TRACE)===(row.traceId ?? INITIAL_WORKSPACE_TRACE))
+        .flatMap(other=>other.verification?.calls ?? []) : row.verification?.calls ?? []
+      return this.commit(board=>{
+        const meter=entry(board)!.verification ??= {until:charge.started+210_000,calls:[]}
+        return reserveReview(meter,generation,charge)
+      })
+    },(index,duration,outcome)=>{
+      if (this.disposed || !entry(this.board)?.verification?.calls[index]) return
+      this.commit(board=>Object.assign(entry(board)!.verification!.calls[index]!,{duration,outcome}))
+    })
+  }
+
+  repeatedEngagement(orderId:string,generation:number,decision:EngagementDecision,seq:number,
+    evidenceAt:(seq:number)=>{text:string;attachments?:{version?:string}[]}|undefined,traceId=INITIAL_WORKSPACE_TRACE) {
+    const key=(next:EngagementDecision,index:number)=>{
+      const line=evidenceAt(index)
+      return line && gapIdentity(next.text ?? '',line.text,line.attachments?.map(file=>file.version ?? '') ?? [],next.checkpoint)
+    }
+    const input=key(decision,seq)
+    if (!input) return false
+    return Object.values(this.board.engagementJobs ?? {}).filter(row=>row.done && row.orderId===orderId &&
+      row.generation===generation && (row.traceId ?? INITIAL_WORKSPACE_TRACE)===traceId &&
+      row.decision?.kind==='continue' && key(row.decision,row.seq)===input).length>=2
   }
 
   /**
@@ -1810,6 +1838,9 @@ export class WorkspaceV2Store {
           const reason = row.decision?.reason ?? row.decision?.text ?? '协调暂未完成'
           findDelegation(board, row.workspaceId, row.orderId).reason = reason + '（接口人将于 ' + waitUntil + ' 复核）'
         }
+        // A scheduled external dependency starts another observation window.
+        // A failed or timed-out call never extends its own deadline.
+        if (row.decision?.reviewAt && row.verification) row.verification.until=Date.parse(waitUntil)+210_000
         delete row.decision
         row.until = waitUntil
         row.waitForMember = waitForMember

@@ -1,4 +1,7 @@
 import {comparisonAccess} from './workspace-comparison.ts'
+import {reviewPreference} from './workspace-review-policy.ts'
+import {ReviewStopped} from './workspace-verification.ts'
+import {timedTask} from './workspace-deadline.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
@@ -92,7 +95,7 @@ interface Options {
   coordinate?: EngagementCoordinator
   wording?: WordingReviewer
   agreementReader?: AgreementReader
-  reportChecks?: import('./workspace-native-report.ts').WorkspaceReportChecks
+  reportChecks?: Pick<import('./workspace-native-report.ts').WorkspaceReportChecks,'collect'>
   /**
    * A staff member's model and reasoning effort checked against the DSH catalog (as for global role cards): a field
    * left out keeps the saved value, an empty string means the default. Absent: only the store's format check applies.
@@ -1215,7 +1218,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
   }
   // The ledger is the durable return receipt. The board keeps the decision and its pending side effect.
   const engagementScanned = new Map<string, number>()
-  const engaging = new Set<string>()
+  const engaging = new Map<string,{id:string; stop:AbortController}>()
   let engagementTimer: ReturnType<typeof setTimeout> | undefined
 
   function queueEngagement(session: V2Session, lines: readonly GroupLine[]) {
@@ -1241,12 +1244,14 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     engagementTimer = undefined
     const at = now?.() ?? new Date()
     let deadline: number | undefined
+    for (const {id,stop} of engaging.values()) if (!store.engagementActive(id)) stop.abort()
     for (const job of store.pendingEngagement()) {
       if (engaging.has(job.sessionId) || archived(job.workspaceId)) continue
       const due = job.until && Date.parse(job.until)
       if (typeof due === 'number' && due > +at) { deadline = Math.min(deadline ?? Infinity, due); continue }
-      engaging.add(job.sessionId)
-      void processEngagement(job).then(() => armEngagement(25), () => armEngagement(1000)).finally(() => engaging.delete(job.sessionId))
+      const stop=new AbortController()
+      engaging.set(job.sessionId,{id:job.id,stop})
+      void processEngagement(job,AbortSignal.any([reviews.signal,stop.signal])).then(() => armEngagement(25), () => armEngagement(1000)).finally(() => engaging.delete(job.sessionId))
     }
     if (deadline !== undefined) armEngagement(Math.max(25, deadline - +at))
   }
@@ -1295,7 +1300,6 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
   // Only the owner's actual words on this order can authorize an independent
   // review. Member text, model rewrites and connector supplements are evidence.
   function reportWords(order: V2Delegation, engine: GroupEngine) {
-    if (reportMode(order.workspaceId) !== 'check') return ''
     const words = [store.ownerReportWords(order)]
     for (const row of engine.ledger.all()) {
       if (row.workOrderId !== order.id || row.kind !== 'message') continue
@@ -1303,6 +1307,25 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       else if (row.speakerId === LIAISON_MEMBER_ID && row.ref && row.quote && store.ownerSupplement(row.ref)) words.push(row.quote.text)
     }
     return words.join('\n')
+  }
+
+  // Require all selected archives when explicitly ordered. In enabled
+  // workspaces a changed numeric target warrants a counterexample search
+  // only in the affected report; a waiver also disables that automatic step.
+  function reviewScope(order:V2Delegation,engine:GroupEngine,refs:readonly GroupLine[],files:(V2Attachment & {version:string})[]) {
+    const words=reportWords(order,engine)
+    const preference=reviewPreference(words)
+    if (preference!==undefined || reportMode(order.workspaceId)!=='check' || !files.length) {
+      return {words,required:!!preference,files}
+    }
+    const base=store.revisionBase(order,engine.traceId ?? INITIAL_WORKSPACE_TRACE)
+    const targets=base?.revision.values?.filter(change=>!change.body) ?? []
+    const changed=files.filter(file=>{
+      if (!targets.length || base?.prior?.attachments.some(old=>old.id===file.id && old.version===file.version)) return false
+      const source=artifactLine(refs,{orderId:order.id},file.id)
+      return source && targets.some(change=>change.name ? change.name===basename(source.path) : file.content.includes(change.metric))
+    })
+    return {words,required:!!changed.length,files:changed.length ? changed : files}
   }
 
   // Include the verdict in the binding. A replay can only reuse a review
@@ -1466,7 +1489,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     }
   }
 
-  async function processEngagement(job: EngagementJob) {
+  async function processEngagement(job: EngagementJob, lifetime:AbortSignal) {
     if (!store.engagementActive(job.id)) { store.closeEngagement(job.id); return }
     const session = store.session(job.workspaceId, job.sessionId)
     const engine = await groupEngine(session)
@@ -1510,18 +1533,21 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       const latestOwnerSeq = () => engine.ledger.all().findLast(row => row.workOrderId === job.orderId &&
         (row.speakerId === OWNER_ID || ownerQuestionCheck && row.speakerId === LIAISON_MEMBER_ID && row.quote))?.seq
       const ownerSeen = latestOwnerSeq()
+      const verify=store.verification(job.id,lifetime)
       let decision: EngagementDecision
       try {
-        const signal = AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)])
-        decision = await coordinate!({turn: job.turn, ...ownerQuestionCheck && {ownerQuestionCheck}, source: sourceLine,
+        const input:Parameters<EngagementCoordinator>[0]={turn: job.turn, ...ownerQuestionCheck && {ownerQuestionCheck}, source: sourceLine,
           messages: [...earlier.map(row => engagementMessage(session, row, evidence, false)), ...recent.map(row => engagementMessage(session, row, evidence))],
           ...(order && {order: {id: order.id, title: order.title, promise: order.promise, agreement:agreementView(store.agreement(order)), original: original || order.promise, reporting: order.reporting,
             generation: order.generation, remainingTurns: order.remainingTurns}}),
           pending, activeMembers, ...(order && {deliveredCheckpoints: store.engagementCheckpoints(order.id, order.generation, job.traceId)}),
-          members: engine.members().map(({id,name}) => ({id,name})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}, signal)
-      } catch {
+          members: engine.members().map(({id,name}) => ({id,name})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
+        decision=await verify('coordinate',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>coordinate!(input,signal))
+      } catch (error) {
         if (disposed || !store.engagementActive(job.id)) return
         if (answered) decision = {kind: 'none'}
+        else if (error instanceof ReviewStopped) decision={kind:'wait',reason:error.message}
+        else if (error instanceof Error && error.name==='TimeoutError') decision={kind:'wait',reason:'接口人核查已超时，已保留这次回报，自动核查已停止'}
         else if ((job.attempts ?? 0) < 2) { store.closeEngagement(job.id, undefined, new Date(+(now?.() ?? new Date()) + 10_000).toISOString()); return }
         else decision = {kind: 'wait', reason: '接口人暂时无法核实本轮结果，请在原会话重试或调整交办。'}
       }
@@ -1578,7 +1604,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
           const untouched = {...decision,text:pair.original}
           const originalProof = proofFor(untouched)
           if (!originalProof.issues.length && !originalProof.presentation.length) {
-            const verdict = !receipt && !proof.issues.length && wording ? await reviewWording(wording,pair,reviews.signal) : 'uncertain'
+            const verdict = !receipt && !proof.issues.length && wording ? await verify('wording',JSON.stringify(pair),4000,signal=>reviewWording(wording,pair,signal)).catch(()=>'uncertain' as const) : 'uncertain'
             if (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq() ||
                 !engine.canUseLiaisonExperience(readableRefs,triggerSeq,job.orderId) ||
                 !memoryReadable(readRefs,liaisonReader(session.workspaceId))) return
@@ -1595,32 +1621,51 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
         const {issues, refs, files, presentation, binding} = proof
         // Freeze the selected messages before awaiting review or persisting the decision for replay.
         decision.evidenceSeqs = refs.map(row => row.seq)
-        const words = reportWords(order,engine)
-        const required = requestedReview(words)
+        const {words,required,files:reviewFiles}=reviewScope(order,engine,refs,files)
         let record: string | undefined
-        if (required && (!files.length || !review || !reportChecks)) {
+        if (required && reportMode(order.workspaceId)!=='check') {
+          decision={kind:'ask',text:'本工作区未开启独立核查，结果尚未通过双审。请启用后重新交办，或明确调整核查要求。'}
+        } else if (required && (!files.length || !review || !reportChecks)) {
           decision = {kind:'ask', text: !files.length ? '缺少可独立核查的归档文件，请补交文件或人工核对。' :
             '独立核查不可用，已保留原始交付。请人工核对或重新安排。'}
         } else if (!issues.length && files.length && review) {
-          const current = () => !disposed && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() && reportWords(order,engine) === words &&
+          const mode=reportMode(order.workspaceId)
+          const current = () => !disposed && mode===reportMode(order.workspaceId) && store.engagementActive(job.id) && ownerSeen === latestOwnerSeq() && reportWords(order,engine) === words &&
             engine.canUseLiaisonExperience(readableRefs, triggerSeq, job.orderId) && memoryReadable(readRefs, liaisonReader(session.workspaceId))
           const proof = await reportChecks?.collect({dir:groups!.paths(session).dir, traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
-            order, refs, files, words, signal:reviews.signal, current})
+            order,refs,files:reviewFiles,words,critical:required,signal:lifetime,current,verify})
           if (!current()) return
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
-          if (proof?.blocked || required && !proof) decision = {kind:'ask', text:proof?.blocked ?? '独立核查未完成，请人工核对。'}
+          if (proof?.blocked && proof.counterexample) issues.push(proof.blocked)
+          else if (proof?.blocked || required && !proof) decision = {kind:'ask', text:proof?.blocked ?? '独立核查未完成，请人工核对。'}
           else try {
             if (proof) {
-              material.unshift(deliveryPreview(proof.record, 2200))
+              material.unshift(required ? proof.record : deliveryPreview(proof.record,2200))
               record = proof.record
             }
-            const verdict = await review({title:order.title, promise:order.promise, original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
-              results:deliveryPreview(['【待发布的终稿正文】',decision.text,'【核对依据】',...material].join('\n\n'), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+            const contents=['【待发布的终稿正文】',decision.text,'【核对依据】',...material].join('\n\n')
+            if (required && (contents.length>RESULTS_LIMIT || (original || order.promise).length>ORIGINAL_LIMIT)) {
+              throw new ReviewStopped('核查材料超出完整对照范围，不能依据截断的内容确认通过')
+            }
+            const input={title:order.title,promise:order.promise,original:(original || order.promise).slice(0, ORIGINAL_LIMIT),
+              results:deliveryPreview(contents,RESULTS_LIMIT)}
+            // Sequence numbers, native receipt wording and reviewer identity
+            // are transport details. They do not make a failed check fresh.
+            const basis=JSON.stringify([words,required,order.promise,decision.text,
+              refs.map(row=>[row.speakerId,row.text]),files.map(file=>[file.label,file.version])])
+            // Recovery after both submissions and the liaison's verdict,
+            // but before recording the decision, must not call anyone again.
+            const stamp=workspaceFingerprint([binding,required,words])
+            const approved=job.verification?.calls.some(row=>row.step==='accept' &&
+              row.outcome==='completed' && row.binding===stamp)
+            const verdict=approved ? {verdict:'pass' as const} :
+              await verify('accept',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>review(input,signal),{basis,binding:stamp})
             if (verdict.verdict === 'gap') issues.push(...verdict.gaps)
             else if (required && proof) decision.nativeReview = binding
-          } catch {
-            decision = {kind:'ask', text:'已收到文件，但内容核查未完成。请决定是否重试或自行核对。'}
+          } catch (error) {
+            decision = {kind:'wait', reason:error instanceof ReviewStopped ? error.message :
+              '已收到文件，但接口人的内容核查未完成，自动核查已停止，原稿仍可查看'}
           }
           if (!current()) return
           busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
@@ -1700,8 +1745,10 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       if (intake && (disposed || !store.engagementActive(job.id) || ownerSeen !== latestOwnerSeq())) return
       if (decision.kind === 'continue' && !order && !intake && !answer) decision = {kind: 'none'}
       if (decision.kind === 'continue' && order && decision.text &&
-        store.repeatedEngagement(order.id, order.generation, decision, line.text, seq => engine.ledger.get(seq)?.text, job.traceId)) {
-        decision = {kind: 'ask', text: '已按同一步骤复核两次，仍缺少新的依据。是否调整交付范围，或先查看现有结果？', resolved: decision.resolved}
+        store.repeatedEngagement(order.id, order.generation, decision, line.seq, seq => engine.ledger.get(seq), job.traceId)) {
+        // A recoverable interruption closes automatically when new evidence
+        // arrives. It must not become a permanent unanswered owner question.
+        decision = {kind:'wait',reason:'已按同一步骤复核两次，仍缺少新的依据。已保留原稿并停止自动补交，收到新材料后可继续',resolved:decision.resolved}
       }
       if (decision.kind === 'deliver' && decision.final !== false && order && (busy.length || pending.some(row => row.id !== answer?.id))) {
         decision = {kind: 'wait', reason: '等待仍在处理的成员或待回应事项完成。', resolved: decision.resolved}
@@ -1769,7 +1816,7 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       if (decision.publication?.digest !== publicationDigest(binding,decision.publication?.record,decision.publication?.equivalent)) {
         issues.push('终稿正文、约定或来源与核对时不一致，请重新提交核对。')
       }
-      if (final && requestedReview(reportWords(order,engine)) && decision.nativeReview !== binding) {
+      if (final && reviewScope(order,engine,refs,files).required && (decision.nativeReview !== binding || reportMode(order.workspaceId)!=='check')) {
         issues.push('当前版本缺少独立核查依据，请重新核查或人工确认。')
       }
       if (issues.length) {
@@ -1880,8 +1927,11 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
           text: line.author + '：' + line.text, deliveryIssues:line.deliveryIssues})), attachments: files}
         if (disposed) return
         const gap = (gaps: string[]) => ({verdict:'gap' as const, message:'交付待补齐。', gaps})
-        let verdict = issues.length ? gap(issues) : await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
-          results: deliveryPreview(resultSummary(evidence, Infinity), RESULTS_LIMIT)}, AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+        if (requestedReview(reportWords(order,engine))) throw new ReviewStopped('该批次缺少两份独立核查回执')
+        const input={title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
+          results:deliveryPreview(resultSummary(evidence,Infinity),RESULTS_LIMIT)}
+        const reviewTurn=store.verification(row.turnId,reviews.signal,true)
+        let verdict=issues.length ? gap(issues) : await reviewTurn('accept',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>review!(input,signal))
         if (verdict.verdict === 'pass') {
           const current = verify()
           if (current.issues.length) verdict = gap(current.issues)
@@ -2460,13 +2510,16 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
         try { if (order.hasOriginal) original = store.orderOriginal(order.workspaceId, order.id).text } catch { /* the promise stands in */ }
         // Supplements and the owner's own words since the hand-over can change the terms; they win over the promise.
         let later = ''
-        try { later = laterOwnerWords((await source.read(structuredClone(session))).messages, session, order.id, original) } catch { /* reviewed on the terms alone */ }
+        const recent=await timedTask(reviews.signal,8_000,()=>source.read(structuredClone(session)))
+        later=laterOwnerWords(recent.messages,session,order.id,original)
+        if (requestedReview(store.ownerReportWords(order)+'\n'+later)) throw new ReviewStopped('该会话缺少两份独立核查回执')
         if (disposed) return
         let earlier = ''
         try { earlier = earlierResults(store.resultNotices().filter(item => memoryReadable(item.memoryRefs, liaisonReader(order.workspaceId))), order.id, row.turnId) } catch { /* reviewed on this turn alone */ }
-        const verdict = await review!({title: order.title, promise: order.promise, original: original.slice(0, ORIGINAL_LIMIT), ...(later && {later}), ...(earlier && {earlier}),
-          results: resultSummary(evidence)},
-          AbortSignal.any([reviews.signal, AbortSignal.timeout(ACCEPTANCE_TIMEOUT_MS)]))
+        const input={title:order.title,promise:order.promise,original:original.slice(0, ORIGINAL_LIMIT),...(later && {later}),...(earlier && {earlier}),
+          results:resultSummary(evidence)}
+        const reviewTurn=store.verification(row.turnId,reviews.signal,true)
+        const verdict=await reviewTurn('accept',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>review!(input,signal))
         outcome = {kind: 'verdict', ...verdict}
       }
     } catch (error) {
@@ -3195,6 +3248,8 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
           const before = engine.ledger.lastSeq
           engine.stop(memberId as string | undefined)
           const stopped = store.stopEngagement(session.id, memberId as string | undefined)
+          const active=engaging.get(session.id)
+          if (active && !store.engagementActive(active.id)) active.stop.abort()
           return ok({session: store.session(workspaceId, childId), stopped: stopped || engine.ledger.lastSeq > before, group: groupView(session, engine)})
         }
         if (action === 'messages') {

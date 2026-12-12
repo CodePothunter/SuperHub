@@ -12,3 +12,23 @@ export function withinDeadline<T>(signal: AbortSignal, task: () => Promise<T>): 
   }
   return promise.finally(() => signal.removeEventListener('abort', cancel))
 }
+
+/** Bound even injected providers. Cancelling the transport alone is not a
+ * completion event: a provider can ignore it, or finish just after expiry. */
+export async function timedTask<T>(parent:AbortSignal, ms:number, task:(signal:AbortSignal)=>Promise<T>) {
+  const expired = new DOMException('核查已到截止时间', 'TimeoutError')
+  if (ms <= 0) throw expired
+  const due = Date.now()+ms
+  const controller = new AbortController()
+  const signal = AbortSignal.any([parent,controller.signal])
+  const timer = setTimeout(()=>controller.abort(expired),ms)
+  timer.unref?.()
+  try {
+    const result = await withinDeadline(signal,()=>task(signal))
+    signal.throwIfAborted()
+    if (Date.now()>=due) throw expired
+    return result
+  } finally {
+    clearTimeout(timer)
+  }
+}
