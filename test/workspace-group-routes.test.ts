@@ -3905,6 +3905,19 @@ describe('群会话和工单的删除', () => {
 })
 
 describe('额度、暂停、叫停、档位与审批', () => {
+  it('最后一回合运行中仍可撤销项目写入权限，混合要求不再派发', async () => {
+    const f = fixture({turnLimit:1})
+    const ws = await f.workspace()
+    const {delegation} = f.route().assign('last-call','研究计费方式',undefined,ws.id,undefined,
+      {title:'查计费',promise:'计费规则'},'researcher','full-access')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    expect(f.order(ws,delegation.id)).toMatchObject({remainingTurns:0,permission:'full-access'})
+    await expect(f.route().follow('revoke','请立即撤销项目编辑权限，改期到明天。',ws.id,delegation.id,
+      undefined,undefined,undefined,undefined,true)).rejects.toThrow(/只读.*额度/)
+    expect(f.order(ws,delegation.id)).toMatchObject({remainingTurns:0,permission:'read-only'})
+    expect(f.dsh.count('researcher')).toBe(1)
+  })
+
   it('额度用完：这一次不叫，群里记没能答完，并提醒主人', async () => {
     const f = fixture({ turnLimit: 1 })
     const ws = await f.workspace()
