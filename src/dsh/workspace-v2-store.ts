@@ -1541,6 +1541,13 @@ export class WorkspaceV2Store {
     return {...action, ...interruptedJob && order && order.remainingTurns > 0 && {canContinue:true as const}, workspaceName: workspace.name, sessionTitle: session.title}
   }
 
+  /** Recovery cards have their own explicit reply path. They must not intercept a fresh group instruction. */
+  awaitingOwnerAnswer(sessionId: string, orderId?: string) {
+    this.current()
+    return Object.values(this.board.ownerActions ?? {}).some(row => row.sessionId === sessionId &&
+      (!orderId || row.orderId === orderId) && !row.interruptedJob && this.actionActive(row))
+  }
+
   ownerActions(sessionId?: string, orderId?: string): OwnerAction[] {
     this.current()
     return Object.values(this.board.ownerActions ?? {}).flatMap(row => {

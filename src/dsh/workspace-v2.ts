@@ -557,7 +557,7 @@ export function workspaceV2Routes({ staff, store, source, timeZone = 'Asia/Shang
     // The owner's words come first: a review in flight does not follow up, a waiting decision is answered.
     if (!replay) store.ownerSpoke(session.id, workOrderId)
     engine.refreshMembers()
-    if (coordinate && (answerTo || store.ownerActions(session.id, workOrderId).length)) {
+    if (coordinate && (answerTo || store.awaitingOwnerAnswer(session.id, workOrderId))) {
       const latest = engine.ledger.byRequest(mutation.id)
       if (latest) { registerOwnerLine(session, latest); return {session: store.session(session.workspaceId, session.id), messageId: lineId(latest.seq), deliveries: []} }
       const generation = workOrderId ? store.delegation(session.workspaceId, workOrderId).generation : undefined
