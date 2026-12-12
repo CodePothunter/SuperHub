@@ -1,4 +1,4 @@
-import {quoteScope} from './workspace-quote-proof.ts'
+import {changesQuoteFees,quoteScope} from './workspace-quote-proof.ts'
 import type {ComparisonClock} from '../core/workspace-comparison.ts'
 import {gapIdentity, reserveReview, verification, type ReviewMeter} from './workspace-verification.ts'
 import {BoardDatabase, databasePath, draftBoard} from './workspace-board-database.ts'
@@ -453,7 +453,8 @@ function revisionBase(board:Board, order:V2Delegation, expected?:string) {
 
 /** Commit the new generation with the request receipt and the recoverable dispatch. */
 function beginRevision(board: Board, order: V2Delegation, requestId: string, text: string, entry: 'group' | 'follow' | 'result', expected?: string, reading?:Reading, stamp?:ComparisonClock) {
-  if ((text && isQuery(text,reading)) || (entry === 'group' && !actionable(text,reading?.proposal))) return false
+  if (text && isQuery(text,reading)) return false
+  if (entry === 'group' && !actionable(text,reading?.proposal) && !changesQuoteFees(text,agreementOf(board,order).pricing)) return false
   const prior = revisionBase(board,order,entry === 'result' ? expected ?? '' : undefined)
   if (!order.remainingTurns) return workspaceError(409, BUDGET_USED)
   advance(board, order)

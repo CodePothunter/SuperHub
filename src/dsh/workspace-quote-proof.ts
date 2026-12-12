@@ -34,6 +34,19 @@ export interface QuoteScope {
   freight?:'included'|'free'|'amount'
 }
 
+/** When the model made no proposal, a short instruction about an existing
+ * quotation can still change its terms. Only a concrete change to a named
+ * fee counts. Do not turn an unrelated order or a repeated removal into work. */
+export function changesQuoteFees(text:string,prior?:QuoteScope) {
+  if (!prior || prior.cancelled) return false
+  const edit=/^(?:请|麻烦)?(?:补充|补上|增加|加上|取消|去掉|移除|删去)(.+?)(?:说明|金额|明细)[。！!]?$/.exec(text.trim())
+  if (!edit || !edit[1]!.split(/[和、及]/).every(word=>
+    word && chargeNames.some(name=>charges[name].exec(word)?.[0]===word))) return false
+  const next=quoteScope(text,prior)
+  return !!next && (next.freight!==prior.freight || next.charges.length!==prior.charges.length ||
+    next.charges.some(name=>!prior.charges.includes(name)))
+}
+
 /** Remember only the requested dimensions. No text or guessed price from the
  * coordinator goes in the agreement. A later edit can add or drop a fee
  * without changing the requested period or any unrelated requirement. */

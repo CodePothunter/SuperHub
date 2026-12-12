@@ -94,6 +94,15 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
     }
   }
 
+  it('没有报价约定时，简短的费用说明不能单独开启修订',({onTestFinished})=>{
+    const f=fixture(onTestFinished)
+    const generation=f.current().generation
+    f.say('cancel-fee','取消运费说明。')
+    f.say('add-fee','请补充运费说明。')
+    expect(f.current().generation).toBe(generation)
+    expect(f.active().pricing).toBeUndefined()
+  })
+
   it('旧约定补回可追溯的报价条件，补充和取消均跨重启保留',({onTestFinished})=>{
     const root=mkdtempSync(join(tmpdir(),'legacy-quote-'))
     const scope=workspaceScope(root)
@@ -127,6 +136,16 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
     expect(terms()).toMatchObject({period:'本月',amount:true,charges:['运费']})
     change('switch','改为本周报价。')
     expect(terms()).toMatchObject({period:'本周',amount:true,charges:['运费']})
+    const before=store.delegation(workspace.id,id).generation
+    change('query','取消运费说明了吗？')
+    change('quoted','上次说的是“取消运费说明”。')
+    change('other','取消税费说明。')
+    expect(store.delegation(workspace.id,id).generation).toBe(before)
+    expect(terms()).toMatchObject({period:'本周',amount:true,charges:['运费']})
+    change('release','取消运费说明。')
+    change('again','取消运费说明。')
+    expect(store.delegation(workspace.id,id).generation).toBe(before+1)
+    expect(terms()).toMatchObject({period:'本周',amount:true,charges:[]})
     change('cancel','取消报价要求。')
     expect(terms()).toMatchObject({cancelled:true})
   })
