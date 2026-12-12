@@ -1,3 +1,5 @@
+import {ownerCheckTask} from '../core/workspace-experience.ts'
+import {assessments,type Assessment,type Observation} from '../core/workspace-experience-observation.ts'
 import { useState, type FormEvent } from 'react'
 import type { StaffMember, StaffMemberExecutor, StaffView } from '../core/workspace-staff.ts'
 import { ModelPicker } from './model-select.tsx'
@@ -58,6 +60,7 @@ function systemRetired(memory: ExperienceMemory) {
 }
 
 function experienceState(memory: ExperienceMemory) {
+  if (memory.pendingInference && memory.status==='active') return '待确认推断 · 尚未使用'
   if (memory.conflict?.length) return '暂停使用 · 待裁决'
   if (memory.replacementPending) return '来源已更新 · 暂停使用'
   return memory.status === 'retired' ? '已停用' : '已采纳'
@@ -135,6 +138,21 @@ export function StaffBoard(props:Props) {
       </div>
       <p>{memory.text}</p>
       <ExperienceDetails memory={memory} openEvidence={openEvidence} timeZone={view?.timeZone}/>
+      {memory.observation && <ObservationDetails observation={memory.observation} openEvidence={openEvidence}
+        openOrder={id=>openOrder(memory.workspaceId!,id)} editable={editable && !write.busy}
+        assess={extra=>command('assess','已更新这版交付的反馈。',extra)}/>}
+      {editable && <div className="v2-actions">
+        {workspaceId && memory.status === 'active' && !memory.pendingInference && !needsDecision && !memory.replacementPending && (memory.observation ?
+          <button className="v2-link" disabled={write.busy} onClick={()=>{
+            if (window.confirm('停止观察并删除本规则的观察记录和反馈？原有要求仍然生效。')) command('stopObservation','已清除观察记录，原有要求仍然生效。')
+          }}>停止并清除观察</button>
+          : <button className="v2-link" disabled={write.busy} onClick={()=>{
+            if (window.confirm('只在本机记录新工单的适用情况、送达和交付反馈。不会改变权限或停用要求。更正或停用此版本将清除观察记录。开启观察？')) command('observe','已开始本地观察。')
+          }}>开始本地观察</button>)}
+        <button className="v2-link" disabled={write.busy} onClick={()=>{
+          if (window.confirm('永久清除此经验的所有版本、共享、衍生经验与观察记录？原始会话和交付成果将保留。此操作无法撤销。')) command('forget','已清除经验及衍生记录。')
+        }}>永久清除</button>
+      </div>}
       <div className="v2-actions">{memory.orderDeletedAt ? <span className="v2-quiet">来源工单已删除</span>
         : memory.orderId && memory.workspaceId && <button className="v2-link" onClick={()=>openOrder(memory.workspaceId!,memory.orderId!)}>查看来源工单</button>}
         {memory.lastUsed?.orderDeletedAt ? <span className="v2-quiet">最近提供给工单 · 已删除</span>
@@ -143,9 +161,9 @@ export function StaffBoard(props:Props) {
         <button className="v2-link" disabled={write.busy} onClick={()=>command('restore','已恢复这条经验。',{restoreVersion:memory.previousVersions!.at(-1)})}>
           恢复停用前的版本</button></div>}
       {editable && (memory.status !== 'retired' || needsDecision || dateExpired(memory)) && <div className="v2-actions">
-        {workspaceId && memory.status === 'active' && !needsDecision && !memory.replacementPending
+        {workspaceId && memory.status === 'active' && !memory.pendingInference && !needsDecision && !memory.replacementPending
           && <button className="v2-link" onClick={()=>open('share',memory,shared)}>共享经验</button>}
-        <button className="v2-link" onClick={()=>open('revise',memory,shared)}>{dateExpired(memory) ? '更新期限' : '更正'}</button>
+        <button className="v2-link" onClick={()=>open('revise',memory,shared)}>{memory.pendingInference ? '核对并确认' : dateExpired(memory) ? '更新期限' : '更正'}</button>
         {(memory.status !== 'retired' || needsDecision) && <button className="v2-link" disabled={write.busy}
           onClick={()=>command('retire','这条经验已停用。')}>{needsDecision ? '确认停用' : '停用'}</button>}
       </div>}
@@ -285,6 +303,39 @@ const feedbackLabels = {
   'owner-correction':'主人纠正', supported:'有采用依据', 'not-applicable':'不适用',
   contradicted:'依据冲突', 'owner-acceptance':'主人收单', 'model-review':'模型评议',
 }
+const assessmentLabel:Record<Assessment,string> = {
+  unknown:'尚无判断',executed:'确已执行',skipped:'没有执行',corrected:'再次纠正',misapplied:'错误套用',changed:'需求改变',
+}
+function ObservationDetails({observation:o,openEvidence,openOrder,editable,assess}:{
+  observation:Observation; openEvidence?:Props['openEvidence']; openOrder:(order:string)=>void; editable:boolean
+  assess:(extra:Record<string,unknown>)=>void
+}) {
+  return <section aria-label="经验的本地观察">
+    <strong>送达覆盖 {o.delivered}/{o.applicable}</strong>
+    <p>未选中 {o.unselected}，选中未送达 {o.undelivered}，送达未执行 {o.skipped}，已执行 {o.executed}，送达后无法判断 {o.indeterminate}。</p>
+    <p>成果引用 {o.cited}，首稿通过 {o.firstPass}，最终采纳 {o.adopted}，需求改变 {o.changed}。</p>
+    <p>适用任务反馈覆盖 {o.withFeedback}/{o.applicable}，未知 {o.unknown}。重复纠正率 {o.withFeedback ? o.correctedAgain+'/'+o.withFeedback : '暂无反馈'}。</p>
+    <p>实际使用反馈覆盖 {o.usedWithFeedback}/{o.used}，未知 {o.used-o.usedWithFeedback}。错误套用率 {o.usedWithFeedback ? o.misapplied+'/'+o.usedWithFeedback : '暂无反馈'}，含范围外的使用。</p>
+    <small>本机观察 · {readableTime(o.since)} 至 {readableTime(o.through)}。只按本项目工单计数，样本和反馈可能有偏差，无法据此推断因果。</small>
+    {o.review && <p>多次出现反例，请核对适用范围。不会自动修改你的要求。</p>}
+    <details><summary>逐单核对成果与反馈</summary>
+      {o.tasks.length===0 && <p>从开启后新建的工单开始观察。</p>}
+      {o.tasks.map(({orderId,sessionId,traceId,scope,difficulty,selected,delivered,reports},i)=><div key={orderId}>
+        <button className="v2-link" onClick={()=>openOrder(orderId)}>工单 {i+1}</button>
+        <small> · {{applicable:'类型匹配',exception:'本次例外',outside:'范围外'}[scope]} · {{simple:'简单',complex:'复杂',unspecified:'难度未注明'}[difficulty]}
+          {' · '}{delivered ? '已送达' : selected ? '入选未送达' : '未选中'}</small>
+        {reports.map(({id,version,proof,finding,accepted,assessment},j)=><div className="v2-actions" key={id}>
+          {proof && openEvidence ? <button className="v2-link" onClick={()=>openEvidence(proof)}>打开第 {j+1} 稿</button> : <span>第 {j+1} 稿</span>}
+          <span>{finding ?? '未核实执行情况'}{accepted && ' · 已收单'}</span>
+          {editable ? <label>本稿反馈 <select value={assessment} onChange={event=>assess({orderId,sessionId,traceId,resultId:id,resultVersion:version,assessment:event.target.value})}>
+            {assessments.map(value=><option key={value} value={value}>{assessmentLabel[value]}</option>)}
+          </select></label> : <span>{assessmentLabel[assessment]}</span>}
+        </div>)}
+      </div>)}
+    </details>
+  </section>
+}
+
 function ExperienceDetails({memory, openEvidence, timeZone}: {
   memory:ExperienceMemory; openEvidence?:Props['openEvidence']; timeZone?:string
 }) {
@@ -295,7 +346,10 @@ function ExperienceDetails({memory, openEvidence, timeZone}: {
       {memory.adoptedAt && memory.adoptedAt !== memory.recordedAt ? ' · 采纳于 '+readableTime(memory.adoptedAt) : ''}</small>
     {memory.source === 'suggestion' && !memory.evidence?.some(row => ['artifact','test','tool'].includes(row.kind)) &&
       <p className="v2-quiet">仅供参考，尚无原件核实成效。</p>}
-    {memory.impact && <p className="v2-quiet">收到长期检查要求的工单 {memory.impact.tasks} 张，按工单去重。
+    {memory.workspaceId && memory.status==='active' && <p className="v2-quiet">
+      {memory.source==='owner' ? '长期要求' : '推断做法，需核对依据'} · 仅用于本项目{ownerCheckTask(memory.text) ?? memory.taskTypes?.join('、') ?? ''}。
+      新委托优先，明确例外只影响本次。{!ownerCheckTask(memory.text) && !memory.taskTypes?.length && '如要观察，请先更正并填写任务类型。'}</p>}
+    {memory.impact && !memory.observation && <p className="v2-quiet">历史回执，仅覆盖已送达任务。收到长期检查要求的工单 {memory.impact.tasks} 张，按工单去重。
       有依据采纳 {memory.impact.adopted} 张，首稿通过 {memory.impact.firstPass} 张，主人改变要求 {memory.impact.changed} 张，
       结果未知 {memory.impact.unknown} 张。重复纠正率 {memory.impact.correctedAgain}/{memory.impact.tasks}，
       错误套用率 {memory.impact.misapplied}/{memory.impact.tasks}。只统计有直接依据的情况，不能据此判断节省了多少返工。</p>}

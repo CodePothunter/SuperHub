@@ -693,7 +693,7 @@ export class DshMemberRunner implements MemberRunner {
     try {
       call.group.experience.recordExperienceDelivery(call.experience, {
         turnId: `${call.callId}.${tracker.push}`, executorId: call.member.id, sessionId: call.group.groupId,
-        nativeSessionId: tracker.sessionId, orderId: call.workOrderId,
+        nativeSessionId: tracker.sessionId, orderId: call.workOrderId, traceId:call.group.traceId,
       })
       tracker.experienceRecorded = true
     } catch (error) { this.options.logger?.warn('群成员 %s 的经验回执没记下：%s', call.member.name, String(error)) }

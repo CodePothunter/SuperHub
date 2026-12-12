@@ -944,6 +944,7 @@ export class GroupEngine {
     const task = [order?.task, purposeTask, newOwnerText ?? (trigger?.speakerId === OWNER_ID ? trigger.text : undefined)].filter(Boolean).join('\n')
     return access.selectExperience({ workspaceId: this.options.workspaceId,
       staffId: member.id === LIAISON_MEMBER_ID ? undefined : member.id, task, purposeTask,
+      ...order?.original && {recurringTask:order.original},
       ...member.kind !== 'dsh' && {domains: ['软件工程']} })
   }
 
@@ -1401,6 +1402,10 @@ export class GroupEngine {
     }
     catch (error) { this.fail(effect.callId, error instanceof Error ? error.message : String(error)); return }
     if (experience) this.callExperience.set(effect.callId,experience)
+    if (experience && effect.workOrderId) {
+      try { group.experience?.recordExperienceSelection?.(experience,group.groupId,effect.workOrderId,group.traceId) }
+      catch { /* Optional local observation must never block a call. */ }
+    }
     const memory = this.options.memory
     if (!memory) { this.launch(effect, member, runner, group, experience, liaisonScope); return }
     // 个人记忆：回合开始前异步准备一次（只给 DSH 成员；工单回合要 ④ 的开关开着），结果绑定到这一轮、这位接收者。

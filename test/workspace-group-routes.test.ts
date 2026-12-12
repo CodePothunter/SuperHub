@@ -3165,6 +3165,51 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await readOutputs()).data.outputs).toHaveLength(2)
   })
 
+  it.each([false,true])('观察纠正：首版漏报价日期，补齐后收单，重启仍关联各自的交付版本 sqlite=%s', async sqlite=>{
+    const f = fixture({sqlite,coordinate:async ({source})=>({kind:'deliver', final:true,text:'成果：' + source.text})})
+    const ws = await f.workspace()
+    const path = '/'+ws.id+'/staff?experience=shared'
+    const save = (action:string,extra:Record<string,unknown>)=>f.call<StaffView>(path,{requestId:f.id(),audience:'shared',action,...extra})
+    const memory = (await save('learn',{text:'以后本项目的报价单都附上报价日期'})).data.sharedExperiences![0]!
+    expect(memory.observation).toBeUndefined()
+    const rule = {memoryId:memory.id,version:memory.version}
+    expect((await save('observe',rule)).status).toBe(200)
+    const current = async ()=>(await f.call<StaffView>(path)).data.sharedExperiences![0]!.observation!
+    const job = f.route().assign('owner-q','让研究员整理报价单',undefined,ws.id,undefined,{title:'本月报价单',promise:'一份报价单'},'researcher')
+    const orderId = job.delegation.id
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+    expect(await current()).toMatchObject({applicable:1,undelivered:1,unknown:1})
+    const {call} = f.dsh.last('researcher')
+    const target = {orderId,sessionId:job.session.id,turnId:call.callId,executorId:'researcher'}
+    f.staff().recordExperienceDelivery(call.experience!,target)
+    f.staff().recordExperienceDelivery(call.experience!,{...target,executorId:'engineer',turnId:'retry'})
+    const doc = join(f.host().workDir(job.session),'报价单.md')
+    writeFileSync(doc,'报价 300 元。')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async ()=>expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const retry = ()=>f.call('/notices/'+first.id+'/revise',{requestId:'quote-revise',text:'又漏了报价日期，请补上并重交。'},true)
+    expect((await retry()).status).toBe(200)
+    expect((await retry()).status).toBe(200)
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(doc,'报价 300 元。\n报价日期：2026-11-01')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async ()=>expect((await notices(f)).data.items).toHaveLength(2))
+    expect((await f.call('/'+ws.id+'/orders/'+orderId+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+    f.restart()
+    const measured = await current()
+    expect(measured).toMatchObject({applicable:1,delivered:1,correctedAgain:1,firstPass:0,adopted:1,executed:1,unknown:0})
+    expect(measured.tasks[0]?.reports[0]).toMatchObject({id:first.id,assessment:'corrected'})
+    expect(JSON.stringify(measured)).not.toContain('300 元')
+    const feedback = {...rule,orderId,sessionId:job.session.id,traceId:measured.tasks[0]!.traceId,resultId:first.id,resultVersion:first.version,assessment:'changed'}
+    expect((await save('assess',{...feedback,resultVersion:'forged'})).status).toBe(409)
+    expect((await save('assess',feedback)).data.sharedExperiences![0]!.observation).toMatchObject({changed:1,correctedAgain:0,adopted:1})
+    expect((await save('stopObservation',rule)).data.sharedExperiences![0]!.observation).toBeUndefined()
+    expect((await save('forget',rule)).data.sharedExperiences).toEqual([])
+    f.restart()
+    expect((await f.call<StaffView>(path)).data.sharedExperiences).toEqual([])
+  })
+
   it('经验核对：同区技术文章检查归档的实验材料，其他工作区不继承，停用后不套用', async () => {
     const f = fixture()
     const same = await f.workspace(), other = await f.workspace()

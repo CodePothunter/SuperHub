@@ -1,3 +1,4 @@
+import {summarizeObservation} from '../src/core/workspace-experience-observation.ts'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { StaffPortraitPicker } from '../src/client/workspace-staff-portrait.tsx'
@@ -155,4 +156,15 @@ it('shows and edits how a workspace member runs; global members keep their role 
   }
   expect(form('edit',{...own,executor:'claude-code'})).toContain('在群里由 Claude Code 执行，模型和思考深度以 Claude Code 自己的配置为准。')
   expect(form('edit',member)).not.toContain('由谁执行')
+})
+
+it('每条规则单独开启观察，以适用任务和实际使用分别显示反馈分母',()=>{
+  const observation=summarizeObservation('2026-11-01','2026-11-10',Array.from({length:10},(_,i)=>({
+    orderId:String(i),sessionId:'s',traceId:'initial',difficulty:i<2?'simple':'complex',scope:'applicable',...i<2 && {delivered:true},
+    reports:i<2 ? [{id:String(i),version:'v',assessment:'executed',finding:'列出了报价日期'}] : [],
+  })))
+  const html=card({...local,memories:[{...local.memories[0]!,observation}]},view)
+  for (const text of ['送达覆盖 2/10','未选中 8','已执行 2','适用任务反馈覆盖 2/10','实际使用反馈覆盖 2/2',
+    '未知 8','重复纠正率 0/2','错误套用率 0/2','停止并清除观察','永久清除','逐单核对成果与反馈','列出了报价日期','复杂','再次纠正']) expect(html).toContain(text)
+  expect(isStaffView({...local,memories:[{...local.memories[0]!,observation:{...observation,tasks:[{}]}}]},staffPath(space.id))).toBe(false)
 })

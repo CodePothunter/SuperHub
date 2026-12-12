@@ -280,6 +280,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const legacyExperience: WorkspaceExperiencePort = {
       selectExperience: query => ({...staffStore.selectExperience(query), behavior: workBehavior()}),
       assertExperienceCurrent: selection => staffStore.assertExperienceCurrent(selection),
+      recordExperienceSelection: staffStore.recordExperienceSelection.bind(staffStore),
       recordExperienceDelivery: (selection, target, entries) => staffStore.recordExperienceDelivery(selection, target, entries),
       staffOwnExperience: (workspaceId, staffId) => staffStore.staffOwnExperience(workspaceId, staffId),
     }
@@ -327,9 +328,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     })
     releases.push(() => personalMemory.close())
     // ⑤ 工作做法的供给方按 personalMemory.mode() 每轮现读：legacy 旧选择器；both 旧选择器供给、新库影子比对；memory 只用新库。
+    const syncPractices = legacySync(personalMemory, legacyPaths(root, brainScope).staff)
     const experience: WorkspaceExperiencePort = switchingExperience({mode: () => personalMemory.mode(), legacy: legacyExperience,
       memory: practiceExperience({memory: personalMemory, scope: brainScope, behavior: workBehavior, problem: learningProblem,
-        sync: legacySync(personalMemory, legacyPaths(root, brainScope).staff),
+        sync: syncPractices, recordSelection: staffStore.recordMappedSelection.bind(staffStore),
         // 名册仍由旧 staff 存储管：已移出、已退役的成员和归档区，与旧选择器一样拒绝。
         admit: query => staffStore.admitExperienceQuery(query),
         recordChecks: staffStore.recordMappedChecks.bind(staffStore),
@@ -1431,7 +1433,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => groupHost.dispose())
     const reportChecks = new WorkspaceReportChecks(ctx)
     releases.push(() => reportChecks.dispose())
-    const v2Routes = workspaceV2Routes({ reportChecks, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+    const v2Routes = workspaceV2Routes({ reportChecks, syncPractices, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
       memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),

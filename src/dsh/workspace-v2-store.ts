@@ -1054,8 +1054,19 @@ export class WorkspaceV2Store {
     if (this.disposed) workspaceError(409, '第二大脑已切换，请重新打开工作区')
   }
 
+  onExperienceRevision?: (prior:StoredResult, words:string) => void
+  private observeRevision(order:V2Delegation, requestId:string, text:string) {
+    if (!this.onExperienceRevision || !text) return
+    const plan = this.board.revisions?.[order.id]
+    const prior = plan && this.board.resultNotices?.[plan.previous]
+    if (prior && plan.requestId===requestId && prior.workspaceId===order.workspaceId && prior.sessionId===order.sessionId
+      && prior.version===plan.previousVersion && prior.orderId===order.id && !prior.memoryRefs?.length) this.onExperienceRevision(prior,text)
+  }
+  onAssignment?: (order:V2Delegation, traceId:string) => void
+
   private commit<T>(change: (next: Board, deliveries: StoredResult[]) => T): T {
     this.current()
+    const before = this.board.delegations.length
     const draft = this.database && draftBoard(this.board)
     const next = draft?.next ?? structuredClone(this.board)
     const deliveries: StoredResult[] = []
@@ -1075,6 +1086,9 @@ export class WorkspaceV2Store {
       }
     }
     this.board = next
+    if (this.onAssignment && next.delegations.length > before) {
+      for (const order of next.delegations.slice(before)) this.onAssignment(order,agreementTrace(next,order))
+    }
     // Save only after the notice was durably published. A failed copy never suppresses the original report.
     const copies = deliveries.filter(row => row.kind === 'report' && row.text.trim() &&
       orderRecord(next, row.workspaceId, row.orderId)?.permission === 'report-only')
@@ -2971,7 +2985,7 @@ export class WorkspaceV2Store {
       })
     }
     if (!job.remainingTurns) return workspaceError(409, BUDGET_USED)
-    return this.commit(board => {
+    const queued = this.commit(board => {
       ownerFirst(board, session.id, job.id, true)
       board.receipts[mutation.key] = {kind: 'follow', hash: mutation.hash, state: 'queued', ownerWords}
       const said = handoff ?? followHandoff(job.title)
@@ -2990,6 +3004,8 @@ export class WorkspaceV2Store {
 
       return 'queued' as const
     })
+    if (!external) this.observeRevision(job,requestId,text)
+    return queued
   }
 
   /**
@@ -3005,7 +3021,7 @@ export class WorkspaceV2Store {
       if ((saved.traceId ?? INITIAL_WORKSPACE_TRACE) !== traceId) return workspaceError(409, '这条发言已保存在原对话版本')
       return saved.revision
     }
-    return this.commit(board => {
+    const recorded = this.commit(board => {
       writable(board, session.workspaceId)
       if (findSession(board, session.workspaceId, session.id).closed) return workspaceError(409, '这场会话已关闭，重新打开原会话即可继续')
       let revision: number | undefined
@@ -3027,6 +3043,8 @@ export class WorkspaceV2Store {
         ...owner && isQuery(owner.text,owner.reading) && {query:true as const}, ...replySource && {replySource}}
       return revision
     })
+    if (recorded && workOrderId && owner) this.observeRevision(this.delegation(session.workspaceId,workOrderId),mutation.id,owner.text)
+    return recorded
   }
 
   /**

@@ -716,7 +716,10 @@ export class PersonalMemoryStore {
         if (fact.topic) this.addTombstone(fact.topic, 'topic', origin, {factId, ...primary ? {pairId: primary} : {}})
         this.run('DELETE FROM fact_fts WHERE rowid=?', [fact.row])
       }
-      this.run(`UPDATE facts SET text='', topic='', aliases='[]', forgotten_at=? WHERE fact_id=?`, [this.at(), factId])
+      this.run(`UPDATE facts SET text='', topic='', aliases='[]', subject_key=NULL, aspect_key=NULL, extra=NULL,
+        purpose=NULL, domains=NULL, task_types=NULL, evidence=NULL, forgotten_at=? WHERE fact_id=?`, [this.at(), factId])
+      this.run("UPDATE grants SET state='revoked', share_text=NULL, purpose=NULL WHERE fact_id=?", [factId])
+      this.run('DELETE FROM limits WHERE fact_id=?', [factId])
       // 支撑它的原话也不在库里留正文（原件以聊天记录为准；重抽会被指纹挡住）。
       this.run(`UPDATE sources SET text=NULL WHERE EXISTS (SELECT 1 FROM fact_sources fs WHERE fs.fact_id=? AND fs.source_id=sources.source_id
         AND fs.source_revision=sources.revision)`, [factId])
@@ -731,7 +734,7 @@ export class PersonalMemoryStore {
     if (!rows.length) return
     const at = this.at()
     this.tx(() => {
-      for (const row of rows) this.run(`INSERT INTO deliveries(turn_id,fact_id,revision,principal,executor_id,session_id,native_session_id,state,at)
+      for (const row of rows) if (!this.factRow(row.ref.factId,row.ref.revision)?.forgotten) this.run(`INSERT INTO deliveries(turn_id,fact_id,revision,principal,executor_id,session_id,native_session_id,state,at)
         VALUES(?,?,?,?,?,?,?,?,?)`, [row.turnId, row.ref.factId, row.ref.revision, principalKey(row.principal), row.executorId ?? null,
         row.sessionId ?? null, row.nativeSessionId ?? null, row.state, at])
       this.run('DELETE FROM deliveries WHERE at<?', [new Date(this.now().getTime() - DELIVERY_RETENTION_MS).toISOString()])
@@ -896,7 +899,7 @@ export class PersonalMemoryStore {
   /** ⑤：旧分享被撤销、过期或来源已变：对应授权停用。返回停用条数，有变化时推进代次。 */
   revokeLegacyGrant(legacyShareId: string): number {
     return this.tx(() => {
-      const changed = num(this.run(`UPDATE grants SET state='revoked' WHERE legacy_share_id=? AND state='active'`, [legacyShareId]).changes)
+      const changed = num(this.run(`UPDATE grants SET state='revoked', share_text=NULL, purpose=NULL WHERE legacy_share_id=? AND state='active'`, [legacyShareId]).changes)
       if (changed) this.bumpEpoch()
       return changed
     })

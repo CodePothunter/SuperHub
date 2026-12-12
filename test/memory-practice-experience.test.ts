@@ -32,6 +32,7 @@ function migrated() {
   dirs.push(root)
   const executors: Record<string, 'codex' | 'dsh'> = {engineer: 'codex', daoyi: 'dsh', retriever: 'dsh', planner: 'dsh'}
   const port = practiceExperience({memory, scope, sync: legacySync(memory, paths.staff, now), executor: (_workspace, staffId) => executors[staffId],
+    recordSelection:legacy.recordMappedSelection.bind(legacy),
     admit: query => legacy.admitExperienceQuery(query), recordChecks:legacy.recordMappedChecks.bind(legacy), memberActive: (staffId, workspaceId) => legacy.experienceMemberActive(staffId, workspaceId)})
   return {root, scope, paths, legacy, memory, port}
 }
@@ -77,6 +78,45 @@ describe('新库的做法入口', () => {
       expect(() => port.assertExperienceCurrent(first)).toThrow('授权已经变化')
       expect(port.selectExperience(query).entries.some(row => row.text === text)).toBe(false)
     } finally { memory.close() }
+  })
+
+  it('观察纠正：迁移、旧新标识、多成员回执和影子比对不重复，遗忘后重启清除原文与索引',()=>{
+    const {legacy, port, memory, root, scope, paths} = migrated()
+    const text='以后本项目的报价单都附上报价日期'
+    try {
+      const op = (requestId:string,extra:Record<string,unknown>)=>legacy.apply(DEV,{requestId,audience:'shared',...extra})
+      const memoryId = op('new-rule',{action:'learn',text,situation:text,boundary:text}).sharedExperiences!.find(m=>m.text===text)!.id
+      op('consent',{action:'observe',memoryId,version:1})
+      op('share',{action:'share',memoryId,sourceVersion:1,targetWorkspaceId:HEALTH,targetAudience:'shared',text})
+      const query = {workspaceId:DEV,task:'写一份报价单'}
+      const selection = port.selectExperience(query)
+      const target = {sessionId:'s',turnId:'d',orderId:'o',executorId:'dsh'}
+      legacy.registerObservation(DEV,'o','s','main',query.task)
+      const trial = switchingExperience({mode:()=> 'both',legacy,memory:port})
+      trial.selectExperience(query)
+      expect(legacy.observationWindows(DEV).get(memoryId)!.tasks[0]?.selected).toBeUndefined()
+      port.recordExperienceSelection!(selection,'s','o','main')
+      port.recordExperienceDelivery(selection,{...target,traceId:'main'})
+      legacy.recordExperienceDelivery(legacy.selectExperience(query),{...target,turnId:'retry',traceId:'main'})
+      expect(legacy.observationWindows(DEV).get(memoryId)!.tasks).toEqual([expect.objectContaining({selected:true,delivered:true})])
+      const ref = selection.entries.find(item=>item.text===text)!
+      expect(ref.id).not.toBe(memoryId)
+      expect(port.citesExperience!([ref],{id:memoryId,version:1})).toBe(true)
+      op('erase',{action:'forget',memoryId,version:1})
+      legacySync(memory,paths.staff,now)()
+      port.recordExperienceDelivery(selection,{...target,traceId:'main',turnId:'late'})
+      expect(legacy.experienceDeliveries({workspaceId:DEV}).some(row=>row.entries.some(item=>item.id===memoryId))).toBe(false)
+      expect(legacy.observationWindows(DEV).has(memoryId)).toBe(false)
+      expect(readFileSync(paths.staff,'utf8')).not.toContain(text)
+      expect(port.selectExperience(query).entries.some(item=>item.text===text)).toBe(false)
+      expect(memory.store!.deliveries({turnId:'practice:late',factId:ref.id})).toEqual([])
+    } finally {memory.close()}
+    const reopened = new WorkspaceStaffStore(root,scope,()=>[],()=>({}),now)
+    expect(JSON.stringify(reopened.view(DEV))).not.toContain(text)
+    const db = new DatabaseSync(join(root,'ops','superhub-memory','memory.db'),{readOnly:true})
+    try {
+      for (const table of ['facts','fact_fts','grants','sources']) expect(JSON.stringify(db.prepare('SELECT * FROM '+table).all())).not.toContain(text)
+    } finally {db.close()}
   })
 
   it('在夹具上与旧选择器选出同样的条目（按旧身份比较），授权里同时给出旧 ID', () => {

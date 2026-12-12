@@ -2,6 +2,7 @@ import {comparisonAccess} from './workspace-comparison.ts'
 import {reviewPreference} from './workspace-review-policy.ts'
 import {ReviewStopped} from './workspace-verification.ts'
 import {timedTask} from './workspace-deadline.ts'
+import {checkObservation, summarizeObservation, type ObservationWindow, type ObservedTask, type ObservedReport} from '../core/workspace-experience-observation.ts'
 import {checkClaimLinks,reapplyClaimLinks,withoutClaims} from './workspace-claim-links.ts'
 import {compareDelivery} from '../core/workspace-today.ts'
 import type { EngagementCoordinator, EngagementDecision, EngagementMessage, EngagementReporting } from '../core/workspace-engagement.ts'
@@ -23,7 +24,7 @@ import { reportMode, requestedReview } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
 import {groundedProposal, type AgreementReader} from './workspace-agreement-model.ts'
 import {comparableWording, reviewWording, type WordingReviewer} from './workspace-wording.ts'
-import {revisedSources} from './workspace-evidence-context.ts'
+import {effectiveText,revisedSources} from './workspace-evidence-context.ts'
 import {resultEvidence} from './workspace-result-evidence.ts'
 import {reducedFiles, revisionIssues, type ProofFile} from './workspace-revision-proof.ts'
 import {publicationValueIssues} from './workspace-revision-values.ts'
@@ -88,7 +89,8 @@ interface Options {
   memoryInOrders?: () => boolean
   liaisonTrace?: () => string
   /** 执行器共用的做法入口（⑤ 按档位切换供给方）。学习核对引用用它，没给时用旧选择器。 */
-  experience?: Pick<WorkspaceExperiencePort, 'selectExperience'>
+  experience?: Pick<WorkspaceExperiencePort, 'selectExperience' | 'citesExperience'>
+  syncPractices?:()=>void
   staff?:WorkspaceStaffStore; store: WorkspaceV2Store; source: V2DialogueSource; timeZone?: string; now?: () => Date; approvals?: WorkspaceApprovals
   /** The liaison's acceptance review of new results. Absent: results are not reviewed. */
   review?: AcceptanceReviewer
@@ -219,7 +221,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ wording, agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ syncPractices, wording, agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -238,6 +240,19 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
     groups && {collect: () => collectGroupResults(), attachment: (notice, fileId) => groupResultFile(notice, fileId)},
     result => learnResult(result))
   const reviews = new AbortController()
+  if (staff) {
+    store.onAssignment = (order,traceId) => {
+      if (disposed) return
+      try {
+        const words = store.ownerReportWords(order)
+        staff.registerObservation(order.workspaceId,order.id,order.sessionId,traceId,words || order.promise,order.staffId)
+      } catch (error) { learningProblem?.(error) }
+    }
+    store.onExperienceRevision = (result,text) => {
+      if (disposed) return
+      try { staff.observeRevision(result,text) } catch (error) { learningProblem?.(error) }
+    }
+  }
 
   async function readAgreement(order:V2Delegation, text:string, phase?:'initial'|'revision'):Promise<Reading|undefined> {
     if (!agreementReader || phase !== 'initial' && requestsReadOnly(text) || !text.trim() || text.length > 64_000 || orderEnded(order) || order.paused) return
@@ -433,12 +448,74 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
       ...(memory.feedback && {feedback: memory.feedback.map(row => ({...row, evidence: evidence(row.evidence)}))})}
   }
 
+  function observedReports(workspaceId:string, memory:Pick<ExperienceMemory,'id'|'text'|'version'|'staffId'>,
+    study:ObservationWindow, index:Map<string,StoredResult[]>) {
+    const rows:ObservedTask[] = []
+    for (const {feedback,...task} of study.tasks) {
+      const {sessionId,orderId,traceId} = task
+      if (store.deletedReason(workspaceId,sessionId,orderId)) continue
+      const order = store.delegation(workspaceId,orderId)
+      if (order.sessionId!==sessionId || memory.staffId && memory.staffId!==order.staffId) continue
+      const session = store.session(workspaceId,sessionId)
+      if (store.traceState(session).active!==traceId) continue
+      const reports:ObservedReport[] = []
+      const records = (index.get(orderId) ?? []).filter(row=>row.sessionId===sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE)===traceId)
+      for (const result of records) {
+        if (result.memoryRefs?.length) continue
+        const {id,version,messageId} = result
+        const assessment = feedback?.find(row=>row.id===id && row.version===version)?.assessment ?? 'unknown'
+        const report:ObservedReport = {id,version,assessment,incomplete:result.kind!=='report' || result.incomplete,
+          accepted:order.status==='done' && result.kind==='report' && !result.incomplete && !result.supersededBy && result===records.at(-1)
+            && (!order.reporting || finalGeneration(result)===order.generation-1)}
+        reports.push(report)
+        try {
+          const lines = roster(session) && groups ? groups.lines(session,traceId) : []
+          const line = lines.find(item=>lineId(item.seq)===messageId && item.workOrderId===orderId)
+          if (roster(session) && !line) continue
+          const original = !roster(session) && result.requestId ? source.experienceSource?.(store.traceBinding(session,traceId),result.requestId) : undefined
+          const refs = line?.experienceRefs ?? original?.refs
+          if (!learningRefsAllowed(workspaceId,refs,memory.staffId)) continue
+          report.cited = refs?.some(ref=>ref.id===memory.id && ref.version===memory.version) ||
+            !!refs?.length && experience?.citesExperience?.(refs,memory)
+          report.proof = {kind:'delivery',workspaceId,sessionId,traceId,orderId,messageId,id,resultId:id,version}
+          if (!task.delivered || task.scope!=='applicable') continue
+          report.finding = checkObservation(memory.text,effectiveText(reportBody(result.text),true))
+          if (!report.finding) for (const attachment of result.attachments.slice(0,8)) {
+            const file = fileFromResult(result,attachment.id)
+            const evidence = artifactEvidence(result,attachment,memory.staffId,file)
+            if (!file || !evidence || !verifyLearningOriginal(evidence,{staffId:memory.staffId})) continue
+            const finding = checkObservation(memory.text,effectiveText(file.content,true))
+            if (!finding) continue
+            report.finding = finding
+            const {quote:_quote,...pointer} = evidence
+            report.proof = pointer
+            break
+          }
+          if (report.finding && !report.incomplete) report.executed = true
+        } catch { /* Keep the task and owner feedback, never infer execution from a missing original. */ }
+      }
+      rows.push({...task,reports})
+    }
+    return summarizeObservation(study.since,(now?.() ?? new Date()).toISOString(),rows)
+  }
+
   function staffReferences(view: ReturnType<WorkspaceStaffStore['view']>) {
     const index = new Map<string, ExperienceDelivery[]>()
-    function measured<T extends Pick<ExperienceMemory, 'id' | 'version' | 'workspaceId' | 'staffId' | 'feedback' | 'status' | 'source'>>(memory: T): T {
+    const windows = view.workspaceId && staff ? staff.observationWindows(view.workspaceId) : undefined
+    const publications = new Map<string,StoredResult[]>()
+    if (windows?.size) for (const result of store.resultNotices()) {
+      if (result.workspaceId!==view.workspaceId || result.kind==='weekly') continue
+      const list = publications.get(result.orderId) ?? []
+      list.push(result)
+      publications.set(result.orderId,list)
+    }
+    function measured<T extends Pick<ExperienceMemory, 'id' | 'text' | 'version' | 'workspaceId' | 'staffId' | 'feedback' | 'status' | 'source'>>(memory: T): T {
       const visible = experienceReferences(memory)
       const workspaceId = memory.workspaceId
-      if (!staff || !workspaceId || memory.source !== 'owner' || memory.status !== 'active' || view.workspaceId !== workspaceId) return visible
+      if (!staff || !workspaceId || memory.status !== 'active' || view.workspaceId !== workspaceId) return visible
+      const study = windows?.get(memory.id)
+      if (study) return {...visible,observation:observedReports(workspaceId,memory,study,publications)}
+      if (memory.source !== 'owner') return visible
       let deliveries = index.get(workspaceId)
       if (!deliveries) {
         deliveries = staff.experienceDeliveries({workspaceId}).filter(row => row.orderId && !store.deletedReason(workspaceId,row.sessionId,row.orderId))
@@ -3084,7 +3161,16 @@ export function workspaceV2Routes({ wording, agreementReader, reportChecks, staf
         }
         operation.experienceExpiresAt = expirationDate(expiresOn)
       }
+      if (operation.action==='assess') {
+        if (!local || typeof operation.resultId!=='string') return workspaceError(400,'请核对本区原交付版本')
+        const result = store.resultNotice(operation.resultId)
+        if (result.workspaceId!==local || result.sessionId!==operation.sessionId || result.orderId!==operation.orderId
+          || result.kind==='weekly' || result.memoryRefs?.length || result.version!==operation.resultVersion
+          || (result.traceId ?? INITIAL_WORKSPACE_TRACE)!==operation.traceId || store.deletedReason(local,result.sessionId,result.orderId)
+          || store.traceState(store.session(local,result.sessionId)).active!==operation.traceId) return workspaceError(409,'交付已变化，请重新核对')
+      }
       const applied = staff.apply(local,operation,sharedOnly)
+      if (['forget','reset','retire','revoke','revise'].includes(String(operation.action))) syncPractices?.()
       // Joining, leaving or a new duty or experience changes who is in the workspace's groups and what they know.
       groups?.refresh(local)
       return ok({...staffReferences(applied), timeZone})

@@ -251,7 +251,7 @@ export class CodingMemberRunner implements MemberRunner {
             accept()
             if (selection?.entries.length && access) {
               try { access.recordExperienceDelivery(selection, {
-                turnId, executorId: call.member.id, sessionId: call.group.groupId, nativeSessionId: session, orderId: call.workOrderId,
+                turnId, executorId: call.member.id, sessionId: call.group.groupId, traceId:call.group.traceId, nativeSessionId: session, orderId: call.workOrderId,
               }) }
               catch (error) { this.options.logger?.warn('群成员 %s 的经验回执没记下：%s', call.member.name, String(error)) }
             }

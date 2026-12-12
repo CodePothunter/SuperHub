@@ -58,6 +58,7 @@ export interface ExperienceMemory extends ExperienceRef {
   reason?: string
   feedback?: ExperienceFeedback[]
   impact?: ExperienceImpact
+  observation?: import('./workspace-experience-observation.ts').Observation
   previousVersions?: number[]
   expiresAt?: string
   maintenance?: ExperienceMaintenance
@@ -70,6 +71,8 @@ export interface ExperienceMemory extends ExperienceRef {
   /** The organizing model suggests the owner look at this entry again. Metadata only: the version stays. */
   reviewNote?: ExperienceReviewNote
   reviewSuggested?: boolean
+  /** A model inferred a recurring obligation. It cannot be selected until confirmed by its owner. */
+  pendingInference?: true
   replacementPending?: boolean
 }
 
@@ -84,6 +87,8 @@ export interface ExperienceQuery {
   task: string
   /** When task also includes generated hand-offs, the host supplies its verified owner wording here. */
   purposeTask?: string
+  /** The same owner's original assignment, for recurring type checks only. Never authorizes a share. */
+  recurringTask?:string
   domains?: readonly string[]
   taskTypes?: readonly string[]
   /** Only the host can attest that these exact versions were explicitly delegated to this recipient for this task. */
@@ -116,6 +121,7 @@ export interface ExperienceSelection {
 }
 
 export interface ExperienceDeliveryTarget {
+  traceId?:string
   turnId: string
   executorId: string
   sessionId: string
@@ -140,6 +146,9 @@ export interface ExperienceFeedback {
 
 export interface WorkspaceExperiencePort {
   selectExperience(query: ExperienceQuery): ExperienceSelection
+  /** Resolve provider aliases only after the caller checked access to these exact references. */
+  citesExperience?(refs:readonly ExperienceRef[], memory:ExperienceRef): boolean
+  recordExperienceSelection?(selection: ExperienceSelection, sessionId:string, orderId:string, traceId?:string): void
   assertExperienceCurrent(selection: ExperienceSelection): void
   recordExperienceDelivery(selection: ExperienceSelection, target: ExperienceDeliveryTarget, entries?: readonly ExperienceEntry[]): void
   /**
@@ -275,13 +284,26 @@ export function renderExperience(selection: ExperienceSelection, entries: readon
 /** Extract a task type only from the owner's own, explicitly recurring instruction in this workspace. */
 export function ownerCheckTask(text: string): string | undefined {
   if (/例如|比如|假设|能否|是否|不要记|不必记|[?？]/u.test(text)) return
-  return /^(?:请记住[，,：:]?\s*)?(?:以后|今后|往后)(?:这个工作区|本工作区|本区|这里)?(?:的)?(?:每篇|每份|每次写)?([^，,。；;\n]{2,30}?)(?:都要|都需|都|必须|务必)(?=.{2})/u.exec(text.trim())?.[1]?.trim()
+  const troubleshooting = /^(?:请记住[，,：:]?\s*)?(?:(?:以后|今后|往后)?(?:本项目的?)?)?(?:同类|每次)(缺陷|排障|故障)(?:都要|都)?先查根因/.exec(text.trim())
+  if (troubleshooting) return troubleshooting[1]
+  return /^(?:请记住[，,：:]?\s*)?(?:以后|今后|往后)(?:这个工作区|本工作区|本区|这里|本项目|这个项目)?(?:的)?(?:每篇|每份|每次写|同类)?([^，,。；;\n]{2,30}?)(?:都要|都需|都|必须|务必|(?=先查根因))(?=.{2})/u.exec(text.trim())?.[1]?.trim()
+}
+
+export function matchesCheckType(type:string, words:string) {
+  return words.includes(type) || /^(?:缺陷|排障|故障)$/.test(type) && /缺陷|排障|排查故障|故障排查|修复故障/.test(words)
 }
 
 export function checkApplies(entry: ExperienceEntry, query: ExperienceQuery): boolean {
-  if (!entry.checkTask) return true
+  if (!entry.checkTask && !entry.taskTypes?.length) return true
   const current = query.purposeTask ?? query.task
-  return current.includes(entry.checkTask) && !/(?:本次|这次|这篇|这一篇).{0,12}(?:不必|不用|不需要|无需|不附)/.test(current)
+  if (/(?:本次|这次|这篇|这一篇|今天|本轮|这回).{0,16}(?:只(?:给|要|写|需|说)(?:个|最终)?结论|不必|不用|不需要|无需|不附|不要|免去|跳过)/u.test(current)) return false
+  if (/周报|weekly report/i.test(current) && !(entry.checkTask?.includes('周报') || entry.taskTypes?.some(type=>type.includes('周报')))
+    && /缺陷|排障|故障|复现|根因/.test([entry.checkTask,entry.text,...entry.taskTypes ?? []].join(' '))) return false
+  if (!entry.checkTask) return true
+  const original = !entry.shareId && !entry.purpose && /补上|漏|补齐|重交|修订|重新提交|改一下|再次交付/.test(current) ? query.recurringTask : undefined
+  const scope = original ? [original,current].join('\n') : current
+  if (entry.taskTypes?.length && !entry.taskTypes.some(type=>scope.includes(type)) && !tagMatch(entry.taskTypes,query.taskTypes)) return false
+  return matchesCheckType(entry.checkTask,scope) && !(/(?:写|整理|汇总|生成|做)(?:一份|本周)?周报/.test(current) && !entry.checkTask.includes('周报'))
 }
 
 /** A projection only. Counters never store quotes, recipients, or the words of a private correction. */

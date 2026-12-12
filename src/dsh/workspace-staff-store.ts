@@ -1,3 +1,5 @@
+import {assessments, observationTask, type Assessment, type ObservationWindow} from '../core/workspace-experience-observation.ts'
+import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -16,6 +18,7 @@ import { mutationKey } from './workspace-v2-store.ts'
 type Body = Record<string, unknown>
 type RosterEntry = Pick<Staff, 'id' | 'name' | 'brief' | 'defaultPortrait'>
 interface StaffState {
+  studies?: Record<string,ObservationWindow>
   schema: 1 | 2
   members: StaffMember[]
   native: Record<string, { name: string; brief: string; retired: boolean }>
@@ -321,6 +324,10 @@ export class WorkspaceStaffStore {
   }
 
   private save(db: StaffState) {
+    // Opt-in is for this exact wording and audience. A revision, retirement or invalidation closes the window.
+    for (const [id,study] of Object.entries(db.studies ?? {})) {
+      if (!db.memories.some(m=>m.id===id && m.version===study.version && m.status==='active')) delete db.studies![id]
+    }
     const tmp = this.file + '.' + randomUUID() + '.tmp'
     try {
       mkdirSync(dirname(this.file),{recursive:true,mode:0o700})
@@ -337,7 +344,7 @@ export class WorkspaceStaffStore {
     if (visited.has(ref.id)) return false
     const memory = db.memories.find(item=>item.id===ref.id)
     if (memory) {
-      if (memory.status!=='active' || memory.version!==ref.version || this.invalidity(db,memory) || this.replacementPending(db,memory) ||
+      if (memory.pendingInference || memory.status!=='active' || memory.version!==ref.version || this.invalidity(db,memory) || this.replacementPending(db,memory) ||
         checkArchive && memory.workspaceId && this.archived(memory.workspaceId)) return false
       const next = new Set(visited).add(ref.id)
       return db.dependencies[memory.id]?.every(item=>this.authorized(db,item,next,checkArchive)) ?? true
@@ -409,6 +416,7 @@ export class WorkspaceStaffStore {
     const memory = db.memories.find(item=>item.id===ref.id)
     if (memory) {
       if (checkArchive && memory.workspaceId && this.archived(memory.workspaceId)) return false
+      if (memory.pendingInference) return false
       const changes = [...(db.versions[memory.id] ?? []).map(row=>row.memory), memory].filter(row=>row.version > ref.version)
       if (changes.some(row=>row.maintenance?.actor !== 'system')) return false
       const next = new Set(visited).add(ref.id)
@@ -455,7 +463,7 @@ export class WorkspaceStaffStore {
     const shares = db.shares.filter(s=>s.sourceVersion!==undefined && this.live(db,{id:s.id,version:s.sourceVersion},new Set<string>(),false))
     const received = shares.filter(s=>s.targetWorkspaceId===workspaceId)
       .map(s=>({id:s.id,staffId:s.targetStaffId,text:s.text,purpose:s.purpose,expiresAt:s.expiresAt}))
-    const sharedExperiences = db.memories.filter(m=>m.audience==='shared' && m.status!=='proposed' && (m.workspaceId===workspaceId
+    const sharedExperiences = db.memories.filter(m=>m.text && m.audience==='shared' && m.status!=='proposed' && (m.workspaceId===workspaceId
       || !!workspaceId && !m.workspaceId && m.status==='active')).map(project)
     const sharedReceived = received.filter(s=>s.staffId===undefined).map(({staffId:_staffId,...s})=>s)
     if (sharedOnly) {
@@ -572,7 +580,7 @@ export class WorkspaceStaffStore {
     if (batch.basedOn) {
       const basis = (refs: readonly ExperienceRef[]) => refs.map(({id,version})=>[id,version] as const)
         .sort(([a],[b])=>a.localeCompare(b))
-      const current = db.memories.filter(row=>row.workspaceId===workspaceId)
+      const current = db.memories.filter(row=>row.text && row.workspaceId===workspaceId)
       if (workspaceFingerprint(basis(current))!==workspaceFingerprint(basis(batch.basedOn))) {
         return workspaceError(409,'整理期间经验已经变化，请重新核对')
       }
@@ -743,6 +751,7 @@ export class WorkspaceStaffStore {
       this.updateSource(memory,body)
       const reason = optional(body.reason,'操作原因',500)
       if (actor === 'system') {
+        if (ownerCheckTask(text)) memory.pendingInference = true
         // Adoption is the organizing model's judgment, and its reason is what the owner reads.
         if (!body.proposed && !reason) return workspaceError(400,'自动采纳需要整理模型给出的理由')
         if (isRejected(db,workspaceId,staffId,text)) return workspaceError(409,'主人停用过这条经验，不能自动记回')
@@ -775,7 +784,27 @@ export class WorkspaceStaffStore {
     const memory = db.memories.find(m=>m.id===body.memoryId && m.staffId===staffId && m.workspaceId===workspaceId && m.text)
     if (!memory) return workspaceError(404,'此处没有这条经验')
     if (body.version !== undefined && body.version !== memory.version) return workspaceError(409,'经验已变化，请重新核对')
+    if (['observe','stopObservation','assess','forget'].includes(String(action))) {
+      if (actor !== 'manual' || body.version !== memory.version) return workspaceError(409,'请由主人核对当前版本')
+      if (action === 'forget') return this.forget(db,memory)
+      if (!workspaceId || !this.live(db,memory)) return workspaceError(409,'只观察本区有效的经验')
+      const studies = db.studies ??= {}
+      if (action === 'stopObservation') { delete studies[memory.id]; return }
+      if (action === 'observe') {
+        if (!ownerCheckTask(memory.text) && !memory.taskTypes?.length) return workspaceError(400,'请先在更正中明确适用的任务类型')
+        studies[memory.id] ??= {since:now,version:memory.version,tasks:[]}
+        return
+      }
+      const sample = studies[memory.id]?.tasks.find(task=>task.orderId===body.orderId && task.sessionId===body.sessionId && task.traceId===body.traceId)
+      if (!sample || !assessments.includes(body.assessment as Assessment)) return workspaceError(409,'请选择本次观察的交付和反馈')
+      const id = field(body.resultId,'交付编号',160)
+      const version = field(body.resultVersion,'交付版本',160)
+      sample.feedback = (sample.feedback ?? []).filter(row=>row.id!==id)
+      sample.feedback.push({id,version,assessment:body.assessment as Assessment})
+      return
+    }
     if (actor === 'system') {
+      if (memory.pendingInference && action!=='expire') return workspaceError(409,'推断的长期要求需要主人确认')
       // Owner wording and owner adoption are read-only to the organizer: it may only suggest a review.
       if (!['review','merge','expire'].includes(String(action)) && ownerConfirmedExperience(memory)) {
         return workspaceError(409,'主人确认的经验只能由主人修改，整理只能提示复核')
@@ -898,10 +927,16 @@ export class WorkspaceStaffStore {
         const resume = actor!=='system' && (memory.conflict || changingElapsedDate) && previous?.status
         if (memory.status==='retired' && (!resume || resume==='retired')) return workspaceError(409,'已停用的经验需要从历史版本恢复')
         recordVersion(db,memory)
+        if (actor!=='system' && memory.pendingInference) {
+          delete memory.pendingInference
+          memory.source = 'owner'
+          memory.adoptedAt = now
+        }
         const originalPremise = memory.premise
         const originalMeaning = workspaceFingerprint([memory.text,memory.situation,memory.boundary,memory.domains,memory.taskTypes])
         this.updateContent(memory,body)
         if (body.experienceExpiresAt !== undefined) memory.expiresAt = expiresAt(body.experienceExpiresAt,now)
+        if (actor==='system' && ownerCheckTask(memory.text)) memory.pendingInference = true
         const changedMeaning = originalMeaning!==workspaceFingerprint([memory.text,memory.situation,memory.boundary,memory.domains,memory.taskTypes])
         if (changedMeaning) {
           delete memory.supports
@@ -1082,6 +1117,101 @@ export class WorkspaceStaffStore {
     }) ?? true
   }
 
+  private forget(db:StaffState, memory:ExperienceMemory) {
+    // Follow both current and historical dependencies, including the aliases used by shares.
+    const removed = new Set([memory.id])
+    for (const id of removed) {
+      for (const share of db.shares) if (share.memoryId===id) removed.add(share.id)
+      for (const entry of db.memories) if (db.dependencies[entry.id]?.some(ref=>ref.id===id)
+        || db.versions[entry.id]?.some(row=>row.dependencies.some(ref=>ref.id===id))) removed.add(entry.id)
+    }
+    for (const [index,entry] of db.memories.entries()) if (removed.has(entry.id)) {
+      reject(db,entry)
+      for (const prior of db.versions[entry.id] ?? []) reject(db,prior.memory)
+      const {id,version,audience,staffId,workspaceId} = entry
+      db.memories[index] = {id,version:version+1,audience,staffId,workspaceId,text:'',status:'retired',at:this.now().toISOString()}
+      delete db.versions[id]
+      delete db.dependencies[id]
+      advance(db,staffId,workspaceId)
+      if (staffId) advanceAuthority(db,staffId,workspaceId)
+    }
+    invalidateShares(db,share=>removed.has(share.id))
+    for (const [key,feedback] of Object.entries(db.feedback)) if (removed.has(feedback.memory.id)) delete db.feedback[key]
+    for (const [key,row] of Object.entries(db.deliveries)) {
+      row.entries = row.entries.filter(ref=>!removed.has(ref.id))
+      if (!row.entries.length) delete db.deliveries[key]
+    }
+  }
+
+  /** Owner wording belongs to the preceding archived delivery only. Never retain the quote in this index. */
+  observeRevision(result:{id:string;version:string;workspaceId:string;sessionId:string;orderId:string;traceId?:string}, words:string) {
+    const db = this.read()
+    if (!db.studies || /例如|比如|假设|不是|没有漏|[?？]/.test(words)) return
+    let changed = false
+    for (const memory of db.memories) {
+      const study = db.studies[memory.id]
+      if (!study || memory.workspaceId!==result.workspaceId || study.version!==memory.version || !this.live(db,memory)) continue
+      const row = study.tasks.find(task=>task.orderId===result.orderId && task.sessionId===result.sessionId && task.traceId===(result.traceId ?? INITIAL_WORKSPACE_TRACE))
+      if (!row || row.feedback?.some(item=>item.id===result.id)) continue
+      const named = /报价日期|可复现实验|根因|复现步骤|测试结果|反例/g
+      if (!words.includes(memory.text) && ![...words.matchAll(named)].some(match=>memory.text.includes(match[0]))) continue
+      const assessment = /改主意|需求变了|改了主意|改变要求/.test(words) ? 'changed'
+        : /误用|错误套用|不该套用|套错/.test(words) ? 'misapplied'
+        : /漏|缺|忘|仍未|没按|补上|补齐/.test(words) ? 'corrected' : undefined
+      if (!assessment) continue
+      ;(row.feedback ??= []).push({id:result.id,version:result.version,assessment})
+      changed = true
+    }
+    if (changed) this.save(db)
+  }
+
+  observationWindows(workspaceId:string) {
+    const db = this.read()
+    return new Map(db.memories.flatMap(m=>{
+      const window = db.studies?.[m.id]
+      return window && m.workspaceId===workspaceId && this.live(db,m) && window.version===m.version ? [[m.id,window] as const] : []
+    }))
+  }
+
+  /** Called after the assignment is durable, before a member or liaison can rank any experiences. */
+  registerObservation(workspaceId:string, orderId:string, sessionId:string, traceId:string, task:string, staffId?:string) {
+    const db = this.read()
+    if (!db.studies) return
+    let changed = false
+    for (const entry of db.memories) {
+      const window = db.studies[entry.id]
+      if (!window || entry.workspaceId!==workspaceId || entry.staffId && entry.staffId!==staffId
+        || !this.live(db,entry) || window.version!==entry.version || window.tasks.some(row=>row.orderId===orderId)) continue
+      window.tasks.push(observationTask(entry,task,{orderId,sessionId,traceId}))
+      changed = true
+    }
+    if (changed) this.save(db)
+  }
+
+  recordExperienceSelection(selection:ExperienceSelection, sessionId:string, orderId:string, traceId?:string) {
+    if (selection.scope!==this.scope) return
+    this.recordMappedSelection(selection.query.workspaceId,sessionId,orderId,traceId,selection.entries.filter(row=>!row.shareId))
+  }
+  recordMappedSelection(workspaceId:string|undefined, sessionId:string, orderId:string, traceId:string|undefined, refs:ExperienceRef[]) {
+    if (!workspaceId || !refs.length) return
+    const db = this.read()
+    if (this.markObservation(db,workspaceId,sessionId,orderId,traceId,refs,'selected')) this.save(db)
+  }
+  private markObservation(db:StaffState, workspaceId:string|undefined, sessionId:string, orderId:string|undefined,
+    traceId:string|undefined, refs:ExperienceRef[], key:'selected'|'delivered') {
+    if (!db.studies || !workspaceId || !orderId) return false
+    let changed = false
+    for (const ref of refs) {
+      const study = db.studies[ref.id]
+      if (!study || study.version!==ref.version || !db.memories.some(m=>sameRef(m,ref) && m.workspaceId===workspaceId && this.live(db,m))) continue
+      const row = study.tasks.find(t=>t.orderId===orderId && t.sessionId===sessionId && t.traceId===(traceId ?? INITIAL_WORKSPACE_TRACE))
+      if (!row || row[key]) continue
+      row[key] = true
+      changed = true
+    }
+    return changed
+  }
+
   selectExperience(query: ExperienceQuery): ExperienceSelection {
     if (query.workspaceId) {
       this.workspace(query.workspaceId)
@@ -1140,18 +1270,21 @@ export class WorkspaceStaffStore {
       const {id,version,shareId} = original
       return {id,version,...(shareId && {shareId}), ...original.checkTask && {check:true as const}}
     })
-    this.saveDelivery(this.read(),workspaceId,target,delivered)
+    const db = this.read()
+    this.saveDelivery(db,workspaceId,target,delivered.filter(ref=>this.live(db,ref)))
   }
 
-  /** The memory provider has already delivered the entry. Only retain exact, still-live local owner check IDs. */
+  /** Translate exact, live local checks and observed versions only. Shares never become local checks. */
   recordMappedChecks(workspaceId:string, staffId:string|undefined, target: ExperienceDeliveryTarget, refs: ExperienceRef[]) {
     if (!refs.length || !target.orderId) return
     this.admitExperienceQuery({workspaceId,staffId})
     const db = this.read()
     const delivered = refs.flatMap(ref => {
-      const memory = db.memories.find(item => sameRef(item,ref) && item.workspaceId === workspaceId && item.source === 'owner')
-      if (!memory || memory.staffId && memory.staffId !== staffId || !this.live(db,memory) || !ownerCheckTask(memory.text)) return []
-      return [{id:ref.id,version:ref.version,check:true as const}]
+      const memory = db.memories.find(item => sameRef(item,ref) && item.workspaceId === workspaceId)
+      if (!memory || memory.staffId && memory.staffId !== staffId || !this.live(db,memory)) return []
+      const check = memory.source === 'owner' && ownerCheckTask(memory.text)
+      if (!check && !db.studies?.[ref.id]) return []
+      return [{id:ref.id,version:ref.version,...check && {check:true as const}}]
     })
     this.saveDelivery(db,workspaceId,target,delivered)
   }
@@ -1164,6 +1297,7 @@ export class WorkspaceStaffStore {
     if (!additional.length) return
     const at = this.now().toISOString()
     db.deliveries[key] = {...target,workspaceId,entries:[...previous?.entries ?? [],...additional],at:previous?.at ?? at}
+    this.markObservation(db,workspaceId,target.sessionId,target.orderId,target.traceId,additional.filter(ref=>!ref.shareId),'delivered')
     const used = new Map(additional.filter(ref=>this.live(db,ref)).map(ref=>[
       db.shares.find(share=>share.id===ref.shareId)?.memoryId ?? ref.id,ref.version]))
     for (const memory of db.memories) {
@@ -1190,7 +1324,7 @@ export class WorkspaceStaffStore {
     if (workspaceId) this.workspace(workspaceId)
     const db = this.read()
     const feedback = Object.values(db.feedback)
-    return db.memories.filter(row=>row.workspaceId===workspaceId).map(memory=>{
+    return db.memories.filter(row=>row.text && row.workspaceId===workspaceId).map(memory=>{
       const reports = feedback.filter(item=>item.workspaceId===workspaceId && item.memory.id===memory.id)
         .map(({workspaceId:_workspaceId,...item})=>item)
       return {...memory,...(this.replacementPending(db,memory) && {replacementPending:true}),...(reports.length && {feedback:reports})}
