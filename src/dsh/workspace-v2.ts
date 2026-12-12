@@ -1689,7 +1689,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       }
       // Only the liaison's own question can repeat an unreadable-result obstacle; the host's quota and loop questions stand.
       decision = structuredClone(decision)
-      const comparison=order && store.agreement(order).criteria.comparison
+      const comparison=order ? store.agreement(order).criteria.comparison : undefined
       if (comparison && order && job.turn==='member') {
         const pending=Object.values(comparison.pending)
         if (pending.length && (decision.kind==='ask' || decision.kind==='deliver' && decision.final!==false)) {
@@ -1757,12 +1757,12 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           const until=store.engagementDeadline(job.id) ?? Date.now()
           const proof = reportChecks && await timedTask(lifetime,Math.min(90_000,until-Date.now()),signal=>
             reportChecks.collect({dir:groups!.paths(session).dir,traceId:engine.traceId ?? INITIAL_WORKSPACE_TRACE,
-              ...structuredClone({order,refs,files:reviewFiles}),words,critical:required,signal,current,verify})).catch(()=>undefined)
+              ...structuredClone({order,refs,files:reviewFiles,comparison}),words,critical:required,signal,current,verify})).catch(()=>undefined)
           if (!current()) return
           const material = refs.map(row => '群消息 #' + row.seq + ' ' + row.author + '：' + row.text)
           for (const file of files) material.push('【' + file.id + ' ' + file.label + '】\n' + file.content)
           if (proof?.blocked && proof.counterexample) issues.push(proof.blocked)
-          else if (proof?.blocked || required && !verifiedReports(proof,reviewFiles)) {
+          else if (proof?.blocked || required && !verifiedReports(proof,reviewFiles,comparison)) {
             decision = {kind:'ask', text:proof?.blocked || '独立核查未完成，已保留原稿。请人工核对或重新安排。'}
           } else try {
             if (proof) {

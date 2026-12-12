@@ -5,6 +5,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import type {V2Delegation} from '../src/core/workspace-v2.ts'
 import type {HostContext, SubagentResult} from '../src/dsh/ports.ts'
 import type {GroupLine} from '../src/dsh/workspace-group-ledger.ts'
+import {planComparison} from '../src/dsh/workspace-comparison.ts'
 import {nativeTurn, WorkspaceReportChecks, requestedReview, verifiedReports} from '../src/dsh/workspace-native-report.ts'
 
 const roots: string[] = []
@@ -18,7 +19,7 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(),'chief-check-'))
   roots.push(dir)
   const calls: {childId:string; text:string; delivery:string}[] = []
-  const results = Array.from({length:6}, () => Promise.withResolvers<SubagentResult>())
+  const results = Array.from({length:24}, () => Promise.withResolvers<SubagentResult>())
   const start = async ({childId,prompt,delivery}: {childId:string;prompt:{text:string}[];delivery:string}) => {
     const result = results[calls.length]!.promise
     calls.push({childId, text:prompt[0]!.text, delivery})
@@ -235,5 +236,85 @@ describe('独立审查回执和有效判定分开',()=>{
       expect(saved).toContain('保留此结果')
       expect(saved).not.toContain('迟到结果')
     } finally { vi.useRealTimers() }
+  })
+})
+
+
+describe('单份比较报告按独立对象核对',()=>{
+  function comparisonFixture() {
+    const f=fixture()
+    const initial='比较 A、B，每家一张实测截图。请提交报告.md。'
+    const words=initial+'\n追加 C，请另两位成员独立核实。'
+    const comparison=planComparison('追加 C。',planComparison(initial,undefined,1),2)!
+    const later='A、B、C 换成 A、B、D。'
+    const section=(s:string)=>'## '+s+'\n产品 '+s+' 实测已通过。\n![实测截图]('+s+'.png)'
+    const submit=(ids:string,generation:number)=>{
+      const version='v'+generation
+      const line=f.input.refs[0]!
+      return {...f.input,words:ids==='ABC'?words:words+'\n@研究员 '+later,
+        comparison:ids==='ABC'?comparison:planComparison(later,comparison,3)!,
+        order:{...f.input.order,generation},
+        refs:[{...line,speakerId:'researcher',engagement:{...line.engagement!,generation},attachments:[{...line.attachments![0]!,version}]}],
+        files:[{...f.input.files[0]!,version,content:[...ids].map(section).join('\n'),
+          media:[...ids].map(s=>({href:s+'.png',type:'image/png' as const,id:s.toLowerCase().repeat(64)}))}]}
+    }
+    const answer=async (index:number,s:string,quote='产品 '+s+' 实测已通过。')=>{
+      await vi.waitFor(()=>expect(f.calls).toHaveLength(index+2))
+      for (const i of [index+1,index]) {
+        const input=f.calls[i]!.text
+        for (const id of 'ABCD') expect(input.includes('产品 '+id+' 实测')).toBe(id===s)
+        f.finish(i,'核对 '+s,'pass',quote)
+      }
+    }
+    return {...f,submit,answer}
+  }
+
+  it('ABC 双审后改口重启，只把 D 送审，回执位置归属当前版本',async()=>{
+    const f=comparisonFixture()
+    const first=f.submit('ABC',2)
+    const pending=f.open().collect(first)
+    for (const [i,s] of [...'ABC'].entries()) await f.answer(i*2,s)
+    expect(verifiedReports(await pending,first.files,first.comparison)).toBe(true)
+    const next=f.submit('ABD',3)
+    const revised=f.open().collect(next)
+    await f.answer(6,'D')
+    const done=await revised
+    expect(done?.record).not.toContain('核对 C')
+    expect(done?.record).toContain('核对 D')
+    expect(verifiedReports(done,next.files,next.comparison)).toBe(true)
+    expect(verifiedReports({...done!,verified:done!.verified!.slice(0,2)},next.files,next.comparison)).toBe(false)
+    expect(f.calls).toHaveLength(8)
+    const changed=f.submit('ABD',4)
+    changed.files[0]!.media[0]!.id='e'.repeat(64)
+    const updated=f.open().collect(changed)
+    await f.answer(8,'A')
+    expect((await updated)?.blocked).toBeUndefined()
+    expect(f.calls).toHaveLength(10)
+  })
+
+  it('D 的引文不得借用 A 的原句，撤权后同一条目须重新核对',async()=>{
+    const f=comparisonFixture(), next=f.submit('ABD',3)
+    const pending=f.open().collect(next)
+    await f.answer(0,'A')
+    await f.answer(2,'B')
+    await f.answer(4,'D','产品 A 实测已通过。')
+    expect((await pending)?.blocked).toMatch(/完整依据/)
+    const narrowed=f.submit('ABD',4)
+    narrowed.order.boundary='仅公开资料'
+    const renewed=f.open().collect(narrowed)
+    for (const [i,s] of [...'ABD'].entries()) await f.answer(6+i*2,s)
+    expect((await renewed)?.blocked).toBeUndefined()
+    expect(f.calls).toHaveLength(12)
+  })
+
+  it.each(['\n以上均属首次试验，不能公开。','\nA 比 B 更快。','\n## 结论\n已暂停。'])('跨对象、额外条件和未分配段落必须整体核查 %s',async suffix=>{
+    const f=comparisonFixture(), input=f.submit('ABC',2)
+    input.files[0]!.content+=suffix
+    const pending=f.open().collect(input)
+    await vi.waitFor(()=>expect(f.calls).toHaveLength(2))
+    expect(f.calls[0]!.text).toContain('产品 B 实测')
+    expect(f.calls[1]!.text).toContain('产品 C 实测')
+    for (const i of [0,1]) f.finish(i,'整份核实','pass','产品 A 实测已通过。')
+    expect((await pending)?.blocked).toBeUndefined()
   })
 })

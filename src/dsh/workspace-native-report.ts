@@ -1,3 +1,5 @@
+import type {Comparison} from '../core/workspace-comparison.ts'
+import {reviewInstructions,reviewUnits,type ReviewUnit} from './workspace-comparison-review.ts'
 import {existsSync, renameSync, writeFileSync} from 'node:fs'
 import {randomUUID} from 'node:crypto'
 import {join, resolve} from 'node:path'
@@ -58,21 +60,28 @@ interface ReportInput {
   signal: AbortSignal
   current: () => boolean
   verify?: ReviewRun
+  comparison?:Comparison
   critical?: boolean
 }
 
-interface VerifiedFile { id:string; version:string; reviewers:string[] }
+interface VerifiedFile { subject?:string; id:string; version:string; reviewers:string[] }
 interface ReportReceipt { record:string; blocked?:string; counterexample?:true; verified?:VerifiedFile[] }
 
 /** A printable record alone can also mean a single review or missing evidence. */
-export function verifiedReports(proof:ReportReceipt|undefined,files:ReportInput['files']) {
+export function verifiedReports(proof:ReportReceipt|undefined,files:ReportInput['files'],comparison?:Comparison) {
+  const units=reviewUnits(files,comparison)
   const entries=proof?.verified
+  const reviewers=new Set<string>()
   return !!proof && !proof.blocked && !proof.counterexample && typeof proof.record==='string' && !!proof.record.trim() &&
-    Array.isArray(entries) && entries.length===files.length && !!files.length && files.every((file,index)=>{
-      const entry=entries[index]
-      return entry?.id===file.id && entry.version===file.version && Array.isArray(entry.reviewers) &&
-        entry.reviewers.length===2 && entry.reviewers.every(id=>typeof id==='string' && !!id.trim()) &&
-        new Set(entry.reviewers).size===2
+    Array.isArray(entries) && entries.length===units.length && !!files.length && units.every((unit,index)=>{
+      const entry=entries[index], file=files[unit.index]!
+      if (entry?.subject!==unit.subject?.id || entry?.id!==file.id || entry.version!==file.version ||
+          !Array.isArray(entry.reviewers) || entry.reviewers.length!==2) return false
+      for (const id of entry.reviewers) {
+        if (typeof id!=='string' || !id.trim() || reviewers.has(id)) return false
+        reviewers.add(id)
+      }
+      return true
     })
 }
 const prefix = 'chief-workspace-check-'
@@ -133,7 +142,7 @@ export class WorkspaceReportChecks {
     if (reportMode(input.order.workspaceId)!=='check') return
     const parent=AbortSignal.any([input.signal,this.shutdown.signal])
     // Copy before the first await, including media versions and native coordinates.
-    const frozen=structuredClone({order:input.order,refs:input.refs,files:input.files})
+    const frozen=structuredClone({order:input.order,refs:input.refs,files:input.files,comparison:input.comparison})
     return timedTask(parent,90_000,signal=>this.inspect({...input,...frozen,signal})).catch(()=>
       ({record:'',blocked:'本轮核查中断或到期，已保留原稿和收到的回执。请补充依据或重新安排。'}))
   }
@@ -145,9 +154,10 @@ export class WorkspaceReportChecks {
     const revoked = {record:'', blocked:'工单或材料授权已变化，请重新核对。'}
     if (!input.current() || signal.aborted) return revoked
     const records = ['**执行依据** · 工单 ' + order.id + ' · 第 ' + order.generation + ' 版 · 会话分支 ' + traceId]
-    const batches:ReturnType<typeof checkRequest>[]=[]
+    const units=reviewUnits(files,input.comparison)
+    const batches:{request:ReturnType<typeof checkRequest>;unit:ReviewUnit}[]=[]
     if (required && visualReview.test(input.words)) return {record:'',blocked:'独立核查只能读取文字，无法判断图片内容。请人工查看图片或调整核查范围。'}
-    for (const file of files) {
+    for (const [index,file] of files.entries()) {
       if (!input.current() || signal.aborted) return revoked
       const ref = refs.find(line => line.workOrderId === order.id && line.engagement?.generation === order.generation &&
         (line.traceId ?? INITIAL_WORKSPACE_TRACE) === traceId && line.attachments?.some((f, i) => 'g-' + line.seq + '-' + i === file.id && f.version === file.version))
@@ -163,22 +173,30 @@ export class WorkspaceReportChecks {
       records.push(coordinate + ' · ' + turn.sessionId + ' · 回合 ' + turn.turn + ' · 结束 #' + turn.end +
         ' · 群调用 ' + ref.memberCallId + ' · ' + fact + ' · ' + await this.changes(turn, item.path, input))
       if (!required || ref.memoryRefs?.length || ref.experienceRefs?.length) continue
-      // Same authorized object and bytes, even when it was submitted again
-      // in another turn. Changing the cover never creates fresh evidence.
-      const source = receiptId(order.workspaceId,order.sessionId,order.id,traceId,String(order.generation),
-        ref.speakerId,receiptId(item.path),file.version,JSON.stringify(order.accessHistory ?? []))
-      const prompts=counterexamplePrompts(file.content,file.media?.length ?? 0)
-      if (prompts.some(prompt=>prompt.length>4000)) return {record:'',blocked:'材料过长，无法完整独立核查。请拆分文件或安排人工复核。'}
-      batches.push(checkRequest(order.sessionId,turn.sessionId,source,'report',prompts))
+      for (const unit of units.filter(part=>part.index===index)) {
+        const prompts=counterexamplePrompts(unit.content,unit.pictures).map(prompt=>unit.subject ?
+          '仅核对本对象，不能据此推断其他对象或整体排名。quote 须引用第二行的完整实测结论。'+prompt : prompt)
+        if (prompts.some(prompt=>prompt.length>4000)) return {record:'',blocked:'材料过长，无法完整独立核查。请拆分文件或安排人工复核。'}
+        // A cross-generation key is only valid for a complete, independently
+        // submitted section. The final gate still sees the entire new file.
+        const source=unit.subject ?
+          receiptId('comparison-v1',order.workspaceId,order.sessionId,order.id,traceId,ref.speakerId,
+            item.path,unit.subject.key,reviewInstructions(input.words,input.comparison!),JSON.stringify(prompts),
+            JSON.stringify([order.owner,order.staffId,order.boundary,order.permission,order.accessHistory])) :
+          receiptId(order.workspaceId,order.sessionId,order.id,traceId,String(order.generation),
+            ref.speakerId,receiptId(item.path),file.version,JSON.stringify(order.accessHistory ?? []))
+        batches.push({unit,request:checkRequest(order.sessionId,turn.sessionId,source,'report',prompts)})
+      }
     }
     const record = records.join('\n')
     if (!input.current() || signal.aborted) return revoked
     if (!required) return {record}
-    if (batches.length!==files.length) return {record, blocked:'部分材料缺少本轮来源或涉及个人记忆和经验，请人工核查。'}
+    if (batches.length!==units.length) return {record, blocked:'部分材料缺少本轮来源或涉及个人记忆和经验，请人工核查。'}
     records.push('两支分别核对文字，可能使用同一模型，存在共同误判风险。图片内容、外部执行和授权未核实。')
     const verified:VerifiedFile[]=[]
-    for (const [index,request] of batches.entries()) {
-      const file=files[index]!
+    if (units[0]?.subject) records.push('分对象核对各自的实测记录，沿用同一授权下内容和图片均未变化的核查结果。各支不判断跨对象结论。')
+    for (const {request,unit} of batches) {
+      const file=files[unit.index]!
       let check:RoomCheck
       try {
         const work = this.running.get(request.id) ?? this.check(input,request).finally(()=>this.running.delete(request.id))
@@ -193,19 +211,20 @@ export class WorkspaceReportChecks {
       }
       // Transport completion never grants approval. Both answers must be
       // grounded in the exact archived document; a single counterexample wins.
-      const findings=check.branches.map(branch=>counterexample(branch,file.content))
+      const findings=check.branches.map(branch=>counterexample(branch,unit.content))
       if (findings.some(result=>result?.verdict==='gap')) {
         const gap=findings.find(result=>result?.verdict==='gap')!
         return {record,counterexample:true,blocked:'独立核查发现反证，请核对「'+plain(file.label)+'」第 '+
-          (gap.start+1)+' 至 '+gap.end+' 字符附近的内容，补充依据或更正后再提交。'}
+          (unit.start+gap.start+1)+' 至 '+(unit.start+gap.end)+' 字符附近的内容，补充依据或更正后再提交。'}
       }
-      if (!findings.every(result=>result?.verdict==='pass')) {
+      if (!findings.every(result=>result?.verdict==='pass' && (!unit.subject ||
+          unit.content.slice(result.start,result.end).includes(unit.subject.statement)))) {
         return {record,blocked:'独立核查回执缺少可定位的完整依据，不能判定通过。请补充依据或人工复核。'}
       }
-      verified.push({id:file.id,version:file.version,reviewers:check.branches.map(branch=>branch.childId)})
-      records.push('核查批次 '+check.id+' · '+file.id)
+      verified.push({id:file.id,version:file.version,...unit.subject && {subject:unit.subject.id},reviewers:check.branches.map(branch=>branch.childId)})
+      records.push('核查批次 '+check.id+' · '+file.id+(unit.subject?' · '+unit.subject.name:''))
       findings.forEach((result,i)=>records.push((i+1)+'. '+check.branches[i]!.childId+' · 证据 '+
-        result!.start+'–'+result!.end+' · 反例条件 '+plain(result!.falsifier)+' · 观察 '+plain(result!.observation)))
+        (unit.start+result!.start)+'–'+(unit.start+result!.end)+' · 反例条件 '+plain(result!.falsifier)+' · 观察 '+plain(result!.observation)))
     }
     return {record:records.join('\n'),verified}
   }
