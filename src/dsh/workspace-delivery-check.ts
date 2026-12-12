@@ -7,19 +7,33 @@ import type {V2Attachment} from '../core/workspace-v2.ts'
 /** Derive only explicit deliverables from the saved wording. Input documents and optional examples are not outputs. */
 export function deliveryTerms(words: string) {
   const names = new Set<string>()
-  let file = false, image = false
+  let file = false, images = 0
   for (const clause of words.split(/[。；;，,\n]/)) {
     if (/无需|不必|不用|不要|不要求|可选|例如|比如|如果|可以不/.test(clause)) continue
-    if (/(?:必须|务必|需要|附上|带上|包含|包括|提供|加入|提交|交付|配上|补上|附带|请|要有).{0,12}(?:截图|配图|插图)|带图.{0,6}报告/.test(clause)) image = true
+    // “请分析截图” describes input, whereas “请附上两张截图” is an output requirement.
+    const media = /(?:附上|带上|包含|包括|提供|加入|提交|交付|配上|补上|附带|要有|必须有|必须|务必|需要|请|需|附)\s*(?:至少)?([一二两三四五六七八九十]|[1-9]\d?)?张?(?:实测|本地|页面|界面|必要的|清晰的)?(?:截图|配图|插图)/.exec(clause)
+    if (media || /带图.{0,6}报告/.test(clause)) {
+      const count = media?.[1] ?? '1'
+      images = Math.max(images, Number(count) || '零一二三四五六七八九十'.indexOf(count.replace('两', '二')))
+    }
     const output = /(?:命名为|名为|文件名[为：:]?|保存为|另存为|输出|交付|提交|生成|附上|写入|提供|交回|导出|创建|写成|写一份)\s*(?:一份|一个)?\s*(?:名为|文件名为)?\s*[「“《"`]?/g
     for (const match of clause.matchAll(output)) {
       const rest = clause.slice(match.index + match[0].length)
       const name = /^([^\s「」“”《》"`<>、:：/]{1,100}?\.(?:md|txt|html?))(?![a-z0-9])/i.exec(rest)?.[1]
-      if (name) names.add(name)
+      if (name) {
+        names.add(name)
+        let restNames = rest.slice(name.length)
+        while (restNames) {
+          const extra = /^[」”》"`]?\s*(?:、|和|及)\s*[「“《"`]?([^\s「」“”《》"`<>、:：/]{1,100}?\.(?:md|txt|html?))(?![a-z0-9])/i.exec(restNames)
+          if (!extra) break
+          names.add(extra[1]!)
+          restNames = restNames.slice(extra[0].length)
+        }
+      }
       if (/^(?:可阅读的|可下载的|独立的|完整的|一份|一个|验收|报告|成果|交付|Markdown|HTML|文本|md|\.md|\s)*(?:文件|附件)/i.test(rest)) file = true
     }
   }
-  return {names, file, image}
+  return {names, file, images}
 }
 
 export function deliveryPreview(content: string, limit: number) {
@@ -53,6 +67,7 @@ export function checkDelivery(root: string, dir: string, terms: string, lines: r
   }
   for (const name of required.names) if (!names.has(name)) issues.add('缺少约定文件「' + name + '」，请提交可读文件并链接。')
   if (required.file && !files.length && !required.names.size) issues.add('缺少约定的可读文件，请提交文件并链接。')
-  if (required.image && !files.some(file => file.media?.length)) issues.add('缺少约定的配图，请嵌入可读的本地图片。')
+  const images = new Set(files.flatMap(file => file.media?.map(asset => asset.id) ?? []))
+  if (required.images > images.size) issues.add('缺少约定的配图，请再嵌入 ' + (required.images - images.size) + ' 张可读的本地图片。')
   return {files, issues:[...issues]}
 }
