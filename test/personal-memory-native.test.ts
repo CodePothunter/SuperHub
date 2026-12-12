@@ -57,7 +57,9 @@ describe('原生注入', () => {
   it('准备出错时本轮不用记忆；“需要澄清”只给澄清提示，不带记忆块', async () => {
     const failing = native(port({prepareTurn: async () => { throw new Error('boom') }}))
     expect((await failing.prepare('liaison', ctx, target)).outcome).toBe('unavailable')
-    expect(failing.prompt('hq-1')).toBe('')
+    expect(failing.prompt('hq-1')).toContain('缺少依据')
+    expect(failing.prompt('hq-1', 'other-turn')).toBe('')
+    expect(failing.touched('liaison')).toBe(false)
     const ask = native(port({value: prepared({outcome: 'ask', text: '', refs: [], clarify: '你说的是哪一本？'})}))
     await ask.prepare('liaison', ctx, target)
     expect(ask.prompt('hq-1')).toBe('〔SuperHub 记忆提示〕你说的是哪一本？')

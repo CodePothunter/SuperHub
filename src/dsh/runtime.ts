@@ -57,6 +57,7 @@ import { orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { llmAcceptanceReviewer } from './workspace-acceptance.ts'
 import { llmEngagementCoordinator } from './workspace-engagement.ts'
 import { llmCommandJudge } from './workspace-order-command.ts'
+import { LiaisonTiming, LiaisonTurnTools } from './liaison-turn.ts'
 import { liaisonOrderContext } from './liaison-work-order-action.ts'
 import { workspaceTargetHistory } from './liaison-workspace-target.ts'
 import { liaisonSurfaceContext } from '../core/workspace-product.ts'
@@ -504,7 +505,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releaseLiaisonFiles = liaisonFiles?.dispose
     const toolVisibility = new LiaisonToolVisibility(ctx.tools, isLiaison,
       name => liaisonFileTool(name) ? !liaisonFiles : deniedLiaisonTool(name))
-    releases.push(() => toolVisibility.dispose())
+    const turnTools = new LiaisonTurnTools(ctx.tools)
+    const timing = process.env.CHIEF_LIAISON_TIMING === '1' ? new LiaisonTiming(line => console.info(line)) : undefined
+    releases.push(() => { turnTools.reset(); toolVisibility.dispose() })
     let requestAudit: LiaisonToolStatus['requestAudit'] = 'unavailable'
     try {
       const off = ctx.on?.('llm/stream', (options, next) => {
@@ -575,7 +578,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
             const boundary = ownerTurn ? nativeEvents.findLastIndex(event => nativeIntakeSource([event])?.requestId === ownerTurn.requestId) : -1
             const previous = workspaceHistory(agent.id)
             const orderContext = ownerTurn && !origin?.replySource ? liaisonOrderContext(workspaceStore, ownerTurn, outbox.recent(30),
-              [...previous, ...boundary < 0 ? [] : nativeEvents.slice(0, boundary)]) : ''
+              [...previous, ...boundary < 0 ? [] : nativeEvents.slice(0, boundary)], origin?.context, ownerOrigin, inputAttachments) : ''
             const ownerSources = ownerTurn ? workspaceTargetHistory(nativeEvents,ownerTurn,previous).earlier
               .filter(source => ownerOrigin(source)).map(source => ({id:source.requestId,text:source.text.slice(0,140)})) : []
             const sourceContext = ownerSources.length
@@ -612,6 +615,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         const origin = superhub.ownerTurnOrigin({requestId,text}), context = origin?.context
         const agent = hqAgent
         if (!agent || delivery.admitted) return (await liaisonMemoryTurn(requestId, text, context)).register
+        timing?.receive(requestId)
         const query = {workspaceId: workspaceStore.focus(context)?.workspace.id, task:text}
         const events = agent.session?.snapshotEvents() ?? []
         const lastSeq = events.at(-1)?.seq
@@ -624,9 +628,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           && idleLiaison(agent) && traceBinding().segments.at(-1)?.startedBy !== requestId
         const trace = traces.activeTraceId
         const reply = origin?.replySource && !restricted ? chat.replyInTurn(origin.replySource,events)?.text : undefined
+        const judge = () => judgeLiaisonSession(ctx.get('llm'), backgroundModel('quick')(), recent, text, reply)
+        const recall = () => liaisonMemoryTurn(requestId, text, context, recent)
         const [choice, memory] = await Promise.all([
-          eligible ? judgeLiaisonSession(ctx.get('llm'), backgroundModel('quick')(), recent, text, reply) : undefined,
-          liaisonMemoryTurn(requestId, text, context, recent),
+          eligible ? timing ? timing.measure('quick', judge, row => row.decision) : judge() : undefined,
+          timing ? timing.measure('recall', recall, row => row.prepared.outcome) : recall(),
         ])
         await rotating
         if (!liaisonActive || traces.activeTraceId !== trace) throw liaisonEditError(409, '接口人对话已变更，请刷新后继续')
@@ -641,6 +647,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           await rotateLiaison(agent, 'access', requestId)
           if (agent.id === hqSession()) throw liaisonEditError(409, '原回合仍在收尾。请稍后继续，你的原话仍保留在主页。')
         }
+        if (origin && !origin.replySource && !origin.inputAttachments?.length && stable && idleLiaison(agent)
+          && hqSession() === agent.id && delivery.mode !== 'steer') turnTools.start(agent,requestId,text)
         return memory.register
       }, {
         traces, binding: traceBinding,
@@ -791,6 +799,16 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const offEvents = ctx.on?.('session/event', (session, event) => {
       if (event.type === 'turn/end') { nativeExperience.finishTurn(session.id); nativeMemory.finishTurn(session.id) }
       if (session.id !== hqSession()) return
+      if (event.type === 'turn/end') turnTools.reset()
+      if (event.type === 'user/message' || event.type === 'agent/inbox/spliced') {
+        const input = nativeIntakeSource([event])
+        // Queue bookkeeping and host-injected context are not a change of owner request.
+        if (input) {
+          turnTools.observe(input.requestId)
+          timing?.admit(input.requestId)
+        }
+      }
+      timing?.observe(event)
       cutter.observe(event)
       if (event.type === 'turn/end' && hqAgent && needsAccessRecovery(hqAgent)) {
         clearTimeout(accessCheck)
