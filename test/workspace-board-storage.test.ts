@@ -6,7 +6,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {afterEach, describe, expect, it} from 'vitest'
 import {acquireLock} from '../src/dsh/lock.ts'
 import {workspaceStorage} from '../src/dsh/workspace-board-migration.ts'
-import {databasePath} from '../src/dsh/workspace-board-database.ts'
+import {databasePath, draftBoard} from '../src/dsh/workspace-board-database.ts'
 import {diskHistory} from '../src/dsh/memory-legacy-migration.ts'
 import {WorkspaceV2Store, workspaceBoardFile, workspaceScope, mutationKey} from '../src/dsh/workspace-v2-store.ts'
 
@@ -183,4 +183,17 @@ it.skipIf(!process.getuid)('拒绝从权限过宽的备份继续读写，不自�
   expect(() => workspaceStorage(root)).toThrow('权限')
   chmodSync(dirname(db), 0o700)
   expect(workspaceStorage(root).format).toBe('sqlite')
+})
+
+it('属性描述符不能绕过事务直接改动已提交的记录', () => {
+  const {path} = fixture()
+  const original = JSON.parse(readFileSync(path, 'utf8'))
+  const {next} = draftBoard(original)
+  const key = Object.keys(original.resultNotices)[0]!
+  const draft = next.resultNotices!
+  Object.getOwnPropertyDescriptor(draft, key)!.value.text = '未提交'
+  expect(draft[key]!.text).toBe('未提交')
+  expect(Reflect.defineProperty(draft, key, {value:null})).toBe(false)
+  expect(Reflect.preventExtensions(draft)).toBe(false)
+  expect(original.resultNotices[key].text).toBe('原稿')
 })

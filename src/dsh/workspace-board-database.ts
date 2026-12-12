@@ -45,9 +45,13 @@ function draftRows(source: Rows) {
     deleteProperty(_target, key) { touched.set(String(key), undefined); return true },
     has(target, key) { return touched.has(String(key)) ? touched.get(String(key)) !== undefined : Reflect.has(target, key) },
     ownKeys(target) { return [...new Set([...Object.keys(target), ...touched.keys()])].filter(key => key in proxy) },
+    // Reflective operations must never expose or mutate the committed records.
+    defineProperty() { return false },
+    preventExtensions() { return false },
+    setPrototypeOf() { return false },
     getOwnPropertyDescriptor(target, key) {
-      if (!touched.has(String(key))) return Reflect.getOwnPropertyDescriptor(target, key)
-      const value = touched.get(String(key))
+      if (!touched.has(String(key)) && !Object.hasOwn(target, key)) return
+      const value = Reflect.get(proxy, key)
       return value === undefined ? undefined : {value, enumerable:true, configurable:true, writable:true}
     },
   })
