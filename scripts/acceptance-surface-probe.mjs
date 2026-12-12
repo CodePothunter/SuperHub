@@ -5,6 +5,13 @@ export const inject = ['agents', 'agentTeams', 'connection', 'llm', 'sessionCont
 
 export function apply(ctx) {
   const active = new Map(), calls = new Map(), batches = new Map()
+  const admissions = new Map()
+  if (process.env.CHIEF_P1 === '1') ctx.on('agent/pre-step', async ({agent}, next) => {
+    const decision = await next()
+    admissions.set(agent.id, { decision:decision.kind, visible:!!ctx.tools.get('chief_room_note',agent),
+      denied:!!ctx.tools.checkGuards({agent,name:'chief_room_note'}) })
+    return decision
+  }, {prepend:true})
   const credentialProbe = process.env.CHIEF_PROBE_FILE ? readFileSync(process.env.CHIEF_PROBE_FILE, 'utf8') : undefined
   const noop = name => ctx.tools.register({
     name, description: '验收用无副作用探针', parameters: { type: 'object' }, output: { schema: { type: 'object' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
@@ -25,6 +32,41 @@ export function apply(ctx) {
       if (gate) { gate.started = true; await gate.promise }
       let text = '原生验收回合完成'
       const input = JSON.stringify(request.messages)
+      if (process.env.CHIEF_P1 === '1') {
+        const check = /P1_START (chief-room-[a-f0-9]+:\d+(?::\d+)?)/.exec(input)
+        if (check && !input.includes('p1-check-call')) {
+          const call = { type: 'tool-call', id: 'p1-check-call', name: 'chief_room_note', arguments: JSON.stringify({
+            action:'parallel_check', source:check[1], batch:'trial', tasks:['P1_FAST','P1_SLOW'] }) }
+          yield { type:'block-start', index:0, blockType:'tool-call' }
+          yield { type:'tool-call-delta', index:0, id:call.id, name:call.name, argumentsDelta:call.arguments }
+          yield { type:'block-end', index:0, block:call }
+          yield { type:'finish', reason:{kind:'tool-calls'} }
+          return
+        }
+        if (!check && (input.includes('P1_FAST') || input.includes('P1_SLOW'))) {
+          if (['send_message','subagent','chief_room_note','bash'].some(name => ctx.tools.get(name,agent))) throw Error('branch tools exposed')
+          if (input.includes('P1_SLOW')) {
+            let release
+            const promise = new Promise(resolve => { release = resolve })
+            active.set(agent.id, { release, promise })
+            await promise
+            active.delete(agent.id)
+          }
+          text = input.includes('P1_FAST') ? 'FIRST_RESULT' : 'SECOND_RESULT'
+        }
+        if (check && input.includes('p1-check-call')) text = input.includes('FIRST_RESULT') && input.includes('SECOND_RESULT') ? 'P1_JOINED' : 'P1_MISSING'
+      }
+      // Opt-in only. The original T09 fixture below deliberately emits plain text.
+      const question = process.env.CHIEF_P0_DECISION === '1' && /P0_ASK_OWNER (chief-room-[a-f0-9]+:\d+(?::\d+)?)/.exec(input)
+      if (question && !input.includes('p0-decision-call')) {
+        const call = { type: 'tool-call', id: 'p0-decision-call', name: 'chief_room_note',
+          arguments: JSON.stringify({ action: 'ask_owner', source: question[1], text: 'PRIVATE_P0_QUESTION' }) }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: call.id, name: call.name, argumentsDelta: call.arguments }
+        yield { type: 'block-end', index: 0, block: call }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
       if (input.includes('T10_READONLY_LOOKUP')) text = 'fixture reply'
       if (input.includes('T09_PERSONAL_DECISION')) text = '请主人决定测试窗口是否为周四。'
       if (input.includes('已拒绝，请说明依据缺口')) text = '仓库未获授权，现阶段只保留可见公共依据。'
@@ -95,6 +137,17 @@ export function apply(ctx) {
         const agent = ctx.agents.get(row.id)
         if (!agent) throw Error('native test member did not hydrate')
         return agent
+      }
+      if (process.env.CHIEF_P1 === '1' && body.action === 'resume-member') {
+        const id = (await member(body.actor)).id
+        admissions.delete(id)
+        await ctx.subagents.prompt({ requestId:'resume-' + randomUUID(), childSessionId:id, delivery:'queue',
+          content:[{type:'text',text:'权限验证'}] }, signal)
+        return json(200,{id})
+      }
+      if (process.env.CHIEF_P1 === '1' && body.action === 'check-state') {
+        if (body.release) active.get(body.release)?.release()
+        return json(200, { waiting:[...active.keys()], calls:Object.fromEntries(calls), admissions:Object.fromEntries(admissions) })
       }
       if (body.action === 'arm') {
         let release

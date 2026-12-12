@@ -119,7 +119,7 @@ export interface ChatView {
   busy: boolean
   live?: LiveTurn
   /** 提醒；status 是这件事现在的状态（处理过的提醒会带上，页面上变暗）。 */
-  notices: { key: string; at: string; text: string; ticketId?: string; roomId?: string; status?: string; done?: boolean;
+  notices: { key: string; at: string; readAt?: string | null; legacySeen?: boolean; text: string; ticketId?: string; roomId?: string; status?: string; done?: boolean;
     kind?: 'result'; delivery?: NoticeDelivery; deliveryUnavailable?: boolean; order?: NoticeOrder; schedule?: NoticeSchedule }[]
   /** Persisted work replies projected alongside the native chat. */
   workReplies?: TicketReplyReceipt[]

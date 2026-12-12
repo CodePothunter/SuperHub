@@ -1736,6 +1736,7 @@ describe('方案 A：模型理解、结构化提交；主人本轮原话作为�
     const partial = { source: a!.source, text: '研究员负责查证资料，谋士尚未答复。', status: 'partial' }
     const submitted = plain(await report(partial))
     expect(await report(partial)).toEqual(submitted)
+    await expect(report({...partial,text:'不同的回报'})).rejects.toThrow('不同的结果')
     const finished = plain(await report({ source: a!.source, text: '研究员负责查证资料，谋士负责场景分析。', status: 'ready' }))
     const caseResult = plain(await report({ source: b!.source, text: '案例：整理三家供应商的资费。', status: 'ready' }))
     const { session: _, ...firstReceipt } = first

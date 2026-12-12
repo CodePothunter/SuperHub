@@ -1,3 +1,4 @@
+import { NoticeRead } from './notice-read.tsx'
 /**
  * 接口人：作战台左侧的对话。主人用大白话说，接口人负责记入花名册、调动幕僚团。
  * 背后是 DSH 里名为"接口人"的会话；在原生界面或手机上打开它，是同一段对话。
@@ -89,8 +90,8 @@ function Process({ steps }: { steps: ChatStep[] }) {
 type ChatNotice = ChatView['notices'][number]
 type OpenDelivery = (ticketId: string, path: string, version: string) => void
 
-function NoticeCard({ notice, openTicket, openWork, openDelivery, openRoom }: {
-  notice: ChatNotice; openTicket: (id: string) => void; openWork?: (id: string, at?: string) => void; openDelivery?: OpenDelivery; openRoom?: (id: string) => void
+function NoticeCard({ scope, notice, openTicket, openWork, openDelivery, openRoom }: {
+  scope?: string; notice: ChatNotice; openTicket: (id: string) => void; openWork?: (id: string, at?: string) => void; openDelivery?: OpenDelivery; openRoom?: (id: string) => void
 }) {
   const result = notice.kind === 'result'
   const summary = notice.text.length > 150 ? notice.text.slice(0, 149) + '…' : notice.text
@@ -102,6 +103,7 @@ function NoticeCard({ notice, openTicket, openWork, openDelivery, openRoom }: {
     {summary !== notice.text && <details className="wr-notice-detail"><summary>完整说明</summary><p>{notice.text}</p></details>}
     {notice.deliveryUnavailable && <p className="wr-notice-unavailable">原交付暂不可读，可查看工作记录。</p>}
     <div className="wr-notice-actions">
+      {scope && <NoticeRead scope={scope} notice={notice}/>}
       {notice.ticketId && notice.delivery && openDelivery && <button type="button" title={notice.delivery.title}
         onClick={() => openDelivery(notice.ticketId!, notice.delivery!.path, notice.delivery!.version)}>阅读交付</button>}
       {notice.ticketId && <button type="button" className={notice.delivery ? 'quiet' : undefined}
@@ -174,7 +176,7 @@ export function Chat({ scope, sessionId, messages, notices, workReplies = [], di
           <footer><button type="button" className="quiet" title={item.work.title} onClick={() => openTicket(item.work.ticketId)}>{item.work.ticketId} · 打开工单</button>
             {item.work.roomId && openRoom && <button type="button" className="quiet" onClick={() => openRoom(item.work.roomId!)}>打开讨论</button>}</footer>
         </article> : 'n' in item && item.n
-          ? <NoticeCard key={item.n.key} notice={item.n} openTicket={openTicket} openWork={openWork} openDelivery={openDelivery} openRoom={openRoom} />
+          ? <NoticeCard scope={scope} key={item.n.key} notice={item.n} openTicket={openTicket} openWork={openWork} openDelivery={openDelivery} openRoom={openRoom} />
           : 'm' in item && item.m ? <div key={`${item.m.role}${item.m.seq}`} className={`wr-msg ${item.m.role}`}>
             {item.m.role !== 'you' && <div className="wr-speaker"><Avatar who="lead" size={23} /><span>接口人</span></div>}{item.m.role === 'you' ? item.m.text : <Markdown className="chat" text={item.m.text} />}
             <MessageInputAttachments scope={scope} target={inputTarget} attachments={item.m.inputAttachments}/>
@@ -184,7 +186,7 @@ export function Chat({ scope, sessionId, messages, notices, workReplies = [], di
           </div> : null)}
         {!!olderNotices.length && <details className="wr-notice-history"><summary>其余 {olderNotices.length} 条提醒与结果
           {olderNotices.some(n => !n.done && n.kind !== 'result') && <span> · {olderNotices.filter(n => !n.done && n.kind !== 'result').length} 条待处理</span>}</summary>
-          {olderNotices.map(notice => <NoticeCard key={notice.key} notice={notice} openTicket={openTicket} openWork={openWork} openDelivery={openDelivery} openRoom={openRoom} />)}
+          {olderNotices.map(notice => <NoticeCard scope={scope} key={notice.key} notice={notice} openTicket={openTicket} openWork={openWork} openDelivery={openDelivery} openRoom={openRoom} />)}
         </details>}
         {live ? <Live live={live} openTicket={openTicket} openRoom={openRoom} /> : busy && <div className="wr-live"><div className="head"><span className="spin" aria-hidden />接口人收到了，马上开始</div></div>}
         {error && <div className="wr-err">{error}</div>}

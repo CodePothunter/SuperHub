@@ -19,7 +19,7 @@ export const roomResultTextLimit = 8000
 export const roomResultId = (session: string, requestId: string, status: DiscussionResult['status']) =>
   'room-result-' + createHash('sha256').update(JSON.stringify([session, requestId, status])).digest('hex').slice(0, 32)
 
-interface NativeInput {
+export interface NativeInput {
   id?: string
   source?: TeamMessageSource
   content?: unknown
@@ -28,8 +28,7 @@ interface NativeInput {
 export const roomText = (content: unknown): string => Array.isArray(content)
   ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n') : ''
 
-function* roomInputs(events: readonly SessionEventLike[]) {
-  const seen = new Set<string>()
+export function* roomInputs(events: readonly SessionEventLike[], seen = new Set<string>()) {
   for (const event of events) {
     const data = event.data as NativeInput & { inserted?: NativeInput[] } | undefined
     const inputs = event.type === 'user/message' ? [data] : event.type === 'agent/inbox/spliced' ? data?.inserted ?? [] : []

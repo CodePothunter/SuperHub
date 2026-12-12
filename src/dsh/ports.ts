@@ -86,13 +86,14 @@ type NativeSubagentDescendant = { readonly id: string; readonly path?: string; r
 export interface Subagents {
   prompt?(request: { requestId: string; childSessionId: string; delivery: 'queue' | 'steer'; content: readonly TextBlock[];
     parentSessionId?: string; mode?: 'continuable' }, signal: AbortSignal): Promise<{ messageId: string }>
+  resolveName?(caller: Agent, name: string, signal: AbortSignal): Promise<string>
   rootOf?(agent: Agent): Agent
   namesOf?(agent: Agent): { readonly self: string; readonly parent?: string }
   listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly NativeSubagentDescendant[]>
   interrupt?(childSessionId: string, authority: { kind: 'ancestor'; agent: Agent }): void
 
   list(): string[]
-  getProvider(name: string): { readonly capabilities: { readonly outputSchema: boolean; readonly agentOptions: boolean } } | undefined
+  getProvider(name: string): { readonly inheritsParentContext?: boolean; readonly capabilities: { readonly outputSchema: boolean; readonly agentOptions: boolean } } | undefined
   registerProvider?(provider: SubagentProvider): () => void
   startActivation(spec: NativeSubagentStart & NativeSubagentRequest): Promise<NativeSubagentActivation>
   startActivation(spec: NativeSubagentStart & { request: NativeSubagentRequest }): Promise<NativeSubagentActivation>

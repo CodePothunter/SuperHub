@@ -1,3 +1,4 @@
+import { RoomActivity } from './room-activity.tsx'
 import { useContext, useEffect, useState } from 'react'
 import { HISTORY_KINDS, LIBRARY_TYPE_LABELS, historyItemId, type HistoryDetail, type HistoryImport, type HistoryItem, type HistoryKind, type HistoryList } from '../core/workspace-history.ts'
 import type { V2AttachmentRef } from '../core/workspace-v2.ts'
@@ -205,6 +206,7 @@ export function HistoryRecord({ id, back, openItem, personDirectory = false, rem
         </div>
       </header>}
       {data.issue && <p className="v2-source-status">{data.issue}</p>}
+      {data.item.kind === "room" && <RoomActivity key={data.item.id} id={data.item.sourceId}/>}
       {data.body && (personDirectory
         ? <div className="v2-card v2-history-content"><Markdown text={data.body} className="v2-markdown"/></div>
         : <LibraryProse text={data.body}/>)}

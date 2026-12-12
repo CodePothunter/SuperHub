@@ -1267,14 +1267,21 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     }),
     register({
       name: 'chief_room_note',
-      description: 'read 列本讨论原话、笔记、工单与可以回报的私聊原话标识 liaisonRequests。source 取原话。work 查关联工单。delivery 查已登记交付。save 记有来源的待核实笔记。讨论接口人用 report_result（source、text、status）把讨论产出的结论送回原接口人对话：source 使用对应私聊委托的原话标识，text 写主人能直接读的实际结果，缺项说明原因并用 partial，完整用 ready。日常进展留在讨论。查看任意工单、执行记录和简报用 chief_ticket（action=view）、chief_brief、chief_lookup（只读）。讨论接口人用 ask_owner（source、text）发真正需要回答的待办；用 request_execution 开正式工单交给一位幕僚：source 是触发你本轮的主人原话标识（作为授权来源；较早的原话不能授权新工单），scope 写你理解后的任务说明，title、staff，可选 done_when；operation 必填：read 只读调查，直接派工（执行者只能写本工单目录）；write 要运行命令、写文件或对外写入，建单后等主人批准。restrictions 只原样摘录主人在这条原话里明确说出的限制（如「先别改」），写进契约的禁止项；你自己的理解写进 scope。',
-      parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['read', 'source', 'save', 'work', 'delivery', 'ask_owner', 'request_execution', 'report_result'] }, text: { type: 'string' }, source: { type: 'string' }, status: { type: 'string', enum: ['partial', 'ready'] }, ticket: { type: 'string' }, path: { type: 'string' }, version: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, title: { type: 'string' }, staff: { type: 'string' }, scope: { type: 'string' }, operation: { type: 'string', enum: ['read', 'write'] }, restrictions: { type: 'array', items: { type: 'string' } }, done_when: { type: 'array', items: { type: 'string' } } } },
+      description: 'parallel_check（source、batch、tasks）并行核查 2 至 4 项独立材料，子会话不使用工具，重复调用沿用同批次。补跑未完成项时用新 batch、原 source 和相同 tasks，retry_of 填上次批次名。return_evidence（source、text、可选 reply_to）对本人收到的成员原话交回一份证据，接收人在 read 中查看，不唤醒。read 列本讨论原话、笔记、工单与可以回报的私聊原话标识 liaisonRequests。source 取原话。work 查关联工单。delivery 查已登记交付。save 记有来源的待核实笔记。讨论接口人用 report_result（source、text、status）把讨论产出的结论送回原接口人对话：source 使用对应私聊委托的原话标识，text 写主人能直接读的实际结果，缺项说明原因并用 partial，完整用 ready。日常进展留在讨论。查看任意工单、执行记录和简报用 chief_ticket（action=view）、chief_brief、chief_lookup（只读）。讨论接口人用 ask_owner（source、text）发真正需要回答的待办；用 request_execution 开正式工单交给一位幕僚：source 是触发你本轮的主人原话标识（作为授权来源；较早的原话不能授权新工单），scope 写你理解后的任务说明，title、staff，可选 done_when；operation 必填：read 只读调查，直接派工（执行者只能写本工单目录）；write 要运行命令、写文件或对外写入，建单后等主人批准。restrictions 只原样摘录主人在这条原话里明确说出的限制（如「先别改」），写进契约的禁止项；你自己的理解写进 scope。',
+      parameters: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['read', 'source', 'save', 'work', 'delivery', 'ask_owner', 'request_execution', 'report_result', 'parallel_check', 'return_evidence'] },
+        batch: { type: 'string' }, retry_of: { type: 'string' }, tasks: { type: 'array', items: { type: 'string' } }, reply_to: { type: 'string' }, text: { type: 'string' }, source: { type: 'string' }, status: { type: 'string', enum: ['partial', 'ready'] }, ticket: { type: 'string' }, path: { type: 'string' }, version: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, title: { type: 'string' }, staff: { type: 'string' }, scope: { type: 'string' }, operation: { type: 'string', enum: ['read', 'write'] }, restrictions: { type: 'array', items: { type: 'string' } }, done_when: { type: 'array', items: { type: 'string' } } } },
       output: { schema: OBJECT, render: (_a, v) => textOut(v) },
       execute: async (args, execution) => {
         const agent = (execution as ToolExecution & { agent?: import('./ports.ts').Agent }).agent
         const rooms = deps.rooms, membership = agent && rooms?.membership(agent)
         if (!agent || !membership || !rooms) throw new Error('需要当前原生讨论身份')
         const {roomId} = membership
+        if (args.action === 'parallel_check') {
+          return rooms.parallelCheck(roomId, agent, String(args.source ?? ''), args.batch, args.tasks, execution.signal, args.retry_of)
+        }
+        if (args.action === 'return_evidence') {
+          return rooms.returnEvidence(roomId, agent, String(args.source ?? ''), String(args.reply_to ?? args.source ?? ''), String(args.text ?? ''))
+        }
         if (args.action === 'report_result') {
           if (membership.role !== 'lead') throw Error('请由讨论接口人汇总并交回结果')
           return rooms.reportResult(roomId, agent, String(args.source ?? ''), String(args.text ?? ''), args.status)
@@ -1318,8 +1325,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           return { ...workBrief(thread), deliveries: deliveries.slice(0, 12),
             sources: thread.messages.filter(m => m.role !== 'system').slice(-12).map(m => ({ id: m.id, role: m.role, at: m.at, excerpt: m.text.slice(0, 160) })) }
         }
-        if (args.action === 'save') await rooms.note(roomId, { by: membership.name, id: randomUUID(), source: String(args.source ?? ''), text: String(args.text ?? ''), category: 'pending' })
+        if (args.action === 'save') await rooms.note(roomId, { by: membership.name, id: randomUUID(), source: String(args.source ?? ''), text: String(args.text ?? ''), category: 'pending' }, agent)
         const view = await rooms.view(roomId)
+        if (rooms.membership(agent)?.roomId !== roomId) throw Error('讨论身份已失效')
         if (args.action === 'source') {
           const source = view.messages.find(m => m.id === args.source)
           if (!source) throw new Error('原话不存在或不在当前讨论')
@@ -1329,7 +1337,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('续读位置无效')
         const liaisonRequests = rooms.returnSources(roomId, agent).reverse()
         return { notes: [...new Map(view.notes.map(n => [n.id, n])).values()], messages: view.messages.slice(-12).map(m => ({ id: m.id, author: m.author, to: m.to, excerpt: m.text.slice(0, 120) })), work: rooms.workBrief(roomId),
-          members: view.members.map(({id, name, status}) => ({id, name, status})),
+          evidence: view.evidence.filter(e => e.recipient === agent.id || e.sender === agent.id).slice(-12),
+          checks: view.checks.filter(c => c.caller === agent.id).slice(-3),
+          members: view.members.filter(m => !rooms.isRevoked(m.id)).map(({id, name, status}) => ({id, name, status})),
           liaisonRequests: liaisonRequests.slice(offset, offset + 12), ...(offset + 12 < liaisonRequests.length && { nextLiaisonOffset: offset + 12 }) }
       },
     }),
