@@ -13,7 +13,8 @@ export function reviewPreference(words:string) {
   const masked=words.replace(/^[ \t]*>.*$|```[\s\S]*?(?:```|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|「[^」]*(?:」|$)|"[^"]*(?:"|$)|`[^`\n]*`/gm,'…')
   for (const sentence of masked.split(/[。；;！!\n]|\.(?=\s|\p{Script=Han}|$)/u)) {
     if (/举例|例如|比如|示例|如果|假设|可选|转述|[?？]|(?:客户|他|她|上次|同事)(?:提出|要求|说)|\b(?:example|if|optional|said)\b/i.test(sentence)) continue
-    for (const clause of sentence.split(/[，,]/)) {
+    for (const raw of sentence.split(/[，,]/)) {
+      const clause=raw.trim().replace(/^(?:@[^\s@，。；,;]{1,64}\s+)+/u,'')
       const marker=independent.exec(clause)
       if (!marker || /请解释|介绍一下|^(?:我)?建议|是不是|是否|吗$|要不要|需不需要|(?:不|别)(?:要)?(?:取消|撤销|停止)/.test(clause)) continue
       const before=clause.slice(0,marker.index).trim()
