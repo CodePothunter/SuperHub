@@ -245,6 +245,7 @@ body[data-ds-dark-theme]:not([data-chief-standalone]) .wv2 { ${darkPalette} }
 .wv2 .v2-today-item+.v2-today-item { border-top:1px solid var(--v-line); }
 .wv2 .v2-today-item small { color:var(--v-muted); }
 .wv2 .v2-today-item p { margin:0; }
+.wv2 .v2-today-preview { white-space:pre-line; line-height:1.65; }
 .wv2 .v2-today-approvals { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
 .wv2 .v2-today-approvals button { padding:8px 12px; border:1px solid var(--v-line); border-inline-start:3px solid var(--v-amber); border-radius:8px; text-align:left; line-height:1.4; }
 .wv2 .v2-today-approvals button:hover { background:var(--v-soft); }

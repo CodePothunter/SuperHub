@@ -1,3 +1,6 @@
+import {executionTargets} from './workspace-execution-targets.ts'
+import type {ComparisonClock} from '../core/workspace-comparison.ts'
+import {planComparison} from './workspace-comparison.ts'
 import {codingPermission, type V2Delegation} from '../core/workspace-v2.ts'
 import {requestedValues,type ValueChange} from './workspace-revision-values.ts'
 import {workspaceFingerprint} from './superhub-goals.ts'
@@ -17,6 +20,7 @@ export type RevisionOperation = {
   forbidden?:true
 }
 export interface Agreement {
+  executionInputs?:string[]
   /** Concrete targets only. The model points to nouns, never numbers or permissions. */
   targets?: ValueChange[]
   operations?:RevisionOperation[]
@@ -38,6 +42,7 @@ export interface Agreement {
 }
 
 export interface Reading {
+  stamp?:ComparisonClock
   token: string
   proposal?: AgreementProposal
 }
@@ -113,6 +118,15 @@ const instructionPrefix = /^(?:请你?|帮我|只(?!要|需)|麻烦|务必|必�
 function operation(clause:string, previous:DeliveryRequirements): RevisionOperation[] {
   if (/^[「“《"`'‘>]|[?？]|假如|如果|是否|例如|比如|考虑|可能|反例|示例|举例|引用|照录|参考|可选|\b(?:optional|example|if)\b/i.test(clause)) return []
   const words = clause.replace(/[「」“”《》"`'‘’]/g,'').replace(instructionPrefix,'')
+  if (/^原?报告(?:照旧|保持不变)$/.test(words)) {
+    const names=previous.names.filter(name=>name.includes('报告'))
+    if (names.length===1) return [{kind:'keep',target:'files',names}]
+  }
+  const role=/^(取消|移除|删除)(?:必交|提交)?(摘要|报告)(?:的?必交要求)?$/.exec(words)
+  if (role) {
+    const names=previous.names.filter(name=>name.includes(role[2]!))
+    if (names.length===1) return [{kind:'remove',target:'files',names,...role[1]!=='取消' && {forbidden:true}}]
+  }
   const cancel = cancellationTarget(words)
   if (cancel) {
     const forbidden = /^(?:删除|移除|去掉|不要|remove\b|omit\b)/i.test(words) && !/(?:要求|限制)$/.test(words)
@@ -143,7 +157,7 @@ function operation(clause:string, previous:DeliveryRequirements): RevisionOperat
 
   const keep = /^(?:沿用|保留|继承|keep\b|retain\b|reuse\b)\s*/i.exec(words)
   const suffix = /(?:沿用|保留|保持原样|保持不变|不变|不动|照旧)$/.exec(words)
-  const append = /^(?:再(?:多)?(?:补充?|加上?|附上?|提交|提供|增加|添加)|(?:额外|另外|另)(?:附上?|提交|提供|增加|添加|加上?)|增加|追加|新增|添加|加上|append\b|add\b)\s*/i.exec(words)
+  const append = /^(?:恢复(?:提交|必交)?|再(?:多)?(?:补充?|加上?|附上?|提交|提供|增加|添加)|(?:额外|另外|另)(?:附上?|提交|提供|增加|添加|加上?)|增加|追加|新增|添加|加上|append\b|add\b)\s*/i.exec(words)
   const replace = /^(?:修改|更新|改写|修订|重做|重写|精简|压缩|缩短|扩写|扩充|展开|润色|更换|替换|改|换|edit\b|revise\b|rewrite\b|shorten\b|condense\b|expand\b|update\b|replace\b)\s*/i.exec(words)
   const remove = /^(?:移除|删除|去掉|remove\b)\s*/i.exec(words)
   const kind = keep || suffix ? 'keep' : append ? 'append' : replace ? 'replace' : remove ? 'remove' : undefined
@@ -181,7 +195,7 @@ function changes(text:string, previous:DeliveryRequirements, proposal?:Agreement
   text = independentInstructions(text)
   const minima: string[] = []
   let keepOthers = false
-  for (const clause of split(text)) {
+  for (const clause of split(text).flatMap(c=>c.split(/并(?:要求)?(?=原报告照旧|原报告保持不变|报告照旧)/))) {
     const parsed = operation(clause,previous)
     if (!parsed.length) minima.push(clause)
     else {
@@ -269,10 +283,24 @@ export function excludedFiles(agreement:Agreement, text:string) {
 }
 
 export function snapshot(order:V2Delegation, traceId:string, source:AgreementOrigin, requestId:string, text:string,
-  prior?:Agreement, proposal?:AgreementProposal): Agreement {
+  prior?:Agreement, proposal?:AgreementProposal, stamp?:ComparisonClock, version=(prior?.version ?? 0)+1): Agreement {
   const before = prior?.criteria ?? empty()
-  const {operations,criteria} = source === 'initial' ? {operations:undefined,criteria:additions(text,proposal)}
+  const {operations,criteria:base} = source === 'initial' ? {operations:undefined,criteria:additions(text,proposal)}
     : source === 'access' || source === 'scope' ? {operations:undefined,criteria:before} : changes(text,before,proposal)
+  const criteria:DeliveryRequirements={...base}
+  const forbidden=new Set(before.forbiddenNames)
+  for (const op of operations ?? []) {
+    if (op.target==='files' && op.kind==='remove' && op.forbidden) {
+      for (const name of op.names ?? before.names) forbidden.add(name)
+    }
+  }
+  for (const name of criteria.names) forbidden.delete(name)
+  if (forbidden.size) criteria.forbiddenNames=[...forbidden]
+  else delete criteria.forbiddenNames
+  if (stamp && source!=='scope' && source!=='access') {
+    const comparison=planComparison(text,before.comparison,version,stamp,groundedProposal(text,proposal)?.comparison)
+    if (comparison) criteria.comparison=comparison
+  } else if (before.comparison) criteria.comparison=before.comparison
   // Commit each explicit value with the owner receipt. A new reading of
   // the same words after a restart may not silently change a pending target.
   const targets = operations && requestedValues(text,groundedProposal(text,proposal)?.metrics,criteria.names)
@@ -286,9 +314,12 @@ export function snapshot(order:V2Delegation, traceId:string, source:AgreementOri
       }
     }
   }
+  const executionInputs=executionTargets(prior?.executionInputs ?? [],
+    source==='scope' || source==='access' ? '' : text)
   return {
+    ...(executionInputs.length || prior?.executionInputs ? {executionInputs} : {}),
     ...targets?.length && {targets},
-    version:(prior?.version ?? 0)+1, generation:order.generation, traceId, source, requestId,
+    version, generation:order.generation, traceId, source, requestId,
     instructionHash:workspaceFingerprint(text), owner:order.owner, staffId:order.staffId,
     permission:codingPermission(order), accessVersion:order.accessHistory?.length ?? 0,
     boundaryHash:workspaceFingerprint(order.boundary), criteria, ...operations && {operations},

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { createHash } from 'node:crypto'
 import { dirname } from 'node:path'
 import type { ConnectorScheduleResult, ScheduleContent } from '../core/schedules.ts'
+import { approvalReminder, reminderWindow, type ReminderClock } from '../core/reminder-policy.ts'
 import { SchedulePrivateFiles } from './schedule-private.ts'
 
 export interface PushState {
@@ -20,11 +21,16 @@ export interface PushState {
 
 /** Room questions keep their own durable state. Only redacted text crosses this boundary. */
 export interface RoomPushes {
-  pendingQuestions(): Pick<Notice, 'key' | 'at' | 'text' | 'attempts'>[]
+  pendingQuestions(): Pick<Notice, 'key' | 'at' | 'text' | 'attempts' | 'recipient'>[]
   finishQuestions(updates: ReadonlyMap<string, PushState>): void
 }
 
 export interface Notice extends PushState {
+  /** Only a fingerprint, never a webhook or its token, enters the queue. */
+  recipient?: string
+  expiresAt?: string
+  orderGeneration?: number
+  orderAuthority?: string
   readAt?: string | null
   key: string
   at: string
@@ -60,7 +66,7 @@ export interface NoticeSchedule {
 }
 
 // One immutable attempt across both stores. No destination or message content on disk.
-type Delivery = { items: string[]; accepted: boolean }
+type Delivery = { items: string[]; accepted: boolean; sentAt?: number }
 type Send = (text: string, items: string[]) => Promise<void>
 const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 const identity = (row: Pick<Notice,'key'|'at'|'text'>) => hash(row.key, row.at, row.text)
@@ -69,6 +75,7 @@ function readDelivery(file: string): Delivery | undefined {
   if (!existsSync(file)) return
   const record = JSON.parse(readFileSync(file, 'utf8'))
   if (typeof record?.accepted !== 'boolean' || !Array.isArray(record.items) || !record.items.length ||
+      record.sentAt!==undefined && (!record.accepted || !Number.isFinite(new Date(record.sentAt).getTime()) || typeof record.sentAt!=='number') ||
       record.items.length > 6 || !record.items.every((id: unknown) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) ||
       new Set(record.items).size !== record.items.length) throw Error('外推记录损坏，已暂停外推')
   return record
@@ -79,6 +86,42 @@ function saveDelivery(file: string, record: Delivery) {
   renameSync(file + '.tmp', file)
 }
 
+// A push can span several independent notices and the room store. Count it
+// once, even if the accepted delivery is replayed after a partial write.
+function recentPushes(file:string,now:number):Record<string,number> {
+  if (!existsSync(file)) return {}
+  const history=JSON.parse(readFileSync(file,'utf8'))
+  if (!history || typeof history!=='object' || Array.isArray(history) ||
+      !Object.entries(history).every(([id,at])=>/^[a-f0-9]{64}$/.test(id) && typeof at==='number' && Number.isFinite(at))) {
+    throw new Error('推送次数记录损坏，已暂停推送')
+  }
+  return Object.fromEntries(Object.entries(history as Record<string,number>).filter(([,at])=>now-at<72*3_600_000))
+}
+function countPush(file:string,delivery:Delivery) {
+  if (delivery.sentAt===undefined) return
+  const history=recentPushes(file,delivery.sentAt)
+  history[hash(...delivery.items)]=delivery.sentAt
+  writeFileSync(file+'.tmp',JSON.stringify(history),{mode:0o600})
+  renameSync(file+'.tmp',file)
+}
+
+type Pending=Pick<Notice,'key'|'text'|'at'|'attempts'|'expiresAt'|'order'|'orderGeneration'|'orderAuthority'>
+function summary(batch:readonly Pending[]) {
+  const lines=new Map<string,{text:string;count:number}>()
+  for (const row of batch) {
+    // Collapse only equal progress on one order. Decisions, versions,
+    // recipients and the original event receipts stay independent.
+    const id=row.order && row.key.startsWith('workspace-stalled:')
+      ? JSON.stringify([row.order.workspaceId,row.order.orderId,row.orderGeneration,row.orderAuthority,row.text]) : row.key
+    const line=lines.get(id)
+    if (line) line.count++
+    else lines.set(id,{text:row.text,count:1})
+  }
+  return '接口人提醒\n'+[...lines.values()].map(line=>'· '+line.text+(line.count>1?'（共 '+line.count+' 次）':'')).join('\n')
+}
+
+export const openDecisionKey = (key:string) => /^(workspace-(approval|acceptance|stalled|question|wait)|approval|need|stuck):/.test(key)
+
 const KEEP = 400
 const MAX_ATTEMPTS = 5
 
@@ -86,7 +129,7 @@ export class Outbox {
   private notices: Notice[] = []
   private readonly privateFiles: SchedulePrivateFiles
   private damaged = false
-  constructor(private readonly file: string, warn: (message: string) => void = () => {}) {
+  constructor(private readonly file: string, warn: (message: string) => void = () => {}, private readonly recipient?:()=>string|undefined) {
     mkdirSync(dirname(file), { recursive: true })
     this.privateFiles = new SchedulePrivateFiles(dirname(file), 'schedule-notices')
     if (existsSync(file)) try {
@@ -99,13 +142,19 @@ export class Outbox {
       return
     }
     this.privateFiles.retain(this.notices.map(row => row.connectorRef))
-    if (this.notices.some(row => row.schedule?.content === 'connector' && !row.connectorRef)) {
-      this.save(this.notices.map(row => this.publicNotice(row)))
-    }
+    // Previous installations kept approval payloads in the queue. Remove
+    // them before projecting history or dispatching; a changed body must not
+    // be replayed as a new delivery of a potentially acknowledged batch.
+    const safe = this.notices.map(row=>{
+      const sanitized=this.publicNotice(row)
+      if (row.push==='pending' && sanitized.text!==row.text && approvalReminder(row.key)) sanitized.push='local'
+      return sanitized
+    })
+    if (safe.some((row,i)=>row!==this.notices[i])) this.save(safe)
   }
 
   /** Runtime can also keep an open decision after its reading receipt arrives. */
-  private keepOpen: (notice: Notice) => boolean = notice => !notice.readAt
+  private keepOpen: (notice: Notice) => boolean = notice => !notice.readAt || openDecisionKey(notice.key)
   retainOpen(check: (notice: Notice) => boolean) { this.keepOpen = check }
 
   private save(rows = this.notices): void {
@@ -118,6 +167,8 @@ export class Outbox {
   }
 
   private publicNotice(row: Notice): Notice {
+    const reminder=approvalReminder(row.key,row.expiresAt)
+    if (reminder) return reminder===row.text ? row : {...row,text:reminder}
     const s = row.schedule
     if (s?.content !== 'connector' || row.connectorRef) return row
     const connectorRef = this.privateFiles.put(row.key, {text:row.text,schedule:s})
@@ -135,16 +186,19 @@ export class Outbox {
     return details ? {...notice,...details} : notice
   }
 
+  recipientKey() { return this.recipient && hash(this.recipient() ?? '') }
+
   has(key: string): boolean { return this.notices.some(n => n.key === key) }
 
   get(key: string): Notice | undefined { return this.notices.find(n => n.key === key) }
 
   /** 放进发件箱；同一个 key 说过就不再说。正文默认最长 600 字，定时安排的汇总可放宽（maxLength）。 */
   enqueue(key: string, text: string, now: Date, ticketId?: string,
-    options: Pick<Notice, 'kind' | 'assignmentId' | 'delivery' | 'order' | 'schedule'> & { localOnly?: boolean; maxLength?: number } = {}): boolean {
+    options: Pick<Notice, 'kind' | 'assignmentId' | 'delivery' | 'order' | 'schedule' | 'expiresAt' | 'orderGeneration' | 'orderAuthority'> & { localOnly?: boolean; maxLength?: number } = {}): boolean {
     if (this.has(key)) return false
     const { localOnly, maxLength = 600, ...details } = options
     this.save([...this.notices,this.publicNotice({ key, at: now.toISOString(), readAt: null, text: text.trim().slice(0, maxLength),
+      ...this.recipient && {recipient:this.recipientKey()},
       push: localOnly ? 'local' : 'pending', attempts: 0, ...ticketId ? { ticketId } : {}, ...details })])
     return true
   }
@@ -178,33 +232,67 @@ export class Outbox {
 
   private sending?: Promise<string | undefined>
 
-  dispatch(send: Send | undefined, quiet: boolean, rooms?: RoomPushes): Promise<string | undefined> {
-    return this.sending ??= this.dispatchBatch(send, quiet, rooms).finally(() => { this.sending = undefined })
+  dispatch(send: Send | undefined, clock: boolean | ReminderClock, rooms?: RoomPushes): Promise<string | undefined> {
+    return this.sending ??= this.dispatchBatch(send, clock, rooms).finally(() => { this.sending = undefined })
   }
 
-  private async dispatchBatch(send: Send | undefined, quiet: boolean, rooms?: RoomPushes) {
+  private async dispatchBatch(send: Send | undefined, clock: boolean | ReminderClock, rooms?: RoomPushes) {
     if (this.damaged) return
-    const file = this.file + '.delivery'
-    const prior = readDelivery(file)
-    if (!prior?.accepted && send && quiet) return
-    const pending = [...this.notices.filter(n => n.push === 'pending'), ...(rooms?.pendingQuestions() ?? [])]
+    const ordinaryFile=this.file+'.delivery', urgentFile=this.file+'.urgent'
+    const ordinary=readDelivery(ordinaryFile), urgent=readDelivery(urgentFile)
+    const pace=this.file+'.pushes'
+    if (ordinary?.accepted) countPush(pace,ordinary)
+    const now=typeof clock==='boolean' ? Date.now() : +clock.now
+    // Carry over old or unbound rows in the local history only. No payload
+    // queued for an earlier webhook may move to a new recipient.
+    const recipient=this.recipientKey()
+    this.keepLocal(row=>row.recipient!==recipient || !!row.expiresAt && !(Date.parse(row.expiresAt)>now))
+    const questions=rooms?.pendingQuestions() ?? []
+    const changed=questions.filter(row=>row.recipient!==recipient)
+    if (changed.length) rooms!.finishQuestions(new Map(changed.map(row=>[row.key,{push:'local',attempts:row.attempts}])))
+    const pending:Pending[] = [...this.notices.filter(n => n.push === 'pending'), ...questions.filter(row=>row.recipient===recipient)]
       .sort((a, b) => a.at.localeCompare(b.at))
-    // Never fill holes in an uncertain batch with newly arrived messages.
     const byId = new Map(pending.map(n => [identity(n), n]))
-    const replay = prior?.items.flatMap(id => byId.get(id) ?? []) ?? []
-    if (prior && !replay.length) rmSync(file)
-    if (!pending.length || send && quiet && !replay.length) return
-    const accepted = !!prior?.accepted && !!replay.length
-    const batch = replay.length ? replay : send ? pending.slice(0, 6) : pending
+    // Keep urgent retries independent of an uncertain ordinary delivery.
+    // Never fill holes in a retry with fresh notices. Finalize acknowledged
+    // batches before selecting another one, even after a settings change.
+    const outstanding=(journal:string,record?:Delivery)=>{
+      const rows=record?.items.flatMap(id=>byId.get(id) ?? []) ?? []
+      if (record && !rows.length) rmSync(journal)
+      return rows
+    }
+    const retry=outstanding(ordinaryFile,ordinary), dueRetry=outstanding(urgentFile,urgent)
+    if (!pending.length) return
+    const deadline=(n:Pending)=>n.expiresAt ? Date.parse(n.expiresAt) : Infinity
+    const due=typeof clock==='boolean' ? [] : pending.filter(n=>deadline(n)-now<=15*60_000)
+    const prioritize=!(ordinary?.accepted && retry.length) && !!(dueRetry.length || due.length)
+    const file=prioritize ? urgentFile : ordinaryFile
+    const replay=prioritize ? dueRetry : retry
+    const accepted=!!replay.length && !!(prioritize ? urgent : ordinary)?.accepted
+    let batch=replay.length ? replay : prioritize
+      ? due.sort((a,b)=>deadline(a)-deadline(b) || a.key.localeCompare(b.key)) : pending
+    const countOrdinary=typeof clock!=='boolean' && !prioritize
+    if (send && !accepted) {
+      if (clock===true) return
+      if (typeof clock!=='boolean') {
+        const permit=reminderWindow(clock,Object.values(recentPushes(pace,now)))
+        if (prioritize ? !permit.urgent : !permit.ordinary || !permit.ready(batch[0]!.at)) return
+      }
+      batch=batch.slice(0,6)
+    }
     let failure: string | undefined
     if (send && !accepted) {
       const items = batch.map(identity)
       saveDelivery(file, { items, accepted:false })
       try {
-        await send('接口人提醒\n' + batch.map(n => '· ' + n.text).join('\n'), items)
+        await send(summary(batch), items)
       } catch (error) { failure = String(error) }
       // Reconcile partial writes locally if the process exits between the two stores.
-      if (failure === undefined) saveDelivery(file, { items, accepted:true })
+      if (failure === undefined) {
+        const completed={items, accepted:true, ...countOrdinary && {sentAt:now}}
+        saveDelivery(file,completed)
+        countPush(pace,completed)
+      }
     }
 
     const updates = new Map<string, PushState>()

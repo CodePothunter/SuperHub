@@ -29,6 +29,9 @@ it('can read only the current runtime settings or its properly formed admin deta
   expect(isWorkspaceSettings(remote)).toBe(true)
   expect(isWorkspaceSettings(desktop)).toBe(true)
   expect(isWorkspaceSettings({...remote,notifyUrl:1})).toBe(false)
+  const reminders={quietFrom:'23:00',quietUntil:'06:00',digestMinutes:30,dailyLimit:0,urgentDuringQuiet:true}
+  expect(isWorkspaceSettings({...remote,reminders})).toBe(true)
+  expect(isWorkspaceSettings({...remote,reminders:{...reminders,digestMinutes:-1}})).toBe(false)
   expect(isWorkspaceSettings({...remote,backgroundModels:{quick:{model:'deepseek/flash',effort:'low'},review:{model:'zhipu/glm'}}})).toBe(true)
   expect(isWorkspaceSettings({...remote,backgroundModels:{nightly:{model:'a/b'}}})).toBe(false)
   expect(isWorkspaceSettings({...remote,backgroundModels:{quick:{model:1}}})).toBe(false)
@@ -68,6 +71,7 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
     expect(mobile).toContain('建议：中等性能模型')
     expect(mobile.match(/建议：强模型/g)).toHaveLength(2)
     expect(mobile).toContain('保存时间与提醒')
+    for(const label of ['勿扰开始','勿扰结束','非紧急提醒频次','每日非紧急推送上限','勿扰期间仍提醒 15 分钟内到期的审批']) expect(mobile).toContain(label)
     expect(mobile).toContain('https://push.example/topic')
     expect(mobile).toContain('查看诊断')
     expect(mobile).toContain('href="/logout"')

@@ -60,3 +60,14 @@ it('shows the connector locator and material history without linking to an unrel
   for (const text of ['日志','note-17','run-42','run-43','已收到','甲对应 A']) expect(html).toContain(text)
   expect(html).not.toContain('定位原话')
 })
+
+it('keeps internal ownership, three clocks and the handoff receipt separate in the order view',()=>{
+  const tracked:OrderCommitment = {...commitment,kind:'theirs',person:'供应商',dueAt:'2026-11-20',resolved:true,dueState:'resolved',
+    condition:{grant:'manual',item:'整理',material:'报价',history:[],tracking:{
+      owner:'研究员',zone:'Asia/Shanghai',traceId:'initial',checkAt:at,version:1,ownerDeadline:'2026-11-22',
+      arrival:{action:'continue',requestId:'req',generation:1,attempts:1,observedAt:at,queuedAt:at},
+    }}}
+  const markup = render({...view,commitments:[tracked]})
+  for (const word of ['研究员','供应商','预计到件','你的期限','2026-11-22','已收到','已排队','尚无接手回执','在原会话核对并继续']) expect(markup).toContain(word)
+  expect(markup).not.toContain('已接手')
+})

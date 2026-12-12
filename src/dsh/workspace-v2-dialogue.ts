@@ -466,6 +466,11 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         task: [job?.title, job?.promise, task].filter(Boolean).join('\n'), purposeTask,
         ...session.kind === 'coding' && !staffId && {domains: ['软件工程']},
       })
+      const observeSelection = (selection?:ExperienceSelection) => {
+        if (!selection || !orderId) return
+        try { experience?.recordExperienceSelection?.(selection,session.id,orderId,session.traceId) }
+        catch (error) { ctx.logger?.warn('经验入选记录没记下：%s',String(error)) }
+      }
       const assertCurrent = (selection: ExperienceSelection | undefined, prior?: readonly ExperienceRef[]) => {
         if (!selection || !experience) return
         experience.assertExperienceCurrent(selection)
@@ -498,6 +503,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
           const used = added.length
           const said = [words, ...added.map(ownerWords)].join('\n\n')
           const selection = select(said, staff.member.staffId, added.at(-1)?.text ?? ownerTask)
+          observeSelection(selection)
           const historical = journal.turns.filter(t => t.workOrderId === job.id && t.state === 'done' && t.staffToken === staff.member.token
             && (!selection || t.experience && !experienceRevoked(selection, t.experience)))
           const priorRefs = historical.reduce((all, row) => experienceHistory(all, row.experience), [] as ExperienceRef[])
@@ -508,7 +514,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
             const result = await staff.answer(context,prior,said,AbortSignal.any([signal, attempt.signal]), selection, () => {
               if (selection?.entries.length && experience) {
                 try { experience.recordExperienceDelivery(selection, {
-                  turnId: input.id, executorId: staff.member.staffId, sessionId: session.id, orderId: job.id,
+                  turnId: input.id, executorId: staff.member.staffId, sessionId: session.id, orderId: job.id, traceId:session.traceId,
                 }) } catch (error) { ctx.logger?.warn('具名幕僚的经验回执没记下：%s', String(error)) }
               }
               assertCurrent(selection, priorRefs)
@@ -536,6 +542,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       } else if (group) {
         const instruction = '你在本工作区的具名讨论群中。需要协作者时使用本群原生团队工具，并让实际参与者自己发言。向群成员发送的文字会出现在群记录中。若交付图文，把文件写在本群工作目录，再在回复中用 Markdown 相对链接提交。纯文字可将全文放进具名围栏，首行写三个反引号、markdown、text 或 html，再写 title="文件名"。要引用本轮发言，可在消息开头单独写〔回复原话 "' + userId + '"〕。' + SPEAKER_GUIDE + '\n' + DOCUMENT_MEDIA_GUIDE + '\n' + context
         const selection = groupSelection
+        observeSelection(selection)
         const behavior = selection && experiencePrompt(selection)
         const safeToReplay = !selection || !experienceRevoked(selection, journal.replayGroupExperience)
         const recap = firstInFork ? earlier.filter(message => message.speakerId === 'owner' || safeToReplay).map(spoken)
@@ -564,7 +571,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
             confirmed: nativeSessionId => {
               if (!selection.entries.length || !experience) return
               try { experience.recordExperienceDelivery(selection, {
-                turnId:input.id, executorId:nativeSessionId === root ? 'liaison' : nativeSessionId, sessionId:session.id, nativeSessionId, orderId,
+                turnId:input.id, executorId:nativeSessionId === root ? 'liaison' : nativeSessionId, sessionId:session.id, traceId:session.traceId, nativeSessionId, orderId,
               }) } catch (error) { ctx.logger?.warn('原生讨论的经验回执没记下：%s', String(error)) }
             },
           })
@@ -574,6 +581,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
       } else {
         const tool: CodingTool = session.executor === 'codex' ? 'codex' : 'claude-code'
         const selection = select(words)
+        observeSelection(selection)
         // A thread continued with another directory would silently move there; each directory keeps its own session.
         const nativeKey = project ?? (relative(root, workDir) || '.')
         const known = journal.native?.[nativeKey]
@@ -640,7 +648,7 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
               if (selection) saveBinding(nativeSessionId, true)
               if (selection?.entries.length && experience) {
                 try {
-                  experience.recordExperienceDelivery(selection, {turnId: input.id, executorId:tool, sessionId:session.id, nativeSessionId, orderId})
+                  experience.recordExperienceDelivery(selection, {turnId: input.id, executorId:tool, sessionId:session.id, traceId:session.traceId, nativeSessionId, orderId})
                 } catch (error) { ctx.logger.warn('编程工具的经验回执没记下：%s', String(error)) }
               }
               current()

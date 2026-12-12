@@ -9,6 +9,7 @@ const reference = /参考|阅读|查看|分析|检查|我(?:们)?(?:已经?|将|
 const negative = /取消|不用|不必|无需|不要|不再|撤销|去掉|移除|删除|\b(?:remove|omit|drop|no|not)\b/i
 
 interface Evidence {
+  offset:number
   raw:string
   body:string
   start:number
@@ -33,7 +34,7 @@ export function ownerClauses(text:string, quote:string) {
     const left = Math.max(0,start-from), right = Math.min(end,until)-from
     if (!/[\p{L}\p{N}]/u.test(body.slice(left,right))) continue
     if (reference.test(body) || revisionIntent(body).progress) continue
-    clauses.push({raw:text.slice(from,until),body,start:left,end:right})
+    clauses.push({raw:text.slice(from,until),body,start:left,end:right,offset:from})
   }
   return clauses
 }

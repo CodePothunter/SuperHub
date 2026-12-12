@@ -24,7 +24,16 @@ async function exercise(width,height,baseline) {
   page.on('pageerror',error => errors.push(error.message))
   const latest = {...place,id:'second',at,title:'技术博客稿',version:'b',delivery:2,read:false,kind:'report',
     attachments:[],previous:'first',messageId:'g-9',canRevise:true,preview:after}
-  let stale = false, answered = false, denied = false
+  let stale = false, answered = false, denied = false, replay = false
+  const reportRows = Array.from({length:4},(_,i)=>({...place,orderId:'review'+i,orderTitle:'验收稿 '+i,
+    sessionId:'report'+i,id:'final'+i,at,title:'报告 '+i,version:'v'+i,delivery:1,read:false,kind:'report',attachments:[],
+    preview:'结论 '+i+'。仅限测试环境。'}))
+  const matrix = () => ({
+    orders:[{...place,status:'active',progressCount:6,traceId:'initial'},
+      ...reportRows.map(row=>({...row,status:'waiting',traceId:'initial'})),
+      ...[1,2,3].map(i=>({...place,orderId:'active'+i,orderTitle:'自行推进 '+i,status:'active',traceId:'initial'}))],
+    items:[...progress.slice(0,6),...reportRows],
+  })
   let approvals = [approval('1',120),approval('2',2)]
   const intercept = async route => {
     const req = route.request(), url = new URL(req.url())
@@ -38,12 +47,18 @@ async function exercise(width,height,baseline) {
     if (path === '/v2/bootstrap') return send({configure:false,build:'dev'})
     if (url.searchParams.get('scope') !== scope) return route.fulfill({status:409})
     if (req.method() === 'POST') posts.push({path,body:req.postDataJSON()})
+    if (replay && path==='/v2/notices') return send(matrix())
+    if (replay) for (const row of reportRows) {
+      if (path==='/v2/notices/'+row.id) return send({notice:row,text:row.preview})
+      if (path==='/v2/notices/'+row.id+'/read') {row.read=true;return send({notice:row})}
+    }
     switch (path) {
       case '/v2/workspaces': return send({workspaces:[{id:'design',name:'设计审查',createdAt:at,goal:'',owner:'我'}]})
       case '/v2/history': return send({total:0,available:0,items:[],counts:{room:0,person:0,commitment:0,line:0,meeting:0,project:0,goal:0,document:0}})
       case '/v2/approvals': return denied ? route.fulfill({status:403,json:{error:'已撤回访问权限'}}) : send({approvals})
+      case '/v2/workspaces/design/orders/blog/approvals/1':
       case '/v2/workspaces/design/orders/blog/approvals/2':
-        approvals = approvals.filter(row=>row.id!=='2')
+        approvals = approvals.filter(row=>row.id!==path.split('/').at(-1))
         return send({decided:true,order:{id:'blog',workspaceId:'design',sessionId:'draft',title:'技术博客',owner:'我',
           promise:'提交报告',boundary:'',createdAt:at,status:'active',generation:1,remainingTurns:5}})
       case '/chat/unread': return send({unread:0})
@@ -101,6 +116,13 @@ async function exercise(width,height,baseline) {
       await card.getByRole('button',{name:'答复',exact:true}).click()
       const reply = card.getByRole('textbox',{name:'答复这件事'})
       await reply.fill('未发送的答复')
+      // Restoring the same request after refresh must recover only its draft.
+      if (width===390) {
+        await page.reload()
+        await card.getByRole('button',{name:'继续编辑答复',exact:true}).click()
+        await reply.waitFor()
+        assert.equal(await reply.inputValue(),'未发送的答复')
+      }
       const order = ids => page.waitForFunction(expected=>Array.from(document.querySelectorAll('[data-approval-id]'),
         node=>node.dataset.approvalId).join(',')===expected,ids,{timeout:15000})
       const selected = approvals[1]
@@ -238,6 +260,44 @@ async function exercise(width,height,baseline) {
         assert.equal(posts.at(-1).body.text,'给核对组')
         assert.equal(await card.locator('[data-approval-id]').count(),2)
         await phone.close()
+
+        // All receipts remain independent after a page refresh and a decision.
+        replay=true
+        posts.length=0
+        await page.reload()
+        await choice('2').waitFor()
+        await visibleChoice('2')
+        await visibleChoice('1')
+        const rows=category=>page.locator('[data-today-category="'+category+'"]')
+        await rows('review').first().waitFor()
+        assert.equal(await rows('review').count(),4)
+        assert.equal(await rows('active').count(),3)
+        assert.equal(await rows('decide').count(),1)
+        await card.getByText(/阶段回报 6 条/).waitFor()
+        for (const [i,row] of reportRows.entries()) {
+          const current=page.locator('[data-today-order="'+row.orderId+'"]')
+          await current.getByText(row.preview,{exact:true}).waitFor()
+          await current.getByRole('button',{name:'前往验收'}).waitFor()
+          await current.getByRole('button',{name:'查看成果'}).click()
+          await page.locator('.v2-document-back').click()
+          assert.equal(posts.at(-1).path,'/v2/notices/'+row.id+'/read')
+          assert.equal(reportRows.filter(item=>item.read).length,i+1)
+        }
+        await choice('2').click()
+        await page.getByRole('dialog',{name:'技术博客'}).getByRole('button',{name:'批准',exact:true}).click()
+        await choice('2').waitFor({state:'detached'})
+        await visibleChoice('1')
+        assert.equal(await rows('review').count(),4)
+        assert.equal(posts.length,5)
+        assert.equal(posts.at(-1).body.allow,true)
+        assert.equal(posts.at(-1).path,'/v2/workspaces/design/orders/blog/approvals/2')
+        await choice('1').click()
+        await page.getByRole('dialog',{name:'技术博客'}).getByRole('button',{name:'拒绝',exact:true}).click()
+        await choice('1').waitFor({state:'detached'})
+        assert.equal(await rows('review').count(),4)
+        assert.equal(posts.length,6)
+        assert.equal(posts.at(-1).body.allow,false)
+        assert.equal(posts.at(-1).path,'/v2/workspaces/design/orders/blog/approvals/1')
       }
     }
     assert.deepEqual(errors,[])

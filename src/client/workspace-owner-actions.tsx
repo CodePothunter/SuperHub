@@ -1,7 +1,7 @@
-import { createContext, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
 import type { Scoped } from './superhub-api.ts'
-import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
+import { segment, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 
 const path = '/v2/owner-actions'
@@ -49,7 +49,18 @@ const replyLimit = 40_000
 /** Send an answer with the question's identity, independent of the conversation composer and its draft. */
 export function OwnerActionReply({ item, changed, showQuestion }: { item: OwnerAction; changed: () => Promise<void>; showQuestion: boolean }) {
   const write = useV2Write(acceptedReply)
-  const [draft, setDraft] = useState('')
+  const {scope}=useContext(V2Client)
+  const key='superhub-v2:draft:'+scope+':answer:'+JSON.stringify([item.workspaceId,item.sessionId,item.orderId,item.id,item.messageId])
+  const [draft, setDraft] = useState(()=>{
+    try { return sessionStorage.getItem(key) ?? '' } catch { return '' }
+  })
+  function remember(value:string) {
+    setDraft(value)
+    try {
+      if (value) sessionStorage.setItem(key,value)
+      else sessionStorage.removeItem(key)
+    } catch { /* Private browsing can disable storage. Keep the in-memory draft. */ }
+  }
   const [replying, setReplying] = useState(false)
   const [sent, setSent] = useState(false)
   const replyButton = useRef<HTMLButtonElement>(null)
@@ -69,7 +80,7 @@ export function OwnerActionReply({ item, changed, showQuestion }: { item: OwnerA
     const receipt = await write.post(path + '/' + segment(item.id) + '/reply', { text })
     if (receipt) {
       setSent(true)
-      setDraft('')
+      remember('')
       finishEditing()
       await changed()
     }
@@ -80,16 +91,16 @@ export function OwnerActionReply({ item, changed, showQuestion }: { item: OwnerA
     {sent && <small role="status">已发送，等待接口人确认。</small>}
     {replying ? <form className="v2-compose" onSubmit={event => { event.preventDefault(); void reply() }}>
       <label>答复这件事<textarea autoFocus rows={2} value={draft} maxLength={replyLimit} disabled={write.busy}
-        onChange={event => setDraft(event.target.value)}/></label>
+        onChange={event => remember(event.target.value)}/></label>
       <div className="v2-actions">
         <button type="submit" className="v2-button primary" disabled={!draft.trim() || write.busy}>{write.busy ? '正在发送…' : '发送答复'}</button>
         <button type="button" className="v2-link" disabled={write.busy} onClick={finishEditing}>取消</button>
       </div>
       <Issue text={write.error}/>
     </form> : <>
-      {item.canContinue && !sent && <button type="button" className="v2-button primary" disabled={write.busy}
+      {item.canContinue && !sent && !draft && <button type="button" className="v2-button primary" disabled={write.busy}
         onClick={() => void reply('请按本单现有约定和授权继续核查。')}>继续核查</button>}
-      <button ref={replyButton} disabled={write.busy} type="button" className="v2-link" onClick={() => setReplying(true)}>{sent ? '补充答复' : '答复'}</button>
+      <button ref={replyButton} disabled={write.busy} type="button" className="v2-link" onClick={() => setReplying(true)}>{draft ? '继续编辑答复' : sent ? '补充答复' : '答复'}</button>
     </>}
   </div>
 }

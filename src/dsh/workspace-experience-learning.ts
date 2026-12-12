@@ -171,7 +171,7 @@ const flat = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').tri
 const uniqueEvidence = (items: readonly ExperienceEvidence[]) =>
   [...new Map(items.map(item => [evidenceKey(item), item])).values()]
 
-const temporaryInstruction = (text:string) => /(?:这一次|这次|这一篇|这一份|这篇|本次|本轮|仅此一次)|别记|不要记|不必记|[?？]/.test(text)
+const temporaryInstruction = (text:string) => /(?:这一次|这次|这一篇|这一份|这篇|本次|本轮|今天只|仅限今天|仅此一次)|别记|不要记|不必记|[?？]/.test(text)
 
 /** Explicit retirement remains available. A one-off exception cannot change persistent instructions. */
 function oneOff(material: Material) {
@@ -345,6 +345,8 @@ export function createExperienceLearning(options: Options) {
     if (action === 'remember') {
       // Exact repeats stay at the same version. A fresh owner decision can explicitly replace a retired entry.
       const existing = memories.find(entry => entry.staffId === staffId && entry.status === 'active' && normalized(entry.text) === normalized(quote))
+      if (existing?.pendingInference) return [{action:'revise',actor:'owner',audience:existing.audience,staffId,memoryId:existing.id,
+        version:existing.version,text:quote,evidence:[evidence],source:'owner',...deadline}]
       if (existing) return []
       return [{action: 'learn', audience: staffId ? 'staff' : 'shared', staffId, text: quote, evidence: [evidence],
         ...(source.orderId && {orderId: source.orderId}), source: 'owner', actor: 'owner', ...deadline}]
@@ -549,7 +551,7 @@ export function createExperienceLearning(options: Options) {
     const sourceRefs = [...delivered, ...signal.sourceExperienceRefs ?? []]
     const dependencies = [...new Map(sourceRefs.map(item => [workspaceFingerprint(reference(item)), reference(item)])).values()]
     // Legacy candidates stay on disk untouched: the organizer neither shows nor maintains them.
-    const inAudience = memories.filter(memory => memory.staffId === staffId && memory.status === 'active' && !memory.conflict?.length)
+    const inAudience = memories.filter(memory => memory.staffId === staffId && memory.status === 'active' && !memory.pendingInference && !memory.conflict?.length)
     const reachableEvidence = new Map(evidence.map(item => [evidenceKey(item), item]))
     const originalByKey = new Map(checkedOriginals(workspaceId, staffId, evidence).map(item => [evidenceKey(item.evidence), item]))
     const replacements = new Map<string, {current: ExperienceMemory; old: Original; next: Original}>()
@@ -714,7 +716,7 @@ export function createExperienceLearning(options: Options) {
    * untouched on disk, so that a dream can neither adopt nor flag them.
    */
   const reviewable = (memory: ExperienceMemory) => memory.status === 'active' && !memory.conflict?.length
-    && !memory.replacementPending && !!memory.text
+    && !memory.replacementPending && !memory.pendingInference && !!memory.text
 
   /** R9: entries recently delivered or with feedback first, then the rest. */
   function dreamOrder(memories: readonly ExperienceMemory[]) {

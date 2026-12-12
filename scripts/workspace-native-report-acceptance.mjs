@@ -19,12 +19,14 @@ function answer({messages, sessionId, tools}) {
     assert.equal(tools?.length ?? 0, 0)
     assert.ok(text.includes('12 个请求'))
     assert.ok(!text.includes('PRIVATE-CONTROL'))
-    return text.includes('核查技术结论') ? '技术核查 A' : '数据核查 B'
+    assert.doesNotMatch(text,/技术核查 A|数据核查 B|父会话自评/)
+    return JSON.stringify({verdict:'pass',falsifier:'数字没有来源',quote:'12 个请求中有 3 个超时。',
+      observation:text.includes('核查技术结论') ? '技术核查 A' : '数据核查 B'})
   }
   if (text.includes('"本轮成果"')) return JSON.stringify({verdict:'pass', message:'资料已齐。', gaps:[]})
   if (text.includes('"turn":"member"')) return JSON.stringify({kind:'deliver', final:true, text:'交付技术报告。'})
   if (text.includes('你（研究员）')) {
-    if (messages.some(row => row.role === 'tool' && row.toolCallId === 'fixture-present')) return '工单回报\n[报告](报告.md)'
+    if (messages.some(row => row.role === 'tool' && row.toolCallId === 'fixture-present')) return '工单回报\n[报告](报告.md)\n父会话自评：完全正确。'
     process.env.CHIEF_WORKSPACE_CHECKS = readFileSync(join(process.env.DSH_HOME,'report-workspace'),'utf8')
     if (!messages.some(row => row.role === 'tool' && row.toolCallId === 'fixture-write')) {
       return {type:'tool-call', id:'fixture-write', name:'write', arguments:JSON.stringify({file_path:'报告.md',content:body})}
@@ -69,7 +71,7 @@ async function run() {
     const detail = await api('/notices/' + report.id)
     assert.equal(report.attachments.length, 1)
     const [file] = report.attachments
-    for (const marker of ['改动事件 #','声明 #','fixture-present','技术核查 A','数据核查 B',file.version]) assert.ok(detail.text.includes(marker),detail.text)
+    for (const marker of ['改动事件 #','声明 #','fixture-present','技术核查 A','数据核查 B','共同误判风险','图片内容',file.version]) assert.ok(detail.text.includes(marker),detail.text)
     writeFileSync(join(directory,'报告.md'),'覆盖后的文件')
     await host.stop(true)
     await host.start()

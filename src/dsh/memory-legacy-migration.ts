@@ -115,7 +115,7 @@ function legacyRules(db: LegacyStaffState, now: Date) {
     if (visited.has(ref.id)) return false
     const memory = db.memories.find(item => item.id === ref.id)
     if (memory) {
-      if (memory.status !== 'active' || memory.version !== ref.version || invalid(memory) || replacementPending(memory)) return false
+      if (memory.pendingInference || memory.status !== 'active' || memory.version !== ref.version || invalid(memory) || replacementPending(memory)) return false
       const next = new Set(visited).add(ref.id)
       return db.dependencies[memory.id]?.every(item => authorized(item, next)) ?? true
     }
@@ -219,6 +219,11 @@ export function planLegacyImport(db: LegacyStaffState, options: {now: Date; impo
 
   for (const memory of db.memories) {
     legacyPracticeIds.add(memory.id)
+    if (memory.pendingInference) {
+      counts.activeOnHold++
+      practices.push({kind:'stop-if-linked',legacyId:memory.id})
+      continue
+    }
     if (memory.status === 'proposed') { counts.proposed++; continue }
     const audience = audienceOf(memory)
     if (!memory.text) {
@@ -355,7 +360,11 @@ export function syncLegacyPractices(memory: PersonalMemoryService, plan: LegacyP
   for (const legacyId of store.legacyIds('practice')) {
     if (plan.legacyPracticeIds.has(legacyId)) continue
     const fact = latestOf(legacyId)
-    if (fact && !fact.forgotten && fact.status === 'active' && store.setPracticeStatus(fact.factId, fact.revision, 'stopped')) counts.removed++
+    if (fact && !fact.forgotten && legacyId.startsWith(SHARE_PREFIX)) {
+      // A withdrawn workspace share was imported as a separate derived practice, with its own searchable wording.
+      store.forgetFact(fact.factId,'deleted')
+      counts.removed++
+    } else if (fact && !fact.forgotten && fact.status === 'active' && store.setPracticeStatus(fact.factId, fact.revision, 'stopped')) counts.removed++
   }
   for (const shareId of store.activeLegacyGrantIds()) {
     if (!plan.liveShareIds.has(shareId)) counts.grantsRevoked += store.revokeLegacyGrant(shareId)

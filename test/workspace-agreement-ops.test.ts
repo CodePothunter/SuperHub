@@ -99,10 +99,18 @@ describe('可由归档逐项验证的变更',()=>{
     const result=revise(text)
     expect(result.operations).toEqual([{kind:'remove',target:'files',names:['报告.md'],forbidden:true},
       {kind:'append',target:'files',names:['终稿.md'],count:1},{kind:'keep',target:'files',names:['附录.txt']}])
-    expect(result.criteria).toEqual({...before,names:['终稿.md','附录.txt']})
+    expect(result.criteria).toEqual({...before,names:['终稿.md','附录.txt'],forbiddenNames:['报告.md']})
     expect(excludedFiles(result,text)).toContain('报告.md')
     expect(excludedFiles(result,text)).not.toContain('附录.txt')
     expect(revisionIntent(text)).toMatchObject({request:true,inherit:true})
+  })
+  it('禁用的文件不能随下一次重交自动恢复，主人可明确恢复',()=>{
+    const initial=revise('删除附录.txt')
+    const order = {owner:'研究员',generation:3,boundary:'只读'} as V2Delegation
+    const next=snapshot(order,'initial','follow','second','请重新交付',initial)
+    expect(next.criteria.forbiddenNames).toEqual(['附录.txt'])
+    expect(snapshot(order,'initial','group','third','恢复附录.txt',next).criteria).toEqual(before)
+    expect(evolve({...before,names:['报告.md','摘要.md']},'取消摘要并要求原报告照旧')).toEqual({names:['报告.md'],images:1,minFiles:1})
   })
   it('撤销要求不禁止自愿交付，明确移除才禁止',()=>{
     expect(revise('取消配图要求').operations).toEqual([{kind:'remove',target:'images'}])

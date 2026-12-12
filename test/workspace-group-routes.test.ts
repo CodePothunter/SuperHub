@@ -96,7 +96,7 @@ const NATIVE = [
   { id: 'researcher', name: '研究员', brief: '查资料', executor: 'dsh' as const },
 ]
 
-function fixture(options: { wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0]['reportChecks']; wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   const scope = options.sqlite ? workspaceScope(root) : fixtureScope
@@ -132,7 +132,7 @@ function fixture(options: { wording?:WordingReviewer; agreementReader?: Agreemen
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
-    route = workspaceV2Routes({ staff, store, source, approvals, groups: host, learning, wording:options.wording, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
+    route = workspaceV2Routes({ staff, store, source, approvals, reportChecks:options.reportChecks, groups: host, learning, wording:options.wording, agreementReader:options.agreementReader, now: options.now, inputAttachments: options.inputAttachments, coordinate: options.coordinate, liaisonTrace:options.liaisonTrace, memory: options.memory, ...options.review && { review }, ...options.judge && { judge: async () => options.judge! },
       remind: (key, text, _order, extra) => reminders.push({ key, text, ...extra?.localOnly && { localOnly: true } }) })
     route.recover()
   }
@@ -1660,7 +1660,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
 
   describe('当前交付要求：从主人原话到已归档版本', () => {
     // Even a coordinator that always votes to publish cannot waive an owner's requirements.
-    async function start(original:string, promise = original, options: {sqlite?:boolean; judge?:CommandIntent; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
+    async function start(original:string, promise = original, options: {sqlite?:boolean; now?:()=>Date; judge?:CommandIntent; wording?:WordingReviewer; agreementReader?:AgreementReader; coordinate?:EngagementCoordinator} = {}) {
       const f = fixture({...options, coordinate:options.coordinate ?? (async ({turn,order,source}) => turn === 'member' && order
         ? {kind:'deliver',final:true,text:source.text} : {kind:'none'})})
       const ws = await f.workspace()
@@ -1711,6 +1711,128 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     const report = '[报告](报告.md)'
     const summary = '[摘要](摘要.md)'
     const progress = '还在处理中，稍后交稿。'
+
+    describe('比较对象条件', () => {
+      it.each(['group','result','follow'])('替换 C 时仅 D 缺图，三张来自 A 不能交付，旧交付保留原对象 %s', async entry=>{
+        const request='A、B、C 换成 A、B、D。'
+        const t=await start('比较 A、B、C，每家一张实测截图。请提交报告.md。','比较三家',{sqlite:entry==='result',
+          agreementReader:async ({text})=>({intent:'revise',quote:text,add:{names:['臆想.md'],minFiles:20,images:8}})})
+        t.put('b.png',screenshot('team'))
+        t.put('c.png',screenshot('mobile'))
+        const a='## A\n![现场](实测.png)',b='## B\n![现场](b.png)',c='## C\n![现场](c.png)'
+        const original=[a,b,c].join('\n')
+        t.put('报告.md',original)
+        t.send(report)
+        const prior=await t.latest(1)
+        if (entry==='group') await t.say(request)
+        else if (entry==='result') expect((await t.f.call('/notices/'+prior.id+'/revise',{requestId:'edit',text:request},true)).status).toBe(200)
+        else await t.follow(request)
+        await t.called(2)
+        const content=()=>t.f.store().agreement(t.f.store().delegation(t.session.workspaceId,t.id)).criteria
+        const requirements=content()
+        expect(requirements.comparison?.subjects.map(s=>s.name)).toEqual(['A','B','D'])
+        expect(requirements.names).toEqual(['报告.md'])
+        const info=await t.f.call<{quotes:Record<string,string>}>('/'+t.session.workspaceId+'/orders/'+t.id+'/agreement')
+        expect(info.status).toBe(200)
+        expect(info.data.quotes.images).toContain('每家一张')
+        expect(info.data.quotes.subjects).toContain('A、B、D')
+        t.put('报告.md',original.replaceAll('## B','## A').replaceAll('## C','## A'))
+        await t.retry(report,/「D」缺/,prior)
+        t.put('报告.md',original+'\n新的结论。')
+        await t.retry(report,/「D」缺/,prior)
+        t.put('报告.md',original.replace('## C','## D'))
+        await t.retry(report,/「D」缺/,prior)
+        t.put('d.png',screenshot('delivery'))
+        t.put('报告.md',original.replace('## C','## D').replace('c.png','d.png'))
+        t.send(report)
+        await t.latest(2)
+        t.f.restart()
+        expect(content()).toEqual(requirements)
+        expect((await t.finals()).map(n=>n.agreement?.comparison?.subjects.map(s=>s.name))).toEqual([['A','B','D'],['A','B','C']])
+      })
+
+      it('前次审核尚未发布，连续两次换对象且跨重启，旧图片不能改名重交',async ()=>{
+        const started=Promise.withResolvers<void>()
+        const hold=Promise.withResolvers<EngagementDecision>()
+        const t=await start('比较 A、B、C，每家一张实测截图。请提交报告.md。',undefined,{sqlite:true,
+          coordinate:async ({turn,order,source})=>{
+            if (turn!=='member' || !order) return {kind:'none'}
+            if (order.generation===1) { started.resolve(); return hold.promise }
+            return {kind:'deliver',final:true,text:source.text}
+          }})
+        t.put('b.png',screenshot('team'))
+        t.put('c.png',screenshot('mobile'))
+        const first='## A\n![图](实测.png)\n## B\n![图](b.png)\n## C\n![图](c.png)'
+        t.put('报告.md',first)
+        t.send(report)
+        await started.promise
+        await t.follow('把 C 换成 D。')
+        hold.resolve({kind:'deliver',final:true,text:report})
+        await t.called(2)
+        expect(await t.finals()).toEqual([])
+        const change=await t.f.say(t.session,'@研究员 把 D 换成 E。',{requestId:'another',workOrderId:t.id})
+        expect(change.status).toBe(200)
+        await t.called(3)
+        t.put('old.png',screenshot('mobile'))
+        t.put('报告.md',first.replace('## C','## E').replace('c.png','old.png'))
+        await t.retry(report,/「E」缺/)
+        t.f.restart()
+        await t.f.route().follow('check-after-restart','请重新提交报告.md。',t.session.workspaceId,t.id,undefined,undefined,undefined,undefined,true)
+        await t.called(5)
+        await t.retry(report,/「E」缺/)
+        t.put('old.png',screenshot('delivery'))
+        t.send(report)
+        expect((await t.latest(1)).agreement?.comparison?.subjects.map(s=>s.name)).toEqual(['A','B','E'])
+      })
+
+      it('冲突只澄清截图，已撤销的权限不因改期有歧义而恢复', async ()=>{
+        const t=await start('比较三家，每家一张实测截图。')
+        await t.say('撤销授权，改期到明天，合计两张，重点看定价。')
+        const current=()=>t.f.store().agreement(t.f.store().delegation(t.session.workspaceId,t.id))
+        expect(current().permission).toBe('read-only')
+        expect(current().criteria.comparison).toMatchObject({focus:'定价',pending:{images:expect.any(String),deadline:expect.any(String)}})
+        t.send('已收集公开信息。')
+        await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toContain('合计张数'))
+        t.f.restart()
+        expect(current().permission).toBe('read-only')
+        expect(await t.finals()).toEqual([])
+      })
+
+      it.each([false,true])('缺少账号时仅在公开材料不足以核对必要结论时请主人决定 blocked=%s',async blocked=>{
+        const t=await start('比较三家，每家一张实测截图。',undefined,{coordinate:async ({turn})=>turn==='member'
+          ?{kind:'ask',text:'请提供登录账号和密码。'}:{kind:'none'}})
+        t.send(blocked?'第三家必须登录，公开资料无法核实定价。':'第三家需登录，仍可查阅公开材料，不影响必要结论。')
+        if (blocked) {
+          await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toContain('请勿发送'))
+        } else {
+          await t.called(2)
+          expect(t.f.dsh.last('researcher').call.prompt).toContain('先用公开材料继续')
+          expect(t.f.store().ownerActions(t.session.id,t.id)).toEqual([])
+        }
+      })
+
+      it.each([false,true])('明天下午三点以主人交办时为准，改看三家不改变期限或授权 sqlite=%s',async sqlite=>{
+        let at='2026-12-31T15:59:00.000Z'
+        const t=await start('明天下午三点前比较两家，每家一张实测截图。','研究竞品',{sqlite,now:()=>new Date(at)})
+        at='2026-12-31T16:02:00.000Z'
+        const order=()=>t.f.store().delegation(t.session.workspaceId,t.id)
+        const read=()=>t.f.store().agreement(order())
+        const first=read()
+        expect(first.criteria.comparison?.deadline?.due).toBe('2027-01-01T07:00:00.000Z')
+        const request='改看三家，重点看定价，其余不变。'
+        await t.say(request)
+        expect(read().criteria.comparison?.subjects).toHaveLength(3)
+        expect(read().criteria.comparison?.focus).toBe('定价')
+        expect(read().criteria.comparison?.deadline).toEqual(first.criteria.comparison?.deadline)
+        expect(read().permission).toBe(first.permission)
+        const latest=read()
+        t.f.restart()
+        expect(read()).toEqual(latest)
+        const retry=await t.f.say(t.session,'@研究员 改看五家。',{requestId:'edit',workOrderId:t.id})
+        expect(retry.status).toBe(409)
+        expect(read()).toEqual(latest)
+      })
+    })
 
     describe('报告修订定位', () => {
       const name = '接入复测报告.md'
@@ -1766,6 +1888,149 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         await t.latest(2)
         expect(t.generation()).toBe(2)
       })
+    })
+
+    it.each([false,true])('核查到期释放同一会话，重启不能采纳迟到决定 sqlite=%s',async sqlite=>{
+      const late=Promise.withResolvers<EngagementDecision>()
+      const coordinate=vi.fn<EngagementCoordinator>(async ({source})=>
+        source.text==='首份记录。' ? late.promise : {kind:'deliver',final:true,text:source.text})
+      const t=await start('提供简报正文',undefined,{sqlite,coordinate})
+      vi.useFakeTimers()
+      try {
+        t.send('首份记录。')
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(coordinate).toHaveBeenCalledOnce()
+        const [[,signal]]=coordinate.mock.calls as [Parameters<EngagementCoordinator>]
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(signal.aborted).toBe(true)
+        expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toContain('超时')
+      } finally { vi.useRealTimers() }
+      expect(await t.finals()).toHaveLength(0)
+      t.f.restart()
+      await t.follow('请补充新证据，再交一版。')
+      await t.called(2)
+      t.send('第二份已核实的记录。')
+      const report=await t.latest(1)
+      late.resolve({kind:'deliver',final:true,text:'首份记录。'})
+      t.f.restart()
+      expect((await t.latest(1)).id).toBe(report.id)
+      expect(t.f.store().resultNotice(report.id).text).toContain('第二份已核实的记录。')
+      expect(coordinate.mock.calls.filter(([input])=>input.source.text==='首份记录。')).toHaveLength(1)
+    })
+
+    it.each([false,true])('同一缺图条件换措辞也会停止，补图后恢复 sqlite=%s',async sqlite=>{
+      const gaps=['还缺截图，请补齐。','需要一张图片。','请提供配图。']
+      const t=await start('请提交报告.md，必须配图。',undefined,{sqlite,coordinate:async ({source})=>
+        source.attachments?.length ? {kind:'deliver',final:true,text:report} :
+          {kind:'continue',text:gaps.shift() ?? '仍未提供截图',memberIds:['researcher']}})
+      await t.retry('整理好了。',/截图/)
+      await t.retry('已整理完毕。',/图片/)
+      t.send('完成了。')
+      await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/停止自动补交/))
+      expect(t.f.dsh.count('researcher')).toBe(3)
+      expect(await t.finals()).toHaveLength(0)
+      t.f.restart()
+      await t.follow('请在原工单补上图片并重新提交。')
+      await t.called(4)
+      t.put('报告.md',pictured)
+      t.send(report)
+      expect((await t.archived(await t.latest(1))).content).toBe(pictured)
+      expect(t.f.store().ownerActions(t.session.id,t.id)).toHaveLength(0)
+    })
+
+    it('工作区未开启双审时不能悄悄降为单审',async()=>{
+      const t=await start('请双审后交付结论。')
+      t.send('验收通过。')
+      await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/未开启.*双审/))
+      expect(await t.finals()).toHaveLength(0)
+      expect(t.f.review).not.toHaveBeenCalled()
+    })
+
+    it.each([false,true])('成果页补交的双审要求随约定保留，重启后不能改为单审 sqlite=%s',async sqlite=>{
+      const t=await start('请提交一份简报正文。',undefined,{sqlite})
+      t.send('第一版已整理 A 和 B。')
+      const first=await t.latest(1)
+      const revise=await t.f.call('/notices/'+first.id+'/revise',{requestId:'append',text:'追加 C，请另两位成员独立核实。'},true)
+      expect(revise.status).toBe(200)
+      await t.called(2)
+      t.put('报告.md','增加了 C。')
+      t.send('增加了 C。\n'+report)
+      await t.wait(()=>expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/双审/))
+      t.f.restart()
+      expect((await t.latest(1)).id).toBe(first.id)
+      expect(t.f.store().ownerActions(t.session.id,t.id)[0]?.question).toMatch(/双审/)
+    })
+
+    it.each(['empty','hang','throw'] as const)('宿主独立限制外部报告核查，不完整回执不能放行 %s',async mode=>{
+      let signal:AbortSignal|undefined
+      const f=fixture({review:[{verdict:'pass',message:'充分',gaps:[]}],coordinate:async ({source})=>({kind:'deliver',text:source.text}),
+        reportChecks:{collect:async input=>{
+          signal=input.signal
+          if (mode==='hang') return new Promise(()=>{})
+          if (mode==='throw') throw Error('PRIVATE')
+          return {record:''}
+        }}})
+      const ws=await f.workspace()
+      vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)
+      cleanup.push(()=>vi.unstubAllEnvs())
+      const promise='请提交报告.md，必须双审。'
+      const {session,delegation}=f.route().assign('guard',promise,undefined,ws.id,undefined,{title:'复核',promise},'researcher')
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+      writeFileSync(join(f.host().workDir(session),'报告.md'),'超时率为 7%。')
+      vi.useFakeTimers()
+      try {
+        f.dsh.answer('researcher',report,false)
+        await vi.advanceTimersByTimeAsync(92_000)
+        expect(signal).toBeDefined()
+        if (mode==='hang') expect(signal?.aborted).toBe(true)
+        expect(f.store().ownerActions(session.id,delegation.id)[0]?.question).toMatch(/核查/)
+      } finally { vi.useRealTimers() }
+      expect(f.review).not.toHaveBeenCalled()
+      expect((await notices(f)).data.items.filter(row=>row.kind==='report')).toHaveLength(0)
+    })
+
+    it('初次交办释义忽略取消时仍能及时下发原要求',async()=>{
+      let signal:AbortSignal|undefined
+      const f=fixture({coordinate:async()=>({kind:'none'}),agreementReader:async (_,s)=>{
+        signal=s
+        return new Promise(()=>{})
+      }})
+      const ws=await f.workspace()
+      vi.useFakeTimers()
+      try {
+        f.route().assign('intake','请整理简报。',undefined,ws.id,undefined,{title:'简报',promise:'整理简报'},'researcher')
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(signal?.aborted).toBe(true)
+        expect(f.dsh.count('researcher')).toBe(1)
+      } finally { vi.useRealTimers() }
+    })
+
+    it('按风险只派核查给被改动的指标报告；普通附件只读执行记录',async()=>{
+      const checks:string[][]=[]
+      const approve={verdict:'pass' as const,message:'充分',gaps:[]}
+      const f=fixture({review:[approve,approve],coordinate:async ({source})=>({kind:'deliver',text:source.text}),
+        reportChecks:{collect:async input=>{
+          checks.push(input.critical ? input.files.map(file=>file.label) : [])
+          return {record:'已收到核查回执',verified:input.files.map(({id,version})=>({id,version,reviewers:['技术','数据']}))}
+        }}})
+      const ws=await f.workspace()
+      vi.stubEnv('CHIEF_WORKSPACE_CHECKS',ws.id)
+      cleanup.push(()=>vi.unstubAllEnvs())
+      const promise='请提交报告.md和摘要.md。'
+      const job=f.route().assign('critical',promise,undefined,ws.id,undefined,{title:'复核',promise},'researcher')
+      const dir=f.host().workDir(job.session)
+      const reports=async()=> (await notices(f)).data.items.filter(row=>row.kind==='report')
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+      writeFileSync(join(dir,'报告.md'),'超时率为 7%。')
+      writeFileSync(join(dir,'摘要.md'),'以下为系统概述。')
+      f.dsh.answer('researcher',report+'\n'+summary,false)
+      await vi.waitFor(async()=>expect(await reports()).toHaveLength(1))
+      await f.route().follow('update','请修改报告.md，把超时率从7%改为8%。',ws.id,job.delegation.id,undefined,undefined,undefined,undefined,true)
+      await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(2))
+      writeFileSync(join(dir,'报告.md'),'超时率为 8%。')
+      f.dsh.answer('researcher',report+'\n'+summary,false)
+      await vi.waitFor(async()=>expect(await reports()).toHaveLength(2))
+      expect(checks).toEqual([[],['报告']])
     })
 
     it.each(['equivalent','uncertain','conflict','error'] as const)('只复核措辞一次，重启沿用已核实的正文（%s）',async verdict=>{
@@ -2257,7 +2522,7 @@ describe('工单交付提醒：成员在群里交出成果', () => {
         expect((await t.f.call<{text:string}>('/notices/'+second.id,undefined,true)).data.text).toContain(conclusion)
       })
 
-      it.each(['取消摘要.md，请重新提交报告.md。','取消摘要.md，报告.md保持原样，请重新提交报告.md。',
+      it.each(['取消摘要并要求原报告照旧。','取消摘要.md，请重新提交报告.md。','取消摘要.md，报告.md保持原样，请重新提交报告.md。',
         '删除摘要.md，请重新提交报告.md。'])('仅撤下摘要即可交付上版报告：%s',async text => {
         const t = await start(pair)
         t.put('报告.md',before)
@@ -2996,6 +3261,82 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await readOutputs()).data.outputs).toHaveLength(2)
   })
 
+  it.each(['及时送达','迟到送达'])('观察核对归属：阶段进度不占首稿，且迟到回执不证明此前执行 %s',async timing=>{
+    const f=fixture({coordinate:async ({turn,source})=>{
+      if (turn!=='member') return {kind:'none'}
+      if (source.text==='报价单草案交回') return {kind:'continue',memberIds:['researcher'],text:'完成报价单定稿',checkpoint:'draft',report:'草案已核对'}
+      return {kind:'deliver',final:true,text:'成果：'+source.text}
+    }})
+    const ws=await f.workspace()
+    const path='/'+ws.id+'/staff?experience=shared'
+    const memory=f.staff().apply(ws.id,{requestId:f.id(),audience:'shared',action:'learn',text:'以后本项目的报价单都附上报价日期'}).sharedExperiences![0]!
+    f.staff().apply(ws.id,{requestId:f.id(),audience:'shared',action:'observe',memoryId:memory.id,version:memory.version})
+    const job=f.route().assign('sample','让研究员整理报价单',undefined,ws.id,undefined,{title:'本月报价单',promise:'一份报价单'},'researcher',
+      undefined,undefined,undefined,undefined,'milestone')
+    const orderId=job.delegation.id
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+    const {call}=f.dsh.last('researcher')
+    const receive=()=>f.staff().recordExperienceDelivery(call.experience!,{orderId,sessionId:job.session.id,turnId:call.callId,executorId:'researcher'})
+    if (timing==='及时送达') receive()
+    f.dsh.answer('researcher','报价单草案交回',false)
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(join(f.host().workDir(job.session),'报价单.md'),'报价 300 元。\n报价日期：2026-11-01')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async()=>expect((await notices(f)).data.items.map(row=>row.kind).sort()).toEqual(['partial','report']))
+    if (timing==='迟到送达') receive()
+    expect((await f.call('/'+ws.id+'/orders/'+orderId+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+    f.restart()
+    const measured=(await f.call<StaffView>(path)).data.sharedExperiences![0]!.observation!
+    expect(measured).toMatchObject({applicable:1,adopted:1,firstPass:timing==='及时送达'?1:0,executed:timing==='及时送达'?1:0})
+    expect(measured.tasks[0]?.reports).toHaveLength(1)
+    if (timing==='迟到送达') expect(measured.tasks[0]?.reports[0]?.finding).toBeUndefined()
+  })
+
+  it.each([false,true])('观察纠正：首版漏报价日期，补齐后收单，重启仍关联各自的交付版本 sqlite=%s', async sqlite=>{
+    const f = fixture({sqlite,coordinate:async ({source})=>({kind:'deliver', final:true,text:'成果：' + source.text})})
+    const ws = await f.workspace()
+    const path = '/'+ws.id+'/staff?experience=shared'
+    const save = (action:string,extra:Record<string,unknown>)=>f.call<StaffView>(path,{requestId:f.id(),audience:'shared',action,...extra})
+    const memory = (await save('learn',{text:'以后本项目的报价单都附上报价日期'})).data.sharedExperiences![0]!
+    expect(memory.observation).toBeUndefined()
+    const rule = {memoryId:memory.id,version:memory.version}
+    expect((await save('observe',rule)).status).toBe(200)
+    const current = async ()=>(await f.call<StaffView>(path)).data.sharedExperiences![0]!.observation!
+    const job = f.route().assign('owner-q','让研究员整理报价单',undefined,ws.id,undefined,{title:'本月报价单',promise:'一份报价单'},'researcher')
+    const orderId = job.delegation.id
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+    expect(await current()).toMatchObject({applicable:1,undelivered:1,unknown:1})
+    const {call} = f.dsh.last('researcher')
+    const target = {orderId,sessionId:job.session.id,turnId:call.callId,executorId:'researcher'}
+    f.staff().recordExperienceDelivery(call.experience!,target)
+    f.staff().recordExperienceDelivery(call.experience!,{...target,executorId:'engineer',turnId:'retry'})
+    const doc = join(f.host().workDir(job.session),'报价单.md')
+    writeFileSync(doc,'报价 300 元。')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async ()=>expect((await notices(f)).data.items).toHaveLength(1))
+    const first = (await notices(f)).data.items[0]!
+    const retry = ()=>f.call('/notices/'+first.id+'/revise',{requestId:'quote-revise',text:'又漏了报价日期，请补上并重交。'},true)
+    expect((await retry()).status).toBe(200)
+    expect((await retry()).status).toBe(200)
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(doc,'报价 300 元。\n报价日期：2026-11-01')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async ()=>expect((await notices(f)).data.items).toHaveLength(2))
+    expect((await f.call('/'+ws.id+'/orders/'+orderId+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+    f.restart()
+    const measured = await current()
+    expect(measured).toMatchObject({applicable:1,delivered:1,correctedAgain:1,firstPass:0,adopted:1,executed:1,unknown:0})
+    expect(measured.tasks[0]?.reports[0]).toMatchObject({id:first.id,assessment:'corrected'})
+    expect(JSON.stringify(measured)).not.toContain('300 元')
+    const feedback = {...rule,orderId,sessionId:job.session.id,traceId:measured.tasks[0]!.traceId,resultId:first.id,resultVersion:first.version,assessment:'changed'}
+    expect((await save('assess',{...feedback,resultVersion:'forged'})).status).toBe(409)
+    expect((await save('assess',feedback)).data.sharedExperiences![0]!.observation).toMatchObject({changed:1,correctedAgain:0,adopted:1})
+    expect((await save('stopObservation',rule)).data.sharedExperiences![0]!.observation).toBeUndefined()
+    expect((await save('forget',rule)).data.sharedExperiences).toEqual([])
+    f.restart()
+    expect((await f.call<StaffView>(path)).data.sharedExperiences).toEqual([])
+  })
+
   it('经验核对：同区技术文章检查归档的实验材料，其他工作区不继承，停用后不套用', async () => {
     const f = fixture()
     const same = await f.workspace(), other = await f.workspace()
@@ -3564,6 +3905,19 @@ describe('群会话和工单的删除', () => {
 })
 
 describe('额度、暂停、叫停、档位与审批', () => {
+  it('最后一回合运行中仍可撤销项目写入权限，混合要求不再派发', async () => {
+    const f = fixture({turnLimit:1})
+    const ws = await f.workspace()
+    const {delegation} = f.route().assign('last-call','研究计费方式',undefined,ws.id,undefined,
+      {title:'查计费',promise:'计费规则'},'researcher','full-access')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    expect(f.order(ws,delegation.id)).toMatchObject({remainingTurns:0,permission:'full-access'})
+    await expect(f.route().follow('revoke','请立即撤销项目编辑权限，改期到明天。',ws.id,delegation.id,
+      undefined,undefined,undefined,undefined,true)).rejects.toThrow(/只读.*额度/)
+    expect(f.order(ws,delegation.id)).toMatchObject({remainingTurns:0,permission:'read-only'})
+    expect(f.dsh.count('researcher')).toBe(1)
+  })
+
   it('额度用完：这一次不叫，群里记没能答完，并提醒主人', async () => {
     const f = fixture({ turnLimit: 1 })
     const ws = await f.workspace()
@@ -4192,5 +4546,43 @@ describe('个人记忆：主人在群里说的话登记为来源', () => {
     expect(edit.status).toBe(200)
     expect(spy.superseded).toEqual([`group:${session.id}:${next.data.messageId.slice(2)}`])
     expect(spy.recorded.at(-1)).toMatchObject({ text: '@研究员 帮我排一下周日', revision: edit.data.traceId, traceId: edit.data.traceId })
+  })
+})
+
+describe('工单计划的只读预览', () => {
+  it.each([false,true])('使用当前名册、不泄漏资料或增加回合，重启可重放（SQLite %s）', async sqlite => {
+    const f = fixture({sqlite})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const created = await f.call<{order:V2Delegation}>('/'+ws.id+'/orders',{
+      sessionId:session.id,requestId:f.id(),title:'评估开源项目',promise:'按公开资料评估风险',
+    })
+    const order = created.data.order
+    expect(created.status).toBe(200)
+    const before = structuredClone(f.order(ws,order.id))
+    const path = '/'+ws.id+'/orders/'+order.id+'/plan'
+    const read = () => f.call<{plan:import('../src/core/workspace-plan.ts').PlanContext}>(path)
+    const first = await read()
+    expect(first.status).toBe(200)
+    expect(first.data.plan.members.map(m => m.id).sort()).toEqual(['engineer','liaison','researcher'])
+    expect(first.data.plan.turns).toBe(before.remainingTurns)
+    expect(first.data.plan.members.every(m => m.capabilities.join() === '分析')).toBe(true)
+    const {draftPlan} = await import('../src/core/workspace-plan.ts')
+    const options = {mode:'balanced' as const,reviews:2,slots:3,calls:5,risk:false,stable:false,stopPerformance:false}
+    const directions = ['技术','产品','生态']
+    const proposal = draftPlan(first.data.plan.input,directions,options,true)
+    const replay = () => f.call(path,{action:'preview',proposal,directions,options,performance:true})
+    expect((await replay()).data).toMatchObject({preview:{need:6,shortCalls:1,decision:true}})
+    proposal.steps[0]!.needs = ['summary']
+    expect((await replay()).status).toBe(400)
+    proposal.steps[0]!.needs = []
+    expect(JSON.stringify(first.data.plan)).not.toMatch(/评估开源项目|token|memories|brief|message|prompt/)
+    expect((await read()).data).toEqual(first.data)
+    f.restart()
+    expect((await read()).data).toEqual(first.data)
+    expect((await replay()).data).toMatchObject({preview:{need:6,shortCalls:1,decision:true}})
+    expect(f.order(ws,order.id)).toEqual(before)
+    expect(f.dsh.count('liaison')).toBe(0)
+    expect(f.codex.count('engineer')).toBe(0)
+    expect((await f.call(path,{requestId:f.id(),action:'dispatch'})).status).not.toBe(200)
   })
 })

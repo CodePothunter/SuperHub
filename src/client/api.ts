@@ -33,6 +33,7 @@ export interface SettingsView {
   timeZone: string
   concurrency: number
   notifyUrl?: string
+  reminders?: import('../core/reminder-policy.ts').ReminderPolicy
   notify?: string
   /** 接口人用的模型（provider/model），空串表示跟随 DSH 默认。 */
   liaisonModel?: string

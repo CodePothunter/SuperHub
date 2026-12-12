@@ -199,6 +199,8 @@ export function NoticeDocumentBody({request,openOrder,openSource,changed,childre
     {!query.error && !record && <p role="status">正在读取报告…</p>}
     {record && !matched && <p role="status">此交付版本当前不可读。</p>}
     {record && matched && <><p className="v2-document-meta">{status[record.kind]}{deliveryLabel(record)} · {readableTime(record.at)}</p>
+      {record.agreement?.comparison && <p>交付时的约定第 {record.agreement.version} 版 · 比较 {record.agreement.comparison.subjects.map(s=>s.name).join('、')}
+        {record.agreement.comparison.deadline && ' · 期限 '+record.agreement.comparison.deadline.local+' '+record.agreement.comparison.deadline.timeZone}</p>}
       {!record.canRevise && <UnsentRevisions id={record.id}/>}
       {record.previous && !record.supersededBy && <Changes key={record.id} record={record} changed={changed} refresh={query.refresh} show={request.showChanges}/>}
       {target?.attachmentId ? <DocumentBody request={request}>{children && (item => children(item,record))}</DocumentBody>

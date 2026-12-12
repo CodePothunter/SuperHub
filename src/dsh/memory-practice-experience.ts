@@ -33,6 +33,7 @@ export interface PracticeExperienceOptions {
    * 新库只记做法的受众，不知道谁已离开工作区，所以名册判断必须在这里补上。
    */
   admit?: (query: ExperienceQuery) => void
+  recordSelection?: (workspaceId:string|undefined, sessionId:string, orderId:string, traceId:string|undefined, refs:ExperienceRef[]) => void
   recordChecks?: (workspaceId:string, staffId:string|undefined, target:ExperienceDeliveryTarget, refs:ExperienceRef[]) => void
   /** 成员是否仍在该区（转交来源、成员本人专属做法用）。不给时视为在册。 */
   memberActive?: (staffId: string, workspaceId?: string) => boolean
@@ -138,6 +139,13 @@ export function practiceExperience(options: PracticeExperienceOptions): Practice
         return workspaceError(409, '相关经验或使用授权已经变化，请用当前范围重新执行')
       }
     },
+    citesExperience(refs,entry) {
+      return refs.some(ref=>ref.id.startsWith('mem_') && aliases(ref).some(alias=>same(alias,entry)))
+    },
+    recordExperienceSelection(selection,sessionId,orderId,traceId) {
+      if (selection.scope!==options.scope || selection.authority!==authority) return
+      options.recordSelection?.(selection.query.workspaceId,sessionId,orderId,traceId,selection.entries.flatMap(row=>row.shareId ? [] : aliases(row)))
+    },
     recordExperienceDelivery(selection, target, entries = selection.entries) {
       if (selection.scope !== options.scope || selection.authority !== authority) return workspaceError(409, '经验归属已经变化')
       if (!entries.length) return
@@ -153,8 +161,8 @@ export function practiceExperience(options: PracticeExperienceOptions): Practice
       })
       db.recordDelivery(rows)
       const workspace = selection.query.workspaceId
-      if (workspace && options.recordChecks && target.orderId && !entries.some(entry => entry.shareId)) {
-        const checks = selection.entries.flatMap(entry => entry.checkTask && entries.some(row => same(entry,row)) ? aliases(entry) : [])
+      if (workspace && options.recordChecks && target.orderId) {
+        const checks = selection.entries.flatMap(entry => !entry.shareId && entries.some(row => same(entry,row)) ? aliases(entry) : [])
         if (checks.length) {
           try { options.recordChecks(workspace,staffId,target,checks) }
           catch (error) { options.problem?.(error) }
@@ -225,6 +233,13 @@ export function switchingExperience(options: {
       const mode = options.mode()
       if (isMemorySelection(selection)) return mode === 'memory' ? options.memory.assertExperienceCurrent(selection) : stale()
       return mode === 'memory' ? stale() : options.legacy.assertExperienceCurrent(selection)
+    },
+    citesExperience(refs,memory) {
+      return options.mode() === 'memory' && options.memory.citesExperience?.(refs,memory) === true
+    },
+    recordExperienceSelection(selection,sessionId,orderId,traceId) {
+      const port = isMemorySelection(selection) ? options.memory : options.mode() !== 'memory' ? options.legacy : undefined
+      port?.recordExperienceSelection?.(selection,sessionId,orderId,traceId)
     },
     recordExperienceDelivery(selection, target, entries) {
       if (isMemorySelection(selection)) return options.memory.recordExperienceDelivery(selection, target, entries)

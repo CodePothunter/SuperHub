@@ -14,17 +14,19 @@ import { connectorResultText, type LiaisonConnectors } from './liaison-connector
 import type { Llm, ModelSelection } from './ports.ts'
 import { profileDirectory, readProfileFile, writeProfileFile } from './profile-import-files.ts'
 import { workspaceFingerprint } from './superhub-goals.ts'
-import { sourceInstruction, scheduledCommitments, sourceEntry, sourceKey, type Event, type Identity, type ScheduledBoard, type Waiting, type WorkspaceRef } from './scheduled-commitments.ts'
+import { promisedCheck, sourceInstruction, scheduledCommitments, sourceCatalog, sourceEntry, sourceKey, type Event, type Identity, type ScheduledBoard, type Waiting, type WorkspaceRef } from './scheduled-commitments.ts'
 import type { workspaceV2Routes } from './workspace-v2.ts'
 import { checkedOrderBrief } from './workspace-order-brief.ts'
 
 interface Page { receiptId: string; at: string; args: ReturnType<typeof connectorMcpArguments>; text: string }
-type Action = {page:number; quote:string; revision?:number} & (
+type Action = {page:number; quote:string; revision?:number; sourceAt?:string; sender?:string; supplierId?:string;
+  attachments?:import('../core/workspace-followup.ts').CommitmentSource['attachments']} & (
   {kind:'profile'; entryId?:string} | {kind:'review'} | Event |
   Identity & {kind:'order'|'session'; title:string; brief:string; wait?:Waiting})
 interface SlotRecord {
   pages: Page[]
   actions?: Action[]
+  targets?: {target:string}[]
   next: number
   result: ConnectorScheduleResult
   reviews?: number
@@ -40,6 +42,7 @@ interface ScheduledDeps {
   schedule: (id: string) => Schedule | undefined
   workspaces: ScheduledBoard
   routes: Pick<ReturnType<typeof workspaceV2Routes>, 'assign' | 'scheduledDialogue' | 'follow'>
+  orderReminders?: boolean
   submit: (evidence: ProfileConnectorEvidence, request: string) => {importId:string}
   llm: () => Llm | undefined
   model: () => ModelSelection | undefined
@@ -52,8 +55,8 @@ const SYSTEM = [
   '主人要求导入原记录且 outputs 允许 profile 时，将匹配的条目原文用 profile 送到私有资料入口留存，即使它没有可派的工作或人物事实。可以分段逐字引用长条目；没有匹配记录时不建资料。只要求提取某类事实时按相应范围选取原句。',
   '读完用 {"actions":[...]} 完成。每个动作引用一条确切原句 quote，page 从 1 开始。个人资料用 {"kind":"profile","page":1,"quote":"…"}；需要工作区执行或讨论时用 {"kind":"order"或"session","page":1,"quote":"…","workspaceId":"目录中的 id","title":"简短标题","brief":"供该工作区处理的必要工作说明"}。工单标题最多 48 字，brief 是最多 160 字的一句交付要求。只选 outputs 中允许的去向，工作区按关联目标选择。只在有具体待办或讨论议题时派发。同一事项只办一次；没有符合条件的内容或不必采取行动时返回空 actions。若主人要求总结，可附 summary 供主人私聊查看。不要给工作区转发整篇私人资料。只返回一个 JSON 对象。',
   'entryId 用服务返回的条目 id。每项 order/session 的 item 逐字选取标识此事项的完整独立交办短语，不含会变化的期限或补充内容，修订沿用。只对明确交办建单，提议或评价不派活。人物事实仅用 profile 交本人核对，不推测别名，不向工作区传递私人评价。',
-  '须等资料才执行时，order 的 quote 须同时引用承诺和交办，增加 wait:{"person":"原文中的承诺人","material":"原文中的资料名","owner":"原文中的后续负责人","dueAt":"YYYY-MM-DD"}。延期用同一 entryId 和 item 更新原句。缺依据时不派活。',
-  'pending 是同一授权下等资料的工单。只有已读条目明确证实已收到匹配的资料时，使用 {"kind":"received","page":1,"workspaceId":"…","entryId":"到件条目 id","quote":"仅含承诺人、资料名和材料内容的到件原句，若同人同资料有多项委托，需同句明确指向原委托","forEntry":"原委托条目 id","item":"原交办短语"}。原条目明确取消用 kind:"cancel" 并引用含 item 的取消原话。不推断已收到，不催促、不扩大读取范围。'
+  '须等资料才执行时，order 的 quote 须同时引用承诺和交办，增加 wait:{"person":"原文中的承诺人","material":"原文中的资料名","owner":"原文中的后续负责人","dueAt":"YYYY-MM-DD"}。即使带时刻也只填日期，保留原文时刻供宿主换算。延期用同一 entryId 和 item 更新原句。缺依据时不派活。',
+  'pending 是同一授权下等资料的工单。只有已读条目明确证实已收到匹配的资料时，使用 {"kind":"received","page":1,"workspaceId":"…","entryId":"到件条目 id","quote":"仅含承诺人、资料名和材料内容的到件原句，若同人同资料有多项委托，需同句明确指向原委托","forEntry":"原委托条目 id","item":"原交办短语"}。原条目明确取消用 kind:"cancel" 并引用含 item 的取消原话。延期说明、缺少约定附件、身份不符均不算收到。不推断已收到，不催促、不扩大读取范围。'
 ].join('\n')
 const MAX_PAGES = 16
 const MAX_INPUT = 240_000
@@ -72,7 +75,7 @@ function sourced(page: Page, quote: string): boolean {
     try { return contains(JSON.parse(part)) } catch { return false }
   })
 }
-function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, places: string[], timeZone:string): Action[] {
+function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, places: string[], timeZone:string, catalog:ReturnType<typeof sourceCatalog>): Action[] {
   if (!Array.isArray(value) || !pages.length || value.length > 50) return failure(invalidPlan)
   const actions: Action[] = []
   const seen = new Set<string>()
@@ -82,7 +85,7 @@ function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, plac
     const output = kind === 'received' || kind === 'cancel' ? 'order' : kind
     if (!page || !quote || quote.length > 4_000 || !sourced(page,quote)
       || (output !== 'profile' && output !== 'order' && output !== 'session') || !grant.outputs.includes(output)) return failure(invalidPlan)
-    const origin = sourceEntry(page.text,quote,item.entryId,timeZone,kind === 'received' || kind === 'cancel')
+    const origin = sourceEntry(page.text,quote,item.entryId,timeZone,kind === 'received' || kind === 'cancel',catalog)
     const entryId = origin?.entryId
     let action: Action
     if (kind === 'profile') action = {kind,page:item.page,quote,entryId}
@@ -109,12 +112,22 @@ function plan(value: unknown, pages: Page[], grant: ConnectorScheduleGrant, plac
             || typeof item.item !== 'string') return failure(invalidPlan)
           waiting = {person:wait.person,owner:wait.owner,material:wait.material,dueAt:wait.dueAt}
         }
-        const instruction = sourceInstruction(origin.field,quote,anchor,kind,waiting,origin.day)
+        let instruction = sourceInstruction(origin.field,quote,anchor,kind,waiting,origin.day)
+        if (instruction && waiting) {
+          const timing = promisedCheck(instruction.quote,waiting,timeZone)
+          if (!timing || waiting.person === waiting.owner) instruction = undefined
+          else {
+            const requiredAttachment = origin.requiredAttachment ?? (instruction.quote.includes('附件') ?
+              /([\p{L}\d_.-]+\.(?:pdf|docx?|xlsx?|csv|txt|png|jpg))\b/iu.exec(instruction.quote.replace(/附件(?:名为|为)?/g,' '))?.[1] ?? '*' : undefined)
+            waiting = {...waiting,...timing,requiredAttachment}
+          }
+        }
         action = instruction ? {kind,page:item.page,workspaceId,entryId,...instruction,title,brief,wait:waiting}
           : {kind:'review',page:item.page,quote}
       }
     }
-    if (origin?.revision !== undefined) action.revision = origin.revision
+    if (origin) Object.assign(action,{revision:origin.revision,sourceAt:origin.sourceAt,supplierId:origin.supplierId,
+      sender:origin.sender,attachments:origin.attachments})
     const key = workspaceFingerprint([kind,entryId,quote,item.item,item.workspaceId])
     if (!seen.has(key)) { seen.add(key); actions.push(action) }
   }
@@ -180,7 +193,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
     profileDirectory(directory,true)
     const sources = join(studio,'scheduled-sources')
     profileDirectory(sources,true)
-    const commitments = scheduledCommitments(deps.workspaces,deps.routes.follow,grant)
+    const commitments = scheduledCommitments(deps.workspaces,deps.routes.follow,grant,deps.timeZone,{id:schedule.id,since:schedule.since},verify)
     // One week exceeds both scheduling grace windows. Committed destination receipts remain at their own stores.
     const oldest = shiftDate(slot.slice(0,10),-7)
     for (const entry of readdirSync(directory,{withFileTypes:true})) {
@@ -213,17 +226,23 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
           service:tool.service, tool:{name:grant.tool,description:tool.description,inputSchema:tool.inputSchema},
           ...(skill && {skill}),outputs:grant.outputs,workspaces,
           ...(grant.outputs.includes('order') && {pending:commitments.pending(workspaces.map(row=>row.id))})}
+        // Bind each proposal to the active condition observed before reading.
+        state.targets ??= state.pages.length ? [] : (context.pending ?? []).map(({target})=>({target}))
         await sensitive(context)
         let correction: string | undefined
         while (!state.actions) {
           const next = await connectorAbortable(choose(deps,{...context,pages:state.pages,...(correction && {correction})},signal),signal)
           await sensitive(next)
           if (next.read === undefined) {
-            try { state.actions = plan(next.actions,state.pages,grant,workspaces.map(row => row.id),deps.timeZone) }
+            const catalog = sourceCatalog(state.pages.map(page=>page.text))
+            try { state.actions = plan(next.actions,state.pages,grant,workspaces.map(row => row.id),deps.timeZone,catalog) }
             catch (error) {
               if (correction || !(error instanceof Error)) throw error
               correction = error.message + ' 请核对返回结构：先读取；page 从 1 开始；quote 从同一条结果逐字复制（可只选一句），保留其标点；kind 和 workspaceId 须由提供的目录选择。'
               continue
+            }
+            for (const action of state.actions) if ('forEntry' in action) {
+              action.target = commitments.target(action,state.targets,catalog)
             }
             if (next.summary !== undefined) {
               if (typeof next.summary !== 'string' || next.summary.length > 8_000) return failure(invalidPlan)
@@ -277,10 +296,12 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
         } else {
           if (!places().some(row => row.id === action.workspaceId)) return failure('定时安排选定的工作区已不可用。')
           const source = {kind:'connector' as const,sessionId:grant.connectorId,messageId:action.entryId,
-            traceId:page.receiptId,tool:grant.tool,author:tool.service,at:page.at,revision:action.revision}
+            traceId:page.receiptId,tool:grant.tool,author:tool.service,at:page.at,revision:action.revision,
+            sourceAt:action.sourceAt,supplierId:action.supplierId,attachments:action.attachments}
           let destination: WorkspaceRef | undefined
           if ('forEntry' in action) {
-            const outcome = await commitments.event(action,source)
+            const outcome = !action.target || action.sender !== undefined && !commitments.pending([action.workspaceId]).some(r=>
+              r.target===action.target && r.person===action.sender) ? 'review' : await commitments.event(action,source)
             if (outcome === 'review') {
               state.reviews = (state.reviews ?? 0)+1
               state.result.summary = [state.result.summary,'到件记录无法唯一对应原工单，请核对后继续。'].filter(Boolean).join('\n')
@@ -322,7 +343,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
       }
       verify()
       const orders = state.result.workspaces.filter(row => row.delegationId).length
-      const reminders = grant.outputs.includes('order') ? commitments.due(places().map(row=>row.id),slot) : []
+      const reminders = !deps.orderReminders && grant.outputs.includes('order') ? commitments.due(places().map(row=>row.id),slot) : []
       for (const order of reminders) {
         if (!state.result.workspaces.some(row => row.delegationId === order.delegationId)) state.result.workspaces.push(order)
         state.result.summary = [state.result.summary,'「'+order.delegationTitle+'」已到期，尚未收到约定资料，请在原工单核对。'].filter(Boolean).join('\n')

@@ -2,6 +2,7 @@ import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {describe, expect, it} from 'vitest'
+import {requestsReadOnly} from '../src/core/workspace-access.ts'
 import {workspaceFingerprint} from '../src/dsh/superhub-goals.ts'
 import {actionable, evolve, excludedFiles, unsupportedRemoval, type Reading} from '../src/dsh/workspace-agreement.ts'
 import {workspaceStorage} from '../src/dsh/workspace-board-migration.ts'
@@ -12,6 +13,21 @@ const add = {names:['摘要.html'], minFiles:1, images:0}
 const request = (requestId:string) => mutationKey(['agreement'], {requestId})
 
 describe('owner delivery requirements', () => {
+  it.each([
+    '撤销项目写入授权','撤回项目访问权限','请立即撤销项目编辑权限，改期到明天。',
+    '如果改期有争议，请先收回项目的操作权限。','能否改期？请撤回本项目的访问权限。',
+    '请立即撤销项目编辑权限，明天交可以吗？','同事说：“不用改期”，我决定撤销所有项目写入授权。',
+  ])('recognizes a direct withdrawal independently of adjacent conditions: %s', text => {
+    expect(requestsReadOnly(text)).toBe(true)
+  })
+  it.each([
+    '如果撤回项目授权会怎样？','同事说：‘撤回项目授权。’','暂时不要撤销项目权限。',
+    '需要撤销项目权限吗？','假如现在取消项目编辑授权，后果怎样？','同事建议撤回项目权限。',
+    '示例：撤销项目权限。','> 撤销项目访问权限','请保留“收回项目授权”这句话。',
+  ])('does not execute quotations, hypothetical, negated or proposed withdrawals: %s', text => {
+    expect(requestsReadOnly(text)).toBe(false)
+  })
+
   it('accumulates distinct outputs and keeps independent minima without mutating earlier versions', () => {
     const before = structuredClone(original)
     const next = evolve(before,'提交摘要.html，附上一张截图')
@@ -77,6 +93,44 @@ describe.each(['json','sqlite'])('%s work order agreements', format => {
         store.session(workspace.id,delegation.sessionId),delegation.id,undefined,{text,reading}),
     }
   }
+
+  for (const entry of ['group','follow','legacy','edit']) it(`withdraws access on the last running turn without dispatch or replay via ${entry}`, ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const {workspaceId,sessionId,id,generation} = f.current()
+    const grant = (nonce:string) => f.store.setPermission(request(nonce),workspaceId,id,{permission:'full-access'})
+    grant('grant')
+    while (f.current().remainingTurns) expect(f.store.chargeGroupCall(workspaceId,sessionId,id)).toBeUndefined()
+    const revoke = (text='请立即撤销项目编辑权限，改期到明天。') => entry === 'group'
+      ? f.store.recordGroupSay(mutationKey(['owner'],{text,requestId:'withdraw'}),f.store.session(workspaceId,sessionId),id,undefined,{text})
+      : entry === 'follow' ? f.store.groupFollow('withdraw',text,workspaceId,id)
+      : entry === 'legacy' ? f.store.queueFollow('withdraw',text,workspaceId,id)
+      : f.store.startDialogueEdit(f.store.session(workspaceId,sessionId),mutationKey(['edit'],{text,requestId:'withdraw'}),
+        'initial','g-2',{sessionId,traceId:'branch',requestId:'withdraw',text,workOrderId:id})
+    const pending = f.store.pendingGroupStarts(sessionId)
+    const prior = f.active()
+    expect(() => revoke()).toThrow(/只读.*额度/)
+    f.restart()
+    expect(f.current()).toMatchObject({generation,permission:'read-only',remainingTurns:0})
+    expect(f.active()).toMatchObject({version:prior.version+1,criteria:prior.criteria,source:'access'})
+    expect(f.store.pendingGroupStarts(sessionId)).toEqual(pending)
+    grant('later')
+    expect(() => revoke()).toThrow(/只读.*额度/)
+    expect(() => revoke('取消项目授权')).toThrow(/另一项操作/)
+    expect(f.current().permission).toBe('full-access')
+  })
+
+  it('refuses stale results and external instructions before reserving a withdrawal receipt', ({onTestFinished}) => {
+    const f = fixture(onTestFinished)
+    const {workspaceId,sessionId,id} = f.current()
+    while (f.current().remainingTurns) expect(f.store.chargeGroupCall(workspaceId,sessionId,id)).toBeUndefined()
+    const previous = f.active()
+    const text = '撤回项目访问权限'
+    expect(() => f.store.groupFollow('received-other',text,workspaceId,id)).toThrow(/额度/)
+    expect(() => f.store.groupFollow('old',text,workspaceId,id,undefined,undefined,undefined,undefined,undefined,
+      {from:'unknown',mutation:request('old')})).toThrow(/成果已更新/)
+    expect(f.current().permission).toBe('ask')
+    expect(f.active()).toEqual(previous)
+  })
 
   it('inherits only untouched attachments and exposes the current terms on the order', ({onTestFinished}) => {
     const f = fixture(onTestFinished)

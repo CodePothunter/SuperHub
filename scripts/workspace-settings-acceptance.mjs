@@ -88,6 +88,7 @@ try {
   const deskView = await host.api(resource)
   assert.ok(deskView.admin.settings.brain && deskView.admin.staff.length)
   await assert.rejects(host.api('/settings?scope=stale-settings',{concurrency:6}),{status:409})
+  await assert.rejects(host.api('/settings?scope='+encodeURIComponent(scope),{reminders:{quietFrom:'25:00'},concurrency:6}),{status:400})
   assert.equal((await host.api(resource)).concurrency,deskView.concurrency)
   browser = await chromium.launch({headless:true,...process.env.CHIEF_CHROMIUM_PATH && {executablePath:process.env.CHIEF_CHROMIUM_PATH}})
   const desktop = await browser.newPage({viewport:{width:1440,height:900}, locale:'zh-CN', colorScheme:'light', reducedMotion:'reduce'})
@@ -299,7 +300,14 @@ try {
     await chooseSettingsSection(mobile,'时间与提醒')
     const time = mobile.getByLabel('时区',{exact:true})
     assert.equal(await time.inputValue(),before.timeZone)
-    const nextTime = {timeZone:width === 390 ? 'America/Toronto' : 'Asia/Shanghai',
+    const reminders={quietFrom:'21:00',quietUntil:'07:00',digestMinutes:width===390 ? 30 : 120,
+      dailyLimit:width===390 ? 0 : 4,urgentDuringQuiet:width===390}
+    await mobile.getByLabel('勿扰开始',{exact:true}).fill(reminders.quietFrom)
+    await mobile.getByLabel('勿扰结束',{exact:true}).fill(reminders.quietUntil)
+    await mobile.getByRole('combobox',{name:'非紧急提醒频次'}).selectOption(String(reminders.digestMinutes))
+    await mobile.getByLabel('每日非紧急推送上限',{exact:true}).fill(String(reminders.dailyLimit))
+    await mobile.getByRole('checkbox',{name:/勿扰期间仍提醒/}).setChecked(reminders.urgentDuringQuiet)
+    const nextTime = {timeZone:width === 390 ? 'America/Toronto' : 'Asia/Shanghai',reminders,
       notifyUrl:new URL('/settings-acceptance-push-' + width,host.mobileBase).href}
     await time.fill(nextTime.timeZone)
     const push = mobile.getByLabel('推送地址',{exact:true})
@@ -327,10 +335,11 @@ try {
       ])
       return {value:await projection.json(),restricted:restricted.map(r => r.status)}
     },{resource,scope})
-    const allowed = ['scope','timeZone','activeModel','concurrency','liaisonModel','liaisonReasoningEffort','liaisonTools','notifyUrl']
+    const allowed = ['scope','timeZone','activeModel','concurrency','liaisonModel','liaisonReasoningEffort','liaisonTools','notifyUrl','backgroundModels','reminders']
     assert.ok(Object.keys(access.value).every(key => allowed.includes(key)))
     assert.equal(access.value.scope,scope)
-    assert.deepEqual({timeZone:access.value.timeZone,notifyUrl:access.value.notifyUrl},nextTime)
+    assert.deepEqual(access.value.backgroundModels,before.backgroundModels)
+    assert.deepEqual({timeZone:access.value.timeZone,notifyUrl:access.value.notifyUrl,reminders:access.value.reminders},nextTime)
     assert.equal(access.value.concurrency,nextConcurrency)
     assert.deepEqual(access.restricted,[403,409,405,403,403,403])
     await mobile.goBack()

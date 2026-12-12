@@ -1,3 +1,4 @@
+import {PublicationSources,type ClaimSource} from './workspace-publication-sources.ts'
 import {claimEnvelope} from './workspace-claim-language.ts'
 import {canonicalFacts, evidenceSpans, sectionKey, type EvidenceSpan} from './workspace-evidence-context.ts'
 import type {EngagementDecision} from '../core/workspace-engagement.ts'
@@ -19,6 +20,7 @@ interface Attribution {
   sources?:readonly {seq:number;text:string;author?:string;speakerId?:string}[]
   settled?:number
   fileSeqs?:readonly number[]
+  proof?:ClaimSource[]
 }
 
 export function authorOf(value:string, attribution?:Attribution) {
@@ -97,10 +99,10 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   if (decision.resultEvidence?.length && !evidence) return ['终稿引用缺少本轮可核对的成果原句。']
   const output = evidenceSpans(text,true)
   const key = (s:EvidenceSpan) => claimKey(s,attribution)
-  const claims = new Map<string,Set<string>>()
+  const claims = new PublicationSources(output.map(key))
+  const proof:ClaimSource[]=[]
   // Being in the roster does not make a participant the author of every
   // statement in the batch. Only selected, live sources can supply a byline.
-  const authors = new Map<string,Set<string>>()
   const sources = new Map(attribution?.sources?.map(row=>[row.seq,row]))
   const identities = new Map<string,Set<string>>()
   for (const {author,speakerId} of sources.values()) if (author && speakerId) {
@@ -110,7 +112,7 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   const qualifiers = new Set<string>()
   const plain = new Set<string>()
   const verified = new Set(statements(evidence ?? '',attribution))
-  function include(value:string, restrict:boolean, seq?:number) {
+  function include(value:string, restrict:boolean, seq?:number,file?:number) {
     const author=seq === undefined ? undefined : sources.get(seq)?.author
     for (const span of evidenceSpans(value)) {
       if (span.inactive || span.qualifies) continue
@@ -121,15 +123,10 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
       const signedBy=authorOf(span.text,attribution)
       if (signedBy && signedBy!==author) continue
       const id=key(span)
-      if (author) {
-        if (!authors.has(id)) authors.set(id,new Set())
-        authors.get(id)!.add(author)
-      }
-      if (!claims.has(id)) claims.set(id,new Set())
+      const limits=span.limits.map(text=>key({...span,text}))
+      claims.add(id,{seq,file,author,limits})
       if (sectionKey(span.section)==='[]' && !span.limits.length) for (const part of parts) plain.add(part)
-      for (const limit of span.limits) {
-        const scopeKey=key({...span,text:limit})
-        claims.get(id)!.add(scopeKey)
+      for (const scopeKey of limits) {
         qualifiers.add(JSON.stringify([id,scopeKey]))
       }
     }
@@ -142,23 +139,28 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
     } else include(member,member.trim()!==text,attribution?.settled)
   }
   for (const [i,file] of files.entries()) {
-    include(publicationDocument(file),false,attribution?.fileSeqs?.[i])
+    include(publicationDocument(file),false,attribution?.fileSeqs?.[i],i+1)
   }
   let hasClaim=false
-  const unsupported=output.some(span=>{
+  const unsupported=output.some((span,index)=>{
     const id=key(span)
     const author=authorOf(span.text,attribution)
-    if (author && (!authors.get(id)?.has(author) || (identities.get(author)?.size ?? 0)>1)) return true
-    const limits=claims.get(id)
+    if (author && (identities.get(author)?.size ?? 0)>1) return true
     const part=statements(span.text,attribution).join('')
     if (span.inactive || !part) return true
     if (span.qualifies) return !qualifiers.has(JSON.stringify([key({...span,text:span.qualifies}),key(span)]))
-    if (limits) {
-      const attached=new Set(span.limits.map(text=>key({...span,text})))
-      if (![...limits].every(id=>attached.has(id))) return true
-      if (!cover.test(part)) hasClaim=true
+    const resolved=claims.resolve(id,author,new Set(span.limits.map(text=>key({...span,text}))))
+    if (resolved) {
+      if (!resolved.verified) return true
+      if (!cover.test(part)) {
+        hasClaim=true
+        for (const {seq,file} of resolved.choices) {
+          if (seq!==undefined && proof.length<96) proof.push({seq,file,statement:index+1})
+        }
+      }
       return false
     }
+    if (author) return true
     if (sectionKey(span.section)!=='[]') return true
     if (files.length && attachmentCover(part,member,files)) return false
     if (cover.test(part) && (files.length || !/报告|附件|文件/.test(part))) return false
@@ -171,5 +173,6 @@ export function publicationIssues(decision:EngagementDecision, evidence:string|u
   if (unsupported || !output.length || !files.length && !hasClaim) {
     return ['终稿正文与成员原句或归档文件不一致，请保留有效结论的对象、时期、数值及适用范围。']
   }
+  attribution?.proof?.push(...proof)
   return []
 }

@@ -15,6 +15,8 @@ export interface OrderResultNotice {
   version: string
   /** Monotone within one order and dialogue branch. Older reports remain immutable. */
   delivery?: number
+  /** Effective owner requirements when this delivery was published. Unknown for older deliveries. */
+  agreement?: import('./workspace-v2.ts').DeliveryAgreementView
   previous?: string
   supersededBy?: string
   canRevise?: true

@@ -4,6 +4,7 @@
  * 和第二大脑分开放：用户可能把第二大脑推到远端仓库，密码哈希、推送地址这类东西不能跟着走。
  * 所有字段都可以缺省；读到坏文件时按缺省处理并保留原文件改名备份，不让插件起不来。
  */
+import {validReminders,type ReminderPolicy} from '../core/reminder-policy.ts'
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -27,6 +28,7 @@ export interface Settings {
   concurrency: number
   /** 推送地址（POST JSON {text}）；没有时提醒只出现在作战台。 */
   notifyUrl?: string
+  reminders?: ReminderPolicy
   mobile: MobileSettings
   /**
    * 接口人会话与它绑定的第二大脑：换第二大脑时要换会话（会话的工作区不能改）。
@@ -78,6 +80,7 @@ function normalize(raw: unknown): Settings {
     ...typeof r.brain === 'string' && r.brain ? { brain: r.brain } : {},
     timeZone: zone,
     concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 6 ? conc : 2,
+    ...validReminders(r.reminders) && {reminders:r.reminders},
     ...typeof r.notifyUrl === 'string' && /^https?:\/\//.test(r.notifyUrl) ? { notifyUrl: r.notifyUrl } : {},
     mobile: {
       enabled: m.enabled === true,
@@ -125,6 +128,7 @@ export class SettingsStore {
   update(patch: SettingsPatch): Settings {
     const prev = this.value
     const merged: Record<string, unknown> = { ...prev, ...patch, mobile: { ...prev.mobile, ...patch.mobile } }
+    if (patch.reminders !== undefined && !validReminders(patch.reminders)) throw new Error('请检查勿扰时间、摘要频次和每日推送上限')
     if (patch.notifyUrl === '') delete merged.notifyUrl
     if (patch.liaisonModel === '') delete merged.liaisonModel
     if (patch.liaisonReasoningEffort === '') delete merged.liaisonReasoningEffort
@@ -196,7 +200,7 @@ export async function verifyPasswordAsync(password: string, stored: string | und
  * 手机密码入口（独立端口）能改的设置。接口人在对话里本来就能改这些；
  * 入口自身的开关、端口、密码和第二大脑目录只在电脑上的 DSH 里改。
  */
-export const REMOTE_SETTINGS_FIELDS: readonly string[] = ['timeZone', 'concurrency', 'notifyUrl', 'liaisonModel', 'liaisonReasoningEffort', 'backgroundModels']
+export const REMOTE_SETTINGS_FIELDS: readonly string[] = ['timeZone', 'concurrency', 'notifyUrl', 'reminders', 'liaisonModel', 'liaisonReasoningEffort', 'backgroundModels']
 
 /** 手机密码入口的 POST /settings：带了白名单外的字段就整单拒绝，返回原因；全部允许时返回 undefined。 */
 export function remoteSettingsRejection(body: Record<string, unknown>): string | undefined {
@@ -208,6 +212,7 @@ export function remoteSettingsRejection(body: Record<string, unknown>): string |
 export function publicSettings(s: Settings) {
   return {
     // 工具返回值须是无损 JSON：没设的项省略，不写成 undefined。
+    ...s.reminders && {reminders:s.reminders},
     ...s.brain ? { brain: s.brain } : {}, timeZone: s.timeZone, concurrency: s.concurrency, ...s.notifyUrl ? { notify: maskUrl(s.notifyUrl)! } : {},
     liaisonModel: s.liaisonModel ?? '', liaisonReasoningEffort: s.liaisonReasoningEffort ?? '',
     backgroundModels: s.backgroundModels ?? {},

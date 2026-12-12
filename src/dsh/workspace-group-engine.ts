@@ -14,6 +14,7 @@
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { guarantees } from '../core/workspace-plan.ts'
 import { redactSecrets } from '../core/redact.ts'
 import { DOCUMENT_MEDIA_GUIDE, GROUP_DOCUMENT_INPUT_GUIDE } from './workspace-document-prompt.ts'
 import type { ChatInputAttachment } from '../core/chat-attachments.ts'
@@ -101,7 +102,10 @@ export interface GroupEngineOptions {
    * 成员这一次被叫之前的最后核对（工单额度、工单是否还在办、幕僚资料令牌）：返回原因即不叫，账本记「没能答完」。
    * `member` 是现读的名册里的这位成员。
    */
-  admit?: (call: { callId: string; member: GroupRosterMember; workOrderId?: string; by: string; reason: GroupCallReason }) => string | undefined
+  admit?: (call: { requestId?:string; callId: string; member: GroupRosterMember; workOrderId?: string; by: string; reason: GroupCallReason }) => string | undefined
+  /** Independent delivery boundary after asynchronous preparation and actual runner receipt. */
+  mayDeliver?: (orderId:string,requestId:string)=>boolean
+  pickedUp?: (orderId:string,requestId:string,callId:string,by:string)=>void
   /** Check persisted calls before restoring running, queued or parked work. */
   recoveryRefusal?: (workOrderId?: string) => string | undefined
   /** 管理员派出的工单批次落地时先交宿主验收（`wake` 效果带 `held`，宿主之后发言或 `wakeNow`）。 */
@@ -680,6 +684,23 @@ export class GroupEngine {
     this.handle(s => s.forwardEngagementMember(request, line), true, true)
   }
 
+  /** Internal, explicit host replay. There is no scheduler policy or HTTP action enabling automatic dispatch. */
+  replayPlan(event: import('./workspace-plan-budget.ts').PlanEvent) {
+    let status = 'unavailable'
+    this.handle(s => {
+      if (event.type === 'reserve' || event.type === 'dispatch') {
+        const {current} = event
+        const member = this.options.roster().find(m => m.id === current.member)
+        event = {...event,current:{...event.current,available:!!member && event.current.available,
+          guarantees:member ? guarantees[member.kind] : []}}
+      }
+      const replay = s.replayPlan(event)
+      status = replay.status
+      return replay.effects
+    },true,true)
+    return status
+  }
+
   dispatchEngagement(request: string, members: string[], text: string, workOrderId?: string,
     handoff?: {original?: string; inputAttachments?: ChatInputAttachment[]; experienceRefs?: GroupLine['experienceRefs']; replyTo?: number; exactScope?: true; memoryRefs?: readonly MemoryRef[]}) {
     if (this.viewOnly) throw new Error(WORKSPACE_ARCHIVED)
@@ -941,6 +962,7 @@ export class GroupEngine {
     const task = [order?.task, purposeTask, newOwnerText ?? (trigger?.speakerId === OWNER_ID ? trigger.text : undefined)].filter(Boolean).join('\n')
     return access.selectExperience({ workspaceId: this.options.workspaceId,
       staffId: member.id === LIAISON_MEMBER_ID ? undefined : member.id, task, purposeTask,
+      ...order?.original && {recurringTask:order.original},
       ...member.kind !== 'dsh' && {domains: ['软件工程']} })
   }
 
@@ -1386,7 +1408,8 @@ export class GroupEngine {
       return
     }
     let refused: string | undefined
-    try { refused = this.options.admit?.({ callId: effect.callId, member, by: effect.by, reason: effect.reason, ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } }) }
+    const requestId = this.ledger.get(effect.triggerSeq)?.ref
+    try { refused = this.options.admit?.({ requestId, callId: effect.callId, member, by: effect.by, reason: effect.reason, ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } }) }
     catch (error) { refused = error instanceof Error ? error.message : String(error) }
     if (refused) { this.fail(effect.callId, refused); return }
     let group: GroupContext, experience: MemberCall['experience'], liaisonScope: LiaisonScope | undefined
@@ -1397,6 +1420,10 @@ export class GroupEngine {
     }
     catch (error) { this.fail(effect.callId, error instanceof Error ? error.message : String(error)); return }
     if (experience) this.callExperience.set(effect.callId,experience)
+    if (experience && effect.workOrderId) {
+      try { group.experience?.recordExperienceSelection?.(experience,group.groupId,effect.workOrderId,group.traceId) }
+      catch { /* Optional local observation must never block a call. */ }
+    }
     const memory = this.options.memory
     if (!memory) { this.launch(effect, member, runner, group, experience, liaisonScope); return }
     // 个人记忆：回合开始前异步准备一次（只给 DSH 成员；工单回合要 ④ 的开关开着），结果绑定到这一轮、这位接收者。
@@ -1512,10 +1539,19 @@ export class GroupEngine {
     const call: MemberCall = { callId: effect.callId, group, member, identity, prompt: initial.text, recap: authorizedOnly => authorizedOnly && ownerRecap ? ownerRecap.text : recap.text,
       ...initial.inputs, recapInputs: recap.inputs, ownerRecapInputs: ownerRecap?.inputs, experience,
       ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId }, ...memory && { memory } }
+    const requestId = called?.ref
+    if (requestId && effect.workOrderId && this.options.mayDeliver?.(effect.workOrderId,requestId) === false) {
+      this.fail(effect.callId,'资料交接已处理或授权已变更。')
+      return
+    }
     let delivered: Promise<void>
     try { delivered = runner.run(call, this.sink) }
     catch (error) { delivered = Promise.reject(error) }
     delivered.then(() => {
+      if (!this.disposed && requestId && effect.workOrderId) {
+        try { this.options.pickedUp?.(effect.workOrderId,requestId,effect.callId,member.name) }
+        catch { this.options.logger?.warn('接手回执保存失败，请在原工单核对。') }
+      }
       try { this.ledger.markSeen(member.id, upTo) } catch (error) { this.options.logger?.warn('群成员 %s 的已读没记下：%s', member.name, String(error)) }
     }, (error: unknown) => this.fail(effect.callId, `${member.name} 没收到：${error instanceof Error ? error.message : String(error)}`))
   }

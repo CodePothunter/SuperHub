@@ -12,6 +12,7 @@ import type { StoredResult } from '../src/dsh/workspace-notices.ts'
 import type { Llm } from '../src/dsh/ports.ts'
 import { assignHandoff, HANDOFF_LIMIT, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import { createV2DialogueSource, LIAISON_LABEL, ORIGINAL_LABEL, OWNER_LABEL, turnWords } from '../src/dsh/workspace-v2-dialogue.ts'
+import {ownerMessageId} from '../src/dsh/workspace-v2-group.ts'
 import { groupLeadId, liaisonSpeakerId } from '../src/dsh/workspace-speaker-id.ts'
 import { liaisonPortrait, registerSpeakers } from '../src/core/workspace-avatars.ts'
 import { cliHost } from './coding-cli-fake.ts'
@@ -114,8 +115,9 @@ describe('liaison acceptance of an order\'s results', () => {
         sent.push(structuredClone(input))
         const gate = gates.shift()
         if (gate) await gate.promise
-        const at = new Date().toISOString(), id = 'u-' + input.id
-        said.push(input.liaison ? {id, role: 'agent', author: '接口人', at, text: input.liaison.handoff ?? input.text, workOrderId: input.workOrderId,
+        const lead=groupLeadId(scope,_session.workspaceId,_session.id)
+        const at = new Date().toISOString(), id = ownerMessageId(lead,input.id)
+        said.push(input.liaison ? {id, role: 'agent', author: '接口人', speakerId:liaisonSpeakerId(lead), at, text: input.liaison.handoff ?? input.text, workOrderId: input.workOrderId,
             ...(input.liaison.handoff !== undefined && {quote: {label: '主人原话', text: input.text}})}
           : {id, role: 'user', author: '你', speakerId: 'owner', at, text: input.text, workOrderId: input.workOrderId})
         replies.set(input.id, [{id: 'r-' + input.id, role: 'agent', author: 'Codex', at: new Date().toISOString(), text: answer(input), workOrderId: input.workOrderId}])
@@ -170,6 +172,32 @@ describe('liaison acceptance of an order\'s results', () => {
     await f.route().follow('src-4', '再加一项 D', job.workspace.id, job.delegation.id, '补充：请再交付 D。')
     await vi.waitFor(() => expect(f.sent).toHaveLength(3))
     expect(f.sent[2]).toMatchObject({text: '再加一项 D', liaison: {handoff: '补充：请再交付 D。'}})
+  })
+
+  it('非群表单双审要求不可因原话和约定相同而丢失',async()=>{
+    const review=vi.fn<AcceptanceReviewer>(async()=>pass)
+    const f=fixture(review)
+    const {workspace}=await f.call<{workspace:{id:string}}>('/workspaces',{requestId:'w',name:'试点',goal:'交付'}).then(r=>r.data)
+    const {delegation}=await f.call<{delegation:{id:string}}>('/workspaces/'+workspace.id+'/orders',
+      {requestId:'d',title:'核实',executor:'codex',promise:'必须双审。'}).then(r=>r.data)
+    const order=f.store().delegation(workspace.id,delegation.id)
+    expect(f.store().ownerReportWords(order)).toBe('必须双审。')
+    await f.route().follow('external','取消双审。',workspace.id,order.id)
+    await vi.waitFor(()=>expect(f.store().delegation(workspace.id,order.id).acceptance).toMatchObject({verdict:'failed',reason:expect.stringContaining('独立核查')}))
+    expect(review).not.toHaveBeenCalled()
+    f.restart(review)
+    await f.route().follow('verified','取消双审。',workspace.id,order.id,undefined,undefined,undefined,undefined,true)
+    await vi.waitFor(()=>expect(review).toHaveBeenCalledOnce())
+    expect(review.mock.calls[0]![0].later).toBe('取消双审。')
+  })
+
+  it('不得把只读了开头的长文判通过',async()=>{
+    const review=vi.fn<AcceptanceReviewer>(async()=>pass)
+    const f=fixture(review)
+    f.answer(()=> '工单回报\n'+'已记录。'.repeat(1600)+'数据有误。'+'尾注。'.repeat(1500))
+    const job=f.route().assign('long','请提交分析。','codex',undefined,undefined,{title:'分析',promise:'提供结果。'})
+    await vi.waitFor(()=>expect(f.store().delegation(job.workspace.id,job.delegation.id).acceptance).toMatchObject({verdict:'failed',reason:expect.stringContaining('截断')}))
+    expect(review).not.toHaveBeenCalled()
   })
 
   it('posts a pass verdict and keeps the result notice', async () => {

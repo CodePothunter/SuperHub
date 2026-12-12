@@ -57,6 +57,7 @@ export interface GroupHostOptions {
 
 /** What the routes add: budget and staff checks before a call, acceptance after a batch, order status after a change. */
 export interface GroupHostHandlers {
+  pickedUp?: GroupEngineOptions['pickedUp']
   admit?: (session: V2Session, call: Parameters<NonNullable<GroupEngineOptions['admit']>>[0]) => string | undefined
   onEffects?: (session: V2Session, effects: readonly GroupEffect[], engine: GroupEngine) => void
   onChange?: (session: V2Session, engine: GroupEngine) => void
@@ -91,11 +92,16 @@ export class WorkspaceGroupHost {
   /** Set once by the routes before the first engine starts. */
   attach(handlers: GroupHostHandlers) { this.handlers = handlers }
 
-  /** The group's record directory and its SuperHub working directory (created when missing). */
-  paths(session: Pick<V2Session, 'id' | 'workspaceId'>, traceId = INITIAL_WORKSPACE_TRACE): { dir: string; work: string } {
+  private groupLocation(session: Pick<V2Session, 'id' | 'workspaceId'>, traceId: string) {
     const area = dialogueKey(this.options.scope, session.workspaceId), room = dialogueKey(area, session.id)
     const records = ['ops', 'superhub-v2-dialogues', area, room]
     if (traceId !== INITIAL_WORKSPACE_TRACE) records.push('traces', dialogueKey(traceId))
+    return {area,room,records}
+  }
+
+  /** The group's record directory and its SuperHub working directory (created when missing). */
+  paths(session: Pick<V2Session, 'id' | 'workspaceId'>, traceId = INITIAL_WORKSPACE_TRACE): { dir: string; work: string } {
+    const {area,room,records} = this.groupLocation(session,traceId)
     const dir = scopedDirectory(this.options.root, records)
     const work = scopedDirectory(this.options.root, ['work', 'superhub-v2', area, room])
     // DSH discovers project instructions from cwd up to the nearest .git marker: stop it inside the group's directory.
@@ -104,13 +110,20 @@ export class WorkspaceGroupHost {
   }
 
   /** A child reads the exact inherited prefix from the parent and owns all newly appended lines. */
-  lines(session: Pick<V2Session, 'id' | 'workspaceId'>, traceId?: string): GroupLine[] {
+  lines(session: Pick<V2Session, 'id' | 'workspaceId'>, traceId?: string, readOnly = false): GroupLine[] {
     const state = this.options.store.traceState(session)
     const rows = (id: string): GroupLine[] => {
       const trace = state.traces.find(trace => trace.id === id)
       if (!trace) throw new Error('这场会话没有这个历史版本')
       const prefix = trace.parentId && trace.beforeSeq !== undefined ? rows(trace.parentId).filter(line => line.seq < trace.beforeSeq!) : []
-      return [...prefix, ...readGroupLedger(join(this.paths(session, id).dir, GROUP_LEDGER_FILE))]
+      if (!readOnly) return [...prefix, ...readGroupLedger(join(this.paths(session, id).dir, GROUP_LEDGER_FILE))]
+      let dir = this.options.root
+      for (const part of this.groupLocation(session,id).records) {
+        dir = join(dir,part)
+        if (!existsSync(dir)) return prefix
+        if (!lstatSync(dir).isDirectory()) throw new Error('会话目录已改变，无法核对来源。')
+      }
+      return [...prefix,...readGroupLedger(join(dir,GROUP_LEDGER_FILE))]
     }
     return rows(traceId ?? state.active)
   }
@@ -245,6 +258,12 @@ export class WorkspaceGroupHost {
       ...this.options.approvals && { approvals: this.options.approvals },
       onEffects: effects => { if (canStart()) this.handlers.onEffects?.(current(), effects, engine) },
       onChange: () => { if (canStart()) this.handlers.onChange?.(current(), engine) },
+      mayDeliver: (orderId,requestId)=>{
+        if (!requestId.startsWith('follow-')) return true
+        try { return canStart() && this.options.store.mayTakeWait(this.options.store.delegation(workspaceId,orderId),requestId) }
+        catch { return false }
+      },
+      pickedUp: (...args)=>{if (canStart()) this.handlers.pickedUp?.(...args)},
       admit: call => canStart() ? this.handlers.admit?.(current(), call) : '对话版本已更新',
       engage: (orderId, memberId) => this.handlers.engage?.(current(), orderId, memberId),
       checkOwnerQuestions: this.handlers.checkOwnerQuestions,

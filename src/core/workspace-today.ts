@@ -3,7 +3,9 @@ import type {OrderResultNotice} from './workspace-notices.ts'
 import type {V2PendingApproval, V2Delegation} from './workspace-v2.ts'
 
 type Place = {workspaceId:string; workspaceName:string; orderId:string; orderTitle:string}
-export type TodayOrder = Place & {sessionId:string; traceId:string; status:V2Delegation['status']; reason?:string; paused?:boolean; moreReports?:boolean}
+export type TodayOrder = Place & {sessionId:string; traceId:string; status:V2Delegation['status']; reason?:string; paused?:boolean; moreReports?:boolean
+  disposition?:TodayDisposition; progressCount?:number; checkAt?:string; responsible?:string
+}
 export type TodayReport = OrderResultNotice & {preview?:string; incomplete?:true}
 export interface TodayView {scope:string; orders:TodayOrder[]; items:TodayReport[]; nextOffset?:number}
 type Approval = V2PendingApproval & {workspaceName:string; sessionTitle:string; orderTitle?:string; memberName?:string}
@@ -11,19 +13,43 @@ type Acceptance = Place & {at:string; gaps:string[]}
 export interface TodayItem {
   key:string; workspaceId:string; workspaceName:string; title:string; orderId?:string; order?:TodayOrder
   questions:OwnerAction[]; approvals:Approval[]; acceptance?:Acceptance; results:TodayReport[]; latest?:TodayReport
-  category:'decide'|'attention'|'result'|'active'
+  category:TodayDisposition['category']; explanation:string
 }
 
+export interface TodayDisposition {
+  category:'decide'|'attention'|'review'|'result'|'active'
+  explanation:string
+}
+
+/** Read-only projection. An open decision is independent of delivery and reading receipts. */
+export function classifyToday(order:TodayOrder | undefined, latest:Pick<TodayReport,'kind'|'incomplete'> | undefined,
+  approval:boolean, question:boolean, acceptance:boolean, now=Date.now()):TodayDisposition {
+  if (approval) return {category:'decide',explanation:'每项授权只对所列操作生效。到期未批准，该操作不会执行。'}
+  if (question) return {category:'decide',explanation:'需要你答复后才能继续这一项。查看问题不会代替答复。'}
+  if (order?.paused) return {category:'attention',explanation:'工单已暂停。恢复前团队不会继续执行。'}
+  if (acceptance) return {category:'review',explanation:'核查仍有缺口，请在工单里决定下一步。'}
+  if (latest?.incomplete) return {category:'attention',explanation:'本次回报不完整，请查看缺口。'}
+  if (latest?.kind==='report') return {category:'review',explanation:'查看成果后可要求修改或收单。已读不会自动收单。'}
+  if (order?.checkAt && !(Date.parse(order.checkAt)>now)) {
+    return {category:'attention',explanation:'已到约定的检查时间，请查看资料是否到达和下一步安排。'}
+  }
+  if (order?.checkAt) return {category:'active',explanation:'团队负责继续跟进，暂时无需答复。'}
+  if (order?.status==='waiting' && order.reason) return {category:'attention',explanation:'工作暂未继续，请查看等待原因。'}
+  if (latest) return {category:'result',explanation:latest.kind==='weekly' ? '周报供你了解近况。' : '这是阶段回报，尚未完成整单。'}
+  return {category:'active',explanation:'团队可按现有约定推进，暂无待你处理的事项。'}
+}
+
+const compareId = (a:string,b:string) => a < b ? -1 : a > b ? 1 : 0
 // Compare instants, not the API's representation of the local time zone.
-function byDeadline(a:Approval, b:Approval, now:number) {
-  const when = (row:Approval) => {
+export function byDeadline(a:V2PendingApproval, b:V2PendingApproval, now:number) {
+  const when = (row:V2PendingApproval) => {
     const time = Date.parse(row.expiresAt)
     return Number.isFinite(time) ? time : Infinity
   }
   // A stale poll can still contain expired rows. Keep the live controls first.
   const left = when(a), right = when(b)
   const stale = (time:number) => Number(time <= now || !Number.isFinite(time))
-  return stale(left) - stale(right) || left - right || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  return stale(left) - stale(right) || left - right || compareId(a.id,b.id)
 }
 
 /** One UI identity per active order. Keep action IDs separate even if text and author are identical. */
@@ -37,7 +63,7 @@ export function todayItems(view:TodayView, questions:readonly OwnerAction[], app
     let item = items.get(id)
     if (!item) {
       item = {key:id, workspaceId,workspaceName,orderId,order,title:order?.orderTitle ?? title,
-        category:'active',questions:[],approvals:[],results:[]}
+        category:'active',explanation:'',questions:[],approvals:[],results:[]}
       items.set(id,item)
     }
     return item
@@ -58,22 +84,23 @@ export function todayItems(view:TodayView, questions:readonly OwnerAction[], app
     item.results.push(report)
     const latest = item.latest
     if (!latest || (report.delivery ?? 0) > (latest.delivery ?? 0) ||
-      report.delivery === latest.delivery && report.at > latest.at) item.latest = report
+      (report.delivery ?? 0) === (latest.delivery ?? 0) && (report.at > latest.at || report.at===latest.at && report.id < latest.id)) item.latest = report
   }
   for (const order of view.orders) get(order.workspaceId,order.workspaceName,order.orderId,order.orderTitle,'')
   return [...items.values()].filter(item => {
     const {questions, approvals, acceptance, order, latest} = item
     approvals.sort((a,b) => byDeadline(a,b,now))
-    if (questions.length || approvals.length || acceptance) item.category = 'decide'
-    else if (order?.paused || latest?.incomplete || order?.status === 'waiting' && !latest && order.reason) item.category = 'attention'
-    else if (item.results.some(row => !row.read)) item.category = 'result'
-    else if (!order || order.status === 'waiting' && latest) return false
+    questions.sort((a,b)=>compareId(a.id,b.id))
+    if (!approvals.length && !questions.length && !acceptance && !order && !item.results.some(row=>!row.read)) return false
+    // Action lists refresh independently. Never resurrect a button from a stale page snapshot.
+    Object.assign(item,classifyToday(order,latest,!!approvals.length,!!questions.length,!!acceptance,now))
     return true
   }).sort((a,b) => {
     const first = a.approvals[0], second = b.approvals[0]
     if (first && second) return byDeadline(first,second,now)
-    // Untimed cards keep their existing order within each section.
-    return first ? -1 : second ? 1 : 0
+    if (first || second) return first ? -1 : 1
+    return (Date.parse(a.order?.checkAt ?? '') || Infinity) - (Date.parse(b.order?.checkAt ?? '') || Infinity)
+      || compareId(a.key,b.key)
   })
 }
 

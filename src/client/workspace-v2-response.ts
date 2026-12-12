@@ -33,8 +33,19 @@ function workspace(value: unknown): value is V2Workspace {
 export function workDirectory(value: unknown): value is V2WorkDirectory {
   return record(value) && Object.hasOwn(DIRECTORY_SOURCE_LABEL, String(value.source)) && optionalText(value.path)
 }
+function agreement(value:unknown) {
+  if (value===undefined) return true
+  if (!record(value) || !Number.isSafeInteger(value.version) || !Number.isSafeInteger(value.minFiles)
+    || !Number.isSafeInteger(value.images) || !Array.isArray(value.names) || !value.names.every(s=>typeof s==='string')) return false
+  const c=value.comparison
+  return c===undefined || record(c) && Array.isArray(c.subjects) && c.subjects.every(row=>record(row) && strings(row,'name','id')) &&
+    Number.isSafeInteger(c.perSubject) && record(c.sources) && Object.values(c.sources).every(row=>record(row) && Number.isSafeInteger(row.version)) &&
+    record(c.pending) && Object.values(c.pending).every(s=>typeof s==='string') && optionalText(c.focus) &&
+    (c.deadline===undefined || record(c.deadline) && strings(c.deadline,'due','local','timeZone','at'))
+}
+
 function delegation(value: unknown): value is V2Delegation {
-  return record(value) && strings(value, 'id', 'workspaceId', 'title', 'owner', 'promise', 'boundary', 'createdAt') && optionalText(value.nextCheckAt)
+  return record(value) && strings(value, 'id', 'workspaceId', 'title', 'owner', 'promise', 'boundary', 'createdAt') && optionalText(value.nextCheckAt) && agreement(value.agreement)
     && typeof value.status === 'string' && ['accepted', 'active', 'waiting', 'closed', 'done'].includes(value.status)
     && optionalText(value.completedAt) && optionalText(value.completedFrom) && optionalText(value.sessionDeletedAt)
     && (value.deletedHistorySessions === undefined || Array.isArray(value.deletedHistorySessions)
@@ -241,6 +252,12 @@ export function isApprovalList(value: Scoped): value is Scoped & {approvals: App
       && strings(row, 'workspaceId', 'workspaceName', 'orderId', 'orderTitle', 'at') && Array.isArray(row.gaps) && row.gaps.every(gap => typeof gap === 'string')))
 }
 
+export function isAgreementSource(value:unknown,resource:string):value is Scoped & {version:number;quotes:Record<string,string>} {
+  return record(value) && typeof value.scope==='string' && typeof value.workspaceId==='string' && typeof value.orderId==='string'
+    && sameOrderPath(resource,value.workspaceId,value.orderId,'/agreement') && Number.isSafeInteger(value.version)
+    && record(value.quotes) && Object.values(value.quotes).every(s=>typeof s==='string')
+}
+
 export function isOrderOriginal(value: unknown, resource: string): value is Scoped & {workspaceId:string;orderId:string;original:V2OrderOriginal} {
   return record(value) && typeof value.scope === 'string' && typeof value.workspaceId === 'string' && typeof value.orderId === 'string'
     && sameOrderPath(resource,value.workspaceId,value.orderId,'/original') && record(value.original)
@@ -251,14 +268,19 @@ export function isFollowupView(value: unknown, resource: string): value is Follo
   if (!record(value) || typeof value.scope !== 'string' || typeof value.workspaceId !== 'string' || typeof value.orderId !== 'string'
     || !sameOrderPath(resource, value.workspaceId, value.orderId, '/followup')
     || typeof value.timeZone !== 'string' || !value.timeZone || typeof value.currentWeek !== 'string') return false
-  const source = (row: unknown) => record(row) && (row.kind === 'session' || row.kind === 'liaison' || row.kind === 'connector') && strings(row, 'sessionId', 'messageId', 'author', 'at')
+  const source = (row: unknown) => record(row) && (row.kind === 'session' || row.kind === 'liaison' || row.kind === 'connector' || row.kind === 'manual') && strings(row, 'sessionId', 'messageId', 'author', 'at')
     && optionalText(row.sessionDeletedAt) && optionalText(row.traceId) && optionalText(row.tool)
   const { commitments, reports, schedule } = value
-  return optionalText(value.sessionDeletedAt) && Array.isArray(commitments) && commitments.every(row => record(row) && strings(row, 'id', 'kind', 'quote', 'dueState')
+  const tracking = (row:unknown)=>row===undefined || record(row) && strings(row,'owner','zone','checkAt','traceId') &&
+    Number.isSafeInteger(row.version) && optionalText(row.ownerDeadline) && optionalText(row.requiredAttachment) &&
+    (row.arrival===undefined || record(row.arrival) && strings(row.arrival,'observedAt','requestId','action') &&
+      optionalText(row.arrival.queuedAt) && optionalText(row.arrival.acceptedAt) && optionalText(row.arrival.acceptedBy))
+  return (value.nextAction===undefined || record(value.nextAction) && strings(value.nextAction,'owner','text') && optionalText(value.nextAction.checkAt)) &&
+    optionalText(value.sessionDeletedAt) && Array.isArray(commitments) && commitments.every(row => record(row) && strings(row, 'id', 'kind', 'quote', 'dueState')
     && ['mine', 'theirs', 'request'].includes(String(row.kind))
     && ['unscheduled', 'upcoming', 'today', 'overdue', 'resolved'].includes(String(row.dueState))
     && typeof row.resolved === 'boolean' && optionalText(row.person) && optionalText(row.dueAt)
-    && source(row.source) && (row.condition === undefined || record(row.condition) && strings(row.condition,'grant','item','material')
+    && source(row.source) && (row.condition === undefined || record(row.condition) && strings(row.condition,'grant','item','material') && tracking(row.condition.tracking)
       && Array.isArray(row.condition.history) && row.condition.history.every(change => record(change) && strings(change,'event','quote') && optionalText(change.dueAt) && source(change.source))))
     && (schedule === null || record(schedule) && typeof schedule.enabled === 'boolean'
       && typeof schedule.weekday === 'number' && Number.isInteger(schedule.weekday) && schedule.weekday >= 0 && schedule.weekday <= 6
@@ -282,7 +304,7 @@ export function isResultNotice(value: unknown): value is OrderResultNotice {
     typeof row.orderTitle === 'string' && typeof row.at === 'string' && typeof row.version === 'string' && typeof row.read === 'boolean' &&
     ['report','partial','weekly'].includes(row.kind ?? '') && Array.isArray(row.attachments) && (row.orderDone === undefined || row.orderDone === true) &&
     (row.delivery === undefined || Number.isSafeInteger(row.delivery) && row.delivery > 0) &&
-    (row.canRevise === undefined || row.canRevise === true) &&
+    agreement(row.agreement) && (row.canRevise === undefined || row.canRevise === true) &&
     [row.previous, row.supersededBy, row.traceId, row.orderDeletedAt, row.sessionDeletedAt].every(value => value === undefined || typeof value === 'string') &&
     row.attachments.every(ref => !!ref && typeof ref.id === 'string' && typeof ref.label === 'string' && typeof ref.version === 'string')
 }

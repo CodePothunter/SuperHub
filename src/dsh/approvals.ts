@@ -1,3 +1,4 @@
+import {approvalReminder} from '../core/reminder-policy.ts'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { CommandApprovalDetail, CommandApprovalStatus } from '../core/model.ts'
@@ -63,13 +64,9 @@ export function approvalEnding(status: 'expired' | 'rejected', command: string, 
     : `命令审批被主人拒绝：${commandSummary(command)}（${minuteOf(requestedAt)} 申请）`
 }
 
-/** Reminder for the liaison chat and push. `until` is the owner's local expiry time (HH:MM). */
-export function approvalNotice(row: PendingCommand, until?: string): { key: string; text: string } {
-  return {
-    key: `approval:${row.ticket}:${row.id}`,
-    text: `命令待审批：${row.staff}在「${row.title}」（${row.ticket}）申请运行 ${commandSummary(row.command, 120)}。`
-      + `${until ? `${until} 前` : ''}未处理会过期，工单将转为受阻，可重试。`,
-  }
+export function approvalNotice(row: Pick<PendingCommand,'id'|'ticket'|'workspace'|'expiresAt'>): { key: string; text: string } {
+  const key = (row.workspace ? 'workspace-approval:' : 'approval:') + row.ticket + ':' + row.id
+  return {key, text:approvalReminder(key,row.expiresAt)!}
 }
 
 export interface CommandApprovalOptions {
@@ -86,7 +83,7 @@ export function commandApprovals(ctx: HostContext, target: (agentId: string) => 
   const timeoutMinutes = approvalTimeoutMinutes(options.timeoutMinutes)
   const executing = new Map<string, Command>()
   const managed = new WeakSet<Agent>()
-  const pending = new Map<string, { view: PendingCommand; finish(outcome: ApprovalOutcome): boolean }>()
+  const pending = new Map<string, { view: PendingCommand; valid(): boolean; finish(outcome: ApprovalOutcome): boolean }>()
   const key = (agentId: string, callId: string) => JSON.stringify([agentId, callId])
   let disposed = false
 
@@ -97,19 +94,22 @@ export function commandApprovals(ctx: HostContext, target: (agentId: string) => 
     const id = requestId && !pending.has(requestId) ? requestId : randomUUID()
     const requested = new Date()
     const abort = () => finish('cancelled')
+    const valid = () => {
+      try { return !disposed && !signal.aborted && isLive() }
+      catch { return false }
+    }
     function finish(outcome: ApprovalOutcome) {
       if (!pending.delete(id)) return false
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
-      let live = false
-      try { live = !disposed && !signal.aborted && isLive() } catch { /* the scoped session no longer exists */ }
+      const live = valid() && (outcome === 'unavailable' || Date.now() < Date.parse(row.expiresAt!))
       settle(live ? outcome : 'cancelled')
       return live
     }
     const windowMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) ? Math.max(0, Math.min(timeoutMs, timeoutMinutes * 60_000)) : timeoutMinutes * 60_000
     const timeout = setTimeout(() => finish('unavailable'), windowMs).unref()
     const row: PendingCommand = { ...view, id, requestedAt: requested.toISOString(), expiresAt: new Date(requested.getTime() + windowMs).toISOString() }
-    pending.set(id, { view: row, finish })
+    pending.set(id, { view: row, finish, valid })
     signal.addEventListener('abort', abort, { once: true })
     try { options.onRequest?.(structuredClone(row)) } catch (error) { ctx.logger.warn('命令审批提醒没有登记：%s', String(error)) }
     return promise
@@ -174,7 +174,15 @@ export function commandApprovals(ctx: HostContext, target: (agentId: string) => 
   return {
     request,
     timeoutMinutes,
-    list: () => [...pending.values()].map(({ view }) => view),
+    list: () => [...pending.values()].flatMap(({view,valid,finish}) => {
+      // A retired workspace request must disappear from both the gate and
+      // queued reminders. Cancel the old wait, never consent on its behalf.
+      if (view.workspace && (!valid() || Date.now() >= Date.parse(view.expiresAt!))) {
+        finish('cancelled')
+        return []
+      }
+      return [view]
+    }),
     decide(id: string, allow: boolean) {
       const row = pending.get(id)
       return row?.finish(allow ? 'allowed-once' : 'rejected') ?? false

@@ -1,4 +1,5 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps } from 'react'
+import {defaultReminders,digestChoices,validReminders,type ReminderPolicy} from '../core/reminder-policy.ts'
 import { api, ApiError, type SettingsView } from './api.ts'
 import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, MODEL_TIER_LABEL, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
@@ -16,7 +17,7 @@ import { executorName, Issue, V2Icon } from './workspace-v2-elements.tsx'
 
 type StaffEntry = {id:string; name:string; executor:string; brief:string}
 /** 主人在任一入口（DSH 或手机密码入口）都能看和改的设置，对应服务端的 REMOTE_SETTINGS_FIELDS 与诊断。 */
-type Editable = Pick<SettingsView,'timeZone'|'concurrency'|'notifyUrl'|'liaisonModel'|'liaisonReasoningEffort'|'backgroundModels'|'liaisonTools'>
+type Editable = Pick<SettingsView,'timeZone'|'concurrency'|'notifyUrl'|'reminders'|'liaisonModel'|'liaisonReasoningEffort'|'backgroundModels'|'liaisonTools'>
 interface SettingsPage extends Scoped, Editable {
   activeModel?:string
   /** 入口自身（手机访问端口、密码）和主机目录：只在电脑上的 DSH 里给。 */
@@ -37,7 +38,7 @@ function isEditableSettings(value: Record<string,unknown>): value is Record<stri
   return typeof value.timeZone === 'string' && !!value.timeZone &&
     typeof value.concurrency === 'number' && Number.isInteger(value.concurrency) && value.concurrency >= 1 && value.concurrency <= 6 &&
     optionalTexts(value, ['notifyUrl','liaisonModel','liaisonReasoningEffort']) && validTools(value.liaisonTools) &&
-    validRoles(value.backgroundModels)
+    (value.reminders===undefined || validReminders(value.reminders)) && validRoles(value.backgroundModels)
 }
 function isHostSettings(value: unknown): value is SettingsView {
   if (!object(value) || !isEditableSettings(value)) return false
@@ -58,7 +59,7 @@ export function isWorkspaceSettings(value: unknown): value is SettingsPage {
 
 type SettingsChange =
   | {name:'team'; data:Partial<Pick<Editable,'liaisonModel'|'liaisonReasoningEffort'|'concurrency'>> & {backgroundModels?:RoleChanges}}
-  | {name:'time'; data:Partial<Pick<Editable,'timeZone'|'notifyUrl'>>}
+  | {name:'time'; data:Partial<Pick<Editable,'timeZone'|'notifyUrl'|'reminders'>>}
   | {name:'mobile'; data:{mobile:Partial<Pick<SettingsView['mobile'],'port'|'enabled'>>}}
   | {name:'password'; data:{password:string}}
   | {name:'brain'; data:{dir:string}}
@@ -82,8 +83,8 @@ function settingsAfterSave(page:SettingsPage, change:Exclude<SettingsChange,{nam
     if (isHostSettings(receipt)) settings = receipt
     else if (change.name === 'mobile') settings.mobile = {...settings.mobile,...change.data.mobile}
     else if (change.name === 'password') settings.mobile = {...settings.mobile,hasPassword:true}
-    const {timeZone,concurrency,notifyUrl,liaisonModel,liaisonReasoningEffort,backgroundModels,liaisonTools} = settings
-    next = {...next,timeZone,concurrency,notifyUrl,liaisonModel:liaisonModel ?? '',
+    const {timeZone,concurrency,notifyUrl,reminders,liaisonModel,liaisonReasoningEffort,backgroundModels,liaisonTools} = settings
+    next = {...next,timeZone,concurrency,notifyUrl,reminders,liaisonModel:liaisonModel ?? '',
       liaisonReasoningEffort:liaisonReasoningEffort ?? '',backgroundModels:backgroundModelsOf(backgroundModels),liaisonTools,admin:{...admin,settings}}
   }
   return next.liaisonModel === page.liaisonModel ? next : {...next,activeModel:undefined}
@@ -396,16 +397,24 @@ function StaffCard({ staff, open }: { staff?:StaffEntry[]; open:()=>void }) {
   </div>
 }
 
+const sameReminders=(a:ReminderPolicy,b:ReminderPolicy)=>
+  a.quietFrom===b.quietFrom && a.quietUntil===b.quietUntil && a.urgentDuringQuiet===b.urgentDuringQuiet &&
+  a.digestMinutes===b.digestMinutes && a.dailyLimit===b.dailyLimit
+
 function TimeSettings({ settings, active, save, state, openSchedules }: {
   settings:Editable; active:boolean; save:Save; state:DraftState; openSchedules:()=>void
 }) {
   const form = useId()
   const [zone,setZone,resetZone] = useSettingsField(settings.timeZone,equalText)
   const [url,setUrl,resetUrl] = useSettingsField(settings.notifyUrl ?? '',equalText)
+  const saved=settings.reminders ?? defaultReminders
+  const [reminders,setReminders,resetReminders]=useSettingsField(saved,sameReminders)
+  const change=(value:Partial<ReminderPolicy>)=>setReminders({...reminders,...value})
   const timeZone = zone.trim(), notifyUrl = url.trim()
   const changes = {
     ...(timeZone !== settings.timeZone && {timeZone}),
     ...(notifyUrl !== (settings.notifyUrl ?? '') && {notifyUrl}),
+    ...!sameReminders(saved,reminders) && {reminders},
   }
   const dirty = Object.keys(changes).length > 0
   return <>
@@ -415,6 +424,7 @@ function TimeSettings({ settings, active, save, state, openSchedules }: {
         if (dirty) void save({name:'time',data:changes},'时间与提醒已保存。',() => {
           resetZone()
           resetUrl()
+          resetReminders()
         })
       }}>
         <CardHeading icon="clock" title="工作区时区" description="日历和定时安排按这里的时区显示。"/>
@@ -422,6 +432,34 @@ function TimeSettings({ settings, active, save, state, openSchedules }: {
           <input id="v2-settings-zone" name="timeZone" required value={zone} onChange={event => setZone(event.target.value)}
             readOnly={state.saving} spellCheck={false} autoCapitalize="none" aria-describedby="v2-settings-zone-hint"/>
           <small id="v2-settings-zone-hint">IANA 时区，例如 Asia/Shanghai 或 Etc/UTC。</small>
+        </div>
+        <div className="v2-settings-rule">
+          <strong>外部推送</strong>
+          <p>仅影响已配置的推送渠道。首页始终保留有效待办，静音不会批准或关闭任何事项。</p>
+          <div className="v2-settings-fields">
+            <label className="v2-settings-field">勿扰开始
+              <input type="time" required readOnly={state.saving} value={reminders.quietFrom}
+                onChange={e=>change({quietFrom:e.target.value})}/>
+            </label>
+            <label className="v2-settings-field">勿扰结束
+              <input type="time" required readOnly={state.saving} value={reminders.quietUntil}
+                onChange={e=>change({quietUntil:e.target.value})}/>
+            </label>
+          </div>
+          <small>按上方时区，可跨午夜。起止相同表示关闭勿扰。</small>
+          <label className="v2-settings-field">非紧急提醒频次
+            <select value={reminders.digestMinutes} disabled={state.saving} onChange={e=>change({digestMinutes:Number(e.target.value)})}>
+              {digestChoices.map(n=><option key={n} value={n}>{n===0?'及时推送':n<60?'每 '+n+' 分钟汇总':'每 '+n/60+' 小时汇总'}</option>)}
+            </select>
+          </label>
+          <label className="v2-settings-field">每日非紧急推送上限
+            <input type="number" min="0" max="100" step="1" placeholder="不限" value={reminders.dailyLimit ?? ''} readOnly={state.saving}
+              onChange={e=>change({dailyLimit:e.target.value==='' ? null : Number(e.target.value)})}/>
+          </label>
+          <small>按推送次数计算。留空不限，填 0 暂停非紧急推送。次日再检查未处理事项。</small>
+          <label><input type="checkbox" checked={reminders.urgentDuringQuiet} disabled={state.saving}
+            onChange={e=>change({urgentDuringQuiet:e.target.checked})}/> 勿扰期间仍提醒 15 分钟内到期的审批</label>
+          <small>这些审批不计入摘要和每日上限。过期或已处理后不再补推。</small>
         </div>
         <details className="v2-settings-rule v2-settings-fold" open={!!settings.notifyUrl || undefined}
           onInvalidCapture={event => { event.currentTarget.open = true }}>

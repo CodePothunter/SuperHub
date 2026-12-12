@@ -33,10 +33,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.25.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.25/SuperHub-0.8.25.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.25)
+从发布页下载 [SuperHub-0.8.26.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.26/SuperHub-0.8.26.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.26)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.25.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.26.tgz
 dsh web
 ```
 
@@ -124,6 +124,13 @@ npm pack
 日常配置也可以从接口人聊天发起。例如「把产品研发的目标改成每周复盘发布质量」「把刚才那个工作区改名为发布保障」。还可以绑定、更换或解除项目目录，以及查询、创建和调整本区专属幕僚。接口人会说明实际改了哪个工作区和哪些字段。归档、恢复和删除在对应页面操作。
 
 ![产品研发工单的原对话、报告附件与工单信息](screenshots/superhub/workspace.png)
+
+### 交办、核对和跟进
+
+- 比较多家产品时，可以要求每家一张图。中途把 C 换成 D，原来绑定给 C 的图不能只改标题就算 D 的实测。[如何写比较要求](docs/workspace-comparison.md)
+- 在工单详情中可[预览分工和预算](docs/workspace-plan.md)。预览不会自动派工。核对结果可以查阅[执行依据](docs/workspace-execution-proof.md)与[双审的适用条件](docs/workspace-native-report.md)。
+- 报价还没到时，可登记[负责人、检查时间和到件条件](docs/workspace-wait.md)。在[今天与提醒设置](docs/attention.md)查看待决定事项。审批参数只在实时卡片中核对。
+- 想知道同一条纠正有没有减少返工，可以按规则开启[经验观察](docs/experience-observation.md)。数据不足时保留未知。
 
 ### 继续修改与补交
 

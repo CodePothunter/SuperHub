@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
-import type { CommitmentKind, CommitmentSource, FollowupView, OrderCommitment, WeeklyReport, WeeklySchedule } from '../core/workspace-followup.ts'
+import type { CommitmentKind, CommitmentSource, FollowupView, OrderCommitment, WaitAgreement, WeeklyReport, WeeklySchedule } from '../core/workspace-followup.ts'
 import { messageWorkOrder, orderEnded, type V2Delegation, type V2Session } from '../core/workspace-v2.ts'
 import { Markdown } from './markdown.tsx'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
@@ -54,15 +54,21 @@ export function OrderFollowup({ base, job, session, openSource, openLiaisonSourc
       <section aria-label="跟进约定">
         <div className="v2-section-head"><h2>跟进约定</h2>{mutable &&
           <button type="button" className="v2-link" onClick={() => setDialog('record')}>从会话记录</button>}</div>
+        {view.nextAction && <p>{view.nextAction.owner} 负责汇总 · {view.nextAction.text}
+          {view.nextAction.checkAt && <small> · 下次检查 {readableTime(view.nextAction.checkAt)}</small>}</p>}
         {view.commitments.length ? <ul className="v2-followup-list">{view.commitments.map(entry => <li key={entry.id}>
           <div className="v2-followup-meta"><strong>{kinds[entry.kind]}</strong>{entry.person && <span>{entry.person}</span>}
-            <span className={entry.dueState === 'overdue' || entry.dueState === 'today' ? 'v2-followup-due' : undefined}>{dueLabel(entry, view.timeZone)}</span></div>
+            <span className={entry.dueState === 'overdue' || entry.dueState === 'today' ? 'v2-followup-due' : undefined}>{dueLabel(entry, entry.condition?.tracking?.zone ?? view.timeZone)}</span></div>
           <p className="v2-followup-quote">{entry.quote}</p>
           <small>{entry.source.kind === 'liaison' ? '接口人对话' : entry.source.kind === 'connector' ? '链接器' : session?.title ?? '所属会话'} · {entry.source.author} · <time dateTime={entry.source.at}>{readableTime(entry.source.at)}</time></small>
+          {entry.kind === 'theirs' && entry.person && <Waiting entry={entry} post={post} mutable={mutable} busy={write.busy}
+            timeZone={view.timeZone} agreement={job.agreement} open={()=>openSource(job.sessionId)}/>}
           {entry.condition && <details>
             <summary>约定资料 · {entry.condition.material} · {entry.condition.history.length} 条变更</summary>
             {entry.condition.history.map((change,i) => <p key={i}>
               {change.event === 'received' ? '已收到' : change.event === 'cancelled' ? '已取消' : '修订前'} {change.dueAt} · {change.quote}<br/>
+              {change.source.sourceAt && <small>来源时间 {change.source.sourceAt} · </small>}
+              <small>观察时间 {readableTime(change.source.at)} · </small>
               <FollowupSourceLink source={change.source} openSource={openSource}/>
             </p>)}
           </details>}
@@ -98,9 +104,61 @@ export function OrderFollowup({ base, job, session, openSource, openLiaisonSourc
   </div>
 }
 
+function Waiting({entry,mutable,timeZone,agreement,post,busy,open}:{
+  entry:OrderCommitment; mutable:boolean; timeZone:string; agreement?:WaitAgreement; post:Post; busy:boolean; open:()=>void
+}) {
+  const track = entry.condition?.tracking, arrival = track?.arrival
+  const zone = track?.zone ?? timeZone
+  const ownerDeadline = track?.ownerDeadline ?? agreement?.comparison?.deadline?.due
+  const identity = {id:entry.id,version:track?.version ?? 0}
+  const format = (value:string)=>value.length===10 ? value : new Date(value).toLocaleString('zh-CN',{timeZone:zone,hour12:false})
+  async function submit(event:FormEvent<HTMLFormElement>,action:string) {
+    event.preventDefault()
+    const fields = Object.fromEntries(new FormData(event.currentTarget))
+    if (!fields.dueAt) delete fields.dueAt
+    if (fields.ownerTime && fields.ownerDeadline) fields.ownerDeadline += 'T' + fields.ownerTime
+    delete fields.ownerTime
+    await post({...identity,...fields,action})
+  }
+  return <>
+    {track && <p>{track.owner} 负责 · {zone}<br/>
+      你的期限 {ownerDeadline ? format(ownerDeadline) : '未指定'} · 预计到件 {entry.dueAt ? format(entry.dueAt) : '未指定'}
+      {track.requiredAttachment && <> · 需附件 {track.requiredAttachment==='*' ? '一份' : track.requiredAttachment}</>}
+      {!entry.resolved && <><br/>{track.needsReview ? '原检查时间已过，请重新安排' : '系统检查 ' + format(track.checkAt)}</>}</p>}
+    {mutable && !entry.resolved && <details key={identity.version}>
+      <summary>{track ? '调整检查时间' : '安排到件检查'}</summary>
+      <form onSubmit={event=>submit(event,'track')}>
+        {!entry.condition && <label>原话中的资料名称<input name="material" maxLength={160} required/></label>}
+        {(!entry.condition || entry.condition.grant==='manual') && <label>改为明确的到件时刻（选填）<input type="datetime-local" name="dueAt"/></label>}
+        <label>你的期限（选填）<input type="date" name="ownerDeadline"/></label>
+        <label>具体时刻（选填）<input type="time" name="ownerTime"/></label>
+        <label>系统检查时间（{zone}）<input type="datetime-local" name="checkAt" required/></label>
+        <small>只在 SuperHub 提醒你，不联系对方。</small>
+        <button className="v2-button" disabled={busy}>保存检查时间</button>
+      </form>
+    </details>}
+    {mutable && !entry.resolved && entry.condition?.grant==='manual' && !track?.needsReview && <details>
+      <summary>登记收到资料</summary>
+      <form onSubmit={event=>submit(event,'receive')}>
+        <label>实际提供人<input name="person" required maxLength={160}/></label>
+        <label>实际资料名称<input name="material" required maxLength={160}/></label>
+        <label>已核对的资料内容<textarea name="contents" required maxLength={3500}/></label>
+        <button className="v2-button" disabled={busy}>确认收到并交回原会话</button>
+      </form>
+    </details>}
+    {arrival && <p>已收到 {format(arrival.observedAt)}
+      {arrival.queuedAt && <> · 已排队 {format(arrival.queuedAt)}</>}
+      {arrival.acceptedAt ? <> · {arrival.acceptedBy} 已接手 {format(arrival.acceptedAt)}</> :
+        !track.stoppedAt && <> · 尚无接手回执，{track.owner} 继续负责
+          {mutable && (arrival.queuedAt ? <button className="v2-link" onClick={open}>在原会话核对并继续</button> :
+            <button className="v2-link" disabled={busy} onClick={()=>void post({...identity,action:'retry'})}>恢复交接</button>)}</>}</p>}
+  </>
+}
+
 function FollowupSourceLink({source, openSource, openLiaisonSource, label = '定位原话'}: {
   source: CommitmentSource; openSource: OpenSessionSource; openLiaisonSource?: OpenLiaisonSource; label?: string
 }) {
+  if (source.kind === 'manual') return <small>主人手工登记 · {readableTime(source.at)}</small>
   if (source.kind === 'connector') return <small>{source.author} · {source.tool} · 条目 {source.messageId} · 回执 {source.traceId}</small>
   if (source.sessionDeletedAt) return <span className="v2-quiet">来源会话已删除</span>
   if (source.kind === 'liaison') return openLiaisonSource

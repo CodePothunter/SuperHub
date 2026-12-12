@@ -61,14 +61,14 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'>; dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
   const effects: GroupEffect[] = []
   let roster = options.roster ?? ROSTER
   const engineOptions: GroupEngineOptions = {
-    scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: () => join(dir, 'project'),
+    ...options.handoff, scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: () => join(dir, 'project'),
     info: () => ({ workspaceName: '方舟评测', goal: '评测方舟模型服务', title: '端点排查' }),
     roster: () => roster, runners: { dsh, codex }, onEffects: rows => effects.push(...rows), experience: options.experience, memory: options.memory,
     ...options.memoryInOrders && { memoryInOrders: options.memoryInOrders },
@@ -1147,4 +1147,46 @@ describe('派生内容不外泄个人记忆（④）', () => {
     gone.engine.note({ speaker: 'liaison', text: '成果 ' + MARK, ref: 'r1', memoryRefs: revoked.refs })
     expect(gone.engine.projectLiaisonGaps(gone.engine.ledger.all(), gone.engine.ledger.lastSeq).lines.map(row => row.text)).not.toContain('成果 ' + MARK)
   })
+})
+
+it.each(['delivered','revoked','failed'])('group handoff acknowledges only the delivered trigger (%s)',async outcome=>{
+  const claims:string[] = [], receipts:string[] = []
+  const t = setup({ handoff:{
+    admit:call=>{claims.push(call.requestId+'-'+call.callId);return undefined},
+    mayDeliver:()=>outcome!=='revoked',
+    pickedUp:(order,request,call,member)=>receipts.push([order,request,call,member].join('-')),
+  }})
+  if (outcome==='failed') t.dsh.refuse='offline'
+  await t.engine.start()
+  t.engine.dispatchEngagement('follow-wait',['res'],'核对报价','order')
+  await flush()
+  expect(claims[0]).toContain('follow-wait-')
+  expect(receipts.filter(text=>text.includes('follow-wait-'))).toEqual(outcome==='delivered' ? ['order-'+claims[0]+'-研究员'] : [])
+})
+
+it('预留后重启可以恢复，派发后重启不重复外发，同一个持久回执只落一次', async () => {
+  const {planKey} = await import('../src/dsh/workspace-plan-budget.ts')
+  const initial = setup()
+  await initial.engine.start()
+  const line = initial.engine.note({speaker:'liaison',workOrderId:'order',text:'评估现有公开材料'})
+  const limit = {version:1,order:'order',slots:3,hard:{turns:1},reason:'只剩一个回合'}
+  const row = {order:'order',version:1,step:'research',member:'res',attempt:1,input:'v1',kind:'work' as const,reserve:{turns:1}}
+  const current = {member:'res',input:'v1',authorized:true,available:true,guarantees:['turns'] as const}
+  expect(initial.engine.replayPlan({type:'revise',limit})).toBe('revised')
+  expect(initial.engine.replayPlan({type:'reserve',row,current})).toBe('reserved')
+  expect(initial.engine.replayPlan({type:'reserve',row:{...row,step:'other',member:'adv'},current:{...current,member:'adv'}})).toBe('exhausted')
+  expect(initial.dsh.calls).toHaveLength(0)
+  initial.engine.dispose()
+  const resumed = setup({dir:initial.dir})
+  await resumed.engine.start()
+  const event = {type:'dispatch' as const,key:planKey(row),triggerSeq:line.seq,current}
+  expect(resumed.engine.replayPlan(event)).toBe('dispatched')
+  await flush()
+  expect(resumed.dsh.count('res')).toBe(1)
+  resumed.engine.dispose()
+  const reboot = setup({dir:initial.dir})
+  await reboot.engine.start()
+  expect(reboot.engine.replayPlan(event)).toBe('dispatched')
+  await flush()
+  expect(reboot.dsh.count('res')).toBe(0)
 })

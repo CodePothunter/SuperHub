@@ -11,6 +11,7 @@
  * 主人的话任何时候都立即入账本并叫该叫的人（等同 DS-Bot 把用户消息并入进行中的轮，groups.js:1355-1377）。
  * 宿主上报成员回合里的事件时用 `start` 效果给出的 `callId`，被叫停或已结束的回合迟到的上报一律忽略。
  */
+import { fits, permitsPlan, reservePlan, revisePlan, settlePlan, type PlanBudget, type PlanEvent } from './workspace-plan-budget.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
 import type { GroupLine, GroupLineInput, GroupSay } from './workspace-group-ledger.ts'
 
@@ -167,6 +168,8 @@ export interface GroupSchedulerState {
   batches: GroupBatch[]
   /** Dispatch receipts share the same durable write as their queued calls. */
   engagementDispatches?: Record<string, true>
+  /** Absent for all ordinary dispatches and read-only plan previews. */
+  planBudget?: PlanBudget
   /** 空转守卫挂起的叫人，主人发言后才放行。 */
   parked: ParkedCall[]
   idle: {
@@ -453,6 +456,61 @@ export class GroupScheduler {
     receipts[request] = true
     this.pump(effects)
     return effects
+  }
+
+  /** Host replay only. No route issues these events. The engine persists the snapshot before applying the effects. */
+  replayPlan(event: PlanEvent): {status: string; effects: GroupEffect[]} {
+    const effects: GroupEffect[] = []
+    const book = this.state.planBudget ??= {limits:[], receipts:[]}
+    if (event.type === 'revise') {
+      revisePlan(book,event.limit)
+      return {status:'revised',effects}
+    }
+    if (event.type === 'reserve') {
+      return {status:this.isMember(event.row.member) ? reservePlan(book,event.row,event.current) : 'blocked',effects}
+    }
+    const row = book.receipts.find(r => r.key === event.key)
+    if (!row) return {status:'missing',effects}
+    if (event.type === 'settle') {
+      // A usage report is not proof that the member stopped. Keep the slot and every reservation
+      // until the scheduler actually retires this call, including after recovery or during approval.
+      if (row.callId && this.calls.some(call => call.id === row.callId)) return {status:'running',effects}
+      if (!row.callId || !Object.hasOwn(this.state.engagementDispatches ?? {},row.key)) return {status:'unconfirmed',effects}
+      return {status:settlePlan(book,event.key,event.actual,event.actions,event.result) ? 'settled' : 'ignored',effects}
+    }
+    if (event.type === 'unknown' && (row.state === 'reserved' || row.state === 'dispatched')) row.state = 'unknown'
+    if (event.type === 'stop' && row.state !== 'settled') {
+      row.stopped = true
+      if (row.state === 'reserved') row.state = 'void'
+      const call = row.callId && this.running(row.callId)
+      if (call) {
+        effects.push({type:'cancel',callId:call.id,memberId:call.memberId})
+        this.removeCall(call)
+        const batch = this.batchOfCall(call)
+        if (batch) this.dropBatch(batch)
+      }
+      return {status:'stopped',effects}
+    }
+    if (event.type !== 'dispatch' || row.stopped || row.state === 'void' || row.state === 'settled') return {status:row.state,effects}
+    const recorded = Object.hasOwn(this.state.engagementDispatches ?? {},event.key)
+    if (recorded || row.state !== 'reserved') {
+      row.state = recorded ? 'dispatched' : 'unknown'
+      return {status:row.state,effects}
+    }
+    // A shared group session cannot run an isolated review. Never route one through this path.
+    const limit = book.limits.findLast(l => l.order === row.order)
+    if (!limit || row.kind === 'review' || !this.isMember(row.member) || !permitsPlan(row,event.current,limit) || !fits(book,limit)) {
+      row.state = 'void'
+      return {status:'blocked',effects}
+    }
+    // Avoid coalescing an independently reserved step into another queued call.
+    if (this.retired || this.calls.some(c => c.memberId === row.member)) return {status:'queue',effects}
+    effects.push(...this.dispatchEngagement(row.key,[row.member],{workOrderId:row.order,triggerSeq:event.triggerSeq,
+      note:'按当前工单的计划处理这一步',exactScope:true}))
+    const started = effects.find(e => e.type === 'start' && e.memberId === row.member && e.workOrderId === row.order && e.triggerSeq === event.triggerSeq)
+    if (started?.type === 'start') row.callId = started.callId
+    row.state = row.callId ? 'dispatched' : 'unknown'
+    return {status:row.state,effects}
   }
 
   /** Queue one recorded liaison decision. A replay uses the same ledger line and receipt. */

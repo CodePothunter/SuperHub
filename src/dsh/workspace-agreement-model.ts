@@ -7,6 +7,7 @@ export type AgreementProposal = {
   intent: 'query' | 'revise' | 'supplement' | 'clarify' | 'other'
   quote: string
   metrics?: string[]
+  comparison?: {operation:'set'|'append'|'replace'; subjects:string[];start:number;end:number}
   add?: { names: string[]; minFiles: number; images: number }
   remove?: { names: string[]; files?: true; images?: true }
 }
@@ -27,6 +28,7 @@ const SYSTEM = `你只为 SuperHub 提议如何理解主人这一条消息里的
 add 形如 {"names":[],"minFiles":0,"images":0}，依次为新增的明确文件名、要求的最低文件数和必要配图数。数量仅用 0 到 100 的整数，未指定填 0。每个名称和数量都必须在 quote 里有直接依据，份数和图数分别核实，不能从时长、页数、编号推算。主人说“再补两张”就只填追加的 2，说“共两张”就填总数 2。quote 保留“再补”或“共”等原话，不自行累加。
 remove 形如 {"names":[],"files":true,"images":true}，names 列出明确撤回的文件名。只有明确取消整类文件或配图要求时才写对应的 true，否则省略该标记。
 当主人明确要求修改某项指标时，可给出 metrics，原样列出 quote 中的指标名，例如 ["平均客单价","首屏绘制"]，最多八项。不要填数值、单位、编号、姓名或自行改写名词。区分提议修改和要求补充建议，后者不得抹去其他要求。
+比较对象有变更时可提议 comparison，operation 为 set、append 或 replace，subjects 为修改后的明确对象名数组，start 和 end 是完整指令子句在 text 中从零起算的 UTF-16 首尾位置，尾端不含。例“把 D 也纳入比较”只追加 D。不推测未知名称，不填登录或权限信息。
 每个 names 必须是数组，最多 32 项，每项为原文中的 .md、.txt、.htm 或 .html 交付文件名，不含目录，最长 255 字。不要添加其他字段、说明或代码围栏。`
 
 function fields(value: unknown, allowed: string[]): value is Record<string, unknown> {
@@ -44,12 +46,22 @@ function count(value: unknown): value is number {
 }
 
 function validate(source: string, value: unknown): AgreementProposal | undefined {
-  if (!fields(value, ['intent', 'quote', 'add', 'remove', 'metrics'])) return
-  const {intent, quote, add, remove, metrics} = value
+  if (!fields(value, ['intent', 'quote', 'add', 'remove', 'metrics', 'comparison'])) return
+  const {intent, quote, add, remove, metrics, comparison} = value
   if (intent !== 'query' && intent !== 'revise' && intent !== 'supplement' && intent !== 'clarify' && intent !== 'other') return
   if (typeof quote !== 'string' || !quote.trim() || quote.length > 2000 || !source.includes(quote)) return
-  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined || metrics !== undefined)) return
+  if (intent !== 'revise' && intent !== 'supplement' && (add !== undefined || remove !== undefined || metrics !== undefined || comparison !== undefined)) return
   const proposal: AgreementProposal = {intent, quote}
+  if (comparison !== undefined) {
+    if (!fields(comparison,['operation','subjects','start','end'])) return
+    const {operation,subjects,start,end}=comparison
+    if (operation!=='set' && operation!=='append' && operation!=='replace' ||
+      typeof start!=='number' || typeof end!=='number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+      || start<0 || end<=start || end>source.length || !quote.includes(source.slice(start,end))
+      || !Array.isArray(subjects) || !subjects.length || subjects.length>32 || new Set(subjects).size!==subjects.length
+      || !subjects.every(name=>typeof name==='string' && /^[\p{L}][\p{L}\d-]{0,23}$/u.test(name) && source.slice(start,end).includes(name))) return
+    proposal.comparison={operation,subjects,start,end}
+  }
   if (metrics !== undefined) {
     if (!Array.isArray(metrics) || metrics.length > 8 || new Set(metrics).size !== metrics.length ||
         !metrics.every(name => validMetricLabel(name) && quote.includes(name))) return
@@ -79,7 +91,7 @@ function parse(json:string, source:string) {
   const raw = JSON.parse(json)
   const checked = groundedProposal(source,raw)
   if (!checked) return
-  const keys = Object.keys(raw).length + Object.keys(raw.add ?? {}).length + Object.keys(raw.remove ?? {}).length
+  const keys = Object.keys(raw).length + Object.keys(raw.add ?? {}).length + Object.keys(raw.remove ?? {}).length + Object.keys(raw.comparison ?? {}).length
   // JSON.parse silently overwrites duplicate fields, including escaped spellings. Count separators outside strings.
   if (json.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1 !== keys) return
   return checked

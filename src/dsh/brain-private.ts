@@ -14,7 +14,7 @@ export const WORKSPACE_LIBRARY_FOLDER = 'superhub-library'
 export const CONNECTOR_STUDIO_FOLDER = 'superhub-connector-studio'
 
 /** 接口人已读点随主人每次打开对话变化，也只属于本机，不进 git。 */
-export const PRIVATE_OPS = [BOARD_STORAGE_FOLDER, PROFILE_IMPORT_FOLDER, 'legacy-order-cleanup', 'legacy-order-cleanup.pending', LIAISON_SEEN_FILE, GROUP_MIGRATION_FOLDER, CHAT_INPUT_FOLDER, DOCUMENT_MEDIA_FOLDER, WORKSPACE_LIBRARY_FOLDER, CONNECTOR_STUDIO_FOLDER, 'superhub-experience-learning', 'superhub-memory']
+export const PRIVATE_OPS = [BOARD_STORAGE_FOLDER, PROFILE_IMPORT_FOLDER, 'legacy-order-cleanup', 'legacy-order-cleanup.pending', LIAISON_SEEN_FILE, 'outbox.json.pushes', 'outbox.json.pushes.tmp', 'outbox.json.urgent', 'outbox.json.urgent.tmp', GROUP_MIGRATION_FOLDER, CHAT_INPUT_FOLDER, DOCUMENT_MEDIA_FOLDER, WORKSPACE_LIBRARY_FOLDER, CONNECTOR_STUDIO_FOLDER, 'superhub-experience-learning', 'superhub-memory']
 
 export function privateBrainData(parts: readonly string[]): boolean {
   return parts[0] === 'ops' && PRIVATE_OPS.some(name => name === parts[1])

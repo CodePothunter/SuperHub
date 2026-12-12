@@ -1,3 +1,4 @@
+import {assessments} from '../core/workspace-experience-observation.ts'
 import { isSpeakerPortrait } from '../core/workspace-avatars.ts'
 import type { StaffImpact, StaffView } from '../core/workspace-staff.ts'
 import type { ExperienceMemory } from '../core/workspace-experience.ts'
@@ -22,6 +23,16 @@ const evidence = (v:unknown) => row(v) && fields(v,'id','kind')
 const maintenance = (v:unknown) => row(v) && timestamp(v.at) && optional(v.reason)
   && ['learn','accept','revise','retire','expire','pause','restore'].includes(String(v.action))
   && ['manual','owner','system'].includes(String(v.actor))
+function observation(v:unknown) {
+  return row(v) && timestamp(v.since) && timestamp(v.through) && typeof v.review==='boolean'
+    && ['applicable','delivered','unselected','undelivered','skipped','executed','indeterminate','cited','firstPass','adopted',
+      'correctedAgain','misapplied','changed','withFeedback','unknown','used','usedWithFeedback']
+      .every(key=>Number.isSafeInteger(v[key]) && Number(v[key])>=0)
+    && items(v.tasks,task=>row(task) && fields(task,'orderId','sessionId','traceId')
+      && ['applicable','exception','outside'].includes(String(task.scope)) && ['simple','complex','unspecified'].includes(String(task.difficulty))
+      && items(task.reports,report=>row(report) && fields(report,'id','version') && assessments.some(value=>value===report.assessment)
+        && optional(report.finding) && (report.proof===undefined || evidence(report.proof))))
+}
 const experienceFields = (v:Record<string,unknown>) => fields(v,'id','text','at')
   && [v.staffId,v.workspaceId,v.orderId,v.situation,v.boundary,v.reason,v.adoptedAt,v.recordedAt,v.orderDeletedAt].every(optional)
   && (v.source === undefined || ['owner','suggestion','observation'].includes(String(v.source)))
@@ -31,6 +42,8 @@ const experienceFields = (v:Record<string,unknown>) => fields(v,'id','text','at'
   && (v.maintenance === undefined || maintenance(v.maintenance))
   && (v.impact === undefined || row(v.impact) && ['tasks','adopted','correctedAgain','misapplied','changed','firstPass','unknown']
     .every(key => row(v.impact) && Number.isSafeInteger(v.impact[key]) && Number(v.impact[key]) >= 0))
+  && (v.observation===undefined || observation(v.observation))
+  && (v.pendingInference===undefined || v.pendingInference===true)
   && optional(v.pendingReason)
   && (v.reviewNote === undefined || row(v.reviewNote) && timestamp(v.reviewNote.at) && typeof v.reviewNote.reason === 'string')
   && (v.reviewSuggested === undefined || typeof v.reviewSuggested === 'boolean')

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { V2CodingPermission } from '../src/core/workspace-v2.ts'
-import { commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
+import { approvalNotice, commandApprovals, type PendingCommand } from '../src/dsh/approvals.ts'
 import { APPROVAL_COMMAND_LIMIT, CodingGate, GATE_DEADLINE_ENV, GATE_SOCKET_ENV, GATE_TOKEN_ENV, hookArguments, HOOK_SLACK_MS, llmReviewer, parseReview,
   TOOL_SLACK_SECONDS, type CodingGateOptions, type GateRequest, type Reviewer, type ReviewVerdict } from '../src/dsh/coding-gate.ts'
 import type { HostContext, Llm } from '../src/dsh/ports.ts'
@@ -30,12 +30,12 @@ function setup(options: {tier?: V2CodingPermission; review?: Reviewer; timeoutMi
   writeFileSync(hookScript, '')
   const asked: PendingCommand[] = []
   const approvals = commandApprovals(host, () => undefined, {timeoutMinutes: options.timeoutMinutes ?? 30, onRequest: row => asked.push(row)})
-  const state = {tier: options.tier as V2CodingPermission | undefined, missing: options.missing ?? false}
+  const state = {tier: options.tier as V2CodingPermission | undefined, missing: options.missing ?? false, generation:1, revision:0}
   const gate = new CodingGate({scope: 'brain', socketDir: join(dir, 'run'), hookScript, approvals, review: options.review,
     reviewTimeoutMs: options.reviewTimeoutMs, node: '/opt/node 24/bin/node', executionRefusal: options.executionRefusal,
     order: () => {
       if (state.missing) throw new Error('gone')
-      return {permission: state.tier, title: '清理探针', promise: '删除工作目录里的 probe.txt', original: '把 probe.txt 删掉'}
+      return {generation:state.generation,revision:state.revision,permission: state.tier, title: '清理探针', promise: '删除工作目录里的 probe.txt', original: '把 probe.txt 删掉'}
     }})
   gates.push(gate)
   const lines: GateLine[] = []
@@ -82,8 +82,10 @@ describe('命令把关：档位 × 风险', () => {
     const first = t.ask('',input)
     await vi.waitFor(() => expect(t.asked).toHaveLength(1))
     expect(t.asked[0]!.command).toBe(input.tool_name+' '+JSON.stringify(input.tool_input))
+    expect(approvalNotice(t.asked[0]!).text).not.toMatch(/mock-only|合成内容|mcp__synthetic__post/)
     t.gate.answer(t.asked[0]!.id,true,{workspaceId:'w1',orderId:'d1'})
     await expect(first).resolves.toMatchObject({decision:'allow'})
+    expect(JSON.stringify(t.lines)).not.toMatch(/mock-only|合成内容/)
     const second = t.ask('',input)
     await vi.waitFor(() => expect(t.asked).toHaveLength(2))
     t.state.tier = 'read-only'
@@ -110,6 +112,27 @@ describe('命令把关：档位 × 风险', () => {
       expect(t.asked).toHaveLength(0)
       expect(t.lines[0]).toMatchObject({risk: 'high', tier: 'full-access', decision: 'auto', reason: '完全访问：删除文件：rm'})
     }
+  })
+
+  it.each(['generation','revision'] as const)('改版或撤权令旧审批和提醒失效，新请求独立决定 %s',async field=>{
+    const t=setup({tier:'ask'})
+    const where={workspaceId:'w1',orderId:'d1'}
+    const request=()=>t.ask('',{tool_name:'mcp__synthetic__post',tool_input:{channel:'mock-only'}})
+    const old=request()
+    await vi.waitFor(()=>expect(t.gate.pending(where)).toHaveLength(1))
+    const id=t.gate.pending(where)[0]!.id
+    t.state[field]++
+    expect(t.gate.status(id)).not.toBe('pending')
+    expect(t.gate.pending(where)).toEqual([])
+    expect(t.gate.answer(id,true,where)).toBe(false)
+    await expect(old).resolves.toMatchObject({decision:'deny'})
+    const fresh=request()
+    await vi.waitFor(()=>expect(t.gate.pending(where)).toHaveLength(1))
+    const next=t.gate.pending(where)[0]!.id
+    expect(next).not.toBe(id)
+    expect(t.gate.answer(id,true,where)).toBe(false)
+    expect(t.gate.answer(next,true,where)).toBe(true)
+    await expect(fresh).resolves.toMatchObject({decision:'allow'})
   })
 
   it('请求批准：高危命令等主人批准，卡片带命令全文、绝对目录、理由和过期时间', async () => {
@@ -178,6 +201,47 @@ describe('命令把关：档位 × 风险', () => {
     expect(t.lease.args.at(-1)).toContain('timeout=' + (60 + TOOL_SLACK_SECONDS))
     expect(60_000).toBeLessThan(60_000 + HOOK_SLACK_MS)
     expect(60_000 + HOOK_SLACK_MS).toBeLessThan((60 + TOOL_SLACK_SECONDS) * 1000)
+  })
+
+  it('审查不响应取消也按时转请主人，迟到的同意不替代主人的决定', async () => {
+    vi.useFakeTimers()
+    const review = Promise.withResolvers<ReviewVerdict>()
+    const t = setup({tier:'approve-for-me', reviewTimeoutMs:20, review:()=>review.promise})
+    const pending = t.ask('rm probe.txt')
+    await vi.advanceTimersByTimeAsync(20)
+    expect(t.asked).toHaveLength(1)
+    expect(t.asked[0]!.reason).toContain('自动审查超时')
+    review.resolve({decision:'allow', reason:'迟到'})
+    t.gate.answer(t.asked[0]!.id, false, {workspaceId:'w1',orderId:'d1'})
+    await expect(pending).resolves.toMatchObject({decision:'deny'})
+    expect(t.lines.map(line=>line.decision)).toEqual(['rejected'])
+  })
+
+  it('关闭回合后不再接受模型或主人已经答复但尚未恢复执行的许可', async () => {
+    for (const tier of ['approve-for-me','ask'] as const) {
+      const review = Promise.withResolvers<ReviewVerdict>()
+      const t = setup({tier,review:()=>review.promise})
+      const pending = t.ask('rm probe.txt')
+      if (tier === 'ask') t.gate.answer(t.asked[0]!.id, true, {workspaceId:'w1',orderId:'d1'})
+      else review.resolve({decision:'allow',reason:'迟到'})
+      t.lease.close()
+      await expect(pending).resolves.toMatchObject({decision:'deny'})
+      expect(t.lines.map(line=>line.decision)).toEqual(['expired'])
+    }
+  })
+
+  it('审批计时器尚未运行时仍核对绝对截止时刻', async () => {
+    vi.useFakeTimers()
+    for (const tier of ['approve-for-me','ask'] as const) {
+      const review = Promise.withResolvers<ReviewVerdict>()
+      const t = setup({tier,review:()=>review.promise,timeoutMinutes:1})
+      const pending = t.ask('rm probe.txt')
+      vi.setSystemTime(Date.now()+60_000)
+      if (tier === 'ask') t.gate.answer(t.asked[0]!.id, true, {workspaceId:'w1',orderId:'d1'})
+      else review.resolve({decision:'allow',reason:'迟到'})
+      await expect(pending).resolves.toMatchObject({decision:'deny'})
+      expect(t.lines.map(line=>line.decision)).toEqual(['expired'])
+    }
   })
 
   it('代为批准：审查放行或拒绝，输入工单标题、结果约定、主人原话、命令和目录', async () => {
