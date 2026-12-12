@@ -15,7 +15,7 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
-import { READ_ONLY_SCOPE } from '../core/workspace-access.ts'
+import { externalTool, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
 import { realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -710,7 +710,7 @@ export class DshMemberRunner implements MemberRunner {
     if (touchesHostRecords(call.arguments, this.options.hostRecords ?? [], this.options.hostRoots)) return { kind: 'deny', reason: HOST_RECORDS_REFUSAL }
     const tracker = this.bySession.get(id!)
     if (this.readDenied(id!, tracker, call.name)) return {kind:'deny', reason:READ_ONLY_SCOPE}
-    if (!(GATED_TOOLS as readonly string[]).includes(call.name)) return next()
+    if (!(GATED_TOOLS as readonly string[]).includes(call.name) && !externalTool(call.name)) return next()
     const args = obj(call.arguments)
     const lease = tracker?.lease
     if (!lease) {

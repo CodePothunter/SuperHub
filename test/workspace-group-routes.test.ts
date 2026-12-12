@@ -2,7 +2,7 @@
  * 第 4 阶段：工作区群聊接到路由与工单上（新会话都是群、接口人交办进群、主人的话立即送到在干活的成员、验收、叫停、档位、审批）。
  * 成员运行器全是替身，不起真实的 DSH 会话或 Codex。
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2362,6 +2362,65 @@ describe('额度、暂停、叫停、档位与审批', () => {
     expect(all.data.stopped).toBe(true)
     expect(f.dsh.cancelled).toHaveLength(1)
     expect((await f.call<{ stopped: boolean }>(path, { requestId: f.id() })).data.stopped).toBe(false)
+  })
+
+  it('执行范围：换项目撤回旧单授权，单独信任只绑定指定项目和工单', async () => {
+    const f = fixture(), ws = await f.workspace()
+    const parent = mkdtempSync(join(tmpdir(),'chief-project-'))
+    cleanup.push(() => rmSync(parent, {recursive:true, force:true}))
+    const bind = async (name: string) => {
+      const directory = join(parent,name)
+      mkdirSync(directory)
+      expect((await f.call('/'+ws.id+'/directory',{requestId:f.id(),directory})).status).toBe(200)
+      return directory
+    }
+    const first = await bind('alpha')
+    const assign = (name:string) => f.route().assign(f.id(),name,undefined,ws.id,undefined,
+      {title:name,promise:'修改项目'},'engineer','ask').delegation.id
+    const a = assign('实现功能'), b = assign('修复现有问题')
+    const trust = () => f.call('/'+ws.id+'/orders/'+a+'/permission',{requestId:f.id(),permission:'full-access'})
+    expect((await trust()).status).toBe(200)
+    f.restart()
+    expect(f.order(ws,a).accessHistory?.at(-1)).toMatchObject({permission:'full-access',source:'owner',project:first})
+    expect(f.order(ws,b).permission).toBe('ask')
+    const second = await bind('beta')
+    expect(f.order(ws,a).permission).toBe('read-only')
+    expect(f.order(ws,a).accessHistory?.at(-2)?.revokedAt).toBeTruthy()
+    expect(f.order(ws,a).accessHistory?.at(-1)).toMatchObject({permission:'read-only',source:'directory',project:second})
+    expect((await trust()).status).toBe(200)
+    expect(f.order(ws,a).permission).toBe('full-access')
+    expect(f.order(ws,b).permission).toBe('read-only')
+  })
+
+  it('执行范围：仅写报告由宿主保存既有回报，撤回或目录被替换时不落盘', async () => {
+    const f = fixture(), ws = await f.workspace()
+    const {session, delegation} = f.route().assign(f.id(),'评估项目',undefined,ws.id,undefined,
+      {title:'评估',promise:'交付报告'},'researcher','read-only')
+    const choose = (permission:string) => f.call('/'+ws.id+'/orders/'+delegation.id+'/permission',{requestId:f.id(),permission})
+    expect((await choose('report-only')).status).toBe(200)
+    const publish = (seq:number) => f.store().publishGroupResults(ws.id,session.id,seq,[{
+      id:workspaceFingerprint(seq),version:'v1',workspaceId:ws.id,sessionId:session.id,orderId:delegation.id,
+      messageId:'g-'+seq,title:'../../unsafe',kind:'report',at:new Date().toISOString(),read:false,attachments:[],text:'核查报告 '+seq,
+    }])
+    publish(1)
+    const report = f.order(ws,delegation.id).lastReportPath!
+    expect(report.startsWith(f.root+'/')).toBe(true)
+    expect(readFileSync(report,'utf8').trim()).toBe('核查报告 1')
+    expect(statSync(report).mode & 0o777).toBe(0o600)
+    const folder = join(report,'..')
+    expect(readdirSync(folder)).toHaveLength(1)
+    expect((await choose('read-only')).status).toBe(200)
+    publish(2)
+    expect(readdirSync(folder)).toHaveLength(1)
+    expect((await choose('report-only')).status).toBe(200)
+    const target = join(f.root,'synthetic')
+    mkdirSync(target)
+    renameSync(folder, folder+'-saved')
+    symlinkSync(target,folder,'dir')
+    publish(3)
+    expect(readdirSync(target)).toEqual([])
+    expect(f.order(ws,delegation.id).reportWriteFailed).toBe(true)
+    expect(f.store().resultNotice(workspaceFingerprint(3)).text).toBe('核查报告 3')
   })
 
   it('只读范围：原话优先于模型填报，重启、收窄、同群新任务不共享权限', async () => {

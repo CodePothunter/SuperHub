@@ -5,7 +5,7 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { MessageReply } from '../core/message-reply.ts'
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
+import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderAccess, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
 import { requestsReadOnly } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS, ORDER_ACTIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
@@ -315,6 +315,8 @@ function choiceTaken(board: Board, requestId: string, row: OwnerCommand) {
 }
 /** The owner finished the order: no new turns; reviews, queued work and waiting decisions of this order stop with it. */
 function finishOrder(board: Board, order: V2Delegation, at: Date, by: 'owner' | 'owner-words', from?: string) {
+  const access = order.accessHistory?.at(-1)
+  if (access) access.revokedAt = at.toISOString()
   order.status = 'done'
   order.completedAt = at.toISOString()
   order.completedBy = by
@@ -325,6 +327,8 @@ function finishOrder(board: Board, order: V2Delegation, at: Date, by: 'owner' | 
   ownerFirst(board, order.sessionId, order.id, true)
 }
 function closeOrder(board: Board, order: V2Delegation, reason: string) {
+  const access = order.accessHistory?.at(-1)
+  if (access) access.revokedAt = now()
   order.status = 'closed'
   order.reason = reason
   delete order.paused
@@ -765,28 +769,38 @@ export const isRosterGroup = (session: Pick<V2Session, 'engine'>) => session.eng
 export function permissionOf(value: unknown): V2CodingPermission | undefined {
   if (value === undefined) return
   if (typeof value === 'string' && (CODING_PERMISSIONS as readonly string[]).includes(value)) return value as V2CodingPermission
-  return workspaceError(400, '请选择只读、请求批准、代为批准或完全访问')
+  return workspaceError(400, '请选择只读、仅写报告、请求批准、代为批准或完全访问')
+}
+
+function setAccess(order: V2Delegation, permission: V2CodingPermission, source: V2OrderAccess['source'],
+  project?: string, at = now()) {
+  const previous = order.accessHistory?.at(-1)
+  if (previous) previous.revokedAt ??= at
+  order.permission = permission
+  if (source !== 'order') order.permissionChangedAt = at
+  ;(order.accessHistory ??= []).push({permission, source, at, ...project && {project}})
 }
 
 function narrowAccess(order: V2Delegation, text: string) {
   if (order.permission !== 'read-only' && requestsReadOnly(text)) {
-    order.permission = 'read-only'
-    order.permissionChangedAt = now()
+    setAccess(order, 'read-only', 'instruction', order.directory ?? order.accessHistory?.at(-1)?.project)
   }
 }
 
 function makeDelegation(workspace: V2Workspace, sessionId: string, body: Body, turns: number, directory?: string): V2Delegation {
   const title = field(body.title, '工单名称', 500)
   const chosen = permissionOf(body.permission)
-  const permission = [title, body.promise, body.boundary, body.text].some(value => typeof value === 'string' && requestsReadOnly(value))
+  const permission = [title, body.promise, body.boundary, body.text, body.authorization].some(value => typeof value === 'string' && requestsReadOnly(value))
     ? 'read-only' : chosen
-  return {
-    ...(permission && {permission}), ...(directory && {directory}),
+  const order: V2Delegation = {
+    ...(directory && {directory}),
     id: randomUUID(), workspaceId: workspace.id, sessionId, title, owner: field(body.owner, '负责人', 160, workspace.owner),
     promise: field(body.promise, '结果约定', 8000, title), boundary: field(body.boundary, '操作范围', 4000, '在本工作区内准备，外部操作另行授权。'),
     ...(isEngagementReporting(body.reporting) && {reporting: body.reporting}),
     status: 'accepted', ...(body.nextCheckAt !== undefined && {nextCheckAt: nextCheck(body.nextCheckAt)}), generation: 1, remainingTurns: turns, createdAt: now(),
   }
+  if (permission) setAccess(order, permission, 'order', directory ?? workspace.projectDirectory, order.createdAt)
+  return order
 }
 
 /** Preserve every prior source while assigning each existing order one conversation. */
@@ -902,10 +916,11 @@ export class WorkspaceV2Store {
     if (this.disposed) workspaceError(409, '第二大脑已切换，请重新打开工作区')
   }
 
-  private commit<T>(change: (next: Board) => T): T {
+  private commit<T>(change: (next: Board, deliveries: StoredResult[]) => T): T {
     this.current()
     const next = structuredClone(this.board)
-    const result = change(next)
+    const deliveries: StoredResult[] = []
+    const result = change(next, deliveries)
     const temporary = this.file + '.' + randomUUID() + '.tmp'
     try {
       mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
@@ -916,7 +931,37 @@ export class WorkspaceV2Store {
       return workspaceError(503, '暂时无法保存工作区，请检查本地存储')
     }
     this.board = next
+    // Save only after the notice was durably published. A failed copy never suppresses the original report.
+    const copies = deliveries.filter(row => row.kind === 'report' && row.text.trim() &&
+      orderRecord(next, row.workspaceId, row.orderId)?.permission === 'report-only')
+    if (copies.length) this.saveReports(copies)
     return result
+  }
+
+  private saveReports(copies: StoredResult[]) {
+    this.commit(board => {
+      for (const report of copies) {
+        const order = findDelegation(board, report.workspaceId, report.orderId)
+        if (order.permission !== 'report-only' || orderEnded(order) || order.paused || order.sessionId !== report.sessionId) continue
+        try {
+          // No member-supplied names or paths. Reject links in the directory chain and never overwrite an existing file.
+          const project = order.directory ?? board.workspaces.find(ws => ws.id === order.workspaceId)?.projectDirectory
+          let folder = realpathSync(this.root)
+          if (project && (folder === project || folder.startsWith(project + '/'))) throw new Error('成果目录不能位于源项目内')
+          for (const part of ['ops', 'superhub-v2', workspaceFingerprint(this.scope) + '-reports', workspaceFingerprint(order.id)]) {
+            folder = join(folder,part)
+            if (!existsSync(folder)) mkdirSync(folder, {mode:0o700})
+            if (realpathSync(folder) !== folder) throw new Error('成果目录已被替换')
+          }
+          const path = join(folder, workspaceFingerprint(report.id) + '.md')
+          writeFileSync(path, report.text + '\n', {flag:'wx',mode:0o600})
+          order.lastReportPath = path
+          delete order.reportWriteFailed
+        } catch {
+          order.reportWriteFailed = true
+        }
+      }
+    })
   }
 
   receipt(mutation: Mutation) {
@@ -1219,7 +1264,7 @@ export class WorkspaceV2Store {
     change: (state: OrderFollowupState, order: V2Delegation) => string | undefined, notifyWeekly = false) {
     const past = this.receipt(mutation)
     if (past?.kind === 'followup') return past.reportId
-    return this.commit(board => {
+    return this.commit((board, deliveries) => {
       writable(board, workspaceId)
       const order = findDelegation(board, workspaceId, orderId)
       if (order.generation !== generation) return workspaceError(409, '工单指示已变更，请重新打开工单')
@@ -1230,6 +1275,7 @@ export class WorkspaceV2Store {
         const report = state.reports.find(row => row.id === reportId)!
         const notice = weeklyResult(this.scope, this.workspace(workspaceId), order, report)
         const notices = board.resultNotices ??= {}
+        if (!notices[notice.id]) deliveries.push(notice)
         notices[notice.id] ??= notice
       }
       board.receipts[mutation.key] = { kind: 'followup', hash: mutation.hash, ...(reportId && {reportId}) }
@@ -1273,7 +1319,7 @@ export class WorkspaceV2Store {
     const key = 'req-' + requestId
     const turn = this.board.receipts[key]
     if (turn?.kind !== 'turn' || turn.state !== 'sent' || turn.resultCheck === 'done') return
-    this.commit(board => {
+    this.commit((board, deliveries) => {
       const receipt = board.receipts[key] as Turn
       let fresh = 0
       for (const notice of notices) {
@@ -1283,7 +1329,7 @@ export class WorkspaceV2Store {
           return workspaceError(409, '这份报告的负责工单已经变更')
         }
         const saved = board.resultNotices ??= {}
-        if (!saved[notice.id]) fresh++
+        if (!saved[notice.id]) { fresh++; deliveries.push(notice) }
         saved[notice.id] ??= notice
       }
       receipt.resultCheck = 'done'
@@ -1466,6 +1512,8 @@ export class WorkspaceV2Store {
           advance(board, order)
           row.generation = order.generation
           order.promise = promise.slice(0, 8000)
+          const access = order.accessHistory?.at(-1)
+          if (access?.source === 'owner') setAccess(order, 'read-only', 'purpose', access.project)
           // 改写后的结果约定出自这次判断：它读过的个人记忆版本并进工单印章（④），重拟时不再把它当作干净简介。
           if (decision.memoryRefs?.length) (board.orderMemory ??= {})[order.id] = mergeMemoryRefs(board.orderMemory?.[order.id], decision.memoryRefs)
           for (const action of Object.values(actions)) {
@@ -1490,7 +1538,7 @@ export class WorkspaceV2Store {
     this.current()
     const saved = this.board.engagementJobs?.[id]
     if (!saved || saved.done) return
-    this.commit(board => {
+    this.commit((board, deliveries) => {
       const row = board.engagementJobs![id]!
       if (deletedReason(board, row.workspaceId, row.sessionId, row.orderId)) { row.done = true; return }
       if (result && !board.resultNotices?.[result.id]) {
@@ -1508,6 +1556,7 @@ export class WorkspaceV2Store {
           result.delivery = (previous?.delivery ?? 0) + 1
         }
         ;(board.resultNotices ??= {})[result.id] = result
+        deliveries.push(result)
       }
       if (row.orderId && (blocked || result?.kind === 'report')) {
         findDelegation(board, row.workspaceId, row.orderId).reason = blocked ?? '交付材料已核对，待主人收单'
@@ -1974,6 +2023,11 @@ export class WorkspaceV2Store {
       if (to) workspace.projectDirectory = to
       else delete workspace.projectDirectory
       workspace.projectDirectoryChangedAt = at
+      // Never transplant permission to a different project. A pinned order retains its own target.
+      for (const order of board.delegations) {
+        if (order.workspaceId !== workspaceId || order.directory || order.deletedAt || orderEnded(order)) continue
+        setAccess(order, 'read-only', 'directory', to, at)
+      }
       ;(board.directoryChanges ??= []).push({workspaceId, at, ...(from && {from}), ...(to && {to})})
       return { workspace }
     })
@@ -2397,7 +2451,7 @@ export class WorkspaceV2Store {
         session = newSession(workspace.id,brief.sessionTitle ?? brief.title,executor as V2Executor)
         board.sessions.push(session)
       }
-      const delegation = makeDelegation(workspace, session.id, { text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, ...(permission && {permission}) }, this.turnLimit, directory)
+      const delegation = makeDelegation(workspace, session.id, { text, authorization:ownerContext?.source.text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, ...(permission && {permission}) }, this.turnLimit, directory)
       if (staff) delegation.staffId = staff.id
       delegation.hasOriginal = true
       const originals = board.originals ??= {}
@@ -2414,7 +2468,7 @@ export class WorkspaceV2Store {
       return { workspace, delegation, session }
     })
     const current = this.delegation(result.workspace.id,result.delegation.id)
-    return { ...result, delegation:{...result.delegation,title:current.title,promise:current.promise,hasOriginal:current.hasOriginal},
+    return { ...result, delegation:{...current},
       session:{...result.session,title:this.session(result.workspace.id,result.session.id).title},firstRequestId:'start-' + requestId }
   }
 
@@ -2440,7 +2494,7 @@ export class WorkspaceV2Store {
       session = rosterSession(workspace.id, brief.sessionTitle ?? brief.title, directory)
       board.sessions.push(session)
     }
-    const delegation = makeDelegation(workspace, session.id, { text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, reporting, ...(permission && {permission}) }, this.turnLimit, directory)
+    const delegation = makeDelegation(workspace, session.id, { text, authorization:ownerContext?.source.text, title:brief.title, owner:staff?.name ?? '接口人', promise:brief.promise, reporting, ...(permission && {permission}) }, this.turnLimit, session.directory)
     if (staff) delegation.staffId = staff.id
     delegation.hasOriginal = true
     const originals = board.originals ??= {}
@@ -2641,13 +2695,16 @@ export class WorkspaceV2Store {
     const fresh = notices.filter(notice => !this.board.resultNotices?.[notice.id] && !this.board.groupEvidence?.[notice.id] &&
       !this.deletedReason(notice.workspaceId, notice.sessionId, notice.orderId))
     if (!review && !fresh.length && (this.board.groupResultsChecked?.[sessionId] ?? 0) >= checkedTo) return
-    return this.commit(board => {
+    return this.commit((board, deliveries) => {
       const session = findSession(board, workspaceId, sessionId)
       for (const notice of fresh) {
         const job = findDelegation(board, notice.workspaceId, notice.orderId)
         if (job.sessionId !== session.id || notice.sessionId !== session.id) return workspaceError(409, '这份报告的负责工单已经变更')
         if (job.reporting) (board.groupEvidence ??= {})[notice.id] ??= notice
-        else (board.resultNotices ??= {})[notice.id] ??= notice
+        else {
+          ;(board.resultNotices ??= {})[notice.id] = notice
+          deliveries.push(notice)
+        }
       }
       const checked = board.groupResultsChecked ??= {}
       checked[sessionId] = Math.max(checked[sessionId] ?? 0, checkedTo)
@@ -2718,6 +2775,8 @@ export class WorkspaceV2Store {
           break
         }
         case 'reopen': {
+          const project = delegation.directory ?? board.workspaces.find(ws => ws.id === workspaceId)?.projectDirectory
+          if (delegation.accessHistory?.length || project) setAccess(delegation, 'read-only', 'purpose', project, at.toISOString())
           delegation.status = 'waiting'
           delegation.reason = '你已重新打开这张工单，可以在对话里继续'
           delete delegation.completedAt
@@ -2738,6 +2797,9 @@ export class WorkspaceV2Store {
           const prior = board.decisions.findLast(d => d.delegationId === id)
           board.decisions.push({ id: prior?.id ?? randomUUID(), workspaceId, delegationId: id, text: boundary, version: (prior?.version ?? 0) + 1, at: now() })
           delegation.boundary = boundary
+          // A free-text restriction cannot safely be converted into a set of allowed writes.
+          const project = delegation.directory ?? board.workspaces.find(ws => ws.id === workspaceId)?.projectDirectory
+          setAccess(delegation, 'read-only', 'instruction', project, at.toISOString())
           if (delegation.status === 'active') {
             delegation.status = 'waiting'
             delegation.reason = '操作范围已变更，等待按新范围继续'
@@ -2764,12 +2826,12 @@ export class WorkspaceV2Store {
       writable(board, workspaceId)
       const delegation = findDelegation(board, workspaceId, id)
       if (orderEnded(delegation)) return workspaceError(409, delegation.status === 'done' ? '这张工单已经完成' : '这张工单已经关闭')
-      const to = permissionOf(body.permission) ?? workspaceError(400, '请选择只读、请求批准、代为批准或完全访问')
+      const to = permissionOf(body.permission) ?? workspaceError(400, '请选择只读、仅写报告、请求批准、代为批准或完全访问')
       const from = codingPermission(delegation)
       if (from === to) return { delegation }
-      delegation.permission = to
-      delegation.permissionChangedAt = at.toISOString()
-      return { delegation, change: {at: delegation.permissionChangedAt, from, to} }
+      const project = delegation.directory ?? board.workspaces.find(ws => ws.id === workspaceId)?.projectDirectory
+      setAccess(delegation, to, 'owner', project, at.toISOString())
+      return { delegation, change: {at: at.toISOString(), from, to} }
     })
     return replay ? {delegation: result.delegation} : result
   }

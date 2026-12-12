@@ -1208,9 +1208,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       },
       order: (workspaceId, orderId) => {
         const order = workspaceStore.delegation(workspaceId, orderId)
+        if (order.paused || orderEnded(order)) throw new Error('工单已暂停或结束')
         let original: string | undefined
         try { original = order.hasOriginal ? workspaceStore.orderOriginal(workspaceId, orderId).text : undefined } catch { original = undefined }
-        return { permission: order.permission, title: order.title, promise: order.promise, ...original ? { original } : {} }
+        return { permission: order.permission, project: workspaceStore.directoryOf(workspaceId,orderId)?.path,
+          revision: order.accessHistory?.length, title: order.title, promise: order.promise, ...original ? { original } : {} }
       },
       review: llmReviewer(() => ctx.get('llm'), backgroundModel('review')) })
     try { await gate.start() }

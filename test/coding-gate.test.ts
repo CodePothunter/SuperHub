@@ -72,6 +72,25 @@ describe('命令把关：档位 × 风险', () => {
     expect(t.asked).toHaveLength(0)
   })
 
+  it('执行范围：仅写报告的成员不直接写文件；外部动作在请求批准档逐项核对，相同操作也不能重用决定', async () => {
+    const input = {tool_name:'mcp__synthetic__post', tool_input:{channel:'mock-only', body:'合成内容', command:'status'}}
+    const limited = setup({tier:'report-only'})
+    expect(limited.lease.readOnly).toBe(true)
+    await expect(limited.ask('write',{tool_name:'Write'})).resolves.toMatchObject({decision:'deny'})
+    await expect(limited.ask('',input)).resolves.toMatchObject({decision:'deny'})
+    const t = setup({tier:'ask'})
+    const first = t.ask('',input)
+    await vi.waitFor(() => expect(t.asked).toHaveLength(1))
+    expect(t.asked[0]!.command).toBe(input.tool_name+' '+JSON.stringify(input.tool_input))
+    t.gate.answer(t.asked[0]!.id,true,{workspaceId:'w1',orderId:'d1'})
+    await expect(first).resolves.toMatchObject({decision:'allow'})
+    const second = t.ask('',input)
+    await vi.waitFor(() => expect(t.asked).toHaveLength(2))
+    t.state.tier = 'read-only'
+    t.gate.answer(t.asked[1]!.id,true,{workspaceId:'w1',orderId:'d1'})
+    await expect(second).resolves.toMatchObject({decision:'deny'})
+  })
+
   it('普通命令在三档下都直接放行并留痕', async () => {
     for (const tier of [undefined, 'ask', 'approve-for-me', 'full-access'] as const) {
       const review = vi.fn<Reviewer>()
