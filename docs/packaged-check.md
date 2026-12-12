@@ -29,7 +29,7 @@ node scripts/packaged-check.mjs pr
 
 ## 单独复核交付语义
 
-在以上隔离环境中，用同一个包复跑 [#82](https://github.com/CodePothunter/SuperHub/issues/82) 的输入。
+在以上隔离环境中，用同一个包复跑[仓库已收录的 86 项输入](../scripts/workspace-semantic-acceptance.mjs)。[#82](https://github.com/CodePothunter/SuperHub/issues/82) 另有 12 项补交对照，复跑方法见该议题的折叠附录。这组对照未计入 0.8.24 的 289 项安装包验收。
 
 ```sh
 node scripts/workspace-semantic-acceptance.mjs --tarball "$CHIEF_ACCEPTANCE_PACKAGE" --route both --sample all --seed 82
@@ -55,6 +55,8 @@ node scripts/packaged-check.mjs rooms
 node scripts/packaged-check.mjs memory
 node scripts/packaged-check.mjs connectors
 ```
+
+交付演示单独用 `node scripts/site-delivery-ui.mjs` 检查，复用上面的 Playwright 和 Chromium 配置。默认读取本地 `site/`，以五种视口验证场景切换、补交、原句回退、图解跳转和报告阅读。加 `--capture` 会更新 README 的 `screenshots/superhub/delivery.png`。GitHub Pages 发布后用 `--published` 复查线上演示。这些页面检查不计入安装包验收。
 
 | 套件 | 检查 |
 | --- | --- |

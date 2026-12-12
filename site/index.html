@@ -8,10 +8,10 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks" aria-label="站点导航"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#library-demo">资料库</a><a class="connector-demo-nav" href="#connector-demo">链接器</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
+<header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks" aria-label="站点导航"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#delivery-demo">交付验收</a><a href="#library-demo">资料库</a><a class="connector-demo-nav" href="#connector-demo">链接器</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
 <main>
 <section class="hero bound">
- <div class="hero-copy"><div class="eyebrow">让 AI 分头忙，让你专心做主。</div><h1>从一句交办，<br>到一份<em>交付。</em></h1><p>把事情交出去，继续你眼前的主线。<br>过程留在工作区，汇报集中回来，何时接回由你决定。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 <span>↗</span></a><a class="button" href="#story-sequence">滚动看一次完整协作 <span>↓</span></a></div><div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div></div>
+ <div class="hero-copy"><div class="eyebrow">让 AI 分头忙，让你专心做主。</div><h1>从一句交办，<br>到一份<em>交付。</em></h1><p>把事情交出去，继续你眼前的主线。<br>过程留在工作区，汇报集中回来，何时接回由你决定。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 <span>↗</span></a><a class="button" href="#story-sequence">滚动看一次完整协作 <span>↓</span></a><a class="delivery-jump" href="#delivery-demo">试试改稿与补交 ↓</a></div><div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div></div>
  <div class="hero-art"><img src="assets/hub-fold.webp" alt="SuperHub 的 H 标志：左侧对话气泡，通过薄荷色箭头连接右侧成果页"><div class="handoff"><span><b>01</b> 提出交办</span><i>→</i><span><b>02</b> 团队接手</span><i>→</i><span><b>03</b> 带回成果</span></div></div>
 </section>
 <section class="story-sequence bound" id="story-sequence" aria-label="SuperHub 动态工作演示"><div class="story-sticky" tabindex="0" aria-label="动态演示。向下滚动或按右方向键前进，向上滚动或按左方向键回看，Escape 跳过。"><div class="story-intro"><div><h2>你专心做一件事，其他工作各自推进。</h2><p>把临时的排查交出去，继续访谈，再从汇报接回决定。</p></div><a class="skip-story" id="skip-story" href="#after-demo">跳过演示 ↓</a></div><div class="story-shell" id="story-scene"><noscript><p class="story-noscript">启用 JavaScript 可播放演示。</p></noscript></div><div class="story-caption"><img class="caption-icon" id="story-caption-icon" src="assets/hub-small.svg" alt=""><div aria-live="polite"><b id="story-title"></b><p id="story-copy"></p></div><span class="story-count" id="story-count"></span></div><div class="story-progress" aria-hidden="true"><span id="story-fill"></span></div><div class="story-hint"><span>滚轮推进 · ← → 逐条切换 · 向上回看 · Esc 跳过</span><span>通用样例演示</span></div></div></section>
@@ -31,7 +31,7 @@
  <div class="zoom-out"><img src="assets/hub-small.svg" alt=""><div><h3>深入一件事，也留一个看全局的入口。</h3><p>从「今天」选择关注，进入工作区做具体的事，再回到「今天」查看项目与交付、重新决定下一步。</p></div></div>
  <a class="zoom-out design-guide-link" href="superhub-design.html">
   <img src="assets/report.svg" alt="">
-  <div><h3>看 SuperHub 机制图解</h3><p>看接口人如何找项目、开对话或工单，项目经验如何维护，以及链接器怎样使用密钥。</p></div>
+  <div><h3>看 SuperHub 机制图解</h3><p>看接口人如何找项目、开工单，DSH 和 SuperHub 如何核对交付，以及链接器怎样使用密钥。</p></div>
   <span aria-hidden="true">↗</span>
  </a>
  <details class="design-references" id="research"><summary>为什么这样设计？注意力残留、目标记忆与局势感知。</summary><div class="reference-grid">
@@ -54,7 +54,50 @@
   </div>
  </div>
  <p class="workspace-preview-hint">在「产物」打开示例报告。切换到「客户访谈」查看自动采纳与更正，或到「研究周报」查看到期记录。演示采用虚构样例。</p>
- <div class="workspace-benefits"><article><h3>管理工作区</h3><p>在「今天 → 我的工作区 → 管理」调整顺序。点「编辑工作区」修改名称、当前目标和头像，或恢复自动推荐。</p></article><article><h3>阅读图文交付</h3><p>文档在独立页打开，正文可嵌入有助理解的截图、照片和数据图表。点图片可放大，宽屏可对照原话。</p></article><article><h3>保存和引用资料</h3><p>从对话、工单和文档选择「存为资料」，下次在同一工作区引用原件。<a class="library-demo-link" href="#library-demo">试用资料库 ↗</a></p></article></div>
+ <div class="workspace-benefits"><article><h3>管理工作区</h3><p>在「今天 → 我的工作区 → 管理」调整顺序。点「编辑工作区」修改名称、当前目标和头像，或恢复自动推荐。</p></article><article><h3>阅读图文交付</h3><p>文档在独立页打开，正文可嵌入有助理解的截图、照片和数据图表。点图片可放大，宽屏可对照原话。<a class="library-demo-link" href="#delivery-demo">试试补交 ↗</a></p></article><article><h3>保存和引用资料</h3><p>从对话、工单和文档选择「存为资料」，下次在同一工作区引用原件。<a class="library-demo-link" href="#library-demo">试用资料库 ↗</a></p></article></div>
+</section>
+<section class="section bound delivery-demo" id="delivery-demo" aria-labelledby="delivery-title">
+ <div class="section-title">
+  <div><div class="kicker">FROM DRAFT TO DELIVERY</div><h2 id="delivery-title">这份报告，能交了吗？</h2></div>
+  <p>选一个场景，看看你会收到哪一版。试试补齐缺项，再打开核对过程看原因。</p>
+ </div>
+ <div class="delivery-desk">
+  <div class="delivery-sidebar">
+   <div class="delivery-project"><img src="assets/prototype.svg" alt="">产品研发<span>虚构示例</span></div>
+   <div class="delivery-cases" role="group" aria-label="选择交付场景">
+    <button type="button" data-case="ready" aria-pressed="true" disabled>完整交付</button>
+    <button type="button" data-case="history" aria-pressed="false" disabled>只有历史数据</button>
+    <button type="button" data-case="scope" aria-pressed="false" disabled>漏了适用条件</button>
+    <button type="button" data-case="timeout" aria-pressed="false" disabled>措辞复核超时</button>
+   </div>
+  </div>
+  <article class="delivery-view" aria-label="交付结果">
+   <div class="delivery-heading">
+    <h3 id="delivery-name">接入复测简报</h3>
+    <button type="button" id="delivery-reset" disabled>↺ 重置演示</button>
+   </div>
+   <div class="delivery-request"><img src="assets/plane.svg" alt="你的要求"><p id="delivery-request">把超时率从 7% 改为 8%，保留两位小数，再补一句建议。</p></div>
+   <div class="delivery-result" id="delivery-result" aria-live="polite" aria-atomic="true">
+    <p id="delivery-status">第 2 版 · 待你收单</p>
+    <h4 id="delivery-headline">本期超时率为 8.00%。</h4>
+    <p id="delivery-next">建议先排查网络，再核对服务端耗时。</p>
+   </div>
+   <div class="delivery-actions">
+    <button type="button" class="button primary" id="delivery-repair" hidden></button>
+    <button type="button" id="delivery-compare" aria-expanded="false" aria-controls="delivery-trace" disabled>查看核对过程</button>
+   </div>
+   <dl id="delivery-trace" hidden></dl>
+   <noscript>启用 JavaScript 可切换示例和模拟补交。</noscript>
+  </article>
+ </div>
+ <div class="delivery-foot">
+  <p>按 0.8.24 行为编排。演示仅在浏览器内运行，不调用模型，不更改工单。</p>
+  <a href="superhub-design.html#delivery-review">看 DSH 与 SuperHub 如何分工 ↗</a>
+ </div>
+ <details class="delivery-limit">
+  <summary>哪些结果还需要你核对？</summary>
+  <p>重要决定请对照原始材料，尤其是更正、适用范围和数据时期。0.8.24 在退回补交时，如果成员只改换行或追加无关内容，模型又漏掉上次指出的限制，新版可能误用旧结论。<a href="https://github.com/CodePothunter/SuperHub/issues/80">查看修复进度 ↗</a></p>
+ </details>
 </section>
 <section class="section bound library-demo" id="library-demo" aria-labelledby="library-demo-title">
  <div class="section-title">
@@ -258,8 +301,9 @@
 <section class="mobility bound"><div><div class="kicker">YOUR ATTENTION, ON YOUR TERMS</div><h2>离开电脑，<br>也接得住关键的一句。</h2><p>手机上的接口人与工作区接着同一项工作。看到红点，读汇报、补充方向，再回到自己的节奏。</p><p class="note">手机浏览器入口 · 需登录并能连接运行 SuperHub 的主机</p></div><div class="phone" aria-label="手机端设计示意"><div class="phone-status"><span>09:41</span><span>▮▮▮　▰</span></div><div class="phone-top"><div class="brand"><img src="assets/hub-small.svg" alt="">SuperHub</div><span class="mini-say">一句话交办</span></div><div class="phone-main"><div class="back">‹ 产品研发</div><h3 class="storyphone-title">接口人的新汇报</h3><p class="phone-caption">手机浏览器 · 通用样例</p><div class="msg"><img src="assets/sprout.svg" alt=""><div><div class="by">接口人 <small>09:41</small></div><div class="bubble">修复方案已经交回。新接入点的当前状态还待验证，实际配置没有变更。<button class="file" data-report><img src="assets/report.svg" alt=""><span>接入排查报告.md<small>查看报告与待确认项</small></span><span>↗</span></button></div></div></div><div class="msg own"><img src="assets/plane.svg" alt=""><div><div class="by">你 <small>09:42</small></div><div class="bubble">先继续只读核对。配置暂不改。</div></div></div></div><div class="composer">继续对接口人说…<div class="composer-bottom"><span>＋</span><span class="send">↑</span></div></div></div></section>
 <section class="section bound"><div class="section-title"><div><div class="kicker">A CONTINUING WORKING RELATIONSHIP</div><h2>工作里的关系与积累，<br>也有地方安放。</h2></div><p>项目会继续，人和约定也会继续。把它们保留下来，让下一次交办更容易接上。</p></div><div class="more-functions"><article class="more-function"><img src="assets/recorder.svg" alt=""><h3>人物与关系</h3><p>现实人物有自己的资料入口，与 AI 幕僚分别管理。</p></article><article class="more-function"><img src="assets/report.svg" alt=""><h3>日历与约定</h3><p>查看已登记安排，在工单里记录约定、跟进与周报。</p></article><article class="more-function"><img src="assets/compass.svg" alt=""><h3>让经验有来处</h3><p>看清经验来源和适用工作区，按需采纳、共享、撤回与重置。</p></article></div></section>
 
-<section class="section bound start-grid" id="start"><div><div class="kicker">START WITH ONE TASK</div><h2>从一件具体的事开始。</h2><p>在 DeepSeek Harness 中安装 SuperHub，<br>选择资料目录，再把第一件事交给接口人。</p><div class="cta"><a class="button primary" href="https://github.com/CodePothunter/SuperHub#快速开始">查看安装指南 ↗</a><a class="button" href="https://github.com/CodePothunter/SuperHub">查看项目源码 ↗</a></div></div><div class="install"><div class="install-item"><div><b>准备运行环境</b><p>Node.js 24+ 与 DSH Web。执行工具使用各自已配置的账号。</p></div></div><div class="install-item"><div><b>安装 SuperHub，选择资料目录</b><p>从 <a href="https://github.com/CodePothunter/SuperHub/releases/latest">最新发布页</a>下载 SuperHub 安装包。安装后从 DSH Web 的侧栏进入。</p></div></div><div class="install-item"><div><b>说清目标、材料与完成标准</b><p>从「一句话交办」开始，或进入一个工作区与成员沟通。</p></div></div></div></section>
+<section class="section bound start-grid" id="start"><div><div class="kicker">START WITH ONE TASK</div><h2>从一件具体的事开始。</h2><p>在 DeepSeek Harness 中安装 SuperHub，<br>选择资料目录，再把第一件事交给接口人。</p><div class="cta"><a class="button primary" href="https://github.com/CodePothunter/SuperHub#快速开始">查看安装指南 ↗</a><a class="button" href="https://github.com/CodePothunter/SuperHub">查看项目源码 ↗</a></div></div><div class="install"><div class="install-item"><div><b>准备运行环境</b><p>Node.js 24+ 与 DSH Web 0.2.2-rc.5。执行工具使用各自已配置的账号。</p></div></div><div class="install-item"><div><b>安装 SuperHub，选择资料目录</b><p>从 <a href="https://github.com/CodePothunter/SuperHub/releases/latest">最新发布页</a>下载 SuperHub 安装包。安装后从 DSH Web 的侧栏进入。</p></div></div><div class="install-item"><div><b>说清目标、材料与完成标准</b><p>从「一句话交办」开始，或进入一个工作区与成员沟通。</p></div></div></div></section>
 <section class="section bound" id="faq"><div class="faqs"><h2>开始之前，你可能想知道。</h2><details open><summary>SuperHub 是什么？</summary><p>SuperHub 是基于 DeepSeek Harness 的个人 AI 工作空间。通过一个接口人交办，按项目配置幕僚与上下文，在工作区协作、从汇报接回决定。当前是 DSH Web 插件，并提供手机浏览器入口。</p></details>
+  <details id="delivery-faq"><summary>改稿后，怎样知道交回的是哪一版？</summary><p>从最新成果点「继续修改」，写清要改哪份文件和哪些内容。补交未完成时可以查看旧版。新版交回后再决定是否收单。<a href="#delivery-demo">试试修改与补交 ↗</a></p></details>
   <details id="comparison-faq">
     <summary>SuperHub 和 DS Bot、Personal Agent 有什么区别？</summary>
     <p><strong>SuperHub 的优势在于多项目并行时，每个项目都能接着做，你也能按自己的节奏接回汇报。</strong> 一个工作区把同一项目的多场会话、多张工单、成员职责和交付放在一起。幕僚可以跨项目复用，项目上下文各自积累。你从统一入口接回各项目的汇报，再决定什么时候深入哪一件事。</p>
@@ -269,7 +313,7 @@
     <p><strong>SuperHub 围绕长期项目工作，汇报集中给你。</strong> 在「一句话交办」说清目标和改动边界，接口人把排查放进「产品研发」，由本区幕僚分工。</p>
     <p><strong>工作区上下文隔离，让项目可以续做。</strong> 今天有接入排查，明天可以另开会话做发布核对。做发布核对时，从研发工作区就能找到上次的报告、已做的验证和还待确认的决定。即使两边用同一位研究员，他在研发核对配置与验证依据，在访谈核对受访者原话。研发积累的本区经验留在研发。想把其中一条方法用到访谈时，可以只共享那段文字。</p>
     <p><strong>注意力管理，让你少为跟进切换项目。</strong> 方案交回时，你还在访谈里写提纲。「一句话交办」的红点留住未读汇报。你可以先写完这一段，再看接口人归纳的结论和待确认项。要决定是否改配置，从汇报进原工单核对依据。需要盘点几条主线时，回「今天」一起看各项目的交付。</p>
-    <p><a href="#story-sequence">在在线演示里走一遍这个用例 ↗</a></p>
+    <p><a href="#story-sequence">在演示里走一遍这个用例 ↗</a></p>
   </details>
   <details><summary>怎么找回保存的交付和会话结论？</summary><p>在「今天 → 已有资料」打开资料库。可以按标题、标签或正文搜索。打开详情可查看出处、编辑标签或删除资料。同一工作区的后续自动建议会参考你调整过的标签。<a href="#library-demo">打开资料库演示 ↗</a></p></details>
   <details id="team-faq"><summary>幕僚是固定的几个角色吗？</summary><p>你可以创建全局幕僚、邀请它加入工作区并设定本区职责，也可以创建工作区专属幕僚。专属幕僚可选由 DSH 模型（含具体模型与思考深度）、Codex 或 Claude Code 执行，也可以在群里直接让接口人加人或换执行方式。名称、职责和头像可调整，经验可以采纳、共享、撤回或重置。</p></details><details id="memory-faq"><summary>接口人会记住我说过的私事吗？</summary><p>会，而且换一个新对话也接得上。你在哪个区说的，那个区的 DSH 成员都能用，接口人跨区可用；别区成员和 Codex、Claude Code 成员拿不到。只记你亲口说、能逐字核对的话，说「这句别记」就不记。在「设置 → 记忆」可以查看原话、更正、收窄范围或忘记，忘掉的不会再被学回来。用过私事的工单和报告交给无权的成员前，会只按你的原话重新起草。</p></details><details id="experience-faq"><summary>经验需要我逐条点「采纳」吗？</summary><p>不需要。整理模型认为依据足够才记下，不够就不记，不会留下待你处理的清单。每周经验整理静默运行，会重读依据的原始记录，把重复或一次性的条目合并或停用。每次决定都附有模型写的理由，你可以在「经验」或「成长记录」核对来源，也可以随时更正、停用，或恢复被系统停用的条目。</p></details><details><summary>工作区的上下文边界是什么？</summary><p>工作区分别组织对话、项目职责与本区经验。通用做法可以复用，跨区经验可由你选择文字、接收人、用途与有效期。这里描述的是应用中的上下文组织和授权，不是独立账号或文件系统沙箱。</p></details><details id="schedule-faq"><summary>定时提醒会发到哪里？</summary><p>对接口人说「工作日 9 点提醒我未关闭的工单」，它会建立一条定时安排，回执写明下一次时间和提醒位置。到点后提醒出现在「一句话交办」的对话里，配置推送地址时同时推送到手机。所有安排集中在「设置 → 定时安排」，可以查看、停用或删除。早报和晚报默认关闭，需要时再打开。</p></details><details><summary>红点会只提醒必须立即处理的事吗？</summary><p>目前红点表示接口人的未读回复、讨论回报和提醒。它提供集中回看的入口，不是紧急度分类，也不表示每项都要立刻处理。</p></details><details><summary>怎样把已有 AI 经验带进来、再带出去？</summary><p>把导入提示词发给常用助手，贴回它对你的了解，在 SuperHub 逐条核对、修改或采纳。导出时可以生成给 ChatGPT、Claude 的文字，或用于 Codex、Claude Code 的指令文件区块与会话背景。本机同步需由你配置；导出采用已确认的本人资料、协作约定与有效目标，标记为机密的内容会被过滤。</p></details><details><summary>可以接入哪些执行工具？</summary><p>DSH 模型成员可以与使用 Codex 或 Claude Code 的成员在工作区协作，工作区专属幕僚也能单独指定执行方式和模型。具体可用工具、模型和账号取决于你的运行环境与成员配置。</p></details><details><summary>资料存在哪里？</summary><p>工作资料保存在运行 SuperHub 的主机及你选择的资料目录中。调用模型时，相关内容按所用模型服务处理，不能把本地保存理解成全程离线。</p></details><details><summary>能完全不干预地持续工作吗？</summary><p>SuperHub 提供分工、进展、跟进和交付入口。实际推进取决于模型、工具与任务情况；缺少信息或需要决定时，仍要由你接话和确认。</p></details></div></section>
@@ -309,6 +353,7 @@
 <script src="story.js"></script>
 <script src="workspace-preview.js"></script>
 <script src="document-preview.js"></script>
+<script src="delivery-preview.js"></script>
 <script src="library-preview.js"></script>
 <script src="connector-preview.js"></script>
 </body>

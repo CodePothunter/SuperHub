@@ -8,7 +8,7 @@
    growth:{工程师:{status:'待采纳',text:'报告接入问题时，同时写出已确认的原因、尚待验证的新目标状态和变更前提。',source:'接入问题排查 · 工程师阶段回报'}},
    experiences:[{status:'待采纳',text:'切换接入点前，先核实新目标当前可用，再列出回退条件。',situation:'接入配置变更',boundary:'实际改动仍由你确认。',reason:'还缺：新接入点当前是否可用的实际核对结果。',sources:['接入问题排查 · 工程师阶段回报：新目标状态仍待验证。']}],
    orders:[
-    {session:'接入问题排查',title:'接入修复方案',state:'执行中',owner:'工程师',avatar:'wrench',promise:'提交修复与验证方案，列明待确认项。',boundary:'只读核对；实际配置改动等你确认。',material:'接入记录.md',output:'接入排查报告.md',request:'请核对接入记录，整理修复与验证方案；实际改动等我确认。',reply:'材料显示检查程序仍读取旧接入点。已整理修复建议，新接入点的当前状态还需要验证。',doc:'材料支持旧配置是问题原因。建议先核对新接入点的可用状态，再确认是否变更配置。当前样例没有执行实际修改。'},
+    {session:'接入问题排查',title:'接入修复方案',agreement:'约定第 1 版 · 未指定必交文件或配图',state:'执行中',owner:'工程师',avatar:'wrench',promise:'提交修复与验证方案，列明待确认项。',boundary:'只读核对；实际配置改动等你确认。',material:'接入记录.md',output:'接入排查报告.md',request:'请核对接入记录，整理修复与验证方案；实际改动等我确认。',reply:'材料显示检查程序仍读取旧接入点。已整理修复建议，新接入点的当前状态还需要验证。',doc:'材料支持旧配置是问题原因。建议先核对新接入点的可用状态，再确认是否变更配置。当前样例没有执行实际修改。'},
     {session:'发布准备',title:'发布核对清单',state:'已接手',owner:'验收顾问',avatar:'pencil',promise:'整理验证前提、发布步骤与回退条件。',boundary:'先整理清单，发布前由你确认。',material:'发布要求.md',request:'按当前发布要求，把验证前提和回退条件列清楚。',reply:'已接下这份清单，先核对必须满足的验证前提；不确定的条件会单独列出。'}]},
   interviews:{name:'客户访谈',icon:'recorder',goal:'归纳首轮访谈证据，把尚未确认的判断写成下一轮问题。',directory:'/projects/customer-research',
    members:[['研究员','compass','整理原话，区分事实与推断。'],['访谈顾问','fan','把假设写成具体追问。']],
@@ -58,7 +58,7 @@
  function execution(p){
   if(showOrdinaryDialogue) return ordinaryDialogue(p);
   const o=p.orders[orderIndex];
-  return `<div class="ws-execution"><div class="ws-conversation"><div class="ws-conversation-head"><h4>${o.session}</h4><span>${p.name} · 原会话</span></div><div class="ws-messages">${message('你','plane',o.request)}${message(o.owner,o.avatar,o.reply,o.output?file(o.output,'output'):'')}</div><div class="ws-composer">沿着这件事继续说…<span>↑</span></div></div><aside class="ws-order-info"><h4>工单信息</h4><dl><div><dt>工单</dt><dd>${o.title}</dd></div><div><dt>承诺结果</dt><dd>${o.promise}</dd></div><div><dt>执行范围</dt><dd>${o.boundary}</dd></div><div><dt>状态</dt><dd>${o.state}</dd></div></dl>${file(o.material,'material')}</aside></div>`;
+  return `<div class="ws-execution"><div class="ws-conversation"><div class="ws-conversation-head"><h4>${o.session}</h4><span>${p.name} · 原会话</span></div><div class="ws-messages">${message('你','plane',o.request)}${message(o.owner,o.avatar,o.reply,o.output?file(o.output,'output'):'')}</div><div class="ws-composer">沿着这件事继续说…<span>↑</span></div></div><aside class="ws-order-info"><h4>工单信息</h4><dl><div><dt>工单</dt><dd>${o.title}</dd></div><div><dt>承诺结果</dt><dd>${o.promise}</dd></div>${o.agreement?`<div><dt>交付材料</dt><dd>${o.agreement}</dd></div>`:''}<div><dt>执行范围</dt><dd>${o.boundary}</dd></div><div><dt>状态</dt><dd>${o.state}</dd></div></dl>${file(o.material,'material')}</aside></div>`;
  }
  function outputs(p){
   const items=p.orders.map((order,index)=>order.output ? `

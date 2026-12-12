@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SuperHub 设计图解</title>
-<meta name="description" content="用图解了解 SuperHub 的跨工作区对话、交办流程、注意力管理、经验、权限和链接器的密钥流向。">
+<meta name="description" content="用图解了解 SuperHub 的跨工作区对话、交办与改稿、交付验收、注意力管理、经验、权限和链接器的密钥流向。">
 <link rel="icon" href="assets/hub-small.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -115,6 +115,32 @@ figcaption { font-size: 14.5px; line-height: 1.7; max-width: 46em; }
 }
 .src::before { content: "代码出处  "; font-family: var(--sans); letter-spacing: .04em; }
 .src a { color: var(--accent); }
+/* The delivery example reflows as a vertical comparison on small screens. */
+#delivery-review, #work-order { scroll-margin-top: 22px; }
+.delivery-flow { display:grid; gap:14px; padding:clamp(14px,3vw,26px); background:var(--bg); border-radius:12px; }
+.delivery-flow p { margin:0; font-size:14px; }
+.delivery-flow h3 { font-size:16px; margin:0 0 4px; }
+.delivery-input { text-align:center; }
+.delivery-input b { display:block; font-size:17px; }
+.delivery-input small { color:var(--dim); font-size:13px; }
+.delivery-handoff { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:16px; }
+.delivery-handoff div { align-self:stretch; padding:14px 18px; background:var(--surface); border-radius:10px; border:1px solid var(--line); }
+.delivery-handoff h3,.delivery-handoff span { color:var(--accent); }
+.delivery-handoff span { font-size:24px; line-height:1; }
+.delivery-outcomes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+.delivery-outcomes div { padding:14px 18px; border-radius:10px; }
+.delivery-outcomes div:first-child { background:var(--chip); border:1px dashed var(--dim); }
+.delivery-outcomes div:last-child { background:var(--ok-soft); border:1px solid var(--ok); }
+.delivery-outcomes small { display:block; font-size:13px; margin-top:8px; }
+.delivery-fork { display:block; width:100%; height:32px; color:var(--dim); }
+.delivery-deadline { padding:10px 16px; background:var(--accent-soft); border-radius:8px; }
+@media (max-width:660px) {
+  .delivery-handoff, .delivery-outcomes { grid-template-columns:1fr; gap:10px; }
+  .delivery-handoff span { justify-self:center; transform:rotate(90deg); }
+  .delivery-fork { display:none; }
+  .delivery-input { text-align:left; }
+}
+
 #workspace-routing, #connector-security { scroll-margin-top: 22px; }
 
 .connector-flow {
@@ -187,11 +213,13 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 <header>
   <nav class="design-nav" aria-label="设计图解导航">
     <a class="demo-back" href="index.html#after-demo">← 返回在线演示</a>
+    <a class="demo-back" href="#work-order">工单流程 ↓</a>
+    <a class="demo-back" href="#delivery-review">改稿与补交 ↓</a>
     <a class="demo-back" href="#connector-security">跳到链接器的密钥流向 ↓</a>
   </nav>
-  <div class="eyebrow"><span class="pip" aria-hidden="true"></span>SuperHub 当前 main · DeepSeek Harness 插件</div>
+  <div class="eyebrow"><span class="pip" aria-hidden="true"></span>SuperHub · DeepSeek Harness 插件</div>
   <h1>SuperHub 设计图解</h1>
-  <p class="lead">跟接口人说一句话，事情就落到对应项目里推进。你可以继续手头的事，有空再从红点接回汇报。图解涵盖注意力节奏、工单、工作区、经验、权限和链接器的密钥流向。</p>
+  <p class="lead">跟接口人说一句话，事情就落到对应项目里推进。你可以继续手头的事，有空再从红点接回汇报。从工单到交付，看看 DSH 与 SuperHub 各自负责什么，以及经验、权限和密钥如何管理。</p>
   <ul class="principles">
     <li><b>交办有落点</b><span>接口人把你的问题或交办送到对应工作区，回执带你找到原对话或工单。</span></li>
     <li><b>过程有归属</b><span>一个项目的对话、材料、决定和成果，都留在它自己的工作区。</span></li>
@@ -245,7 +273,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <line class="ln-a" x1="460" y1="232" x2="587" y2="325" marker-end="url(#f1a)"/>
         <text class="tl" x="522" y="208" text-anchor="middle">开聊或开单</text>
         <path class="ln dash" d="M590,352 C 480,352 392,336 382,286" marker-end="url(#f1n)"/>
-        <text class="ts" x="482" y="374" text-anchor="middle">成果交回，接口人验收</text>
+        <text class="ts" x="482" y="374" text-anchor="middle">成员交回，宿主核对</text>
 
         <!-- 工作区 1 -->
         <rect class="box" x="590" y="95" width="350" height="80" rx="10"/>
@@ -293,7 +321,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 
 <!-- 图 2 -->
 <section>
-  <h2><span class="no">图 2</span>汇报等你，不打断你</h2>
+  <h2><span class="no">图 2</span>普通汇报可以稍后看</h2>
   <figure>
     <div class="scroll" tabindex="0" role="region" aria-label="注意力节奏图">
       <svg class="dg" viewBox="0 0 960 320" role="img" aria-label="时间线：你交办后继续写提纲；团队排查、出方案、验收后汇报，只亮红点不打断；你写完一段再看结论和待确认项，补一句方向后回到提纲，团队按方向继续。">
@@ -353,7 +381,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <text class="ts" x="938" y="304" text-anchor="end">时间</text>
       </svg>
     </div>
-    <figcaption>汇报到达时只亮红点，不弹窗。你写完手头这一段，再打开汇报，先读结论和待确认项，补一句方向，然后回到原来的提纲。红点只表示有没有读过，工单进行到哪一步另有记录。图中的编号对应三项研究：</figcaption>
+    <figcaption>这里演示的是普通汇报。需要及时处理的命令审批会在「今天」单独提示。你写完手头这一段，再打开汇报，先读结论和待确认项，补一句方向，然后回到原来的提纲。红点只表示有没有读过，工单进行到哪一步另有记录。图中的编号对应三项研究：</figcaption>
     <ol class="refs">
       <li><span class="n">1</span><span><b>注意力残留</b>：任务切到一半，注意力会残留在上一件事上。交办之后不必盯进度，主线就不会被打断。<br><a href="https://doi.org/10.1016/j.obhdp.2009.04.002" target="_blank" rel="noopener">Leroy, 2009</a></span></li>
       <li><span class="n">2</span><span><b>目标记忆</b>：回到一件事要靠线索重新想起目标。红点和回执就是这条线索，能直接把你带回原工单。<br><a href="https://doi.org/10.1207/s15516709cog2601_2" target="_blank" rel="noopener">Altmann &amp; Trafton, 2002</a></span></li>
@@ -364,11 +392,11 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 </section>
 
 <!-- 图 3 -->
-<section>
-  <h2><span class="no">图 3</span>一张工单怎样走完</h2>
+<section id="work-order">
+  <h2><span class="no">图 3A</span>一张协调工单怎样走完</h2>
   <figure>
     <div class="scroll" tabindex="0" role="region" aria-label="工单流程图">
-      <svg class="dg" viewBox="0 0 960 380" role="img" aria-label="工单流程：你交办，接口人写下约定并留存原话，工作区成员执行，接口人对照约定验收；通过就通知你，有缺口先自动追问一次，仍有缺口或验收没完成就等你决定；你随时可以补充、收窄、暂停、恢复、完成、取消或重开。">
+      <svg class="dg" viewBox="0 0 960 380" role="img" aria-label="工单流程：你交办，接口人写下约定并留存原话，工作区成员执行，SuperHub 对照约定和材料核对终稿。通过后等你收单，有缺口时在剩余轮次内补交。无法继续时请你决定。">
         <defs>
           <marker id="f3n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="mk" d="M0,1 L10,5 L0,9 z"/></marker>
           <marker id="f3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="mk-a" d="M0,1 L10,5 L0,9 z"/></marker>
@@ -377,7 +405,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
 
         <!-- 自动追问回路 -->
         <path class="ln-a" d="M680,58 L680,30 L480,30 L480,57" marker-end="url(#f3a)"/>
-        <text class="tl" x="580" y="22" text-anchor="middle">有缺口：带着缺口自动追问一次</text>
+        <text class="tl" x="580" y="22" text-anchor="middle">有缺口且还有执行轮次，退回补交</text>
 
         <rect class="box" x="20" y="60" width="140" height="72" rx="10"/>
         <text class="tb" x="90" y="90" text-anchor="middle">你交办</text>
@@ -392,8 +420,8 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <text class="ts" x="480" y="114" text-anchor="middle">本区成员分工推进</text>
 
         <rect class="box-l" x="600" y="60" width="160" height="72" rx="10"/>
-        <text class="tb" x="680" y="90" text-anchor="middle">接口人验收</text>
-        <text class="ts" x="680" y="114" text-anchor="middle">对照约定与你的话</text>
+        <text class="tb" x="680" y="90" text-anchor="middle">宿主核对终稿</text>
+        <text class="ts" x="680" y="114" text-anchor="middle">对照约定与本轮材料</text>
 
         <line class="ln" x1="160" y1="96" x2="197" y2="96" marker-end="url(#f3n)"/>
         <line class="ln" x1="360" y1="96" x2="397" y2="96" marker-end="url(#f3n)"/>
@@ -402,15 +430,15 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <!-- 结果 -->
         <rect class="box-ok" x="800" y="40" width="145" height="60" rx="10"/>
         <text class="tb" x="872" y="65" text-anchor="middle">通过</text>
-        <text class="ts" x="872" y="87" text-anchor="middle">通知你，可看成果</text>
+        <text class="ts" x="872" y="87" text-anchor="middle">交付，待你收单</text>
         <line class="ln" x1="760" y1="84" x2="797" y2="72" marker-end="url(#f3n)"/>
 
         <rect class="box-r" x="800" y="166" width="145" height="64" rx="10"/>
         <text class="tb" x="872" y="192" text-anchor="middle">待你决定</text>
         <text class="ts" x="872" y="214" text-anchor="middle">附上缺口清单</text>
         <path class="ln-r" d="M760,114 C 782,114 778,198 797,198" marker-end="url(#f3r)"/>
-        <text class="ts" x="764" y="156" text-anchor="end">追问后仍有缺口</text>
-        <text class="ts" x="764" y="172" text-anchor="end">或验收没有完成</text>
+        <text class="ts" x="764" y="156" text-anchor="end">剩余轮次不足</text>
+        <text class="ts" x="764" y="172" text-anchor="end">或需要你决定范围</text>
 
         <!-- 你的控制 -->
         <rect class="band" x="20" y="290" width="925" height="70" rx="10"/>
@@ -422,16 +450,52 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
         <rect class="chip" x="410" y="312" width="64" height="26" rx="6"/><text class="ts" x="442" y="330" text-anchor="middle">标记完成</text>
         <rect class="chip" x="482" y="312" width="44" height="26" rx="6"/><text class="ts" x="504" y="330" text-anchor="middle">取消</text>
         <rect class="chip" x="534" y="312" width="44" height="26" rx="6"/><text class="ts" x="556" y="330" text-anchor="middle">重开</text>
-        <text class="ts" x="930" y="330" text-anchor="end">你的新指示优先：有新指示时，不再自动追问</text>
+        <text class="ts" x="930" y="330" text-anchor="end">新要求回到原工单，按当前约定核对</text>
 
         <line class="ln-a" x1="480" y1="289" x2="480" y2="135" marker-end="url(#f3a)"/>
-        <text class="tl" x="490" y="215">你的话进入工单</text>
+        <text class="tl" x="490" y="215">补充或修改要求</text>
         <line class="ln-r" x1="872" y1="232" x2="872" y2="287" marker-end="url(#f3r)"/>
         <text class="ts" x="882" y="264">你来定</text>
       </svg>
     </div>
-    <figcaption>接口人对照三样东西验收每一轮成果：工单约定、你的原话、你后来补充的话。有缺口时，它只会自动追问一次；还有缺口、验收超时或失败，就停下来等你决定，不会无限返工。工单只有你说完成才算完成，取消也由你决定。</figcaption>
-    <div class="src">src/dsh/workspace-v2-store.ts（finishAcceptance） · src/dsh/workspace-acceptance.ts · src/core/workspace-v2.ts（V2DelegationAction）</div>
+    <figcaption>普通问答可以直接回复。协调工单有明确的交付约定，材料不齐时可在剩余轮次内请成员补交。无法自动继续时会说明缺口。收到汇报后，你可以继续修改或确认收单。</figcaption>
+    <div class="src">src/dsh/workspace-v2.ts（deliveryEvidence） · src/dsh/workspace-v2-store.ts · src/core/workspace-v2.ts（V2DelegationAction）</div>
+  </figure>
+</section>
+
+<!-- 图 3B -->
+<section id="delivery-review" aria-labelledby="delivery-review-title">
+  <h2 id="delivery-review-title"><span class="no">图 3B</span>同样写着 8%，为什么要补交？</h2>
+  <figure aria-labelledby="delivery-review-title">
+    <div class="delivery-flow">
+      <div class="delivery-input">
+        <small>第 1 版 · 本期超时率为 7%</small>
+        <b>请修改接入复测报告.md，把超时率从 7% 改为 8%。</b>
+      </div>
+      <div class="delivery-handoff">
+        <div><h3>DSH 识别修改要求</h3><p>模型从原话中指出要改的指标。交回时，协调模型可标出历史数据、撤回或适用条件，并提出终稿。</p></div>
+        <span aria-hidden="true">→</span>
+        <div><h3>SuperHub 核对准备发布的版本</h3><p>按当前约定和权限读取归档，核对文件、指标和时期，再对照用户将读到的正文。</p></div>
+      </div>
+      <svg class="delivery-fork" viewBox="0 0 800 32" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M400 0V12H200V29 M400 12H600V29 M194 23L200 30L206 23 M594 23L600 30L606 23" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg>
+      <div class="delivery-outcomes">
+        <div><h3>只有上期 8%</h3><p>本期实测缺失。先保留第 1 版，请研究员补齐本期数据。</p><small>待补交 · 还没有新版本</small></div>
+        <div><h3>补上本期 8.0%</h3><p>报告明确区分了两期。没有指定小数位数，8.0% 与 8% 等价。</p><small>第 2 版已交付 · 待你收单</small></div>
+      </div>
+    </div>
+    <figcaption>改稿从上一份正式成果开始。要是另有“保留两位小数、补一句建议”的要求，这两项也要分别满足。退回后即使只改排版，也建议核对重要限制是否仍然保留。<a class="demo-back" href="https://github.com/CodePothunter/SuperHub/issues/80">0.8.24 已知边界</a></figcaption>
+    <p class="delivery-deadline"><b>4 秒只限于短句措辞复核。</b> 若改写迟迟未获确认，系统会重新核对原句。原句本身能独立交付才可以使用。缺少本期数据时，等待超时也不能补出一个数值。</p>
+    <div class="connector-flow-links">
+      <a class="demo-back" href="index.html#delivery-demo">← 试一次补交</a>
+      <a class="demo-back" href="https://github.com/CodePothunter/SuperHub/blob/main/docs/workspace-delivery-agreement.md">查看交付约定与验收规则 ↗</a>
+    </div>
+    <div class="src">
+      <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/workspace-claim-links.ts">workspace-claim-links.ts</a> ·
+      <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/workspace-publication.ts">workspace-publication.ts</a> ·
+      <a href="https://github.com/CodePothunter/SuperHub/blob/main/src/dsh/workspace-wording.ts">workspace-wording.ts</a>
+    </div>
   </figure>
 </section>
 
