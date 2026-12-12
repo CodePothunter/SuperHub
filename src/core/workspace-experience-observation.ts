@@ -11,6 +11,7 @@ export interface ObservationTask {
   difficulty:'simple'|'complex'|'unspecified'
   selected?:true
   delivered?:true
+  deliveredAt?:string
   feedback?:ObservationResult[]
 }
 export interface ObservationWindow {
@@ -25,6 +26,7 @@ export interface ObservedReport extends ObservationResult {
   cited?:boolean
   accepted?:boolean
   incomplete?:boolean
+  revision?:boolean
 }
 export interface ObservedTask extends Omit<ObservationTask,'feedback'> {
   reports:ObservedReport[]
@@ -41,6 +43,36 @@ export function observationTask(memory:ExperienceMemory, task:string, identity:P
   return {...identity,scope,difficulty}
 }
 
+/** Attribute a correction only when the verb and its object have the same local scope. */
+export function revisionAssessment(rule:string, words:string):Assessment|undefined {
+  const labels = rule.match(/报价日期|可复现实验|根因|复现步骤|测试结果|反例/g) ?? []
+  const masked = words.replace(/^[ \t]*>.*$|```[\s\S]*?(?:```|$)|“[^”]*(?:”|$)|「[^」]*(?:」|$)|"[^"]*(?:"|$)/gm,'…')
+  const outcomes = new Set<Assessment>()
+  for (const sentence of masked.split(/[。！!；;\n]/)) {
+    if (/例如|比如|假设|如果|举例|[?？]/.test(sentence)) continue
+    for (const clause of sentence.split(/[，,]/)) {
+      if (/不是|并非|无须|无需|不必|不用|不要|不需要|别|没有漏|没漏|未漏|并未|没有忘|已对|已正确/.test(clause)) continue
+      for (const label of labels) {
+        const at = clause.indexOf(label)
+        if (at<0) continue
+        const before=clause.slice(0,at).trim(), after=clause.slice(at+label.length).trim()
+        if (/改主意|需求变了|改了主意|改变要求/.test(clause)) outcomes.add('changed')
+        else if (/误用|错误套用|不该套用|套错/.test(clause)) outcomes.add('misapplied')
+        else if (/(?:遗漏|漏掉|漏写|漏填|漏|缺少|缺|忘记|忘|仍未|没按|补上|补齐|补充)(?:了|的|写|附上|填写|注明|列明|提供|添加|加上|给出|提交|记录|这项)*$/u.test(before)
+          || /^(?:又|还|仍然|依然|仍|请|需要|没有|没|未|上次|这次)*(?:漏|缺|忘|未填|未写|未附|未注明|补上|补齐|补充)/u.test(after)) outcomes.add('corrected')
+      }
+    }
+  }
+  return outcomes.size===1 ? [...outcomes][0] : undefined
+}
+
+function concreteValue(value:string) {
+  const text=value.trim()
+  if (!/[\p{L}\p{N}]/u.test(text) || /^(?:无|暂无|略|空|[xX]+|N\/?A|TBD|TODO|FIXME|pending|null|none|unknown)[。.!！\s]*$/i.test(text)) return false
+  // A failed test still has an observed result. A planned or missing test does not.
+  return !/(?:尚未|暂未|还未|仍未|未能|没有|没能|无法|并未|未)(?:提供|执行|运行|测试|复现|查明|明确|确认|得到|填写|给出|完成|定位|验证|排查)|^(?:预期|预计|应该|计划|拟|待|缺失|暂无|未知|不详|未定|占位|尚无|未做|未测|未跑|无结果|无数据)|\b(?:not (?:yet |run|tested|executed|verified|available)|expected|todo|tbd)\b/i.test(text)
+}
+
 /** Positive evidence is narrowly typed. A title, a mention, or an unsupported instruction proves nothing. */
 export function checkObservation(rule:string, content:string):string|undefined {
   const text = content.replace(/^\s*>.*$/gm,'').replace(/\*\*/g,'')
@@ -54,11 +86,13 @@ export function checkObservation(rule:string, content:string):string|undefined {
   if (!/复现|反例/.test(rule)) return
   const fields = new Set<string>()
   for (const row of text.split('\n')) {
-    const match = /^\s*(?:[-#]\s*)?(复现步骤|实验步骤|复现命令|实验命令|测试结果|观察结果|实验结果|实际结果|预期输出|根因)[：:]\s*(.+)$/u.exec(row)
-    if (match && !/^(?:未提供|暂无|待补|缺失|无[。.]?$|未查明|未知)/u.test(match[2]!.trim())) fields.add(match[1]!)
+    const match = /^\s*(?:[-#]\s*)?(复现步骤|实验步骤|复现命令|实验命令|测试结果|观察结果|实验结果|实际结果|根因)[：:]\s*(.+)$/u.exec(row)
+    if (!match) continue
+    if (!concreteValue(match[2]!)) return
+    fields.add(match[1]!)
   }
   if (['复现步骤','实验步骤','复现命令','实验命令'].some(key=>fields.has(key))
-      && ['测试结果','观察结果','实验结果','实际结果','预期输出'].some(key=>fields.has(key))
+      && ['测试结果','观察结果','实验结果','实际结果'].some(key=>fields.has(key))
       && (!/根因/.test(rule) || fields.has('根因'))) return '附有复现步骤和结果'
 }
 
@@ -93,7 +127,7 @@ export function summarizeObservation(since:string, through:string, tasks:Observe
     if (reports.some(row=>row.cited)) cited++
     if (final?.accepted) {
       adopted++
-      if (reports.length === 1 && !final.incomplete && did(final) && !has('misapplied')) firstPass++
+      if (reports.length === 1 && !final.revision && !final.incomplete && did(final) && !has('misapplied')) firstPass++
     }
     if (!task.delivered) {
       if (task.selected) undelivered++

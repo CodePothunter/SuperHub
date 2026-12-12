@@ -1,4 +1,4 @@
-import {assessments, observationTask, type Assessment, type ObservationWindow} from '../core/workspace-experience-observation.ts'
+import {assessments, observationTask, revisionAssessment, type Assessment, type ObservationWindow} from '../core/workspace-experience-observation.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -1146,18 +1146,14 @@ export class WorkspaceStaffStore {
   /** Owner wording belongs to the preceding archived delivery only. Never retain the quote in this index. */
   observeRevision(result:{id:string;version:string;workspaceId:string;sessionId:string;orderId:string;traceId?:string}, words:string) {
     const db = this.read()
-    if (!db.studies || /例如|比如|假设|不是|没有漏|[?？]/.test(words)) return
+    if (!db.studies) return
     let changed = false
     for (const memory of db.memories) {
       const study = db.studies[memory.id]
       if (!study || memory.workspaceId!==result.workspaceId || study.version!==memory.version || !this.live(db,memory)) continue
       const row = study.tasks.find(task=>task.orderId===result.orderId && task.sessionId===result.sessionId && task.traceId===(result.traceId ?? INITIAL_WORKSPACE_TRACE))
       if (!row || row.feedback?.some(item=>item.id===result.id)) continue
-      const named = /报价日期|可复现实验|根因|复现步骤|测试结果|反例/g
-      if (!words.includes(memory.text) && ![...words.matchAll(named)].some(match=>memory.text.includes(match[0]))) continue
-      const assessment = /改主意|需求变了|改了主意|改变要求/.test(words) ? 'changed'
-        : /误用|错误套用|不该套用|套错/.test(words) ? 'misapplied'
-        : /漏|缺|忘|仍未|没按|补上|补齐/.test(words) ? 'corrected' : undefined
+      const assessment = revisionAssessment(memory.text,words)
       if (!assessment) continue
       ;(row.feedback ??= []).push({id:result.id,version:result.version,assessment})
       changed = true
@@ -1198,7 +1194,7 @@ export class WorkspaceStaffStore {
     if (this.markObservation(db,workspaceId,sessionId,orderId,traceId,refs,'selected')) this.save(db)
   }
   private markObservation(db:StaffState, workspaceId:string|undefined, sessionId:string, orderId:string|undefined,
-    traceId:string|undefined, refs:ExperienceRef[], key:'selected'|'delivered') {
+    traceId:string|undefined, refs:ExperienceRef[], key:'selected'|'delivered', deliveredAt?:string) {
     if (!db.studies || !workspaceId || !orderId) return false
     let changed = false
     for (const ref of refs) {
@@ -1207,6 +1203,7 @@ export class WorkspaceStaffStore {
       const row = study.tasks.find(t=>t.orderId===orderId && t.sessionId===sessionId && t.traceId===(traceId ?? INITIAL_WORKSPACE_TRACE))
       if (!row || row[key]) continue
       row[key] = true
+      if (key==='delivered') row.deliveredAt=deliveredAt
       changed = true
     }
     return changed
@@ -1297,7 +1294,7 @@ export class WorkspaceStaffStore {
     if (!additional.length) return
     const at = this.now().toISOString()
     db.deliveries[key] = {...target,workspaceId,entries:[...previous?.entries ?? [],...additional],at:previous?.at ?? at}
-    this.markObservation(db,workspaceId,target.sessionId,target.orderId,target.traceId,additional.filter(ref=>!ref.shareId),'delivered')
+    this.markObservation(db,workspaceId,target.sessionId,target.orderId,target.traceId,additional.filter(ref=>!ref.shareId),'delivered',at)
     const used = new Map(additional.filter(ref=>this.live(db,ref)).map(ref=>[
       db.shares.find(share=>share.id===ref.shareId)?.memoryId ?? ref.id,ref.version]))
     for (const memory of db.memories) {

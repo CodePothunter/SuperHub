@@ -461,12 +461,14 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
       const session = store.session(workspaceId,sessionId)
       if (store.traceState(session).active!==traceId) continue
       const reports:ObservedReport[] = []
-      const records = (index.get(orderId) ?? []).filter(row=>row.sessionId===sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE)===traceId)
+      // Milestones are progress, not attempts at a final. Keep failed submissions marked incomplete.
+      const records = (index.get(orderId) ?? []).filter(row=>row.sessionId===sessionId && (row.traceId ?? INITIAL_WORKSPACE_TRACE)===traceId
+        && (row.kind==='report' || row.incomplete))
       for (const result of records) {
         if (result.memoryRefs?.length) continue
         const {id,version,messageId} = result
         const assessment = feedback?.find(row=>row.id===id && row.version===version)?.assessment ?? 'unknown'
-        const report:ObservedReport = {id,version,assessment,incomplete:result.kind!=='report' || result.incomplete,
+        const report:ObservedReport = {id,version,assessment,revision:!!result.previous || (result.delivery ?? 1)>1,incomplete:result.kind!=='report' || result.incomplete,
           accepted:order.status==='done' && result.kind==='report' && !result.incomplete && !result.supersededBy && result===records.at(-1)
             && (!order.reporting || finalGeneration(result)===order.generation-1)}
         reports.push(report)
@@ -480,7 +482,8 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
           report.cited = refs?.some(ref=>ref.id===memory.id && ref.version===memory.version) ||
             !!refs?.length && experience?.citesExperience?.(refs,memory)
           report.proof = {kind:'delivery',workspaceId,sessionId,traceId,orderId,messageId,id,resultId:id,version}
-          if (!task.delivered || task.scope!=='applicable') continue
+          // Never credit a later member turn with causing work already published.
+          if (!task.delivered || task.scope!=='applicable' || !task.deliveredAt || !(Date.parse(task.deliveredAt)<Date.parse(result.at))) continue
           report.finding = checkObservation(memory.text,effectiveText(reportBody(result.text),true))
           if (!report.finding) for (const attachment of result.attachments.slice(0,8)) {
             const file = fileFromResult(result,attachment.id)
@@ -3196,7 +3199,7 @@ export function workspaceV2Routes({ syncPractices, wording, agreementReader, rep
         if (!local || typeof operation.resultId!=='string') return workspaceError(400,'请核对本区原交付版本')
         const result = store.resultNotice(operation.resultId)
         if (result.workspaceId!==local || result.sessionId!==operation.sessionId || result.orderId!==operation.orderId
-          || result.kind==='weekly' || result.memoryRefs?.length || result.version!==operation.resultVersion
+          || result.kind!=='report' && !result.incomplete || result.memoryRefs?.length || result.version!==operation.resultVersion
           || (result.traceId ?? INITIAL_WORKSPACE_TRACE)!==operation.traceId || store.deletedReason(local,result.sessionId,result.orderId)
           || store.traceState(store.session(local,result.sessionId)).active!==operation.traceId) return workspaceError(409,'交付已变化，请重新核对')
       }

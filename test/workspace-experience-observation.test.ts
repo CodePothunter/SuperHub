@@ -1,3 +1,5 @@
+import {checkApplies} from '../src/core/workspace-experience.ts'
+import {effectiveText} from '../src/dsh/workspace-evidence-context.ts'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -89,5 +91,53 @@ describe('本地观察的固定样本对照',()=>{
     const results = summarizeObservation(since,until,[{...task,reports:[{id:'v1',version:'v1',assessment:'unknown',cited:true}]},
       {...task,orderId:'two',reports:[{id:'v2',version:'v2',assessment:'skipped'}]}])
     expect(results).toMatchObject({delivered:2,cited:1,skipped:1,indeterminate:1,used:0,adopted:0,unknown:1})
+  })
+})
+
+describe('观察核对归属',()=>{
+  it.each([
+    '根因：尚未查明\n复现步骤：尚未复现\n测试结果：尚未执行',
+    '根因：连接超时\n复现步骤：访问接口\n预期输出：调用失败',
+    '根因：待确认\n复现步骤：访问接口\n实际结果：调用失败',
+    '根因：连接超时\n复现步骤：TODO\n测试结果：连接断开',
+    '根因：连接超时\n复现步骤：访问接口\n测试结果：预期会断开',
+    '根因：连接超时\n复现步骤：访问接口\n测试结果：尚未运行测试',
+    '根因：连接超时\n复现步骤：访问接口\n测试结果：---',
+  ])('负向或只有预期的归档保留未知 · %s',content=>{
+    expect(checkObservation(rule,effectiveText(content,true))).toBeUndefined()
+  })
+  it('真实失败的测试仍有执行依据',()=>{
+    const content='根因：缺少超时处理\n复现步骤：发起请求\n测试结果：测试失败，断言不符'
+    expect(checkObservation(rule,effectiveText(content,true))).toBeTruthy()
+  })
+  it('同一工单补交继承原先的例外，下一单仍适用',()=>{
+    const entry = {id:'example',version:1,text:rule,checkTask:'缺陷'}
+    const recurringTask='分析缺陷，今天只给结论'
+    const query = {task:'分析缺陷',purposeTask:'请补齐并重交',recurringTask}
+    expect(checkApplies(entry,query)).toBe(false)
+    expect(checkApplies(entry,{...query,recurringTask:'分析缺陷'})).toBe(true)
+    expect(checkApplies(entry,{...query,recurringTask:'写周报，汇总本周缺陷'})).toBe(false)
+    expect(checkApplies(entry,{task:'分析缺陷'})).toBe(true)
+  })
+  it('只记录同一条目自己的修订，不能拼接相邻分句',()=>{
+    const root = mkdtempSync(join(tmpdir(),'chief-observation-'))
+    try {
+      const staff = new WorkspaceStaffStore(root,'brain',()=>[],()=>{})
+      const memoryId=staff.apply('alpha',{requestId:'new',audience:'shared',action:'learn',text:'以后本项目的报价单都附上报价日期'}).sharedExperiences![0]!.id
+      staff.apply('alpha',{requestId:'consent',audience:'shared',action:'observe',memoryId,version:1})
+      staff.registerObservation('alpha','order','s','initial','写一份报价单')
+      const evaluate = (id:string,text:string)=>staff.observeRevision({id,workspaceId:'alpha',orderId:'order',sessionId:'s',version:'v'+id},text)
+      evaluate('1','报价日期已对，请补上收件地址。')
+      evaluate('2','请补齐收件地址。报价日期已经正确。')
+      evaluate('3','报价日期没漏，漏的是运费。')
+      evaluate('4','别改报价日期，我改主意了，补上收件地址。')
+      evaluate('5','又漏了报价日期，请补齐。')
+      evaluate('6','请把报价日期补上。')
+      evaluate('7','请不要补上报价日期。')
+      evaluate('8','例如“又漏了报价日期”。请补上收件地址。')
+      expect(staff.observationWindows('alpha').get(memoryId)?.tasks[0]?.feedback).toEqual([
+        {id:'5',version:'v5',assessment:'corrected'},{id:'6',version:'v6',assessment:'corrected'},
+      ])
+    } finally {rmSync(root,{recursive:true,force:true})}
   })
 })

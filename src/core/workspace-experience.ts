@@ -296,14 +296,14 @@ export function matchesCheckType(type:string, words:string) {
 export function checkApplies(entry: ExperienceEntry, query: ExperienceQuery): boolean {
   if (!entry.checkTask && !entry.taskTypes?.length) return true
   const current = query.purposeTask ?? query.task
-  if (/(?:本次|这次|这篇|这一篇|今天|本轮|这回).{0,16}(?:只(?:给|要|写|需|说)(?:个|最终)?结论|不必|不用|不需要|无需|不附|不要|免去|跳过)/u.test(current)) return false
-  if (/周报|weekly report/i.test(current) && !(entry.checkTask?.includes('周报') || entry.taskTypes?.some(type=>type.includes('周报')))
-    && /缺陷|排障|故障|复现|根因/.test([entry.checkTask,entry.text,...entry.taskTypes ?? []].join(' '))) return false
-  if (!entry.checkTask) return true
   const original = !entry.shareId && !entry.purpose && /补上|漏|补齐|重交|修订|重新提交|改一下|再次交付/.test(current) ? query.recurringTask : undefined
   const scope = original ? [original,current].join('\n') : current
+  if (/(?:本次|这次|这篇|这一篇|今天|本轮|这回).{0,16}(?:只(?:给|要|写|需|说)(?:个|最终)?结论|不必|不用|不需要|无需|不附|不要|免去|跳过)/u.test(scope)) return false
+  if (/周报|weekly report/i.test(scope) && !(entry.checkTask?.includes('周报') || entry.taskTypes?.some(type=>type.includes('周报')))
+    && /缺陷|排障|故障|复现|根因/.test([entry.checkTask,entry.text,...entry.taskTypes ?? []].join(' '))) return false
+  if (!entry.checkTask) return true
   if (entry.taskTypes?.length && !entry.taskTypes.some(type=>scope.includes(type)) && !tagMatch(entry.taskTypes,query.taskTypes)) return false
-  return matchesCheckType(entry.checkTask,scope) && !(/(?:写|整理|汇总|生成|做)(?:一份|本周)?周报/.test(current) && !entry.checkTask.includes('周报'))
+  return matchesCheckType(entry.checkTask,scope) && !(/(?:写|整理|汇总|生成|做)(?:一份|本周)?周报/.test(scope) && !entry.checkTask.includes('周报'))
 }
 
 /** A projection only. Counters never store quotes, recipients, or the words of a private correction. */

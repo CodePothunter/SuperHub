@@ -3202,6 +3202,37 @@ describe('工单交付提醒：成员在群里交出成果', () => {
     expect((await readOutputs()).data.outputs).toHaveLength(2)
   })
 
+  it.each(['及时送达','迟到送达'])('观察核对归属：阶段进度不占首稿，且迟到回执不证明此前执行 %s',async timing=>{
+    const f=fixture({coordinate:async ({turn,source})=>{
+      if (turn!=='member') return {kind:'none'}
+      if (source.text==='报价单草案交回') return {kind:'continue',memberIds:['researcher'],text:'完成报价单定稿',checkpoint:'draft',report:'草案已核对'}
+      return {kind:'deliver',final:true,text:'成果：'+source.text}
+    }})
+    const ws=await f.workspace()
+    const path='/'+ws.id+'/staff?experience=shared'
+    const memory=f.staff().apply(ws.id,{requestId:f.id(),audience:'shared',action:'learn',text:'以后本项目的报价单都附上报价日期'}).sharedExperiences![0]!
+    f.staff().apply(ws.id,{requestId:f.id(),audience:'shared',action:'observe',memoryId:memory.id,version:memory.version})
+    const job=f.route().assign('sample','让研究员整理报价单',undefined,ws.id,undefined,{title:'本月报价单',promise:'一份报价单'},'researcher',
+      undefined,undefined,undefined,undefined,'milestone')
+    const orderId=job.delegation.id
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(1))
+    const {call}=f.dsh.last('researcher')
+    const receive=()=>f.staff().recordExperienceDelivery(call.experience!,{orderId,sessionId:job.session.id,turnId:call.callId,executorId:'researcher'})
+    if (timing==='及时送达') receive()
+    f.dsh.answer('researcher','报价单草案交回',false)
+    await vi.waitFor(()=>expect(f.dsh.count('researcher')).toBe(2))
+    writeFileSync(join(f.host().workDir(job.session),'报价单.md'),'报价 300 元。\n报价日期：2026-11-01')
+    f.dsh.answer('researcher','[报价单](报价单.md)',false)
+    await vi.waitFor(async()=>expect((await notices(f)).data.items.map(row=>row.kind).sort()).toEqual(['partial','report']))
+    if (timing==='迟到送达') receive()
+    expect((await f.call('/'+ws.id+'/orders/'+orderId+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+    f.restart()
+    const measured=(await f.call<StaffView>(path)).data.sharedExperiences![0]!.observation!
+    expect(measured).toMatchObject({applicable:1,adopted:1,firstPass:timing==='及时送达'?1:0,executed:timing==='及时送达'?1:0})
+    expect(measured.tasks[0]?.reports).toHaveLength(1)
+    if (timing==='迟到送达') expect(measured.tasks[0]?.reports[0]?.finding).toBeUndefined()
+  })
+
   it.each([false,true])('观察纠正：首版漏报价日期，补齐后收单，重启仍关联各自的交付版本 sqlite=%s', async sqlite=>{
     const f = fixture({sqlite,coordinate:async ({source})=>({kind:'deliver', final:true,text:'成果：' + source.text})})
     const ws = await f.workspace()
