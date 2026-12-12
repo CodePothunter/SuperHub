@@ -78,6 +78,51 @@ function artifact(id: string, orderId: string, quote: string): ExperienceSignal 
 }
 
 describe('SuperHub 经验学习', () => {
+  it('停用后新交付与队列重放均不向整理模型转交旧经验或已失效引文', async () => {
+    const f = setup()
+    const old = f.edit('learn','before',{text:'以后这个工作区的技术文章都附上可复现实验，旧条目哨兵'}).sharedExperiences![0]!
+    f.system('other',[{action:'learn',audience:'shared',text:'技术文章先核对来源', reason:'材料',
+      evidence:[{kind:'artifact',id:'gone',workspaceId:'alpha',quote:'过期引文哨兵'}]}])
+    const options = {verifyOriginal:(item:ExperienceEvidence) => ({origin:item.id,current:item.id !== 'gone'})}
+    const first = f.open(()=>({changes:[]}),options)
+    const fresh = {...result('fresh','delivery'),summary:'技术文章'}
+    first.observe(fresh)
+    first.dispose()
+    f.edit('retire','off',{memoryId:old.id,version:1})
+    const next = f.open(()=>({changes:[]}),options)
+    await next.flush('alpha')
+    await next.settle({...fresh,id:'immediate'})
+    await next.settle(artifact('gone','o','过期引文哨兵'))
+    expect(f.requests.some(row => row.existing?.some(item=>item.text==='技术文章先核对来源'))).toBe(true)
+    expect(JSON.stringify(f.requests)).not.toMatch(/旧条目哨兵|过期引文哨兵/)
+  })
+
+  it('临时要求不能改写既有经验，实时、显式更正与旧队列重放一致', async () => {
+    const f = setup()
+    const text = '以后这个工作区的技术文章都需要图表'
+    const memory = f.edit('learn','req',{text}).sharedExperiences![0]!
+    const once = {...askToRemember,text:'这一篇技术文章多放一张图'}
+    const learning = f.open(input => ({action:'revise',id:memory.id,quote:input.text}))
+    await learning.interpretOwner(once)
+    expect(f.store.experienceMemories('alpha')[0]).toMatchObject({version:1,text})
+    expect(()=>learning.correct({requestId:'direct',action:'revise',workspaceId:'alpha',source:once,
+      memory:{id:memory.id,version:1},quote:once.text})).toThrow('长期经验')
+    learning.dispose()
+    const path = queueFile(f.root)
+    const queue = JSON.parse(readFileSync(path,'utf8'))
+    const changes = [{action:'revise',actor:'owner',memoryId:memory.id,version:1,audience:'shared',text:once.text,reason:once.text}]
+    const materials = [{kind:'owner',source:once},{kind:'correction',input:{action:'revise',workspaceId:'alpha',source:once,
+      memory:{id:memory.id,version:1},quote:once.text}}]
+    for (const material of materials) for (const cached of [true,false]) {
+      queue.pending.push({id:material.kind+'-legacy-'+cached,hash:'old',workspaceId:'alpha',material,
+        ...cached && {batch:{changes,basedOn:[{id:memory.id,version:1}],evidence:[],policy:3}}})
+    }
+    writeFileSync(path,JSON.stringify(queue))
+    const next = f.open(input => input.entries ? {changes:[]} : {action:'revise',id:memory.id,quote:input.text})
+    expect(await next.flush('alpha')).toMatchObject({changes:0,pending:0,failed:0})
+    expect(f.store.experienceMemories('alpha')[0]).toMatchObject({version:1,text})
+  })
+
   it('经验核对：同类任务收到主人明确指定的检查，临时要求、其他主题、其他工作区不继承', async () => {
     const f = setup()
     const learning = f.open(input => ({action:'remember', quote:input.text?.replace('这一篇','')}))
@@ -185,10 +230,11 @@ describe('SuperHub 经验学习', () => {
     const ok = result()
     const deleted: ExperienceEvidence = {kind: 'group', id: 'deleted-line', workspaceId: 'alpha', sessionId: 'test-session',
       orderId: 'deleted-order', messageId: 'g-3', quote: '已删除工单里的发言'}
-    const signal = {...ok, id: 'mixed', evidence: [...ok.evidence, deleted,
+    const signal = {...ok, id: 'mixed', summary:'包含已删除工单里的发言', evidence: [...ok.evidence, deleted,
       {...ok.evidence[0]!, id: 'beta-proof', workspaceId: 'beta'}]}
     const extra = {verifyEvidence: (item: ExperienceEvidence) => item.orderId !== 'deleted-order'}
     const learning = f.open(input => {
+      expect(JSON.stringify(input)).not.toContain('已删除工单里的发言')
       expect(input.evidence.map(item => [item.kind, item.workspaceId, item.orderId ?? null])).toEqual([['test', 'alpha', null]])
       const key = input.evidence[0]!.id
       return {changes: [

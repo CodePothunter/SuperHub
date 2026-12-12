@@ -403,7 +403,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
 
   function staffReferences(view: ReturnType<WorkspaceStaffStore['view']>) {
     const index = new Map<string, ExperienceDelivery[]>()
-    function measured<T extends Pick<ExperienceMemory, 'id' | 'workspaceId' | 'staffId' | 'feedback' | 'status' | 'source'>>(memory: T): T {
+    function measured<T extends Pick<ExperienceMemory, 'id' | 'version' | 'workspaceId' | 'staffId' | 'feedback' | 'status' | 'source'>>(memory: T): T {
       const visible = experienceReferences(memory)
       const workspaceId = memory.workspaceId
       if (!staff || !workspaceId || memory.source !== 'owner' || memory.status !== 'active' || view.workspaceId !== workspaceId) return visible
@@ -412,7 +412,7 @@ export function workspaceV2Routes({ reportChecks, staff, store, source, timeZone
         deliveries = staff.experienceDeliveries({workspaceId}).filter(row => row.orderId && !store.deletedReason(workspaceId,row.sessionId,row.orderId))
         index.set(workspaceId,deliveries)
       }
-      const impact = experienceImpact(workspaceId,memory.id,deliveries,memory.feedback ?? [],proof => {
+      const impact = experienceImpact(workspaceId,memory,deliveries,memory.feedback ?? [],proof => {
         try {
           const original = verifyLearningOriginal(proof,{staffId:memory.staffId})
           if (!original || original.current === false || original.authoritative === false) return

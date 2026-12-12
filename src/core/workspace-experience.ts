@@ -295,13 +295,13 @@ export interface ExperienceImpact {
   unknown: number
 }
 
-export function experienceImpact(workspaceId: string, memoryId: string, deliveries: readonly ExperienceDelivery[],
+export function experienceImpact(workspaceId: string, memory: ExperienceRef, deliveries: readonly ExperienceDelivery[],
   feedback: readonly ExperienceFeedback[], verify: (proof: ExperienceEvidence) => 'first-pass' | 'adopted' | undefined): ExperienceImpact {
   const tasks = new Set<string>(), turns = new Map<string, string>()
   const key = (session: string, turn: string, version: number) => JSON.stringify([session,turn,version])
   for (const row of deliveries) {
     if (row.workspaceId !== workspaceId || !row.orderId) continue
-    for (const ref of row.entries) if (ref.id === memoryId && ref.check && !ref.shareId) {
+    for (const ref of row.entries) if (ref.id === memory.id && ref.version === memory.version && ref.check && !ref.shareId) {
       tasks.add(row.orderId)
       turns.set(key(row.sessionId,row.turnId,ref.version),row.orderId)
     }
@@ -309,7 +309,7 @@ export function experienceImpact(workspaceId: string, memoryId: string, deliveri
   const adopted = new Set<string>(), corrected = new Set<string>(), misplaced = new Set<string>()
   const changed = new Set<string>(), passed = new Set<string>()
   for (const item of feedback) {
-    if (!item.sessionId || !item.turnId || item.memory.id !== memoryId) continue
+    if (!item.sessionId || !item.turnId || item.memory.id !== memory.id || item.memory.version !== memory.version) continue
     const order = turns.get(key(item.sessionId,item.turnId,item.memory.version))
     const proof = item.evidence
     if (!order || proof.workspaceId !== workspaceId || proof.orderId !== order || proof.sessionId !== item.sessionId) continue

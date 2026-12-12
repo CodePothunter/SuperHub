@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ExperienceQuery, WorkspaceExperiencePort } from '../src/core/workspace-experience.ts'
+import { experienceImpact, type ExperienceQuery, type WorkspaceExperiencePort } from '../src/core/workspace-experience.ts'
 import { createPersonalMemory } from '../src/dsh/personal-memory.ts'
 import { legacySync, memoryMigrate } from '../src/dsh/memory-legacy-migration.ts'
 import { practiceExperience, shadowStats, switchingExperience } from '../src/dsh/memory-practice-experience.ts'
@@ -63,7 +63,17 @@ describe('新库的做法入口', () => {
       expect(legacy.experienceDeliveries({workspaceId:DEV,turnId:'check'})).toEqual([expect.objectContaining({
         entries:[{id:chosen.id,version:chosen.version,check:true}],
       })])
-      legacy.apply(DEV,{requestId:'revoke',action:'retire',audience:'shared',memoryId:chosen.id,version:chosen.version})
+      const revised = legacy.apply(DEV,{requestId:'revision',action:'revise',audience:'shared',memoryId:chosen.id,
+        version:chosen.version,text:'以后这个工作区的技术文章都必须注明出处'}).sharedExperiences!.find(item=>item.id===chosen.id)!
+      const tasks = () => experienceImpact(DEV,revised,legacy.experienceDeliveries({workspaceId:DEV}),[],()=>undefined).tasks
+      expect(tasks()).toBe(0)
+      expect(()=>port.assertExperienceCurrent(first)).toThrow('授权已经变化')
+      const second = port.selectExperience(query)
+      expect(second.entries.some(item=>item.text===revised.text)).toBe(true)
+      port.recordExperienceDelivery(second,{...target,turnId:'revised',orderId:'new'})
+      expect(tasks()).toBe(1)
+      legacy.apply(DEV,{requestId:'revoke',action:'retire',audience:'shared',memoryId:chosen.id,version:revised.version})
+      expect(() => port.assertExperienceCurrent(second)).toThrow('授权已经变化')
       expect(() => port.assertExperienceCurrent(first)).toThrow('授权已经变化')
       expect(port.selectExperience(query).entries.some(row => row.text === text)).toBe(false)
     } finally { memory.close() }
