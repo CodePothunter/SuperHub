@@ -9,6 +9,7 @@ import { ARCHIVED_NOTE, executorName, Issue, readableTime, sessionKind, useArchi
 import { isSessionView, type SessionLine, type SessionView } from './workspace-v2-response.ts'
 import { ChatAvatar, chatAvatarStyle, usePortraitArrivals } from './workspace-chat-avatar.tsx'
 import { SessionExecution } from './workspace-execution.tsx'
+import { workforceFileHint } from './workforce-files.ts'
 import { canTakeOrder } from './workspace-staff-response.ts'
 import { GroupDeliveries, GroupRoster, GroupStatus, MemberBadges, MentionMenu, mentionDecorator, useMentionMenu } from './workspace-group.tsx'
 import { ChatComposer, MessageInputAttachments, useChatAttachments } from './chat-attachments.tsx'
@@ -195,6 +196,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   // A group on the group engine: members, their status, the @ menu and mention chips.
   const assignee = job?.staffId && group?.members.find(member=>member.id === job.staffId)
   const recipients = job ? group?.members.filter(canTakeOrder) : group?.members
+  const fileHint = workforceFileHint(recipients, files.items.map(row=>row.attachment?.bytes ?? row.file.size))
   const mention = useMentionMenu(!closed && !readOnlySource && !archived ? recipients : undefined, draft, edit)
   const replyDestination = result && JSON.stringify([draftKey, result.traceId])
   const reply = useMessageReplyDraft(draftKey, replyDestination, mention.field)
@@ -412,7 +414,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
                   onClick={event => openDocument(workspaceDocument(session.workspaceId, {sessionId:session.id, messageId:m.id,
                     traceId:m.traceId ?? result?.traceId, orderId:orderId || undefined, attachment:ref}, session.title), event.currentTarget)}>
                   <V2Icon name="file"/>{ref.label}</button>)}
-                {m.deliveryIssues?.map(issue => <p key={issue} className="v2-source-status" role="status">{issue}</p>)}
+                {m.deliveryIssues?.map((issue,index) => <p key={index+'-'+issue} className="v2-source-status" role="status">{issue}</p>)}
                 {!progress && m.text.trim() && !m.workOrderDeletedAt && <SaveMaterialButton source={{kind:'message',...inputTarget,
                   orderId:orderId || undefined,traceId:m.traceId ?? result?.traceId,messageId:m.id}}/>}
               </div>}
@@ -453,6 +455,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
           await Promise.all([transcript.refresh(), changed()])
         }}>叫停</button></div>}
       <Issue text={stopWait.error}/>
+      {fileHint && <small className="v2-quiet" role="status">{fileHint}</small>}
       <div className="v2-mention-field">
         {mention.open && <MentionMenu id={mention.listId} options={mention.options} active={mention.active} portraits={result?.portraits} pick={mention.pick}/>}
         <ChatComposer draft={files} text={draft} sending={write.busy} disabled={!result || !!blocked || !!activeEdit}

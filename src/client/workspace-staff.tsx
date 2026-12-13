@@ -2,6 +2,7 @@ import {ownerCheckTask} from '../core/workspace-experience.ts'
 import {assessments,type Assessment,type Observation} from '../core/workspace-experience-observation.ts'
 import { useState, type FormEvent } from 'react'
 import { isStaffMemberExecutor, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
+import { WORKFORCE_FILE_NOTE } from './workforce-files.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
 import type { ExperienceEvidence, ExperienceMemory } from '../core/workspace-experience.ts'
 import { workspaceArchived, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
@@ -528,6 +529,9 @@ export function StaffForm(props:FormProps) {
               disabled={busy} spellCheck={false} placeholder="填写这台设备上的完整路径"/></label>
             <p className="v2-quiet">幕僚使用这台设备的账号读写文件、执行命令。
               {view.device?.orders ? '工单按本单命令档位执行，中心的项目信任仅适用于中心目录。' : view.device?.online ? '请更新工作节点后再接工单。' : '设备上线后才能接活。'}</p>
+            {view.device?.online && deviceId === view.device.deviceId && <p className="v2-quiet">
+              {view.device.files ? WORKFORCE_FILE_NOTE : '当前节点不支持附件，更新节点插件后可收发文件。'}
+            </p>}
           </>}
         </>}
         {executor === 'dsh' ? <ModelPicker layout="form" label="基础模型（Base Model）" effortLabel="思考深度" follow={FOLLOW_LIAISON}
