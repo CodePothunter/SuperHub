@@ -2,7 +2,7 @@ import {renderToStaticMarkup} from 'react-dom/server'
 import {expect,it} from 'vitest'
 import {workforceFileHint} from '../src/client/workforce-files.ts'
 import {Setup} from '../src/client/setup.tsx'
-import {isWorkforceStatus, NodeSetup, PairedDevice, reconcileInvitation} from '../src/client/workforce.tsx'
+import {DeviceList, isWorkforceStatus, NodeSetup, PairedDevice, reconcileInvitation} from '../src/client/workforce.tsx'
 
 it('offers node enrollment without changing the existing brain setup',()=>{
   const setup = {suggested:'/data',git:true}
@@ -91,4 +91,38 @@ it('shows node backoff and pending receipts without accepting a path or credenti
   const html = renderToStaticMarkup(<NodeSetup node={node} refresh={async()=>{}} back={()=>{}}/>)
   for (const text of ['[::1]:3000','2 条回执','下次自动重试','立即重试','请勿重复派工','断开并退出节点']) expect(html).toContain(text)
   expect(html).not.toContain('确认退出')
+})
+
+it('keeps paired devices visible alongside an invitation and separates their actions and assignments',()=>{
+  const first = {deviceId:'node-1',name:'办公机',online:false}
+  const second = {deviceId:'node-2',name:'办公机',online:true,coding:true,files:true,orders:true}
+  const details = {pending:1,stopping:0,context:true}
+  const managed = [{device:first,assignments:[]},{device:second,details,assignments:[{workspace:'北区',member:'画师'}]}]
+  const status = {device:first,devices:[first,second],managed}
+  const invitation = {id:'issued',expiresAt:15000}
+  expect(isWorkforceStatus({...status,invitation})).toBe(true)
+  expect(isWorkforceStatus({...status,pending:{deviceId:'node-3',name:'新设备'}})).toBe(true)
+  expect(isWorkforceStatus({...status,managed:[managed[0],managed[0]]})).toBe(false)
+  expect(isWorkforceStatus({...status,managed:[{device:first,details:{...details,pending:-1}}]})).toBe(false)
+  expect(isWorkforceStatus({...status,managed:[{device:first,assignments:[{}]}]})).toBe(false)
+  expect(isWorkforceStatus({...status,node:{name:'本机',connected:true,confirmed:true,active:0}})).toBe(false)
+  const html = renderToStaticMarkup(<DeviceList status={status} send={async()=>true} busy={false}/>)
+  const [desk1,desk2] = html.split('</section>')
+  expect(desk1).toContain('办公机 · node-1')
+  expect(desk1).toContain('尚未分配幕僚')
+  expect(desk1).not.toContain('画师')
+  expect(desk2).toContain('办公机 · node-2')
+  expect(desk2).toContain('画师')
+  expect(desk2).toContain('Codex / Claude Code')
+  expect(html.match(/移除设备并撤销凭据/g)).toHaveLength(2)
+})
+
+it('warns for distinct offline and legacy nodes even when the first recipient can receive files',()=>{
+  const desk = {location:{deviceId:'desk',directory:'/work'},deviceName:'工作电脑',online:true,files:true}
+  const hint = workforceFileHint([desk,desk,
+    {...desk,location:{...desk.location,deviceId:'tablet'},deviceName:'离线机',online:false},
+    {...desk,location:{...desk.location,deviceId:'old'},deviceName:'旧机',files:false}],[1])
+  expect(hint).toContain('离线机 已离线')
+  expect(hint).toContain('旧机 仅支持文字')
+  expect(hint?.match(/工作电脑/g)).toHaveLength(1)
 })

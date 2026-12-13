@@ -8,11 +8,15 @@ export const WORKFORCE_FILE_NOTE = '工作节点可接收获准使用的群附�
 /** The center can still accept these files for local members. The host checks the final authorized set per receiver. */
 export function workforceFileHint(members: readonly Pick<GroupMemberState,'location'|'deviceName'|'online'|'files'>[] | undefined, sizes: readonly number[]) {
   if (!sizes.length) return
-  const remote = members?.find(member=>member.location)
-  if (!remote) return
-  const name = remote.deviceName ?? '工作节点'
-  if (!remote.online) return name + ' 已离线，暂时无法接收附件。'
-  if (!remote.files) return name + ' 仅支持文字。请更新节点插件后再发送附件。'
+  const nodes = new Map<string,{name:string;status:'ready'|'offline'|'text'}>()
+  for (const member of members ?? []) {
+    if (member.location) nodes.set(member.location.deviceId,{name:member.deviceName ?? '工作节点',
+      status:!member.online ? 'offline' : member.files ? 'ready' : 'text'})
+  }
+  if (!nodes.size) return
+  const names = (status:'ready'|'offline'|'text')=>[...nodes.values()].filter(node=>node.status === status).map(node=>node.name).join('、')
+  const offline = names('offline'), text = names('text'), ready = names('ready')
   const tooLarge = sizes.length > count || sizes.some(size=>size > bytes) || sizes.reduce((sum,size)=>sum+size,0) > total
-  return (tooLarge ? '这些附件超出跨机传输限制。' : '') + '发往 ' + name + ' 时，' + limits
+  return [offline && offline + ' 已离线，暂时无法接收附件。', text && text + ' 仅支持文字。请更新节点插件后再发送附件。',
+    ready && (tooLarge ? '这些附件超出跨机传输限制。' : '') + '发往 ' + ready + ' 时，' + limits].filter(Boolean).join(' ')
 }

@@ -223,7 +223,7 @@ it('每条规则单独开启观察，以适用任务和实际使用分别显示�
   expect(isStaffView({...local,memories:[{...local.memories[0]!,observation:{...observation,tasks:[{}]}}]},staffPath(space.id))).toBe(false)
 })
 
-it('keeps location separate from the executor and scopes device choices to workspace DSH members',()=>{
+it('keeps location separate from the executor and scopes device choices to workspace members',()=>{
   const device = {deviceId:'node1',name:'工作电脑',online:false}
   const location = {deviceId:device.deviceId,directory:'D:\\projects\\team'}
   const own = {...member,homeWorkspaceId:space.id,location,deviceName:device.name,online:false}
@@ -232,7 +232,7 @@ it('keeps location separate from the executor and scopes device choices to works
   expect(executionPatch(undefined,'dsh',run,location)).toEqual({location})
   expect(executionPatch(own,'dsh',run,location)).toEqual({})
   expect(executionPatch(own,'dsh',run,null)).toEqual({location:null})
-  expect(executionPatch(own,'codex',run)).toEqual({executor:'codex',location:null})
+  expect(executionPatch(own,'codex',run)).toEqual({executor:'codex'})
   expect(expectedRun(own)).toMatchObject({location,executor:'dsh'})
   expect(isStaffView({...data,device:{...device,online:'offline'}},staffPath(space.id))).toBe(false)
   expect(card(data,view)).not.toContain('交给这位幕僚')
@@ -242,7 +242,7 @@ it('keeps location separate from the executor and scopes device choices to works
   expect(form()).toContain('工作电脑 · 离线')
   expect(form(own)).toContain(location.directory)
   expect(form(member)).not.toContain('所在设备')
-  expect(form({...member,homeWorkspaceId:space.id,executor:'codex'})).not.toContain('所在设备')
+  expect(form({...member,homeWorkspaceId:space.id,executor:'codex'})).toContain('所在设备')
 })
 
 it('enables remote assignment only for an online node advertising order support in a roster group',()=>{
@@ -263,4 +263,38 @@ it('enables remote assignment only for an online node advertising order support 
   own.online = false
   expect(form()).toContain('所选幕僚当前无法接单')
   expect(form()).toContain('disabled="">交给团队')
+})
+
+it('binds a global member in only the selected workspace and checks each node for CLI support',()=>{
+  const first = {deviceId:'desk-1',name:'书房电脑',online:true,orders:true}
+  const second = {deviceId:'desk-2',name:'项目电脑',online:true,orders:true,coding:true,files:true}
+  const location = {deviceId:second.deviceId,directory:'/projects/customer'}
+  const who = {...member,native:true,executor:'claude-code' as const,location,online:true,orders:true,coding:true}
+  const data = {...local,device:first,devices:[first,second],members:[who]}
+  const form = (action:'execution'|'location',selected:StaffMemberView=who) => renderToStaticMarkup(
+    <StaffForm operation={{action}} member={selected} view={data} spaces={[space]} workspace={view}
+      path={staffPath(space.id)} busy={false} close={()=>{}} save={async()=>true}/>)
+  expect(card(data,view)).toContain('设置本区所在设备')
+  expect(card({...global,members:[member]})).not.toContain('设置本区所在设备')
+  const ssh = {...who,executor:'remote' as const}
+  expect(card({...data,members:[ssh]},view)).toContain('清除本区工作节点')
+  expect(card({...data,members:[{...ssh,location:undefined}]},view)).not.toContain('清除本区工作节点')
+  expect(form('location',ssh)).toContain('保存后将清除本区工作节点')
+  expect(form('location',ssh)).not.toContain('设备上的项目目录')
+  expect(form('location',ssh)).not.toContain('disabled=""')
+  expect(expectedRun(who,false)).not.toHaveProperty('location')
+  expect(expectedRun(who)).toMatchObject({location})
+  expect(form('execution')).not.toContain(location.directory)
+  expect(form('execution')).not.toContain('所在设备')
+  const localForm = form('location')
+  for (const text of ['保存本区所在设备','书房电脑 · 需更新节点插件','项目电脑',location.directory,'安装并登录 Claude Code','512 KiB']) expect(localForm).toContain(text)
+  expect(localForm).not.toContain('由谁执行')
+  expect(form('location',{...who,location:{...location,deviceId:first.deviceId}})).toContain('请先更新节点插件')
+  expect(form('location',{...who,location:{...location,deviceId:'gone'}})).toContain('设备已移除，请重新选择')
+  expect(canTakeOrder(who)).toBe(true)
+  expect(canTakeOrder({...who,coding:false})).toBe(false)
+  expect(isStaffView(data,staffPath(space.id))).toBe(true)
+  for (const devices of [[first,first],[first,{...second,coding:'true'}],false]) {
+    expect(isStaffView({...data,devices},staffPath(space.id))).toBe(false)
+  }
 })
