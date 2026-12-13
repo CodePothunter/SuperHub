@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { request } from 'node:http'
 import { join } from 'node:path'
@@ -12,7 +12,7 @@ const center = await acceptanceHost({probe:'workforce-probe.mjs'})
 const cert = join(center.work,'cert.pem'), key = join(center.work,'key.pem')
 execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
   '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert], {stdio:'pipe'})
-const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{NODE_EXTRA_CA_CERTS:cert}})
+const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{WORKFORCE_FIXTURE_NODE:'1',NODE_EXTRA_CA_CERTS:cert}})
 let offline = false
 const server = createServer({cert:readFileSync(cert), key:readFileSync(key)}, (req,res) => {
   if (offline) { res.writeHead(503); res.end(); return }
@@ -45,18 +45,20 @@ try {
   const directory = join(node.work,'fixture')
   mkdirSync(directory)
   writeFileSync(join(directory,'sample.md'),'file-token')
+  writeFileSync(join(directory,'shell-token.txt'),'command-token')
   await api(root+'/staff',{action:'create',name:'后端工程师',brief:'读文件',location:{deviceId,directory}})
   const {session} = await api(root+'/sessions',{title:'跨机群聊'})
   const group = root+'/sessions/'+session.id
   const send = text => api(group+'/messages',{text})
   const active = async () => (await local()).node?.active
-  await send('@后端工程师 看一下项目，只读不改')
+  await send('@后端工程师 读测试材料，把命令结果写进临时文件')
   await until(active,'节点开始执行')
   await send('@后端工程师 补充 steer-token')
   const transcript = await until(async () => {
     const view = JSON.stringify(await api(group))
     return view.includes('yes-yes-yes') && view
   },'原群收到节点读取、命令和补充的结果')
+  assert.equal(readFileSync(join(directory,'shell-result.txt'),'utf8'),'command-token')
   assert.doesNotMatch(transcript,/command-token|file-token/)
   await send('@后端工程师 再看一次')
   await until(active,'第二次点名')
@@ -81,6 +83,30 @@ try {
     assert.equal(matching.length,1)
     assert.equal(matching[0].author,'后端工程师')
     assert.equal(matching[0].attachments?.length ?? 0,0)
+  }
+  assert.equal((await manage()).device.orders,true)
+  const staffId = (await api(root+'/staff')).members.find(row=>row.name==='后端工程师').id
+  for (const action of ['allow','deny','withdraw']) {
+    const file = join(directory,'wf-'+action+'.tmp')
+    writeFileSync(file,'测试临时文件')
+    const {order} = await api(root+'/orders',{staffId,title:'WF-'+action+' 核验临时文件',promise:'报告本机结果',permission:'ask'})
+    const path = root+'/orders/'+order.id
+    const pending = async () => (await api(path+'/execution')).pending ?? []
+    const card = await until(async () => (await pending())[0], '节点命令等待中心审批 '+action)
+    assert.equal(card.deviceId,deviceId)
+    assert.equal(card.workOrderId,order.id)
+    assert.equal(card.memberId,staffId)
+    assert.equal(card.cwd,directory)
+    assert.equal(card.command,'rm wf-'+action+'.tmp')
+    assert.ok(existsSync(file))
+    if (action === 'withdraw') await api(path+'/permission',{permission:'read-only'})
+    await api(path+'/approvals/'+card.id,{allow:action!=='deny'}).catch(error=>{
+      if (action !== 'withdraw' || error.status !== 409) throw error
+    })
+    await until(async () => (await active())===0,'节点结束审批回合')
+    assert.equal(existsSync(file), action!=='allow')
+    assert.equal((await pending()).length,0)
+    console.log('PASS 节点工单审批 '+action)
   }
   await manage({action:'revoke',deviceId})
   await until(async () => !(await local()).node,'撤销凭据')
