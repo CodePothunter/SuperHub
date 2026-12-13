@@ -69,7 +69,7 @@ interface Interjected {
 }
 interface FollowupReceipt { kind: 'followup'; hash: string; reportId?: string }
 /** Owner words said in a roster group (one ledger line, found again by its request id), or held words handed to it. */
-interface GroupSaid { kind: 'group-say'; query?: true; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
+interface GroupSaid { kind: 'group-say'; targetOrder?: string | null; query?: true; revision?: number; hash: string; sessionId: string; at: string; traceId?: string; replySource?: MessageReply }
 type Receipt = SavedMutation | Turn | QueuedFollow | Interjected | FollowupReceipt | GroupSaid | {kind: 'notice-read'; hash: string}
   | {kind: 'access-only'; hash: string}
   | {kind: 'plan-claim'; hash: string; binding: string; published?: string; partials?: string[]}
@@ -3272,7 +3272,7 @@ export class WorkspaceV2Store {
             sessionId:session.id, orderId:order.id, generation:revision, handoff:owner.text, inputAttachments:owner.refs, replySource})
         } else if (accessVersion !== order.accessHistory?.length) saveAgreement(board,order,'access',mutation.id)
       }
-      board.receipts[mutation.key] = {kind: 'group-say', hash: mutation.hash, sessionId: session.id, at: now(), traceId, revision,
+      board.receipts[mutation.key] = {kind: 'group-say', targetOrder: workOrderId ?? null, hash: mutation.hash, sessionId: session.id, at: now(), traceId, revision,
         ...owner && isQuery(owner.text,owner.reading) && {query:true as const}, ...replySource && {replySource}}
       return revision
     })
@@ -3572,9 +3572,10 @@ export class WorkspaceV2Store {
     })
   }
 
-  target(session: V2Session, requested: unknown): string | undefined {
+  /** Distributed groups also host order-free conversations. Only an explicit order binds one of their messages. */
+  target(session: V2Session, requested: unknown, distributed = false): string | undefined {
     const {delegationIds} = this.session(session.workspaceId, session.id)
-    const id = requested === undefined && delegationIds.length === 1 ? delegationIds[0] : requested
+    const id = requested === undefined && delegationIds.length === 1 && !distributed ? delegationIds[0] : requested
     if (id === undefined) return
     if (typeof id !== 'string' || !id) return workspaceError(400, '请选择有效的工单')
     if (this.delegation(session.workspaceId, id).sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话，请打开它的负责会话')

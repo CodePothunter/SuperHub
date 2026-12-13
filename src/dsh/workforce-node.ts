@@ -1,0 +1,344 @@
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
+import { commandApprovals } from './approvals.ts'
+import { CodingGate } from './coding-gate.ts'
+import type { HostContext } from './ports.ts'
+import { expandHome } from './settings.ts'
+import type { WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
+import { GroupMemberSessions, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
+import { dialogueKey } from './workspace-speaker-id.ts'
+
+interface Active {
+  command: Command
+  stopping?: string
+  steers?: string[]
+}
+interface NodeState {
+  url: string
+  name: string
+  key: string
+  code?: string
+  deviceId?: string
+  confirmed: boolean
+  active: Active[]
+  stopped: string[]
+  received: string[]
+  outbox: Event[]
+}
+
+function decode(invite: string) {
+  try {
+    const {url, code} = JSON.parse(Buffer.from(invite.trim(), 'base64url').toString())
+    const address = new URL(url)
+    if (address.protocol === 'https:' && !address.username && !address.password && !address.search && !address.hash &&
+        typeof code === 'string' && code) return {url: address.href.replace(/\/+$/, ''), code}
+  } catch { /* Don't echo a credential or URL in the UI. */ }
+  throw Error('请输入中心生成的 HTTPS 邀请码')
+}
+
+class Refused extends Error {}
+
+/** One private file atomically couples receipt, stop tombstone, and unacknowledged replies.
+ * The native session and command log stay on this machine. No brain or listening socket. */
+export class WorkforceNode {
+  private readonly file: string
+  private state?: NodeState
+  private connected = false
+  private controller?: AbortController
+  private runner?: DshMemberRunner
+  private cleanup?: () => void
+  private sending = false
+  private readonly starting = new Map<string, Promise<void>>()
+  private readonly calls = new Map<Active, MemberCall>()
+
+  constructor(private readonly ctx: HostContext, private readonly home: string) {
+    this.file = join(home, 'workforce-node.json')
+    if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
+  }
+
+  status(): WorkforceStatus['node'] {
+    const s = this.state
+    return s && {name: s.name, connected: this.connected, confirmed: s.confirmed, active: s.active.length}
+  }
+
+  private save() {
+    const tmp = this.file + '.' + randomUUID()
+    mkdirSync(this.home, {recursive: true, mode: 0o700})
+    writeFileSync(tmp, JSON.stringify(this.state), {mode: 0o600, flag: 'wx', flush: true})
+    renameSync(tmp, this.file)
+  }
+
+  private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event', signal: AbortSignal, event?: Event): Promise<T> {
+    const response = await fetch(s.url + '/chief/api/workforce/' + action, {
+      method: 'POST', redirect: 'error',
+      headers: {'content-type': 'application/json', 'x-chief-request': '1'},
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event}),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(action === 'poll' ? 25_000 : 12_000)]),
+    })
+    if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
+    if (!response.ok) throw Error('工作节点连接失败')
+    return await response.json() as T
+  }
+
+  async join(invite: string, name: string) {
+    if (this.state) throw Error('请先断开当前工作节点')
+    name = name.trim()
+    if (!name || name.length > 100) throw Error('请填写不超过 100 字的设备名')
+    // A lost response may already have consumed the code. Retry with the very same key.
+    this.state = {...decode(invite), name, key: randomBytes(32).toString('base64url'),
+      confirmed: false, active: [], stopped: [], received: [], outbox: []}
+    this.save()
+    this.start()
+  }
+
+  start() {
+    const s = this.state
+    if (!s || this.controller) return
+    this.controller = new AbortController()
+    const {signal} = this.controller
+    void this.listen(s, signal).catch(() => {
+      if (!signal.aborted) this.ctx.logger.warn('工作节点连接已停止，请检查节点存储')
+    })
+  }
+
+  private async listen(s: NodeState, signal: AbortSignal) {
+    while (!signal.aborted) {
+      try {
+        if (!s.deviceId) {
+          const {deviceId} = await this.post<{deviceId: string}>(s, 'join', signal)
+          if (signal.aborted) return
+          if (!deviceId) throw Error('中心未提供设备编号')
+          s.deviceId = deviceId
+          delete s.code
+          this.save()
+        }
+        if (!this.runner) await this.open(s)
+        if (signal.aborted) return
+        this.flush(s)
+        const {confirmed, commands} = await this.post<{confirmed: boolean; commands: Command[]}>(s, 'poll', signal)
+        if (signal.aborted) return
+        this.connected = true
+        if (s.confirmed !== confirmed) { s.confirmed = confirmed; this.save() }
+        if (confirmed === true) {
+          // A stop wins even if it overtook the original delivery in the same response.
+          for (const cmd of commands.sort((a, b) => Number(b.kind === 'stop') - Number(a.kind === 'stop'))) {
+            void this.receive(s, cmd).catch(() => this.ctx.logger.warn('工作节点未能记录投递，请检查节点存储'))
+          }
+        }
+        if (!confirmed || commands.length) await wait(confirmed ? 150 : 1500, undefined, {signal})
+      } catch (error) {
+        if (signal.aborted) return
+        this.connected = false
+        if (error instanceof Refused) { await this.disconnect(); return }
+        await wait(2000, undefined, {signal}).catch(() => {})
+      }
+    }
+  }
+
+  private async open(s: NodeState) {
+    const scope = 'node-' + s.deviceId
+    const approvals = commandApprovals(this.ctx, () => undefined)
+    // Only in-process DSH gate leases. Never start the coding-tool socket.
+    const gate = new CodingGate({scope, socketDir: this.home, hookScript: '', approvals,
+      order() { throw Error('工作节点不接工单') }, logger: this.ctx.logger})
+    const runner = this.runner = new DshMemberRunner(this.ctx, {
+      scope, gate, durableDeliveries: true, logger: this.ctx.logger, hostRecords: [this.home],
+    })
+    this.cleanup = () => { runner.dispose(); gate.dispose(); approvals.dispose() }
+    for (const row of [...s.active]) {
+      if (this.runner !== runner) return
+      await this.launch(s, row, true)
+      if (row.stopping && s.active.includes(row)) this.cancel(row)
+    }
+  }
+
+  private flush(s: NodeState) {
+    const signal = this.controller?.signal
+    if (!signal || signal.aborted || this.sending || !s.outbox.length || s !== this.state) return
+    this.sending = true
+    const send = async () => {
+      while (!signal.aborted && s.outbox.length) {
+        try {
+          const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, s.outbox[0])
+          if (signal.aborted) return
+          if (!ok) throw Error('尚未确认回执')
+          s.outbox.shift()
+          this.save()
+        } catch (error) {
+          if (signal.aborted) return
+          this.connected = false
+          if (error instanceof Refused) { await this.disconnect(); return }
+          await wait(1500, undefined, {signal}).catch(() => {})
+        }
+      }
+    }
+    void send().catch(() => this.ctx.logger.warn('工作节点回执发送失败')).finally(() => {
+      if (signal === this.controller?.signal) { this.sending = false; this.flush(s) }
+    })
+  }
+
+  private emit(s: NodeState, {executionId, deliveryId}: Pick<Command, 'executionId' | 'deliveryId'>, kind: Event['kind'],
+    extra: Pick<Event, 'text' | 'status' | 'toolCalls'> = {}) {
+    if (s !== this.state || !this.controller) return
+    const event = {eventId: randomUUID(), executionId, deliveryId, kind, ...extra}
+    // Keep an unusually long reply from blocking all later receipts at the HTTP body limit.
+    if (event.text && Buffer.byteLength(JSON.stringify(event)) > 250_000) event.text = event.text.slice(0, 40_000) + '\n（回话过长，已截短）'
+    s.outbox.push(event)
+    this.save()
+    this.flush(s)
+  }
+
+  private async receive(s: NodeState, cmd: Command) {
+    const {executionId, deliveryId, kind} = cmd
+    const row = s.active.find(r => r.command.executionId === executionId)
+    if (s.received.includes(deliveryId)) return
+    s.received.push(deliveryId)
+    if (row && (cmd.sessionKey !== row.command.sessionKey || cmd.directory !== row.command.directory)) return this.emit(s, cmd, 'rejected')
+    if (kind === 'stop') {
+      if (!row) {
+        s.stopped.push(executionId)
+        return this.emit(s, cmd, 'stopped')
+      }
+      return this.stopOne(s, row, deliveryId)
+    }
+    if (s.stopped.includes(executionId)) return this.emit(s, cmd, kind === 'steer' ? 'rejected' : 'stopped')
+    if (kind === 'steer' && row) {
+      row.steers ??= []
+      row.steers.push(deliveryId)
+      this.save()
+      await this.starting.get(executionId)
+      const call = this.calls.get(row)
+      if (!call || row.stopping) return this.settleSteer(s, row, deliveryId, 'rejected')
+      try {
+        const result = await this.runner!.steer(call.callId, {id: deliveryId, text: cmd.text}, call.group)
+        if (result !== 'pending') this.settleSteer(s, row, deliveryId, result)
+      } catch {
+        if (row.steers?.includes(deliveryId)) this.emit(s, cmd, 'unknown')
+      }
+      return
+    }
+    if (row || (kind !== 'run' && kind !== 'continue')) return this.emit(s, cmd, 'rejected')
+    const active = {command: cmd}
+    s.active.push(active)
+    this.save()
+    await this.launch(s, active, false)
+  }
+
+  private settleSteer(s: NodeState, row: Active, deliveryId: string, outcome: 'steered' | 'rejected' | 'unknown') {
+    if (!row.steers?.includes(deliveryId)) return
+    row.steers = row.steers.filter(id => id !== deliveryId)
+    this.emit(s, {executionId: row.command.executionId, deliveryId}, outcome === 'steered' ? 'accepted' : outcome)
+  }
+
+  private async launch(s: NodeState, row: Active, recovering: boolean) {
+    const {command: cmd} = row
+    const {executionId, deliveryId, sessionKey, identity, text, model} = cmd
+    const scope = 'node-' + s.deviceId
+    const workDir = expandHome(cmd.directory)
+    const dir = join(this.home, 'workforce-sessions', dialogueKey(scope, sessionKey, workDir))
+    const sessions = new GroupMemberSessions(dir)
+    const call: MemberCall = {
+      callId: deliveryId, identity, prompt: text,
+      member: {id: 'member', name: '工作节点幕僚', kind: 'dsh', model},
+      group: {scope, workspaceId: scope, groupId: sessionKey, workspaceName: '工作节点', title: '群聊', workDir,
+        sessions, commandsPath: join(dir, 'commands.jsonl'),
+        canStart: () => this.calls.has(row) && !row.stopping},
+    }
+    this.calls.set(row, call)
+    const finish = (kind: 'finished' | 'rejected', extra?: Pick<Event, 'text' | 'status' | 'toolCalls'>) => {
+      if (!this.calls.delete(row)) return
+      const waiting = sessions.live(deliveryId)?.inputSteers ?? []
+      for (const id of row.steers ?? []) {
+        this.settleSteer(s, row, id, waiting.some(item => item.id === id) ? 'unknown' : 'rejected')
+      }
+      s.active = s.active.filter(item => item !== row)
+      if (row.stopping) this.emit(s, {executionId, deliveryId: row.stopping}, 'stopped')
+      else this.emit(s, cmd, kind, extra)
+      sessions.clearLive(deliveryId)
+    }
+    let last = 0
+    const sink: MemberCallSink = {
+      recoveredSteer: (_, id, outcome) => this.settleSteer(s, row, id, outcome),
+      stepped: (_, text) => this.emit(s, cmd, 'stepped', {text}),
+      tool: () => this.emit(s, cmd, 'tool'),
+      touched: () => {
+        if (Date.now() - last < 10_000) return
+        last = Date.now()
+        this.emit(s, cmd, 'touched')
+      },
+      approval() {},
+      finished: (_, {status, text, toolCalls}) => finish('finished', {status, text, toolCalls}),
+    }
+    const submit = async () => {
+      try {
+        if (recovering) {
+          // Reconcile the exact request against the native journal, never prompt again.
+          const attached = await this.runner!.reattach(call, sink)
+          const waiting = sessions.live(deliveryId)?.inputSteers ?? []
+          for (const id of row.steers ?? []) {
+            if (!attached) this.settleSteer(s, row, id, 'unknown')
+            // The request is recorded before prompt() and its receipt before the binding is removed.
+            else if (!waiting.some(item => item.id === id)) this.settleSteer(s, row, id, 'rejected')
+          }
+          if (!attached) return this.emit(s, cmd, 'unknown')
+        } else {
+          if (!isAbsolute(workDir) || !statSync(workDir, {throwIfNoEntry: false})?.isDirectory()) return finish('rejected', {text: '节点项目目录不可用'})
+          await this.runner!.run(call, sink)
+        }
+        if (this.calls.has(row) && !row.stopping) this.emit(s, cmd, 'accepted')
+      } catch (error) {
+        if (recovering || error instanceof NativeDeliveryUnknown) {
+          for (const id of row.steers ?? []) this.settleSteer(s, row, id, 'unknown')
+          this.emit(s, cmd, 'unknown')
+        } else finish('rejected', {text: '节点未能启动 DSH 回合'})
+      }
+    }
+    const task = submit()
+    this.starting.set(executionId, task)
+    try { await task } finally {
+      if (this.starting.get(executionId) === task) this.starting.delete(executionId)
+    }
+  }
+
+  private cancel(row: Active) {
+    const call = this.calls.get(row)
+    if (call) this.runner?.cancel(call.callId, call.group)
+  }
+
+  private async stopOne(s: NodeState, row: Active, stopId: string) {
+    const cancelling = !!row.stopping
+    row.stopping = stopId
+    if (!s.stopped.includes(row.command.executionId)) s.stopped.push(row.command.executionId)
+    this.save()
+    // A slow prompt acknowledgement must not delay cancellation. If the session
+    // is still being created, canStart() blocks its first submission instead.
+    if (!cancelling) this.cancel(row)
+  }
+
+  async stop() {
+    const s = this.state
+    if (s) await Promise.all(s.active.map(row => this.stopOne(s, row, row.stopping ?? row.command.deliveryId)))
+  }
+
+  async disconnect() {
+    this.controller?.abort()
+    await this.stop()
+    await this.dispose()
+    this.state = undefined
+    if (existsSync(this.file)) unlinkSync(this.file)
+  }
+
+  async dispose() {
+    this.controller?.abort()
+    this.controller = undefined
+    this.connected = this.sending = false
+    this.cleanup?.()
+    this.cleanup = undefined
+    this.runner = undefined
+    this.calls.clear()
+    this.starting.clear()
+  }
+}

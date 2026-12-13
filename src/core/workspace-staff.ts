@@ -1,5 +1,7 @@
 import type { SpeakerPortrait } from './workspace-avatars.ts'
 import type { ExperienceMemory } from './workspace-experience.ts'
+export interface WorkforceLocation { deviceId: string; directory: string }
+export interface WorkforceDevice { deviceId: string; name: string; online: boolean }
 /** Owner-facing projections. Execution receives only StaffContext. */
 export interface StaffMember {
   id: string
@@ -11,6 +13,7 @@ export interface StaffMember {
   memberships: { workspaceId: string; duty: string }[]
   /** How a member without a global role card runs in group chats. Absent: DSH with the liaison's model. */
   executor?: StaffMemberExecutor
+  location?: WorkforceLocation
   /** provider/model for a DSH member, checked against the DSH catalog. */
   model?: string
   reasoningEffort?: string
@@ -38,8 +41,13 @@ export interface StaffShare {
   expiresAt?: string
   purpose?: string
 }
-/** Web projection only. A remote executor belongs to a native role card, never a stored workspace member. */
-export interface StaffMemberView extends Omit<StaffMember,'executor'> {
+/** Only the projection has connectivity information. */
+export interface LocatedStaffMember extends StaffMember {
+  online?: boolean
+  deviceName?: string
+}
+/** The legacy remote executor belongs only to native role cards. */
+export interface StaffMemberView extends Omit<LocatedStaffMember,'executor'> {
   executor?: StaffMemberExecutor | 'remote'
   /** Unrecognized legacy executor: display only, not the implicit DSH default. */
   unknownExecutor?: string
@@ -50,6 +58,7 @@ export interface StaffMemberView extends Omit<StaffMember,'executor'> {
   modelNote?: string
 }
 export interface StaffView {
+  device?: WorkforceDevice
   timeZone?: string
   scope: string
   workspaceId?: string

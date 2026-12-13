@@ -9,7 +9,7 @@ export function orderPlanContext(order: V2Delegation, session: V2Session, view: 
   const owner = order.staffId ?? 'liaison'
   const engine = groups?.loaded(session.id)
   const group = engine?.started ? engine.view() : undefined
-  const roster = groups?.roster(order.workspaceId).map(m => ({id:m.id,name:m.name,executor:m.kind,
+  const roster = groups?.roster(order.workspaceId).filter(m => !m.location).map(m => ({id:m.id,name:m.name,executor:m.kind,
     available:group?.members.find(r => r.memberId === m.id)?.status !== 'missed'})) ??
     (session.engine === 'roster' ? [] : [{id:owner,name:order.owner,executor:session.executor,available:true}])
   const access = order.accessHistory?.at(-1)

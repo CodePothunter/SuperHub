@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
-import { isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
 import { checkApplies, EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerCheckTask, ownerConfirmedExperience, relevantExperience,
   type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
   type ExperienceMemory, type ExperienceQuery, type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection,
@@ -63,11 +63,23 @@ function runSettings(body: Body) {
   if (model && !/^[^/\s]+\/\S+$/.test(model)) return workspaceError(400,'模型需要写成“厂商/模型”')
   const effort = text('reasoningEffort','思考深度',80)
   const executor = !given('executor') ? undefined : body.executor === 'dsh' || body.executor === null || body.executor === '' ? null : body.executor as 'codex' | 'claude-code'
-  return {executor, model, effort, given: ['executor','model','reasoningEffort'].some(given)}
+  return {executor, model, effort, location:body.location, given: ['executor','model','reasoningEffort','location'].some(given)}
 }
-function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSettings>) {
+function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSettings>, device: () => WorkforceDevice | undefined) {
   if (settings.executor === null) delete member.executor
   else if (settings.executor) member.executor = settings.executor
+  if (settings.location === null) delete member.location
+  else if (settings.location !== undefined) {
+    const input = object(settings.location)
+    if (!member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
+    const deviceId = field(input?.deviceId,'设备',200)
+    const directory = field(input?.directory,'节点项目目录',4096)
+    if (directory.includes('\0')) return workspaceError(400,'请填写有效的节点项目目录')
+    // Never interpret the node's path on the hub, including across operating systems.
+    if (device()?.deviceId !== deviceId) return workspaceError(409,'工作节点尚未确认或已移除')
+    member.location = {deviceId,directory}
+  }
+  if (member.location && member.executor && member.executor !== 'dsh') return workspaceError(400,'工作节点仅支持 DSH 执行器')
   if (settings.model === null) { delete member.model; delete member.reasoningEffort }
   else if (settings.model) {
     if (settings.model !== member.model) delete member.reasoningEffort
@@ -265,7 +277,8 @@ export class WorkspaceStaffStore {
   /** `archived`: the workspace is archived, so its staff take no changes (and nobody joins it) until it is restored. */
   constructor(root: string, readonly scope: string, private readonly roster: () => readonly RosterEntry[],
     private readonly workspace: (id: string) => unknown, private readonly now: () => Date = () => new Date(),
-    private readonly archived: (id: string) => boolean = () => false) {
+    private readonly archived: (id: string) => boolean = () => false,
+    private readonly device: () => WorkforceDevice | undefined = () => undefined) {
     this.file = join(root,'ops','superhub-staff',workspaceFingerprint(scope) + '.json')
   }
 
@@ -448,7 +461,7 @@ export class WorkspaceStaffStore {
       ...(replacementPending && {replacementPending})} as T
   }
 
-  private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:StaffMember[]} {
+  private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:LocatedStaffMember[]} {
     const active = activeMembers(db)
     const local = active.filter(m => !workspaceId || m.memberships.some(p => p.workspaceId === workspaceId))
     const byMember = (memory: ExperienceMemory) => memory.audience === 'staff' && local.some(s=>s.id===memory.staffId)
@@ -472,8 +485,10 @@ export class WorkspaceStaffStore {
         shares:shares.filter(s=>s.staffId===undefined && s.workspaceId===workspaceId), sharedExperiences, sharedReceived}
     }
     const retiredMemories = scoped.filter(m=>byMember(m) && m.status==='retired' && m.text).map(project)
-    return {scope:this.scope,workspaceId,
+    const device = workspaceId ? this.device() : undefined
+    return {scope:this.scope,workspaceId, ...device && {device},
       members:local.map(m => ({...m,...memberPortraits(m),
+        ...m.location && (device?.deviceId === m.location.deviceId ? {online:device.online,deviceName:device.name} : {online:false}),
         memberships:m.memberships.filter(p => !workspaceId || p.workspaceId === workspaceId)})),
       available:workspaceId ? active.filter(m => !m.homeWorkspaceId && !local.includes(m)).map(({id,name})=>({id,name})) : [],
       memories:scoped.filter((m): m is ExperienceMemory & StaffMemory => byMember(m) && m.status!=='retired').map(project),
@@ -719,7 +734,7 @@ export class WorkspaceStaffStore {
       const roster = activeMembers(db,workspaceId).map(member => memberPortraits(member).portrait)
       const defaultPortrait = recommendStaffPortrait(role,roster,body.portraitShape ?? undefined)
       const member: StaffMember = {...role,portrait,defaultPortrait,homeWorkspaceId:workspaceId,memberships:workspaceId ? [{workspaceId,duty:''}] : []}
-      applyRunSettings(member,settings)
+      applyRunSettings(member,settings,this.device)
       db.members.push(member)
       return
     }
@@ -738,7 +753,7 @@ export class WorkspaceStaffStore {
       }
       staff.name = body.name === undefined ? staff.name : field(body.name,'幕僚姓名',80)
       staff.brief = body.brief === undefined ? staff.brief : field(body.brief,'职责',3000)
-      applyRunSettings(staff,settings)
+      applyRunSettings(staff,settings,this.device)
       advance(db,staff.id)
       return
     }
@@ -1131,9 +1146,11 @@ export class WorkspaceStaffStore {
     return {...brief,token}
   }
 
-  context(workspaceId: string,staffId: string) {
+  context(workspaceId: string,staffId: string, forOrder = false) {
     this.workspace(workspaceId)
-    return this.buildContext(this.read(),workspaceId,staffId)
+    const db = this.read()
+    if (forOrder && memberIn(db,staffId,workspaceId).location) return workspaceError(409,'工作节点幕僚只能在无工单群聊中接话')
+    return this.buildContext(db,workspaceId,staffId)
   }
 
   assertCurrent(context: StaffContext) {

@@ -1,0 +1,332 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { json, type Route } from './http.ts'
+import type { WorkforceCommand, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
+
+const POLL_MS = 15_000
+const digest = (s: string) => createHash('sha256').update(s).digest('hex')
+const conflict = (message: string) => Object.assign(new Error(message), {status:409})
+const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v)
+const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0')
+
+/** 只接收文字和进度。工具参数、附件和原生命令输出不落到中心。 */
+function readEvent(value: unknown): WorkforceEvent {
+  const e = value as Partial<WorkforceEvent> | undefined
+  if (!e || !id(e.executionId) || !id(e.deliveryId) || !id(e.eventId)
+    || !e.kind || !['accepted','rejected','stepped','tool','touched','finished','stopped','unknown'].includes(e.kind)
+    || (e.text !== undefined && typeof e.text !== 'string')
+    || (e.status !== undefined && !['completed','failed','cancelled'].includes(e.status))
+    || (e.toolCalls !== undefined && (!Number.isSafeInteger(e.toolCalls) || e.toolCalls < 0))) {
+    throw new Error('节点事件格式错误')
+  }
+  return {
+    executionId: e.executionId, deliveryId: e.deliveryId, eventId: e.eventId, kind: e.kind,
+    text: e.kind === 'tool' || e.kind === 'touched' ? undefined : e.text,
+    status: e.status, toolCalls: e.toolCalls,
+  }
+}
+
+type Listener = (event: WorkforceEvent) => void
+
+/** 一台中心只配对一个工作节点。设备密钥只保存摘要，投递与事件各自有持久回执。 */
+export class WorkforceHub {
+  private db?: DatabaseSync
+  private readonly home: string
+  private readonly file: string
+  private readonly waits = new Set<() => void>()
+  private readonly listeners = new Map<string, Listener>()
+  private lastPoll = -Infinity
+  private closed = false
+
+  constructor(home: string, private readonly warn?: (message: string) => void) {
+    this.home = join(home, 'workforce-hub')
+    this.file = join(this.home, 'hub.db')
+    if (existsSync(this.file)) this.open()
+  }
+
+  private open() {
+    if (this.closed) throw conflict('中心已关闭')
+    if (this.db) return this.db
+    mkdirSync(this.home, {recursive: true, mode: 0o700})
+    const db = new DatabaseSync(this.file)
+    try {
+      chmodSync(this.file, 0o600)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS pairing (
+          singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+          code TEXT NOT NULL, expires INTEGER NOT NULL,
+          device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS deliveries (
+          delivery TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
+          kind TEXT NOT NULL, binding TEXT NOT NULL, payload TEXT, pending INTEGER NOT NULL DEFAULT 1,
+          retryAt INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS deliveries_execution ON deliveries(execution);
+        CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(device) WHERE pending=1;
+        CREATE TABLE IF NOT EXISTS events (
+          event TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
+          fingerprint TEXT NOT NULL, payload TEXT, disposition TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS replay ON events(device,execution) WHERE payload IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS event_state ON events(execution,disposition);
+      `)
+      return this.db = db
+    } catch (error) {
+      db.close()
+      throw error
+    }
+  }
+
+  private transaction(work: (db: DatabaseSync) => void) {
+    const db = this.open()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      work(db)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  status(): WorkforceStatus {
+    const row = this.db?.prepare('SELECT device, name, confirmed FROM pairing').get()
+    if (!row?.device) return {}
+    const device = {deviceId:String(row.device), name:String(row.name)}
+    return row.confirmed ? {device:{...device, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
+  }
+
+  invite(url: string): string {
+    const root = new URL(url)
+    if (root.protocol !== 'https:' || root.username || root.password || root.search || root.hash) throw new Error('请填写中心的 HTTPS 地址')
+    const code = randomBytes(32).toString('base64url')
+    const changed = this.open().prepare(`INSERT INTO pairing (singleton, code, expires) VALUES (1, ?, ?)
+      ON CONFLICT(singleton) DO UPDATE SET code=excluded.code, expires=excluded.expires WHERE device IS NULL`)
+      .run(digest(code), Date.now() + 15 * 60_000)
+    if (!changed.changes) throw conflict('请先移除已接入或待确认的工作节点')
+    return Buffer.from(JSON.stringify({url:root.href.replace(/\/+$/, ''), code})).toString('base64url')
+  }
+
+  private join(body: Record<string, unknown>) {
+    const {code, key, name} = body
+    if (!token(code) || !token(key) || typeof name !== 'string' || !name.trim() || name.trim().length > 100 || name.includes('\0')) return
+    const db = this.db
+    if (!db) return
+    // 一次性邀请码只认第一次绑定的密钥。首次响应丢失时同一节点可安全重取编号。
+    const hash = digest(key)
+    const codeHash = digest(code)
+    db.prepare(`UPDATE pairing SET device=?, name=?, keyHash=? WHERE device IS NULL AND code=? AND expires>?`)
+      .run(randomUUID(), name.trim(), hash, codeHash, Date.now())
+    return db.prepare('SELECT device FROM pairing WHERE code=? AND keyHash=?').get(codeHash, hash)?.device
+  }
+
+  confirm(deviceId: string) {
+    if (!id(deviceId) || !this.db?.prepare('UPDATE pairing SET confirmed=1 WHERE device=?').run(deviceId).changes) throw conflict('请刷新后核对待确认设备')
+    this.wake()
+  }
+
+  revoke(deviceId: string) {
+    this.transaction(db => {
+      if (!id(deviceId) || !db.prepare('DELETE FROM pairing WHERE device=?').run(deviceId).changes) throw conflict('请刷新后核对设备')
+      db.prepare('UPDATE deliveries SET pending=0, payload=NULL WHERE device=?').run(deviceId)
+    })
+    this.lastPoll = -Infinity
+    this.wake()
+  }
+
+  current(deviceId: string, executionId: string): WorkforceCommand | undefined {
+    const row = this.db?.prepare(`SELECT payload FROM deliveries WHERE device=? AND execution=? AND kind IN ('run','continue') ORDER BY rowid DESC LIMIT 1`).get(deviceId, executionId)
+    return row?.payload ? JSON.parse(String(row.payload)) : undefined
+  }
+
+  stopping(deviceId: string, executionId: string) {
+    return !!this.db?.prepare("SELECT 1 FROM deliveries WHERE device=? AND execution=? AND kind='stop'").get(deviceId, executionId)
+  }
+
+  enqueue(deviceId: string, command: WorkforceCommand) {
+    const {executionId, deliveryId, kind, sessionKey, directory} = command
+    if (this.status().device?.deviceId !== deviceId || !id(deviceId)) throw conflict('工作节点尚未确认或已移除')
+    if (!id(executionId) || !id(deliveryId)) throw new Error('缺少节点执行或投递编号')
+    const binding = digest(JSON.stringify([deviceId, sessionKey, directory]))
+    this.transaction(db => {
+      const previous = db.prepare('SELECT execution,kind,binding FROM deliveries WHERE delivery=?').get(deliveryId)
+      if (previous) {
+        if (previous.execution !== executionId || previous.kind !== kind || previous.binding !== binding) throw conflict('投递编号已用于其他工作')
+        return
+      }
+      const first = db.prepare('SELECT binding FROM deliveries WHERE execution=? LIMIT 1').get(executionId)
+      if (first && (first.binding !== binding || kind === 'run')) throw conflict('执行位置或首次投递编号已改变')
+      if (this.stopping(deviceId, executionId)
+        || db.prepare("SELECT 1 FROM events WHERE execution=? AND disposition='stopped'").get(executionId)) throw conflict('已叫停的工作不能再次投递')
+      if (kind === 'stop') {
+        db.prepare('UPDATE deliveries SET pending=0 WHERE execution=?').run(executionId)
+        db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
+      }
+      db.prepare('INSERT INTO deliveries (delivery,device,execution,kind,binding,payload) VALUES (?,?,?,?,?,?)')
+        .run(deliveryId, deviceId, executionId, kind, binding, JSON.stringify(command))
+    })
+    this.wake()
+  }
+
+  private queue(deviceId: string) {
+    const db = this.db!
+    // 同一执行的插话不可越过尚未确认的首次投递。停止已在入队时原子覆盖所有未送达的消息。
+    const rows = db.prepare(`SELECT delivery,retryAt,payload FROM deliveries WHERE rowid IN
+      (SELECT MIN(rowid) FROM deliveries WHERE device=? AND pending=1 GROUP BY execution) ORDER BY rowid`).all(deviceId)
+    const now = Date.now()
+    const commands: WorkforceCommand[] = []
+    let delay = POLL_MS
+    for (const row of rows) {
+      const remaining = Number(row.retryAt) - now
+      if (remaining > 0 && remaining <= 3000) delay = Math.min(delay, remaining)
+      else commands.push(JSON.parse(String(row.payload)))
+    }
+    if (commands.length) this.transaction(db => {
+      const defer = db.prepare('UPDATE deliveries SET retryAt=? WHERE delivery=?')
+      for (const command of commands) defer.run(now + 3000, command.deliveryId)
+    })
+    return {commands, delay}
+  }
+
+  private receive(deviceId: string, event: WorkforceEvent) {
+    const {executionId, deliveryId, eventId, kind} = event
+    const payload = JSON.stringify(event)
+    const fingerprint = digest(payload)
+    const ready: string[] = []
+    let more = false
+    this.transaction(db => {
+      const delivery = db.prepare('SELECT kind FROM deliveries WHERE device=? AND execution=? AND delivery=?').get(deviceId, executionId, deliveryId)
+      if (!delivery || (delivery.kind === 'stop' && !['stopped','unknown','rejected'].includes(kind))
+        || (delivery.kind === 'steer' && !['accepted','unknown','rejected','stopped'].includes(kind))) throw conflict('事件与节点投递不符')
+      const previous = db.prepare('SELECT fingerprint,device FROM events WHERE event=?').get(eventId)
+      if (previous) {
+        if (previous.device !== deviceId || previous.fingerprint !== fingerprint) throw conflict('事件编号已被占用')
+        return
+      }
+      // 插话去向不明时，既不能再次投递，也不能让稍早返回的结束事件释放本回合。
+      // 1 表示等待送达，2 表示只等待对账。两者都要在结束前处理掉。
+      const steer = delivery.kind === 'steer'
+      const terminal = (delivery.kind === 'run' || delivery.kind === 'continue') && (kind === 'finished' || kind === 'rejected')
+      db.prepare('UPDATE deliveries SET pending=? WHERE delivery=?').run(steer && kind === 'unknown' ? 2 : 0, deliveryId)
+      if (kind === 'stopped') {
+        db.prepare('UPDATE deliveries SET pending=0 WHERE execution=?').run(executionId)
+        db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
+      }
+      const waiting = db.prepare("SELECT 1 FROM deliveries WHERE execution=? AND kind='steer' AND pending<>0").get(executionId)
+      // 叫停与正常结束可能交错到达。停止回执之前必须保留执行快照以便中心重启后继续等待。
+      const ignored = kind !== 'stopped' && this.stopping(deviceId, executionId)
+      const disposition = kind === 'stopped' ? 'stopped' : terminal && waiting ? 'held' : 'ready'
+      db.prepare('INSERT INTO events (event,device,execution,fingerprint,payload,disposition) VALUES (?,?,?,?,?,?)')
+        .run(eventId, deviceId, executionId, fingerprint, ignored ? null : payload, disposition)
+      if (ignored) return
+      if (disposition !== 'held') ready.push(payload)
+      if (steer && !waiting && kind !== 'stopped') {
+        const held = db.prepare(`SELECT payload FROM events WHERE execution=? AND disposition='held' AND payload IS NOT NULL ORDER BY rowid`).all(executionId)
+        if (held.length) {
+          db.prepare("UPDATE events SET disposition='released' WHERE execution=? AND disposition='held'").run(executionId)
+          for (const row of held) ready.push(String(row.payload))
+        }
+      }
+      more = !!db.prepare('SELECT 1 FROM deliveries WHERE execution=? AND pending=1').get(executionId)
+    })
+    if (more) this.wake()
+    for (const message of ready) this.notify(deviceId, executionId, message)
+  }
+
+  private notify(deviceId: string, executionId: string, payload: string) {
+    const key = JSON.stringify([deviceId, executionId])
+    const listener = this.listeners.get(key)
+    if (listener) queueMicrotask(() => {
+      if (this.listeners.get(key) !== listener) return
+      try { listener(JSON.parse(payload)) }
+      catch { this.warn?.('节点事件处理失败，保留回执以供恢复') }
+    })
+  }
+
+  subscribe(deviceId: string, executionId: string, listener: Listener) {
+    const key = JSON.stringify([deviceId, executionId])
+    this.listeners.set(key, listener)
+    const backlog = this.db?.prepare(`SELECT payload FROM events WHERE device=? AND execution=? AND payload IS NOT NULL
+      AND disposition<>'held' ORDER BY disposition='released',rowid`).all(deviceId, executionId)
+    for (const row of backlog ?? []) this.notify(deviceId, executionId, String(row.payload))
+    return () => { if (this.listeners.get(key) === listener) this.listeners.delete(key) }
+  }
+
+  /** 宿主把事件记到账本后再清空正文。保留编号，网络重试不能再次入账。 */
+  ack(eventId: string) {
+    if (!this.db) return
+    this.transaction(db => {
+      const row = db.prepare('SELECT payload,device FROM events WHERE event=?').get(eventId)
+      if (!row?.payload) return
+      const event: WorkforceEvent = JSON.parse(String(row.payload))
+      db.prepare('UPDATE events SET payload=NULL WHERE event=?').run(eventId)
+      if (event.kind === 'stopped') {
+        db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(event.executionId)
+      } else if (['finished','rejected'].includes(event.kind) && !this.stopping(String(row.device),event.executionId)) {
+        db.prepare('UPDATE deliveries SET payload=NULL WHERE delivery=? AND pending=0').run(event.deliveryId)
+      } else db.prepare("UPDATE deliveries SET payload=NULL WHERE delivery=? AND kind='steer'").run(event.deliveryId)
+    })
+  }
+
+  private wake() {
+    for (const resume of this.waits) resume()
+  }
+
+  readonly route: Route = async ({path, method, body, via}, res) => {
+    if (!['/workforce/join','/workforce/poll','/workforce/event'].includes(path)) return false
+    const deny = () => { json(res, 403, {error:'工作节点凭据或邀请码无效'}); return true }
+    const closing = () => { json(res, 503, {error:'中心正在关闭'}); return true }
+    if (this.closed) return closing()
+    if (via !== 'dsh' || method !== 'POST') return deny()
+    if (path === '/workforce/join') {
+      const deviceId = this.join(body)
+      if (!deviceId) return deny()
+      json(res, 200, {deviceId})
+      return true
+    }
+    const {deviceId, key} = body
+    if (!id(deviceId) || !token(key)) return deny()
+    const authenticate = () => this.db?.prepare('SELECT confirmed FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))
+    let pairing = authenticate()
+    if (!pairing) return deny()
+    if (path === '/workforce/event') {
+      if (!pairing.confirmed) return deny()
+      this.receive(deviceId, readEvent(body.event))
+      json(res, 200, {ok:true})
+      return true
+    }
+    this.lastPoll = Date.now()
+    let result = this.queue(deviceId)
+    if (!result.commands.length) {
+      await new Promise<void>(resolve => {
+        const resume = () => {
+          clearTimeout(timer)
+          res.off('close', resume)
+          this.waits.delete(resume)
+          resolve()
+        }
+        const timer = setTimeout(resume, result.delay)
+        this.waits.add(resume)
+        res.once('close', resume)
+      })
+      if (res.destroyed) return true
+      if (this.closed) return closing()
+      pairing = authenticate()
+      if (!pairing) return deny()
+      result = this.queue(deviceId)
+    }
+    json(res, 200, {confirmed: !!pairing.confirmed, commands:result.commands})
+    return true
+  }
+
+  dispose() {
+    this.closed = true
+    this.wake()
+    this.listeners.clear()
+    this.db?.close()
+    this.db = undefined
+  }
+}
