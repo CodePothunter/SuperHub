@@ -201,7 +201,7 @@ async function verifyStaff() {
   const common = await until(async () => (await api(staff(source))).sharedExperiences?.find(memory=>memory.text.includes('核对原始录音')), '进经验库的原话')
   assert.ok(common.evidence.some(evidence=>evidence.quote === '以后本区访谈结束都先核对原始录音。'))
   async function confirmLiaison(id, message, expected) {
-    const text = '请你自己核对访谈流程' + message
+    const text = '请你自己核对访谈流程，访谈结束后原始录音怎么处理？' + message
     await sendChat({scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
     const reply = await until(async () => {
       const recent = (await host.api('/chat')).messages
