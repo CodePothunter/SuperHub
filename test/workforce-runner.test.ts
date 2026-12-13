@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { WorkforceRunner } from '../src/dsh/workforce-runner.ts'
 import { GroupMemberSessions, type MemberCall, type MemberCallSink } from '../src/dsh/workspace-group-members.ts'
-import type { WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
+import type { WorkforceCommand, WorkforceEvent, WorkforceContextQuery, WorkforceContextPage } from '../src/dsh/workforce-protocol.ts'
 
 function setup(orders = false, attachments?: ConstructorParameters<typeof WorkforceRunner>[2], files = !!attachments) {
   const close = vi.fn()
@@ -11,8 +11,16 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
   }
   const commands: WorkforceCommand[] = []
   const listeners = new Map<string, (e: WorkforceEvent) => void>()
+  type Reader = (query: WorkforceContextQuery) => WorkforceContextPage
+  const contexts = new Map<string, Reader>()
+  const bindContext = vi.fn((execution: string, delivery: string, read: Reader) => {
+    const key = execution + '/' + delivery
+    contexts.set(key,read)
+    return () => { if (contexts.get(key) === read) contexts.delete(key) }
+  })
   const ack = vi.fn()
   const runner = new WorkforceRunner({
+    bindContext,
     enqueue: (deviceId, command) => {
       expect(deviceId).toBe('pc')
       commands.push(command)
@@ -34,7 +42,7 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
     recoveredSteer:vi.fn(), remoteState:vi.fn()} satisfies MemberCallSink
   const send = ({executionId,deliveryId}:WorkforceCommand, kind:WorkforceEvent['kind'],text?:string,planUsage?:WorkforceEvent['planUsage']) =>
     listeners.get(executionId)?.({executionId,deliveryId,kind,text,planUsage,eventId:crypto.randomUUID()})
-  return {commands, runner, call, sink, send, ack, close, gate, listeners}
+  return {commands, runner, call, sink, send, ack, close, gate, listeners, contexts, bindContext}
 }
 
 describe('中心工作节点代理', () => {
@@ -219,6 +227,120 @@ describe('工作节点材料的投递范围', () => {
     await expect(steered).rejects.toThrow()
     expect(commands.map(row => row.kind)).toEqual(['run','stop'])
     expect(commands[1]?.inputs).toBeUndefined()
+    runner.dispose()
+  })
+})
+
+describe('按投递授权工作节点查阅群背景', () => {
+  it('查询不写入投递，补充沿用当前投递，续推前失效，结束后解绑', async () => {
+    const {runner, call, sink, commands, send, contexts} = setup()
+    const page = {messages:[{seq:4,author:'主人',text:'仅供查询的材料'}]}
+    const read = call.group.readContext = vi.fn(() => page)
+    const first = runner.run(call,sink)
+    const command = commands[0]!
+    const old = contexts.get(command.executionId+'/a')!
+    expect(command.context).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+    send(command,'accepted')
+    await first
+    const params = {query:'关键词',before:8,limit:2}
+    expect(old(params)).toBe(page)
+    expect(read).toHaveBeenCalledWith(params)
+    await runner.steer(call.callId,{id:'steer-1',text:'另加要求'},call.group)
+    expect(commands[1]).not.toHaveProperty('context')
+    expect(contexts.size).toBe(1)
+    let next: Promise<void> | undefined
+    sink.finished.mockImplementationOnce(() => {
+      expect(contexts.size).toBe(0)
+      expect(() => old({})).toThrow()
+      next = runner.continue(call.callId,'继续',call.group,'b')
+    })
+    send(command,'finished')
+    expect(commands[2]?.context).toBe(true)
+    send(commands[2]!,'accepted')
+    await next
+    expect(() => old({})).toThrow()
+    const resumed = contexts.get(command.executionId+'/b')!
+    expect(resumed({})).toBe(page)
+    expect(JSON.stringify(commands)).not.toMatch(/仅供查询的材料|关键词|readContext/)
+    send(commands[2]!,'finished')
+    expect(contexts.size).toBe(0)
+    expect(() => resumed({})).toThrow()
+    runner.dispose()
+  })
+
+  it('恢复时只接原投递，撤权与叫停立即拒绝，等待停止回执期间不开放', async () => {
+    const {runner, call, sink, commands, send, contexts} = setup()
+    const read = call.group.readContext = vi.fn(() => ({messages:[]}))
+    let live = true
+    call.group.canStart = () => live
+    const first = runner.run(call,sink)
+    const command = commands[0]!
+    send(command,'accepted')
+    await first
+    const old = contexts.get(command.executionId+'/a')!
+    runner.dispose()
+    expect(contexts.size).toBe(0)
+    expect(await runner.reattach({...call,deliveryId:'other'},sink)).toBe(false)
+    expect(await runner.reattach({...call,deliveryId:undefined},sink)).toBe(true)
+    expect(contexts.size).toBe(0)
+    expect(await runner.reattach(call,sink)).toBe(true)
+    expect(() => old({})).toThrow()
+    const restored = contexts.get(command.executionId+'/a')!
+    expect(restored({})).toEqual({messages:[]})
+    live = false
+    expect(() => restored({})).toThrow()
+    live = true
+    runner.cancel(call.callId,call.group)
+    expect(commands[1]).not.toHaveProperty('context')
+    expect(contexts.size).toBe(0)
+    expect(() => restored({})).toThrow()
+    runner.dispose()
+    expect(await runner.reattach(call,sink)).toBe(true)
+    expect(contexts.size).toBe(0)
+    expect(read).toHaveBeenCalledTimes(1)
+    runner.dispose()
+  })
+
+  it('每次读取核对原工单快照，重启后也不允许越过权限修订', async () => {
+    const {runner, call, sink, commands, send, gate, contexts} = setup(true)
+    call.workOrderId = 'order'
+    const read = call.group.readContext = vi.fn(() => ({messages:[]}))
+    const first = runner.run(call,sink)
+    const command = commands[0]!
+    send(command,'accepted')
+    await first
+    const query = contexts.get(command.executionId+'/a')!
+    expect(query({})).toEqual({messages:[]})
+    gate.snapshot.mockImplementationOnce(() => {throw new Error('/private')})
+    expect(() => query({})).toThrow('授权已变化')
+    gate.snapshot.mockImplementation(() => ({id:'order',memberId:'m',permission:'ask',planKey:undefined,revision:2}))
+    expect(() => query({})).toThrow()
+    runner.dispose()
+    expect(await runner.reattach(call,sink)).toBe(true)
+    expect(() => contexts.get(command.executionId+'/a')!({})).toThrow()
+    expect(read).toHaveBeenCalledTimes(1)
+    runner.dispose()
+  })
+
+  it('计划和未授权的历史投递不获得读取能力，拒收后释放权限', async () => {
+    const {runner, call, sink, commands, send, contexts, bindContext} = setup(true)
+    const old = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await old
+    runner.dispose()
+    call.group.readContext = () => ({messages:[]})
+    expect(await runner.reattach(call,sink)).toBe(true)
+    const plan = runner.run({...call,callId:'step',deliveryId:'step',workOrderId:'order',planKey:'key'},sink)
+    send(commands[1]!,'accepted')
+    await plan
+    expect(bindContext).not.toHaveBeenCalled()
+    expect(commands.every(command => !command.context)).toBe(true)
+    const rejected = runner.run({...call,callId:'other',deliveryId:'b'},sink)
+    expect(contexts.size).toBe(1)
+    send(commands[2]!,'rejected')
+    await expect(rejected).rejects.toThrow()
+    expect(contexts.size).toBe(0)
     runner.dispose()
   })
 })

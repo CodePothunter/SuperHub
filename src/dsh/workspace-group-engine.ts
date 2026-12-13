@@ -30,7 +30,7 @@ import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2
 import type { Logger } from './ports.ts'
 import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from './workspace-group-ledger.ts'
 import { GROUP_FILE_TYPES } from './workforce-files.ts'
-import type { WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
+import type { WorkforceContextPage, WorkforceContextQuery, WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
 import { experienceHistory, experiencePrompt, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
 import {
   GroupScheduler, HOST_ID, HOST_NAME, OWNER_ID, OWNER_NAME, type GroupCall, type GroupCallReason, type GroupCallStatus, type GroupEffect, type GroupLimits, type GroupMember, type GroupSchedulerOptions, type GroupSchedulerState, type MemberActivity,
@@ -1606,7 +1606,7 @@ export class GroupEngine {
     if (!call.location) return !call.planKey ? group : {...group,canStart:() => group.canStart?.() !== false && this.planAllowed(call) &&
       !!this.scheduler?.calls.some(active => active.planKey === call.planKey)}
     // The remote command gate calls this again after an approval or reconnect.
-    return {...group, canStart: () => {
+    const canStart = () => {
       const scheduler = this.scheduler
       const active = scheduler?.calls.find(row => row.id === callId)
       return !!scheduler && !!active && active.status !== 'stopping' && active.planKey === call.planKey &&
@@ -1614,7 +1614,56 @@ export class GroupEngine {
         !this.retired && !this.disposed && group.canStart?.() !== false &&
         scheduler.currentEngagement(active) && !this.options.recoveryRefusal?.(active.workOrderId) && this.planAllowed(active) &&
         this.canPublishMemory(active) && this.canPublishExperience(active)
-    }}
+    }
+    if (call.planKey) return {...group, canStart}
+    const readContext = (query: WorkforceContextQuery) => {
+      const member = this.options.roster().find(row => row.id === call.memberId)
+      if (!member || member.admin || member.kind !== 'dsh' || this.closing || !canStart()) throw new MemberInputError('当前回合无法读取群背景')
+      return this.remoteHistory(callId, member, call.workOrderId, query)
+    }
+    return {...group, canStart, readContext}
+  }
+
+  /** A query reads only speech. It never advances the member's cursor or expands quotes, materials or host notes. */
+  private remoteHistory(callId: string, member: GroupRosterMember, order: string | undefined,
+    {query, before, limit = 8}: WorkforceContextQuery): WorkforceContextPage {
+    const lines = this.ledger.all()
+    const selected: GroupLine[] = []
+    const messages: WorkforceContextPage['messages'] = []
+    const experience = this.callExperience.get(callId)
+    const needle = query?.trim().toLowerCase()
+    const live = this.sessions.live(callId)
+    if (!live || live.memberId !== member.id) throw new MemberInputError('当前回合无法读取群背景')
+    let nextBefore: number | undefined
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!
+      if (before !== undefined && line.seq >= before || line.kind !== 'message' || line.ref !== undefined ||
+          line.speakerId === HOST_ID || line.planKey || line.workOrderId !== order ||
+          (line.traceId ?? INITIAL_WORKSPACE_TRACE) !== (this.traceId ?? INITIAL_WORKSPACE_TRACE)) continue
+      if (!this.memoryVisible(line, member, order) || !this.replayAllowed(line, experience) ||
+          line.experienceRefs?.some(ref => !live.experience?.some(row => row.id === ref.id && row.version === ref.version))) continue
+      const text = redactSecrets(line.text).trim()
+      const match = needle ? text.toLowerCase().indexOf(needle) : 0
+      if (!text || match < 0) continue
+      if (messages.length === limit) {
+        nextBefore = messages.at(-1)!.seq
+        break
+      }
+      // Include the match even in a long message, with room for both truncation marks.
+      const start = Math.max(0, Math.min(match - 650, text.length - 1498))
+      const excerpt = text.length <= 1500 ? text : ((start ? '…' : '') + text.slice(start, start + 1498) +
+        (start + 1498 < text.length ? '…' : '')).toWellFormed()
+      messages.push({seq:line.seq, author:redactSecrets(line.author), text:excerpt})
+      selected.push(line)
+    }
+    // An authorized old message can carry memory absent from the initial window. Stamp subsequent replies
+    // and persist the same provenance before returning, so a restart or revocation cannot bypass it.
+    const refs = mergeMemoryRefs(...selected.map(line => line.memoryRefs))
+    if (refs.length) {
+      this.sessions.setLive(callId, {...live, memory: mergeMemoryRefs(live.memory, refs)})
+      this.reachMemory(callId, member, refs, false)
+    }
+    return {messages:messages.reverse(), ...nextBefore !== undefined && {nextBefore}}
   }
 
   /** 给被叫的成员拼话并交给运行器；送达后记下已读。名册、身份与工单额度都在这一刻现读、现核对。 */
