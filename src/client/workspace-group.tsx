@@ -9,7 +9,7 @@
  * - 页头的成员表（管理员标出）。
  */
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { ALL_WORDS, mentionSpans, type Mentionable, type MentionSegment } from '../core/mentions.ts'
+import { ALL_WORDS, mentionSpans, parseMentions, type Mentionable, type MentionSegment } from '../core/mentions.ts'
 import type { SpeakerPortraits } from '../core/workspace-avatars.ts'
 import type { GroupDeliveryState, GroupMemberState } from '../dsh/workspace-v2.ts'
 import type { Decorate } from './markdown.tsx'
@@ -47,7 +47,7 @@ export function GroupDeliveries({ deliveries, members }: { deliveries?: readonly
 export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online' | 'orders'> }) {
   const kind = MEMBER_KIND_LABEL[member.kind]
   return <>{member.admin && <span className="v2-member-badge" data-badge="admin">管理员</span>}
-    {member.location && <span className="v2-member-badge" data-badge="device">{member.deviceName ?? '工作节点'}{!member.online ? ' · 离线' : !member.orders && ' · 仅讨论'}</span>}
+    {member.location && <span className="v2-member-badge" data-badge="device" data-offline={!member.online || undefined}>{member.deviceName ?? '工作节点'}{!member.online ? ' · 离线' : !member.orders && ' · 仅讨论'}</span>}
     {kind && <span className="v2-member-badge" data-badge={member.kind}>{kind}</span>}</>
 }
 
@@ -212,6 +212,26 @@ export function GroupRoster({ members, portraits }: { members: readonly GroupMem
   </ul>
 }
 
+/** Match the server's addressing rules, including @所有人 and literal code. This never changes who can send. */
+export function offlineMentionHint(members: readonly GroupMemberState[] | undefined, draft: string) {
+  if (!members?.some(member => member.location && !member.online) || !draft.includes('@')) return
+  const {ids, all} = parseMentions(draft, members)
+  const unavailable = members.filter(member => member.location && !member.online && (all || ids.includes(member.id)))
+  if (!unavailable.length) return
+  const who = unavailable.length === 1 ? unavailable[0]!.name : unavailable.length + ' 位成员'
+  return who + ' 离线，暂时不能接新任务。你仍可在群里发言。'
+}
+
+function statusHint(busy: GroupMemberState[]) {
+  const nodes = busy.filter(member => member.location)
+  if (nodes.some(member => member.status === 'stopping')) return '等待停止回执。紧急时可在节点上停止本机任务。'
+  const uncertain = nodes.filter(member => member.status === 'unknown')
+  if (uncertain.length) return uncertain.some(member => !member.online)
+    ? '等节点重连后核对结果，请勿重复派发。'
+    : '节点已连接，正在核对结果，请勿重复派发。'
+  return nodes.length ? '展开查看进度或停止' : '你的话会立即送到 · 展开可停止'
+}
+
 /** Busy members: waiting for approval first, then answering or working, then queued (roster order within each). */
 export function busyMembers(members: readonly GroupMemberState[]): GroupMemberState[] {
   return members.filter(member => member.status !== 'idle').map((member, index) => ({ member, index }))
@@ -248,6 +268,7 @@ export function GroupStatus({ path, group, orders, portraits, now, stop, refresh
   stop: StopWriter; refresh: () => Promise<void>
 }) {
   const busy = busyMembers(group.members)
+  const hint = statusHint(busy)
   const halt = async (memberId?: string) => {
     const receipt = await stop.post(path + '/stop', memberId === undefined ? {} : { memberId })
     if (receipt) await refresh()
@@ -262,17 +283,17 @@ export function GroupStatus({ path, group, orders, portraits, now, stop, refresh
         {...member && { actor: member.name + (MEMBER_KIND_LABEL[member.kind] ? '（' + MEMBER_KIND_LABEL[member.kind] + '）' : '') }}/>
     })}</div>}
     {busy.length > 0 && <details className="v2-group-status">
-      <summary aria-label={'正在忙的成员：' + busy.map(member => member.name + MEMBER_STATUS_LABEL[member.status]).join('，')}>
+      <summary aria-label={'正在忙的成员：' + busy.map(member => member.name + MEMBER_STATUS_LABEL[member.status]).join('，') + (busy.some(member => member.location) ? '。' + hint : '')}>
         <span className="v2-capsule">{busy.map(member => <span key={member.id} className="v2-capsule-member" data-status={member.status}>
           <ChatAvatar portrait={portraits?.[member.speakerId]} className="v2-avatar-mini"/>{member.name}<small>{MEMBER_STATUS_LABEL[member.status]}</small></span>)}</span>
-        <small className="v2-capsule-hint">{busy.some(member=>member.location) ? '展开查看进度或停止' : '你的话会立即送到 · 展开可停止'}</small></summary>
+        <small className="v2-capsule-hint">{hint}</small></summary>
       <ul className="v2-busy-list" aria-label="正在忙的成员">{busy.map(member => <li key={member.id} data-status={member.status}>
         <ChatAvatar portrait={portraits?.[member.speakerId]} className="v2-avatar-mini"/>
-        <div><strong>{member.name}</strong><span className="v2-busy-state">{MEMBER_STATUS_LABEL[member.status]}</span><small>{doing(member, now)}</small>
+        <div><strong>{member.name}</strong>{member.location && <MemberBadges member={member}/>}<span className="v2-busy-state">{MEMBER_STATUS_LABEL[member.status]}</span><small>{doing(member, now)}</small>
           <MemberActivity member={member}/></div>
         <button type="button" className="v2-button" aria-label={'停止' + member.name} disabled={stop.busy || member.status === 'stopping'} onClick={() => void halt(member.id)}>停止</button>
       </li>)}</ul>
-      <div className="v2-actions"><button type="button" className="v2-button" disabled={stop.busy} onClick={() => void halt()}>全部停止</button></div>
+      <div className="v2-actions"><button type="button" className="v2-button" disabled={stop.busy || busy.every(member => member.status === 'stopping')} onClick={() => void halt()}>全部停止</button></div>
       <Issue text={stop.error}/>
     </details>}
   </div>

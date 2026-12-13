@@ -1491,6 +1491,38 @@ describe('工作节点的群聊回合', () => {
   }
 
   const material = (id:string): ChatInputAttachment => ({id,name:id + '.md',kind:'file',bytes:20})
+  it.each([true,false])('设备离线时普通点名反馈未派发，名册已刷新=%s', async refreshed => {
+    const remote = new NodeRunner()
+    const t = setup({roster,remote})
+    await t.engine.start()
+    t.setRoster([ROSTER[0]!,{...remoteMember,online:false}])
+    if (refreshed) t.engine.refreshMembers()
+    const line = t.engine.ownerSay('@研究员 看订单')
+    await flush()
+    expect(remote.calls).toHaveLength(0)
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{memberId:'res',outcome:'failed',detail:expect.stringContaining('离线')}])
+  })
+
+  it('首轮回执到达时设备离线，下一张工单从排队变为未派发，重连不重派', async () => {
+    const remote = new NodeRunner()
+    const online = {...remoteMember,orders:true}
+    const t = setup({roster:[ROSTER[0]!,online],remote})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 看订单',{workOrderId:'first'})
+    const {call,sink} = remote.last('res')
+    const line = t.engine.ownerSay('@研究员 看下一单',{workOrderId:'second'})
+    await flush()
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{memberId:'res',outcome:'queued'}])
+    t.setRoster([ROSTER[0]!,{...online,online:false}])
+    t.engine.refreshMembers()
+    sink.finished(call.callId,{status:'completed',toolCalls:1,text:'首轮已完成。'})
+    await flush()
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{memberId:'res',outcome:'failed',detail:expect.stringContaining('离线')}])
+    t.setRoster([ROSTER[0]!,online])
+    t.engine.refreshMembers()
+    expect(remote.calls).toHaveLength(1)
+  })
+
   it('按需翻阅旧发言，按可见正文查关键词，不前移已读游标，回合结束即失效', async () => {
     const remote = new NodeRunner()
     const t = setup({roster,remote})

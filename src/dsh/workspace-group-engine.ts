@@ -144,7 +144,7 @@ export interface GroupMemberView extends MemberActivity {
 export type GroupDeliveryOutcome = Exclude<MemberSteer, 'rejected'> | 'started' | 'queued' | 'failed'
 export interface GroupDelivery { memberId: string; outcome: GroupDeliveryOutcome; detail?: string }
 /** 每位该叫的人的去向；送进在跑回合的要等运行器答复（DSH 会话要等它认领），所以是 Promise。 */
-export interface PendingDelivery { memberId: string; outcome: Promise<GroupDeliveryOutcome> }
+export interface PendingDelivery { memberId: string; detail?: string; outcome: Promise<GroupDeliveryOutcome> }
 
 /** 空转守卫暂停了自动叫人（主人发言后恢复）：原因（账本里那一行）、何时起、被挂起等主人发言才放行的叫人数。 */
 export interface GroupPause { reason: string; since: number; parked: number; seq?: number }
@@ -624,7 +624,7 @@ export class GroupEngine {
     const key = String(line.seq)
     this.saveDeliveries({ ...this.deliveryBook(), [key]: rows.map(row => ({ memberId: row.memberId, outcome: 'pending' as const })) })
     for (const row of rows) {
-      row.outcome.then(outcome => this.setDelivery(line.seq, row.memberId, outcome, ['pending']), () => { /* stays pending */ })
+      row.outcome.then(outcome => this.setDelivery(line.seq, row.memberId, outcome, ['pending'], row.detail), () => { /* stays pending */ })
     }
     return rows
   }
@@ -687,6 +687,8 @@ export class GroupEngine {
   private deliveries(line: GroupLine, effects: readonly GroupEffect[]): PendingDelivery[] {
     const rows: PendingDelivery[] = []
     for (const effect of effects) {
+      if (effect.type === 'event' && effect.undeliveredSeq === line.seq && effect.memberId)
+        rows.push({ memberId: effect.memberId, outcome: Promise.resolve('failed'), detail: effect.text })
       if (effect.type === 'start' && effect.triggerSeq === line.seq) rows.push({ memberId: effect.memberId, outcome: Promise.resolve('started') })
       if (effect.type === 'steer' && effect.seq === line.seq) {
         const steering = this.steering.get(effect.callId + ':' + effect.seq)
@@ -1317,6 +1319,10 @@ export class GroupEngine {
   private apply(effects: readonly GroupEffect[]) {
     for (const effect of effects) {
       switch (effect.type) {
+        case 'event':
+          if (effect.undeliveredSeq !== undefined && effect.memberId)
+            this.setDelivery(effect.undeliveredSeq, effect.memberId, 'failed', ['pending', 'queued'], effect.text)
+          break
         case 'start':
           // The owner's words that waited for this member are read now: the new call sees every line it has not read.
           if (!effect.planKey) this.answering(effect)
@@ -1360,7 +1366,7 @@ export class GroupEngine {
     // Reported on a later turn so the effect loop that asked for the work finishes first.
     queueMicrotask(() => {
       if (!this.ready) return
-      this.failedDelivery(this.schedule, callId, detail)
+      this.failedDelivery(this.schedule, callId, detail, true)
       this.handle(s => {
         if (unclaimed) s.refusePlan(callId)
         return s.finished(callId, {status:'failed', detail:detail.slice(0, 300)})
@@ -1368,9 +1374,9 @@ export class GroupEngine {
     })
   }
 
-  private failedDelivery(scheduler: GroupScheduler, callId: string, detail: string) {
+  private failedDelivery(scheduler: GroupScheduler, callId: string, detail: string, dispatchFailed = false) {
     const call = scheduler.calls.find(row => row.id === callId)
-    if (call && this.ledger.get(call.triggerSeq)?.inputAttachments?.length) this.setDelivery(call.triggerSeq, call.memberId, 'failed', ['started', 'pending', 'queued'], detail)
+    if (call && ((dispatchFailed && call.location && !call.retried) || this.ledger.get(call.triggerSeq)?.inputAttachments?.length)) this.setDelivery(call.triggerSeq, call.memberId, 'failed', ['started', 'pending', 'queued'], detail)
   }
 
   /** A delegation carries the owner's material along its reply chain. Other orders and other addressees have no handles here. */
@@ -1676,6 +1682,10 @@ export class GroupEngine {
     try { fresh = this.options.roster().find(row => row.id === effect.memberId) } catch (error) { this.options.logger?.warn('群名册读不出：%s', String(error)) }
     if (fresh && (effect.location || fresh.location)) {
       const changed = effect.location?.deviceId !== fresh.location?.deviceId || effect.location?.directory !== fresh.location?.directory
+      if (!changed && fresh.online === false) {
+        this.fail(effect.callId, '工作节点离线，本次没有派发。', !!effect.planKey)
+        return
+      }
       const unavailable = (effect.workOrderId || effect.planKey) && !acceptsStaffOrder(fresh)
       if (changed || unavailable || this.scheduler?.planReceipt(effect.callId)?.performance || fresh.kind !== 'dsh' || fresh.admin) {
         this.fail(effect.callId, changed ? '幕僚所在设备已更改，请重新叫它。' : '工作节点暂时无法承接这项工作。', !!effect.planKey)

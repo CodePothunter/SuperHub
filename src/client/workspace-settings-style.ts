@@ -126,6 +126,13 @@ export const SETTINGS_STYLE = `
 .wv2 .v2-settings-status::before { content:""; width:6px; height:6px; flex:none; border-radius:50%; background:currentColor; }
 .wv2 .v2-settings-status[data-tone=ok] { background:var(--connector-mint-back); color:var(--connector-mint); }
 .wv2 .v2-settings-status[data-tone=warn] { background:var(--connector-amber-back); color:var(--v-amber); }
+.wv2 .v2-device { display:grid; grid-template-columns:minmax(0,1fr); gap:11px; min-width:0; font-size:14px; }
+.wv2 .v2-device>.v2-link { justify-self:start; }
+.wv2 .v2-node-facts { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 14px;
+  margin:0; padding:10px 12px; background:var(--v-tint); border-radius:9px; font-size:13px; }
+.wv2 .v2-node-facts dt { color:var(--v-muted); }
+.wv2 .v2-node-facts dd { margin:0; font-variant-numeric:tabular-nums; }
+.wv2 .v2-node-members { display:grid; gap:4px; padding:0; list-style:none; }
 .wv2 .v2-settings-addresses { display:grid; gap:4px; padding:0; list-style:none; }
 .wv2 .v2-settings-addresses li { display:flex; justify-content:space-between; align-items:center; gap:8px; min-width:0; }
 .wv2 .v2-settings-addresses li code { min-width:0; }

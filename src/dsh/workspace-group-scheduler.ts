@@ -217,7 +217,7 @@ export type GroupEffect =
   | RemoteDispatch & { type: 'steer'; callId: string; memberId: string; seq: number; reason: GroupCallReason; note: string; workOrderId?: string }
   | { type: 'background'; callId: string; memberId: string }
   /** 写了一行事件；成员回合没做完（`failed` / `interrupted`）时带那一回合的成员与工单。 */
-  | { type: 'event'; event: GroupEventReason; seq: number; text: string; memberId?: string; workOrderId?: string }
+  | { type: 'event'; event: GroupEventReason; seq: number; text: string; undeliveredSeq?: number; memberId?: string; workOrderId?: string }
 
 export type GroupEventReason = 'stopping' | 'missed' | 'paused' | 'stopped' | 'admin-passed' | 'failed' | 'interrupted'
 
@@ -1279,7 +1279,7 @@ export class GroupScheduler {
     this.pruneStaleEngagements(effects)
     for (const member of this.members) {
       if (this.state.calls.some(call => call.memberId === member.id && RUNNING.includes(call.status))) continue
-      // 排队期间可能换了设备。派发前再次核对，不能把工单交给工作节点。
+      // 排队期间设备可能离线或变更，派发前再次核对。
       const queued: GroupCall[] = []
       for (const call of this.state.calls) {
         if (call.memberId !== member.id || call.status !== 'queued') continue
@@ -1322,7 +1322,11 @@ export class GroupScheduler {
         engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement },
       },
     })
-    effects.push({ type: 'event', event, seq: line.seq, text, ...call && { memberId: call.memberId }, ...call?.workOrderId !== undefined && { workOrderId: call.workOrderId } })
+    effects.push({
+      type: 'event', event, seq: line.seq, text,
+      ...event === 'failed' && call?.status === 'queued' && call.by === OWNER_ID && { undeliveredSeq: call.triggerSeq },
+      ...call && { memberId: call.memberId }, ...call?.workOrderId !== undefined && { workOrderId: call.workOrderId },
+    })
     return line.seq
   }
 }

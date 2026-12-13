@@ -576,6 +576,8 @@ ${chatMarkdown} .md-table[data-comparison] th:first-child { inline-size:calc(7ic
 .wv2 .v2-group-roster li>span:not(.v2-member-badge) { color:var(--v-ink); overflow-wrap:anywhere; }
 .wv2 .v2-member-badge { display:inline-flex; align-items:center; padding:0 7px; border:1px solid var(--v-line); border-radius:999px; color:var(--v-muted); font-size:11px; font-weight:550; line-height:18px; white-space:nowrap; }
 .wv2 .v2-member-badge[data-badge=device] { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+.wv2 .v2-member-badge[data-offline],.wv2 .v2-offline-hint { color:var(--v-amber); }
+.wv2 .v2-offline-hint { display:block; margin-bottom:6px; overflow-wrap:anywhere; font-size:13px; }
 .wv2 .v2-member-badge[data-badge=admin] { border-color:transparent; background:var(--v-leaf); color:var(--hub-brand-text); }
 .wv2 .v2-mention { display:inline-flex; align-items:center; gap:3px; max-width:100%; margin:0 1px; padding:0 7px 0 3px; border-radius:999px; background:var(--v-leaf); color:var(--hub-brand-text); font-weight:600; line-height:1.55; vertical-align:baseline; overflow-wrap:anywhere; }
 .wv2 .mine .v2-mention { background:var(--v-surface); }
