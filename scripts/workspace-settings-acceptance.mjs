@@ -1,6 +1,6 @@
 /** The two real authenticated transports render the same settings page with different capabilities. */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -110,6 +110,20 @@ try {
   assert.deepEqual(await shell(desktop),homeShell)
   assert.equal(await button(desktop,'设置').getAttribute('aria-current'),'page')
   await desktop.getByLabel('接口人模型',{exact:true}).waitFor()
+  await desktop.getByText('管理工作节点',{exact:true}).click()
+  await desktop.getByLabel('节点可访问的中心 HTTPS 地址').fill('https://hub.example.test')
+  await button(desktop,'生成一次性邀请码').click()
+  const invitation = await desktop.getByLabel('一次性邀请码',{exact:true}).inputValue()
+  const {code} = JSON.parse(Buffer.from(invitation,'base64url').toString())
+  const key = randomBytes(32).toString('base64url')
+  const {deviceId} = await host.api('/workforce/join',{code,key,name:'测试工作节点'},{login:''})
+  await button(desktop,'确认接入').click()
+  await button(desktop,'移除设备并撤销凭据').waitFor()
+  assert.equal((await host.api('/settings/workforce')).device.deviceId,deviceId)
+  await button(desktop,'移除设备并撤销凭据').click()
+  await button(desktop,'生成一次性邀请码').waitFor()
+  await assert.rejects(host.api('/workforce/poll',{deviceId,key},{login:''}),{status:403})
+  passed('工作节点邀请码、接入确认和撤销')
   await button(desktop,'我的幕僚').click()
   const member = deskView.admin.staff[0]
   await button(desktop,member.name).waitFor()
@@ -276,6 +290,7 @@ try {
     await mobile.getByRole('heading',{name:'设置',level:1}).waitFor()
     const model = mobile.getByLabel('接口人模型',{exact:true})
     await model.waitFor()
+    assert.equal(await mobile.getByText('管理工作节点',{exact:true}).count(),0)
     assert.equal(await model.isEnabled(),true)
     const concurrent = mobile.getByLabel('同时工作的幕僚',{exact:true})
     assert.equal(await concurrent.inputValue(),String(before.concurrency))
@@ -331,7 +346,7 @@ try {
       })
       const [projection,...restricted] = await Promise.all([
         read(resource),read('/settings'),read('/v2/settings?scope=stale'),write('/v2/settings'),
-        write('/settings',{mobile:{enabled:true}}),write('/settings/password'),write('/settings/brain'),
+        write('/settings',{mobile:{enabled:true}}),write('/settings/password'),write('/settings/brain'),read('/settings/workforce'),write('/settings/workforce'),
       ])
       return {value:await projection.json(),restricted:restricted.map(r => r.status)}
     },{resource,scope})
@@ -341,7 +356,7 @@ try {
     assert.deepEqual(access.value.backgroundModels,before.backgroundModels)
     assert.deepEqual({timeZone:access.value.timeZone,notifyUrl:access.value.notifyUrl,reminders:access.value.reminders},nextTime)
     assert.equal(access.value.concurrency,nextConcurrency)
-    assert.deepEqual(access.restricted,[403,409,405,403,403,403])
+    assert.deepEqual(access.restricted,[403,409,405,403,403,403,403,403])
     await mobile.goBack()
     await mobile.getByRole('heading',{name:'日历',level:1}).waitFor()
     assert.equal(new URL(mobile.url()).hash,prior)
