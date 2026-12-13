@@ -55,22 +55,20 @@ function readEvent(value: unknown): WorkforceEvent {
 type ContextReader = (query: WorkforceContextQuery) => WorkforceContextPage
 
 type Listener = (event: WorkforceEvent) => void
+interface Poll { at:number; orders:boolean; files:boolean; context:boolean; coding:boolean }
 
-/** 一台中心只配对一个工作节点。设备密钥只保存摘要，投递与事件各自有持久回执。 */
+/** 一个待接入槽，多个已确认工作节点。设备密钥只保存摘要，投递与事件各自有持久回执。 */
 export class WorkforceHub {
   private db?: DatabaseSync
   private readonly home: string
   private readonly file: string
-  private readonly waits = new Set<() => void>()
+  private readonly waits = new Map<() => void, string>()
   private readonly listeners = new Map<string, Listener>()
   private readonly contexts = new Map<string, {deliveryId: string; read: ContextReader}>()
-  private lastPoll = -Infinity
   private closed = false
-  private supportsOrders = false
-  private supportsFiles = false
-  private supportsContext = false
+  private readonly polls = new Map<string, Poll>()
   private gate?: Pick<WorkforceGate, 'check'>
-  private readonly checks = new Set<AbortController>()
+  private readonly checks = new Map<AbortController, string>()
 
   bindContext(executionId: string, deliveryId: string, read: ContextReader) {
     const binding = {deliveryId, read}
@@ -89,9 +87,12 @@ export class WorkforceHub {
     }
   }
 
-  private cancelChecks() {
-    for (const check of this.checks) check.abort()
-    this.checks.clear()
+  private cancelChecks(deviceId?: string) {
+    for (const [check, target] of this.checks) {
+      if (deviceId && deviceId !== target) continue
+      this.checks.delete(check)
+      check.abort()
+    }
   }
 
   constructor(home: string, private readonly warn?: (message: string) => void) {
@@ -112,12 +113,6 @@ export class WorkforceHub {
         CREATE TABLE IF NOT EXISTS file_receipts (
           delivery TEXT PRIMARY KEY, inputs TEXT, capable INTEGER NOT NULL DEFAULT 0, finished TEXT
         );
-        CREATE TABLE IF NOT EXISTS pairing (
-          singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-          code TEXT NOT NULL, expires INTEGER NOT NULL,
-          device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
-          pairedAt INTEGER, lastSeenAt INTEGER
-        );
         CREATE TABLE IF NOT EXISTS context_grants (delivery TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS deliveries (
@@ -135,10 +130,25 @@ export class WorkforceHub {
         CREATE INDEX IF NOT EXISTS replay ON events(device,execution) WHERE payload IS NOT NULL;
         CREATE INDEX IF NOT EXISTS event_state ON events(execution,disposition);
       `)
-      // Old pairings have no reliable timestamps. Do not infer them from startup or invitation expiry.
-      const fields = db.prepare('PRAGMA table_info(pairing)').all()
-      if (!fields.some(row => row.name === 'pairedAt')) db.exec('ALTER TABLE pairing ADD COLUMN pairedAt INTEGER')
-      if (!fields.some(row => row.name === 'lastSeenAt')) db.exec('ALTER TABLE pairing ADD COLUMN lastSeenAt INTEGER')
+      // Preserve old credentials, in-flight invitations and nullable timestamps atomically.
+      db.exec('BEGIN IMMEDIATE')
+      const fields = db.prepare('PRAGMA table_info(pairing)').all().map(row => row.name)
+      const legacy = fields.includes('singleton')
+      if (legacy) db.exec('ALTER TABLE pairing RENAME TO old_pairing')
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS pairing (
+          code TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL,
+          device TEXT UNIQUE, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
+          pairedAt INTEGER, lastSeenAt INTEGER
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS pairing_slot ON pairing(confirmed) WHERE confirmed=0;
+      `)
+      if (legacy) {
+        const columns = ['code','expires','device','name','keyHash','confirmed','pairedAt','lastSeenAt']
+          .filter(name => fields.includes(name)).join(',')
+        db.exec(`INSERT INTO pairing (${columns}) SELECT ${columns} FROM old_pairing; DROP TABLE old_pairing`)
+      }
+      db.exec('COMMIT')
       return this.db = db
     } catch (error) {
       db.close()
@@ -159,31 +169,43 @@ export class WorkforceHub {
   }
 
   status(): WorkforceStatus {
-    const row = this.db?.prepare('SELECT device, name, confirmed FROM pairing').get()
-    if (!row?.device) return {}
-    const device = {deviceId:String(row.device), name:String(row.name)}
-    if (!row.confirmed) return {pending:device}
-    const elapsed = Date.now() - this.lastPoll
-    return {device:{...device, ...this.supportsOrders && {orders:true}, ...this.supportsFiles && {files:true},
-      online:elapsed >= 0 && elapsed < 2 * POLL_MS}}
+    if (!this.db) return {}
+    const pending = this.db.prepare('SELECT device,name FROM pairing WHERE confirmed=0 AND device IS NOT NULL').get()
+    const now = Date.now()
+    const devices = this.db.prepare('SELECT device,name FROM pairing WHERE confirmed=1 ORDER BY rowid').all().map(row => {
+      const deviceId = String(row.device)
+      const poll = this.polls.get(deviceId)
+      const elapsed = now - (poll?.at ?? -Infinity)
+      return {deviceId, name:String(row.name), online:elapsed >= 0 && elapsed < 2 * POLL_MS,
+        ...poll?.orders && {orders:true}, ...poll?.files && {files:true}, ...poll?.coding && {coding:true}}
+    })
+    return {...pending && {pending:{deviceId:String(pending.device), name:String(pending.name)}},
+      ...devices.length && {device:devices[0]}, ...devices.length > 1 && {devices}}
   }
 
   /** Owner-only device view. Do not include these transport details in staff or mobile projections. */
   management(): WorkforceStatus {
     const status = this.status()
-    if (!this.db || status.pending) return status
-    const row = this.db.prepare('SELECT code, expires, pairedAt, lastSeenAt FROM pairing').get()
-    if (!row) return status
-    if (!status.device) return {invitation:{id:invitationId(String(row.code)), expiresAt:Number(row.expires)}}
-    const counts = this.db.prepare(`
+    const db = this.db
+    if (!db) return status
+    const invitation = db.prepare('SELECT code,expires FROM pairing WHERE device IS NULL').get()
+    if (invitation) status.invitation = {id:invitationId(String(invitation.code)), expiresAt:Number(invitation.expires)}
+    if (!status.device) return status
+    const times = db.prepare('SELECT pairedAt,lastSeenAt FROM pairing WHERE device=?')
+    const counts = db.prepare(`
       SELECT count(*) FILTER (WHERE kind<>'stop') AS pending, count(*) FILTER (WHERE kind='stop') AS stopping
       FROM deliveries WHERE device=? AND pending<>0
-    `).get(status.device.deviceId)!
-    return {...status, details:{
-      ...row.pairedAt !== null && {pairedAt:Number(row.pairedAt)},
-      ...row.lastSeenAt !== null && {lastSeenAt:Number(row.lastSeenAt)},
-      pending:Number(counts.pending), stopping:Number(counts.stopping), context:this.supportsContext,
-    }}
+    `)
+    const managed = (status.devices ?? [status.device]).map(device => {
+      const row = times.get(device.deviceId)!
+      const {pending,stopping} = counts.get(device.deviceId)!
+      return {device,details:{
+        ...row.pairedAt !== null && {pairedAt:Number(row.pairedAt)},
+        ...row.lastSeenAt !== null && {lastSeenAt:Number(row.lastSeenAt)},
+        pending:Number(pending), stopping:Number(stopping), context:!!this.polls.get(device.deviceId)?.context,
+      }}
+    })
+    return {...status, details:managed[0]!.details, ...managed.length > 1 && {managed}}
   }
 
   rename(deviceId: string, name: string) {
@@ -203,10 +225,10 @@ export class WorkforceHub {
     const root = new URL(url)
     if (root.protocol !== 'https:' || root.username || root.password || root.search || root.hash) throw new Error('请填写中心的 HTTPS 地址')
     const code = randomBytes(32).toString('base64url')
-    const changed = this.open().prepare(`INSERT INTO pairing (singleton, code, expires) VALUES (1, ?, ?)
-      ON CONFLICT(singleton) DO UPDATE SET code=excluded.code, expires=excluded.expires WHERE device IS NULL`)
+    const changed = this.open().prepare(`INSERT INTO pairing (code, expires) VALUES (?, ?)
+      ON CONFLICT(confirmed) WHERE confirmed=0 DO UPDATE SET code=excluded.code, expires=excluded.expires WHERE device IS NULL`)
       .run(digest(code), Date.now() + 15 * 60_000)
-    if (!changed.changes) throw conflict('请先移除已接入或待确认的工作节点')
+    if (!changed.changes) throw conflict('请先处理待确认的工作节点')
     return Buffer.from(JSON.stringify({url:root.href.replace(/\/+$/, ''), code})).toString('base64url')
   }
 
@@ -227,28 +249,30 @@ export class WorkforceHub {
     if (!id(deviceId) || !this.db?.prepare(`
       UPDATE pairing SET pairedAt=CASE WHEN confirmed=0 THEN ? ELSE pairedAt END, confirmed=1 WHERE device=?
     `).run(Date.now(), deviceId).changes) throw conflict('请刷新后核对待确认设备')
-    this.wake()
+    this.wake(deviceId)
   }
 
   reject(deviceId: string) {
     if (!id(deviceId) || !this.db?.prepare('DELETE FROM pairing WHERE device=? AND confirmed=0').run(deviceId).changes)
       throw conflict('接入申请已变更，请刷新后核对')
-    this.wake()
+    this.wake(deviceId)
   }
 
   revoke(deviceId: string) {
+    const revoked: string[] = []
     this.transaction(db => {
       if (!id(deviceId) || !db.prepare('DELETE FROM pairing WHERE device=?').run(deviceId).changes) throw conflict('请刷新后核对设备')
-      db.prepare('DELETE FROM context_grants').run()
+      db.prepare('DELETE FROM context_grants WHERE delivery IN (SELECT delivery FROM deliveries WHERE device=?)').run(deviceId)
+      const owned = db.prepare('SELECT 1 FROM deliveries WHERE execution=? AND device=?')
+      for (const execution of this.contexts.keys()) {
+        if (owned.get(execution,deviceId)) revoked.push(execution)
+      }
       db.prepare('UPDATE deliveries SET pending=0, payload=NULL WHERE device=?').run(deviceId)
     })
-    this.contexts.clear()
-    this.lastPoll = -Infinity
-    this.supportsOrders = false
-    this.supportsFiles = false
-    this.supportsContext = false
-    this.cancelChecks()
-    this.wake()
+    for (const execution of revoked) this.contexts.delete(execution)
+    this.polls.delete(deviceId)
+    this.cancelChecks(deviceId)
+    this.wake(deviceId)
   }
 
   current(deviceId: string, executionId: string): WorkforceCommand | undefined {
@@ -262,7 +286,7 @@ export class WorkforceHub {
 
   enqueue(deviceId: string, command: WorkforceCommand) {
     const {executionId, deliveryId, kind, sessionKey, directory} = command
-    if (this.status().device?.deviceId !== deviceId || !id(deviceId)) throw conflict('工作节点尚未确认或已移除')
+    if (!id(deviceId) || !this.db?.prepare('SELECT 1 FROM pairing WHERE device=? AND confirmed=1').get(deviceId)) throw conflict('工作节点尚未确认或已移除')
     if (!id(executionId) || !id(deliveryId)) throw new Error('缺少节点执行或投递编号')
     const inputs = kind === 'stop' || command.inputs === undefined ? [] : validateInputs(command.inputs)
     if (inputs.length && kind === 'continue') throw conflict('续推不能重复发送输入附件')
@@ -270,7 +294,7 @@ export class WorkforceHub {
     const inputHash = inputs.length ? digest(JSON.stringify(inputs)) : null
     const payload = JSON.stringify({...command, inputs:inputs.length ? inputs : undefined})
     if (Buffer.byteLength(payload) > POLL_PAYLOAD_BYTES) throw new Error('工作节点投递内容过大')
-    const binding = digest(JSON.stringify([deviceId, sessionKey, directory, ...command.order ? [command.order.id,command.order.planKey] : []]))
+    const binding = digest(JSON.stringify([deviceId, sessionKey, directory, ...command.executor ? [command.executor] : [], ...command.order ? [command.order.id,command.order.planKey] : []]))
     this.transaction(db => {
       const previous = db.prepare('SELECT execution,kind,binding FROM deliveries WHERE delivery=?').get(deliveryId)
       if (previous) {
@@ -294,10 +318,10 @@ export class WorkforceHub {
         .run(deliveryId, deviceId, executionId, kind, binding, payload)
       if (inputHash) db.prepare('INSERT INTO file_receipts (delivery,inputs) VALUES (?,?)').run(deliveryId,inputHash)
     })
-    this.wake()
+    this.wake(deviceId)
   }
 
-  private queue(deviceId: string, orders: boolean, files: boolean, context: boolean) {
+  private queue(deviceId: string, {orders,files,context,coding}: Poll) {
     const db = this.db!
     // 同一执行的插话不可越过尚未确认的首次投递。停止已在入队时原子覆盖所有未送达的消息。
     // Sort small metadata, not entire base64 documents, then read at most one response worth of rows.
@@ -317,7 +341,7 @@ export class WorkforceHub {
       const payload = String(read.get(row.delivery!)!.payload)
       const item: WorkforceCommand = JSON.parse(payload)
       // The capabilities belong to this poll, not to another simultaneous connection using the same key.
-      if (item.kind !== 'stop' && ((item.order && !orders) || (item.inputs?.length && !files))) continue
+      if (item.kind !== 'stop' && ((item.executor && !coding) || (item.order && !orders) || (item.inputs?.length && !files))) continue
       budget -= Buffer.byteLength(payload)
       if (budget < 0) break
       if (!context || item.order?.planKey || (item.kind !== 'run' && item.kind !== 'continue')) delete item.context
@@ -400,7 +424,7 @@ export class WorkforceHub {
       }
       more = !!db.prepare('SELECT 1 FROM deliveries WHERE execution=? AND pending=1').get(executionId)
     })
-    if (more) this.wake()
+    if (more) this.wake(deviceId)
     for (const message of ready) this.notify(deviceId, executionId, message)
   }
 
@@ -439,8 +463,8 @@ export class WorkforceHub {
     })
   }
 
-  private wake() {
-    for (const resume of this.waits) resume()
+  private wake(deviceId?: string) {
+    for (const [resume,target] of this.waits) if (!deviceId || deviceId === target) resume()
   }
 
   readonly route: Route = async ({path, method, body, via}, res) => {
@@ -498,7 +522,7 @@ export class WorkforceHub {
         throw conflict('核验请求已处理，不能重复授权')
       const controller = new AbortController()
       const abort = () => controller.abort()
-      this.checks.add(controller)
+      this.checks.set(controller,deviceId)
       res.once('close', abort)
       try {
         const answer = await gate.check(deviceId, input, controller.signal)
@@ -525,13 +549,10 @@ export class WorkforceHub {
     }
     const now = Date.now()
     this.db!.prepare('UPDATE pairing SET lastSeenAt=? WHERE device=? AND confirmed=1').run(now,deviceId)
-    this.supportsContext = body.context === true
-    const orders = body.orders === true
-    const files = body.files === true
-    this.supportsFiles = files
-    this.supportsOrders = orders
-    this.lastPoll = now
-    let result = this.queue(deviceId, orders, files, body.context === true)
+    const poll: Poll = {at:now, orders:body.orders === true, files:body.files === true,
+      context:body.context === true, coding:body.coding === true}
+    this.polls.set(deviceId,poll)
+    let result = this.queue(deviceId, poll)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {
         const resume = () => {
@@ -541,16 +562,16 @@ export class WorkforceHub {
           resolve()
         }
         const timer = setTimeout(resume, result.delay)
-        this.waits.add(resume)
+        this.waits.set(resume,deviceId)
         res.once('close', resume)
       })
       if (res.destroyed) return true
       if (this.closed) return closing()
       pairing = authenticate()
       if (!pairing) return deny()
-      result = this.queue(deviceId, orders, files, body.context === true)
+      result = this.queue(deviceId, poll)
     }
-    json(res, 200, {confirmed: !!pairing.confirmed, ...files && {files:true}, commands:result.commands})
+    json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, commands:result.commands})
     return true
   }
 
@@ -558,6 +579,7 @@ export class WorkforceHub {
     this.closed = true
     this.cancelChecks()
     this.wake()
+    this.polls.clear()
     this.listeners.clear()
     this.contexts.clear()
     this.db?.close()

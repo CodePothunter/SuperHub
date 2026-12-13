@@ -70,9 +70,10 @@ it('不接设备时不建库。一次配对只能绑定一把密钥，确认前�
   expect(() => hub.confirm('stale')).toThrow()
   expect(() => hub.enqueue(deviceId, command)).toThrow()
   await post('event', {deviceId,key,event:reply}, 403)
+  expect(() => invite()).toThrow('待确认')
   hub.confirm(deviceId)
   expect(() => hub.reject(deviceId)).toThrow('申请已变更')
-  expect(() => invite()).toThrow()
+  expect(() => invite()).not.toThrow()
   await post('poll', {deviceId,key:randomBytes(32).toString('base64url')},403)
   expect(hub.status().device?.online).toBe(false)
 })
@@ -511,7 +512,15 @@ it('旧数据库可重复打开，保留既有授权和待派任务，不伪造�
   hub.dispose()
   const db = new DatabaseSync(join(home,'workforce-hub','hub.db'))
   try {
-    db.exec('ALTER TABLE pairing DROP COLUMN pairedAt; ALTER TABLE pairing DROP COLUMN lastSeenAt')
+    db.exec(`
+      ALTER TABLE pairing RENAME TO source;
+      CREATE TABLE pairing (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1), code TEXT NOT NULL, expires INTEGER NOT NULL,
+        device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO pairing SELECT 1, code, expires, device, name, keyHash, confirmed FROM source;
+      DROP TABLE source;
+    `)
   } finally { db.close() }
   for (let i=0;i<2;i++) {
     hub = new WorkforceHub(home)
@@ -520,4 +529,111 @@ it('旧数据库可重复打开，保留既有授权和待派任务，不伪造�
   }
   expect((await post('poll',auth)).commands).toEqual([command])
   expect(hub.management().details?.lastSeenAt).toBeTypeOf('number')
+})
+
+async function pairAnother() {
+  const second = {...invite(),name:'设备二',key:randomBytes(32).toString('base64url')}
+  const {deviceId} = await post('join',second)
+  hub.confirm(deviceId)
+  return {deviceId,key:second.key}
+}
+
+it('已确认设备和新邀请并存，待确认期间不影响原设备，重启后逐台保留任务和别名', async () => {
+  const a = await pair()
+  hub.enqueue(a.deviceId,command)
+  const pending = invite()
+  expect(hub.management()).toMatchObject({device:{deviceId:a.deviceId},invitation:{id:expect.any(String)}})
+  const request = await post('join',pending)
+  expect(hub.management()).toMatchObject({device:{deviceId:a.deviceId},pending:{deviceId:request.deviceId}})
+  hub.reject(request.deviceId)
+  await post('poll',{deviceId:request.deviceId,key},403)
+  const b = await pairAnother()
+  hub.rename(b.deviceId,'新别名')
+  expect(() => hub.enqueue(b.deviceId,command)).toThrow('投递编号')
+  expect(() => hub.enqueue(b.deviceId,{...command,deliveryId:'other'})).toThrow('执行位置')
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  expect(hub.management().managed).toMatchObject([
+    {device:{deviceId:a.deviceId,name:'工作电脑',online:false},details:{pending:1}},
+    {device:{deviceId:b.deviceId,name:'新别名',online:false},details:{pending:0}},
+  ])
+  await post('poll',{...a,key:b.key},403)
+  await post('event',{...b,event:reply},409)
+  expect((await post('poll',a)).commands).toEqual([command])
+  expect(hub.status().devices?.map(row=>row.online)).toEqual([true,false])
+})
+
+it('各设备独立唤醒长轮询，撤销仅中止本机核验并清理本机背景授权', async () => {
+  const a = await pair(), b = await pairAnother()
+  const one = post('poll',{...a,orders:true})
+  const two = post('poll',{...b,orders:true,files:true,context:true,coding:true})
+  await vi.waitFor(() => expect(hub.status().devices?.map(row=>row.online)).toEqual([true,true]))
+  const order = {id:'O2',memberId:'alice',permission:'ask' as const}
+  hub.enqueue(a.deviceId,{...command,order})
+  expect((await one).commands).toEqual([{...command,order}])
+  const ids = {executionId:'two',deliveryId:'two-1'}
+  const other = {...command,...ids,order,context:true}
+  hub.bindContext(ids.executionId,ids.deliveryId,() => ({messages:[]}))
+  hub.enqueue(b.deviceId,other)
+  expect((await two).commands).toEqual([other])
+  expect(hub.status().devices?.map(row=>!!row.coding)).toEqual([false,true])
+  await post('context',{...a,...ids},409)
+  const received = new Map<string,AbortSignal>()
+  const done = Promise.withResolvers<void>()
+  hub.attachGate({async check(deviceId,_input,signal) {
+    received.set(deviceId,signal)
+    await done.promise
+    return {decision:'allow',reason:'核验通过'}
+  }})
+  const first = post('check',{...a,check:{executionId:command.executionId,deliveryId:command.deliveryId,requestId:'same'}},403)
+  const second = post('check',{...b,check:{...ids,requestId:'same'}})
+  await vi.waitFor(() => expect(received.size).toBe(2))
+  hub.revoke(a.deviceId)
+  done.resolve()
+  await first
+  expect(await second).toMatchObject({decision:'allow'})
+  expect(received.get(a.deviceId)?.aborted).toBe(true)
+  expect(received.get(b.deviceId)?.aborted).toBe(false)
+  expect(hub.management()).toMatchObject({device:{deviceId:b.deviceId,online:true,files:true,coding:true},details:{pending:1,context:true}})
+  expect(await post('context',{...b,...ids})).toEqual({messages:[]})
+  await post('poll',a,403)
+  expect(hub.current(a.deviceId,command.executionId)).toBeUndefined()
+  expect(hub.current(b.deviceId,ids.executionId)).toEqual(other)
+})
+
+it('按实际轮询协商编码执行器，旧节点只能领取 DSH，禁止续推改变执行器', async () => {
+  const a = await pair()
+  const coding = {...command,executor:'codex' as const}
+  const dsh = {...command,executionId:'plain',deliveryId:'plain'}
+  hub.enqueue(a.deviceId,coding)
+  hub.enqueue(a.deviceId,dsh)
+  expect((await post('poll',a)).commands).toEqual([dsh])
+  expect((await post('poll',{...a,coding:true})).commands).toEqual([coding])
+  expect(() => hub.enqueue(a.deviceId,{...coding,executor:'claude-code'})).toThrow('投递编号')
+  expect(() => hub.enqueue(a.deviceId,{...command,kind:'continue',deliveryId:'next'})).toThrow('执行位置')
+})
+
+it('带时间字段的旧单槽迁移保留待确认申请，确认后允许第二台接入', async () => {
+  const request = invite()
+  const {deviceId} = await post('join',request)
+  hub.dispose()
+  const db = new DatabaseSync(join(home,'workforce-hub','hub.db'))
+  try {
+    db.exec(`
+      ALTER TABLE pairing RENAME TO source;
+      CREATE TABLE pairing (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1), code TEXT NOT NULL, expires INTEGER NOT NULL,
+        device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0, pairedAt INTEGER, lastSeenAt INTEGER
+      );
+      INSERT INTO pairing SELECT 1, * FROM source;
+      DROP TABLE source;
+    `)
+  } finally { db.close() }
+  hub = new WorkforceHub(home)
+  expect(await post('join',request)).toEqual({deviceId})
+  expect(() => invite()).toThrow('待确认')
+  expect(await post('poll',{deviceId,key})).toEqual({confirmed:false,commands:[]})
+  hub.confirm(deviceId)
+  const second = await pairAnother()
+  expect(hub.status().devices?.map(device => device.deviceId)).toEqual([deviceId,second.deviceId])
 })
