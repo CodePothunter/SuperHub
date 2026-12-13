@@ -73,7 +73,15 @@ try {
   assert.equal(member.defaultPortrait.shape,'compass')
   assert.deepEqual(member.portrait,member.defaultPortrait)
   const {sessionId} = await host.api('/chat')
-  await host.api('/chat',{scope,sessionId,text:dialogueRequest,mode:'auto',request_id:randomUUID(),context:{surface:'today'}})
+  // A successful tool write is visible before its chat turn finishes. Keep the same request ID on retry.
+  const sendChat = body => until(async () => {
+    try { await host.api('/chat',body); return true }
+    catch (error) {
+      if (error.status === 409 && error.message.includes('原回合仍在收尾')) return false
+      throw error
+    }
+  },'上一条接口人消息完成收尾')
+  await sendChat({scope,sessionId,text:dialogueRequest,mode:'auto',request_id:randomUUID(),context:{surface:'today'}})
   const native = await until(async () => (await api('/v2/staff')).members.find(row=>row.name===dialogueStaff),'接口人新建幕僚')
   assert.equal(native.defaultPortrait.shape,'sprout')
   assert.deepEqual(native.portrait,native.defaultPortrait)
@@ -155,16 +163,16 @@ try {
   await desktop.getByLabel('经验内容',{exact:true}).fill(method+'。'+sourceOnly+'。')
   await button(desktop,'保存经验').click()
   await until(async () => (await api(staff(source))).memories.some(m=>m.text.includes(method)), '来源经验')
-  await host.api('/chat',{scope,sessionId,text:'请轮值访谈研究员记住本区做法：乙的独立经验。',mode:'auto',
+  await sendChat({scope,sessionId,text:'请轮值访谈研究员记住本区做法：乙的独立经验。',mode:'auto',
     request_id:randomUUID(),context:{surface:'workspace',selectedId:target}})
   await until(async ()=>(await api(staff(target))).memories.some(m=>m.staffId===staffId && m.text===independent),'从接口人登记本区原话')
-  await host.api('/chat',{scope,sessionId,text:'以后本区访谈结束都先核对原始录音。',mode:'auto',
+  await sendChat({scope,sessionId,text:'以后本区访谈结束都先核对原始录音。',mode:'auto',
     request_id:randomUUID(),context:{surface:'workspace',selectedId:source}})
   const common = await until(async () => (await api(staff(source))).sharedExperiences?.find(memory=>memory.text.includes('核对原始录音')), '进经验库的原话')
   assert.ok(common.evidence.some(evidence=>evidence.quote === '以后本区访谈结束都先核对原始录音。'))
   async function confirmLiaison(id, message, expected) {
     const text = '请你自己核对访谈流程' + message
-    await host.api('/chat',{scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
+    await sendChat({scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
     await until(async () => {
       const recent = (await host.api('/chat')).messages
       const at = recent.findLastIndex(row=>row.text === text)
