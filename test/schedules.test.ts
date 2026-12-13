@@ -516,7 +516,13 @@ describe('定时链接器核对与补偿', () => {
     await tick()
     expect(f.produce).not.toHaveBeenCalled()
     expect(f.outbox.recent(10)).toHaveLength(1)
+    const entry = f.outbox.recent(10)[0]!
+    expect(entry.key).toMatch(/^schedule:/)
+    expect(JSON.stringify(entry)).not.toContain(block.runId)
+    const issue = {connectorId:'connector',runId:block.runId}
+    expect(f.outbox.forOwner(entry).schedule?.connectorIssue).toEqual(issue)
     const reopened = new ScheduleStore(f.root,{timeZone:TZ,now:f.clock.now})
+    expect(scheduleRow(reopened.get(schedule.id)!,f.clock.now(),TZ).connectorTask?.issue).toEqual(issue)
     expect(scheduleRow(reopened.get(schedule.id)!,f.clock.now(),TZ).connectorTask?.pendingSlots).toHaveLength(4)
     expect(readFileSync(f.store.file,'utf8')).not.toContain(block.runId)
     resolved = true

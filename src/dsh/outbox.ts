@@ -53,6 +53,8 @@ export interface OpenOrdersNotice {
   shown: (NoticeOrder & { generation: number })[]
 }
 export interface NoticeSchedule {
+  /** Private owner navigation only. Opening a receipt never reconciles it. */
+  connectorIssue?: {connectorId:string; runId?:string}
   id: string
   title: string
   when: string

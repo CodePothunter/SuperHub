@@ -17,7 +17,7 @@ export const scheduledFact = '杜云向我演示了新的索引方法。'
 export const scheduledDiscussion = '讨论：请潮汐档案组开会话比较两种索引方法，再决定是否立项。'
 export const scheduledOrder = '待办：请潮汐档案组整理这批图样的交接清单。'
 
-export async function connectorWorkflowCase({host, scope, call, serviceCalls, dailyFixture, profileId, real}) {
+export async function connectorWorkflowCase({host, scope, call, serviceCalls, dailyFixture, profileId, real, checkBlocked}) {
   const people = join(host.brain, 'people')
   const cards = () => readdirSync(people).filter(n => n.endsWith('.md')).map(file => ({file,body:readFileSync(join(people,file),'utf8')}))
   const original = cards().find(row => row.body.includes('name: 顾青舟'))
@@ -118,9 +118,20 @@ export async function connectorWorkflowCase({host, scope, call, serviceCalls, da
   const transcript=await call('workspaces/'+projectId+'/sessions/'+session.id)
   assert.ok(transcript.messages.some(m=>[m.text,m.quote].some(t=>typeof t==='string' && t.includes('索引'))),'应投递实际讨论问题')
   console.log('PASS 日志分别产生资料与工单、零动作或一次真实会话，重启重放维持同一结果')
+  if (checkBlocked) {
+    const failureTime = new Date(instant.getTime()+3*86_400_000)
+    dailyFixture(slotKey(new Date(failureTime.getTime()-86_400_000),'Asia/Shanghai').slice(0,10),'blocked')
+    await tick(failureTime)
+    const failed = (await call('schedules')).schedules.find(item=>item.id===job.id)
+    assert.ok(failed.lastRun.recovery?.runId,JSON.stringify(failed.lastRun))
+    assert.equal(failed.lastRun.retryAt,undefined)
+    const beforeCheck = serviceCalls().length
+    await checkBlocked(failed.lastRun.recovery.runId)
+    assert.equal(serviceCalls().length,beforeCheck,'打开核对入口不调用上游')
+  }
   return async () => {
     const beforeRevoke=serviceCalls().length
-    await tick(new Date(instant.getTime()+3*86_400_000))
+    await tick(new Date(instant.getTime()+(checkBlocked ? 4 : 3)*86_400_000))
     const saved=(await call('schedules')).schedules.find(item=>item.id===job.id)
     assert.equal(saved.lastRun?.status,'failed','被撤销的定时读取应有失败回执')
     assert.equal(serviceCalls().length,beforeRevoke)

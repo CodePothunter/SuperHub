@@ -261,7 +261,8 @@ export function scheduleRow(s: Schedule, now: Date, timeZone: string) {
       slot = s.when ? nextRun(s,slot,timeZone) : undefined
     }
   }
-  return { ...row, ...validConnectorGrant(connector) && { connectorTask: { instruction: connector.instruction, outputs: connector.outputs, ...pendingSlots.length && {pendingSlots} } },
+  const issue = connector && s.lastRun?.status==='failed' ? {connectorId:connector.connectorId,runId:s.lastRun.recovery?.runId} : undefined
+  return { ...row, ...validConnectorGrant(connector) && { connectorTask: { instruction: connector.instruction, outputs: connector.outputs, ...issue && {issue}, ...pendingSlots.length && {pendingSlots} } },
     whenLabel, ...next && { next: next.toISOString(), nextLabel: formatLocal(next, timeZone) },
     ...retry && !Number.isNaN(retry.getTime()) && { retryLabel: slotKey(retry, timeZone).slice(11) }, removable: s.by !== 'system' }
 }
@@ -284,6 +285,8 @@ export function scheduleReceipt(row: ScheduleRow, created: boolean, push: boolea
 }
 
 /** 发件箱里定时提醒的去重键。 */
+const blockedNoticeKey = (id:string,runId:string) =>
+  'schedule:' + id + ':blocked-' + createHash('sha256').update(runId).digest('hex')
 export const scheduleNoticeKey = (id: string, slot: string) => `schedule:${id}:${slot}`
 
 /** 静默安排：每周经验整理不再在接口人对话里说话。 */
@@ -358,7 +361,7 @@ export class ScheduleRunner {
         const first = prior && dueSlot(s,new Date(prior.at),timeZone)
         if (prior && first && first.slot.getTime() > since && Date.parse(prior.at)-first.slot.getTime() <= scheduleGrace(s)) {
           recovery = {slot:first.key,runId:prior.runId}
-          this.fail(s,first.key,'blocked-' + prior.runId,prior.message,1,now,recovery)
+          this.fail(s,first.key,blockedNoticeKey(s.id,prior.runId),prior.message,1,now,recovery)
         }
       }
       if (recovery && onceInstant(recovery.slot,timeZone).getTime() <= since) recovery = undefined
@@ -422,7 +425,7 @@ export class ScheduleRunner {
       const slot = source && source<=due.key && onceInstant(source,this.options.timeZone).getTime()>Date.parse(s.since ?? s.createdAt)
         ? source : due.key
       const recovery = {slot,runId:cause.runId}
-      this.fail(current,due.key,'blocked-' + cause.runId,cause.message,attempt,at,recovery)
+      this.fail(current,due.key,blockedNoticeKey(current.id,cause.runId),cause.message,attempt,at,recovery)
       return
     }
     if (failure !== undefined) {
@@ -444,11 +447,12 @@ export class ScheduleRunner {
   private fail(s: Schedule, slot: string, key: string, detail: string, attempts: number, at: Date, recovery?: ScheduleRun["recovery"]): void {
     const text = `定时安排「${s.title}」${s.connector ? slot : "这次"}没能完成${attempts > 1 ? `（已试 ${attempts} 次）` : ''}：${detail.replace(/。+$/,'')}。`
     if (this.options.silent?.(s)) this.options.warn?.(text)
-    else if (!this.options.outbox.has(key)) this.deliver(s, key, text, at)
+    else if (!this.options.outbox.has(key)) this.deliver(s, key, text, at,
+      s.connector && {connectorId:s.connector.connectorId,runId:recovery?.runId})
     this.options.store.recordRun(s.id, { slot, at: at.toISOString(), status: 'failed', detail, attempts, ...recovery && {recovery} })
   }
 
-  private deliver(s: Schedule, key: string, body: ScheduleOutput, at: Date): void {
+  private deliver(s: Schedule, key: string, body: ScheduleOutput, at: Date, connectorIssue?: NonNullable<Notice['schedule']>['connectorIssue']): void {
     let when = ''
     try { when = describeWhen(s) } catch { when = s.when ?? s.at ?? '' }
     const footer = `\n— 来自定时安排「${s.title}」· ${when}`
@@ -462,7 +466,7 @@ export class ScheduleRunner {
     const refs = typeof body !== 'string' && 'profileImports' in body
       ? { ...(body.summary && {summary: clip(body.summary, 8000)}), profileImports: body.profileImports, workspaces: body.workspaces } : undefined
     this.options.outbox.enqueue(key, text + footer, at, undefined,
-      { schedule: { id: s.id, title: s.title, when, content: s.content, ...(openOrders && {openOrders}), ...refs }, maxLength: NOTICE_LIMIT })
+      { schedule: { id: s.id, title: s.title, when, content: s.content, ...connectorIssue && {connectorIssue}, ...(openOrders && {openOrders}), ...refs }, maxLength: NOTICE_LIMIT })
   }
 }
 

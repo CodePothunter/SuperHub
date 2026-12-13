@@ -52,7 +52,7 @@ interface Props { scope: string; native?: () => void; configure: boolean; versio
 type Place = {
   view: SuperhubSurface | 'profile' | 'connectors'; workspace?: string; panel?: 'execution' | 'outputs' | 'staff' | 'experience'
   delegation?: string; session?: string; message?: string; trace?: string; item?: string; date?: string
-  connectorContext?: 'calendar'; connectorDrawer?: ConnectorDrawerName; calendarSources?: boolean
+  connectorReceipt?: string; connectorContext?: 'calendar'; connectorDrawer?: ConnectorDrawerName; calendarSources?: boolean
 }
 type Popup = 'new-space' | 'switch-space' | 'manage-spaces' | 'edit-space' | 'delegate' | 'new-session' | 'narrow' | 'cancel' | 'liaison' | 'import' | 'export'
 
@@ -71,7 +71,7 @@ export function readPlace(scope: string): Place {
   if (view === 'connectors') {
     const drawer = params.get('drawer')
     const fromCalendar = params.get('context') === 'calendar'
-    return {view,item:id('item'),connectorContext:fromCalendar ? 'calendar' : undefined,date:fromCalendar ? id('date') : undefined,
+    return {view,item:id('item'),connectorReceipt:id('receipt'),connectorContext:fromCalendar ? 'calendar' : undefined,date:fromCalendar ? id('date') : undefined,
       connectorDrawer:drawer === 'keys' || drawer === 'records' || drawer === 'mcp' || drawer === 'mcp-details' || drawer === 'skills' ? drawer : undefined}
   }
   if (view === 'people' || view === 'history' || view === 'profile') return {view,item:id('item')}
@@ -94,6 +94,7 @@ function placeHash(scope: string, next: Place) {
   if (next.item) search.set('item', next.item)
   if (next.date) search.set('date', next.date)
   if (next.connectorContext) search.set('context', next.connectorContext)
+  if (next.connectorReceipt) search.set('receipt',next.connectorReceipt)
   if (next.connectorDrawer) search.set('drawer', next.connectorDrawer)
   if (next.calendarSources) search.set('sources', '1')
   return '#v2?' + search
@@ -253,6 +254,10 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     if (connectorContext && date && place.date !== date) navigate({view:'calendar',date,calendarSources:true},true)
     go({view:'connectors',connectorContext,date})
   }
+  function openConnectorIssue(item:string,connectorReceipt?:string) {
+    connectorOriginScroll.current = page.current?.scrollTop
+    go({view:'connectors',item,connectorReceipt})
+  }
   function backFromConnectors() {
     if (history.state?.chiefConnectorParent === scope) { history.back(); return }
     returnScroll.current = connectorOriginScroll.current
@@ -265,7 +270,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     else navigate({...place,connectorDrawer:drawer},!drawer)
   }
   function chooseConnector(item?: string) {
-    const next = {...place,item,connectorDrawer:undefined}
+    const next = {...place,item,connectorReceipt:undefined,connectorDrawer:undefined}
     if (place.connectorDrawer && history.state?.chiefConnectorDrawer === scope) {
       // Replace the conversation URL on the window's own entry after closing the list overlay.
       afterConnectorDrawer.current = {hash:placeHash(scope,{...place,connectorDrawer:undefined}),place:next}
@@ -389,7 +394,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     openOrder={row => go({view:'workspace',workspace:row.workspaceId,delegation:row.orderId})}/>
   const lostOrder = !panel && place.delegation && (index.data && !workspace || view && !delegation)
   const reread = useCallback(async () => { await Promise.all([index.refresh(), current.refresh()]) }, [index.refresh, current.refresh])
-  if (place.view === 'connectors') return <WorkspaceConnectors selected={place.item} context={place.connectorContext} drawer={place.connectorDrawer}
+  if (place.view === 'connectors') return <WorkspaceConnectors receiptId={place.connectorReceipt} selected={place.item} context={place.connectorContext} drawer={place.connectorDrawer}
     choose={chooseConnector} showDrawer={changeConnectorDrawer} back={backFromConnectors} home={() => go({view:'today'})}/>
   const pageTitle = place.view === 'workspace' ? (panel ? '执行对话' : delegation?.title ?? shown?.name ?? '工作区')
     : place.view === 'settings' && staffPanel ? '我的幕僚' : place.view === 'history' ? '资料库'
@@ -469,7 +474,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       {place.view === 'profile' && <WorkspaceProfileImports selected={place.item} open={openProfile}/>}
       {place.view === 'settings' && !staffPanel && <WorkspaceSettings configure={configure} reloadBrain={reloadBrain}
         section={settingsSection} selectSection={selectSettingsSection}
-        openConnectors={() => openConnectors()}
+        openConnectorIssue={openConnectorIssue} openConnectors={() => openConnectors()}
         openStaff={() => go({view:'settings',panel:'staff'})}/>}
       {place.view === 'settings' && staffPanel && <StaffBoard key={place.item ?? 'list'} spaces={spaces} selected={place.item}
         select={item => go({view:'settings',panel:'staff',item})} openOrder={(workspace,delegation) => go({view:'workspace',workspace,delegation})}
@@ -559,7 +564,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
       changed={reread} openWorkspace={openWorkspaceReceipt}
       openDelegation={(workspace, delegation) => openWorkspaceReceipt(workspace, { delegation })}
       openSession={(workspace, session, message, trace) => openWorkspaceReceipt(workspace, { panel: 'execution', session, message, trace })}
-      openRoom={id => openHistory(historyItemId('room', id))} openSchedules={openSchedules}/>}
+      openRoom={id => openHistory(historyItemId('room', id))} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
     {(popup === 'import' || popup === 'export') && <TransferDialog key={popup} mode={popup} close={() => setPopup(undefined)}
       openProfile={() => openProfile()} openLibrary={() => openHistory()}/>}
     {popup === 'switch-space' && <V2Dialog title="切换工作区" close={() => setPopup(undefined)}>

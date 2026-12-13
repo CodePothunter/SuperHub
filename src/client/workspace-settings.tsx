@@ -149,8 +149,8 @@ function SaveBar({ form, label, state, dirty }: { form:string; label:string; sta
   </div>
 }
 
-export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConnectors, section, selectSection }: {
-  configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; openConnectors?:()=>void;
+export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConnectors, openConnectorIssue, section, selectSection }: {
+  configure:boolean; reloadBrain:() => Promise<void>; openStaff:()=>void; openConnectors?:()=>void; openConnectorIssue?:import('./workspace-schedules.tsx').OpenConnectorIssue;
   section:SettingsSection; selectSection:(section:SettingsSection) => void
 }) {
   const {scope,revoke} = useContext(V2Client)
@@ -262,7 +262,7 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
           save={save} state={draftState('time')} openSchedules={() => selectSection('schedules')}/>}
       </div>
       <div hidden={section !== 'schedules'}>
-        <ScheduleSettings active={section === 'schedules'} openTime={() => selectSection('time')}/>
+        <ScheduleSettings openConnectorIssue={openConnectorIssue} active={section === 'schedules'} openTime={() => selectSection('time')}/>
       </div>
       <div hidden={section !== 'mobile'}>
         {mobile ? <MobileSettings key={draftRevision.mobile} mobile={mobile} save={save}
