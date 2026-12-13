@@ -33,10 +33,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.30.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.30/SuperHub-0.8.30.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.30)
+从发布页下载 [SuperHub-0.8.31.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.31/SuperHub-0.8.31.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.31)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.30.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.31.tgz
 dsh web
 ```
 
@@ -108,6 +108,7 @@ npm pack
 
 - **只有一个去处。** 到点后，提醒出现在「一句话交办」的对话里并计入未读红点。配置了推送地址时同时推送到手机，晚上 10 点半到早上 8 点的推送留到早上。
 - **集中管理。** 所有安排都在「设置 → 定时安排」，可以查看下一次时间和上一次结果，也可以停用或删除。提醒下方也能直接停用。
+- **核对链接器回执。** 外部操作结果不明确时，安排暂停。点失败提醒或「设置 → 定时安排」里的「核对回执」只会打开原回执。先到目标服务核实：确认已写入会跳过本次，从下一时段补跑；确认未写入会从本次开始补跑。普通连接故障可点「查看链接器」。
 - **内容按实际数据生成。** 未关闭工单汇总直接读取各工作区的工单，不经模型改写。早报、晚报由接口人依据工单和日程撰写，两者默认关闭，需要时在设置里打开。每周经验整理默认每周日 20:00 运行。
 - **出错会说明。** 生成失败时每隔 10 分钟重试，三次仍失败才在对话里说明原因，设置里同时显示结果。
 
