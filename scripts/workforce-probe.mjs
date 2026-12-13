@@ -1,4 +1,24 @@
-export const inject = ['agents']
+import { createHash } from 'node:crypto'
+export const inject = ['agents', 'attachments']
+
+// Inspect the admitted native blocks, not the owner's prompt or the transfer envelope.
+async function checkMaterials(ctx, messages) {
+  const store = ctx.get('attachments')
+  const results = []
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      const hash = createHash('sha256')
+      if (block.type === 'file') {
+        for await (const chunk of store.readFileStream(block.attachment)) hash.update(chunk)
+      } else if (block.type === 'image') hash.update((await store.readImage(block.attachment)).data)
+      else continue
+      results.push(block.type + '=' + hash.digest('hex'))
+    }
+  }
+  return '节点材料核对 ' + results.join(' ') + ' [核对结果](result.md)'
+}
+
 export function apply(ctx) {
   let count = 0
   const requested = new Set()
@@ -26,7 +46,9 @@ export function apply(ctx) {
       return
     }
     if (count > 3 && !order) await new Promise(resolve => setTimeout(resolve, 4500))
-    const output = order ? '节点工单回话 '+order : count > 3 ? '重连后的唯一回话' : ['file-token','command-token','steer-token'].map(x => text.includes(x) ? 'yes' : 'no').join('-')
+    const output = process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-FILES')
+      ? await checkMaterials(ctx, request.messages)
+      : order ? '节点工单回话 '+order : count > 3 ? '重连后的唯一回话 [离线交付](offline.txt)' : ['file-token','command-token','steer-token'].map(x => text.includes(x) ? 'yes' : 'no').join('-')
     yield {type:'block-start',index:0,blockType:'text'}
     yield {type:'text-delta',index:0,text:output}
     yield {type:'block-end',index:0,block:{type:'text',text:output}}
