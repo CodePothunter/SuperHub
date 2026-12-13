@@ -8,10 +8,11 @@ import { commandApprovals } from './approvals.ts'
 import { CodingGate, type GateAnswer } from './coding-gate.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
+import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
 import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
-import type { WorkforceInput, WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import type { WorkforceContextQuery, WorkforceContextPage, WorkforceInput, WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
 import { GroupMemberSessions, MemberInputError, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
@@ -86,13 +87,14 @@ export class WorkforceNode {
     renameSync(tmp, this.file)
   }
 
-  private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check', signal: AbortSignal, event?: Event, check?: WorkforceCheck): Promise<T> {
+  private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check' | 'context', signal: AbortSignal,
+    payload: {event?: Event; check?: WorkforceCheck; context?: WorkforceContextQuery & Pick<Command,'executionId'|'deliveryId'>} = {}): Promise<T> {
     // Owner approvals can remain open for up to 24 hours. A closed transport always denies.
-    const timeout = check?.request ? 25 * 3600_000 : action === 'poll' ? 25_000 : 12_000
+    const timeout = payload.check?.request ? 25 * 3600_000 : action === 'poll' ? 25_000 : 12_000
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
       headers: {'content-type': 'application/json', 'x-chief-request': '1'},
-      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event, check, ...action === 'poll' && {orders: true, files: true}}),
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
@@ -109,7 +111,7 @@ export class WorkforceNode {
     const {executionId, deliveryId} = row.command
     try {
       const check = {executionId, deliveryId, requestId: randomUUID(), request}
-      const result = await this.post<GateAnswer>(s, 'check', signal ? AbortSignal.any([signal, connection]) : connection, undefined, check)
+      const result = await this.post<GateAnswer>(s, 'check', signal ? AbortSignal.any([signal, connection]) : connection, {check})
       if (live() && (result.decision === 'allow' || result.decision === 'deny') && typeof result.reason === 'string') return result
     } catch { /* Do not echo private transport errors or tool arguments into the dialogue. */ }
     return denied
@@ -192,7 +194,16 @@ export class WorkforceNode {
         }
       },
     })
-    this.cleanup = () => { runner.dispose(); gate.dispose(); approvals.dispose() }
+    const connection = this.controller!.signal
+    const unregister = registerContextTool(this.ctx.tools, sessionId => {
+      if (this.state !== s || connection.aborted || !s.confirmed || this.runner !== runner) return
+      const active = runner.callOf(sessionId)
+      if (!active || active.workspaceId !== scope) return
+      const row = s.active.find(({command}) => command.deliveryId === active.callId && command.sessionKey === active.groupId)
+      if (row && this.calls.has(row) && !row.stopping && row.command.context === true && !row.command.order?.planKey) return row.command
+    }, ({executionId, deliveryId}, query, signal) => this.post<WorkforceContextPage>(s, 'context',
+      AbortSignal.any([signal,connection]), {context:{...query,executionId,deliveryId}}))
+    this.cleanup = () => { unregister(); runner.dispose(); gate.dispose(); approvals.dispose() }
     for (const row of [...s.active]) {
       if (this.runner !== runner) return
       await this.launch(s, row, true)
@@ -207,7 +218,7 @@ export class WorkforceNode {
     const send = async () => {
       while (!signal.aborted && s.outbox.length) {
         try {
-          const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, s.outbox[0])
+          const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, {event:s.outbox[0]})
           if (signal.aborted) return
           if (!ok) throw Error('尚未确认回执')
           s.outbox.shift()
@@ -306,7 +317,7 @@ export class WorkforceNode {
     const dir = join(this.home, 'workforce-sessions', dialogueKey(scope, sessionKey, workDir))
     const sessions = new GroupMemberSessions(dir)
     const call: MemberCall = {
-      callId: deliveryId, identity, prompt: text,
+      callId: deliveryId, identity: cmd.context === true && !cmd.order?.planKey ? identity + '\n' + CONTEXT_HINT : identity, prompt: text,
       workOrderId: cmd.order?.id, planKey: cmd.order?.planKey, performanceFile: cmd.order?.performanceFile,
       member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: 'dsh', model},
       group: {scope, workspaceId: scope, groupId: sessionKey, workspaceName: '工作节点', title: '群聊', workDir,
