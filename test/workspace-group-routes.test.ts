@@ -197,6 +197,10 @@ describe('工作节点专属幕僚', () => {
     const member = created.data.members.find(m => m.name === '后端')!
     expect(member).toMatchObject({location,online:false,deviceName:'开发电脑'})
     const staffId = member.id
+    const spaces = new Map([[ws.id,'工作区甲']])
+    expect(f.staff().deviceAssignments('laptop', spaces)).toEqual([{workspace:'工作区甲', member:'后端'}])
+    expect(f.staff().deviceAssignments('other', spaces)).toEqual([])
+    expect(f.staff().deviceAssignments('laptop', new Map())).toEqual([])
     f.restart()
     const roster = () => f.host().roster(ws.id).find(m => m.id === staffId)
     expect(roster()).toMatchObject({kind:'dsh',location,online:false})
@@ -214,6 +218,7 @@ describe('工作节点专属幕僚', () => {
     expect((await edit({staffId,executor:'codex',location:null})).status).toBe(200)
     expect(roster()?.location).toBeUndefined()
     expect(roster()?.kind).toBe('codex')
+    expect(f.staff().deviceAssignments('laptop', spaces)).toEqual([])
   })
 
   it('显式工单只派给支持工单的在线节点，审批卡留在原工单，普通消息仍不自动归单', async () => {

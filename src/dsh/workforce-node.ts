@@ -27,6 +27,7 @@ interface Active {
 }
 interface NodeState {
   url: string
+  lastSeenAt?: number
   name: string
   key: string
   code?: string
@@ -62,6 +63,9 @@ export class WorkforceNode {
   private readonly materials: WorkforceNodeInputs
   private state?: NodeState
   private connected = false
+  private eventFailed = false
+  private savedContact?: number
+  private readonly retries = new Map<AbortController, number>()
   private controller?: AbortController
   private runner?: DshMemberRunner
   private cleanup?: () => void
@@ -77,7 +81,32 @@ export class WorkforceNode {
 
   status(): WorkforceStatus['node'] {
     const s = this.state
-    return s && {name: s.name, connected: this.connected, confirmed: s.confirmed, active: s.active.length}
+    if (!s) return
+    const retryAt = Math.min(...this.retries.values())
+    return {
+      name: s.name, connected: this.connected && !this.eventFailed, confirmed: s.confirmed, active: s.active.length,
+      centerHost: new URL(s.url).host, pendingEvents: s.outbox.length,
+      ...s.lastSeenAt !== undefined && {lastSeenAt: s.lastSeenAt},
+      ...Number.isFinite(retryAt) && {retryAt},
+    }
+  }
+
+  /** Only shorten an existing backoff. Never start a second listener, resend an approval or cancel a running turn. */
+  retry() {
+    for (const timer of this.retries.keys()) timer.abort()
+    this.retries.clear()
+  }
+
+  private async backoff(signal: AbortSignal, delay: number) {
+    const timer = new AbortController()
+    this.retries.set(timer, Date.now() + delay)
+    try {
+      await wait(delay, undefined, {signal: AbortSignal.any([signal, timer.signal])})
+    } catch (error) {
+      if (!signal.aborted && !timer.signal.aborted) throw error
+    } finally {
+      this.retries.delete(timer)
+    }
   }
 
   private save() {
@@ -85,6 +114,7 @@ export class WorkforceNode {
     mkdirSync(this.home, {recursive: true, mode: 0o700})
     writeFileSync(tmp, JSON.stringify(this.state), {mode: 0o600, flag: 'wx', flush: true})
     renameSync(tmp, this.file)
+    this.savedContact = this.state?.lastSeenAt
   }
 
   private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check' | 'context', signal: AbortSignal,
@@ -139,12 +169,14 @@ export class WorkforceNode {
   }
 
   private async listen(s: NodeState, signal: AbortSignal) {
+    let delay = 2000
     while (!signal.aborted) {
       try {
         if (!s.deviceId) {
           const {deviceId} = await this.post<{deviceId: string}>(s, 'join', signal)
           if (signal.aborted) return
           if (!deviceId) throw Error('中心未提供设备编号')
+          s.lastSeenAt = Date.now()
           s.deviceId = deviceId
           delete s.code
           this.save()
@@ -154,8 +186,14 @@ export class WorkforceNode {
         this.flush(s)
         const {confirmed, commands, files} = await this.post<{confirmed: boolean; commands: Command[]; files?: boolean}>(s, 'poll', signal)
         if (signal.aborted) return
+        if (typeof confirmed !== 'boolean' || !Array.isArray(commands)) throw Error('中心未返回有效的轮询结果')
+        const changed = !this.connected || s.confirmed !== confirmed
         this.connected = true
-        if (s.confirmed !== confirmed) { s.confirmed = confirmed; this.save() }
+        delay = 2000
+        s.confirmed = confirmed
+        s.lastSeenAt = Date.now()
+        // Idle heartbeats need not rewrite the receipt journal on every poll.
+        if (changed || s.lastSeenAt - (this.savedContact ?? 0) >= 60_000) this.save()
         if (confirmed === true) {
           // A stop wins even if it overtook the original delivery in the same response.
           for (const cmd of commands.sort((a, b) => Number(b.kind === 'stop') - Number(a.kind === 'stop'))) {
@@ -167,7 +205,8 @@ export class WorkforceNode {
         if (signal.aborted) return
         this.connected = false
         if (error instanceof Refused) { await this.disconnect(); return }
-        await wait(2000, undefined, {signal}).catch(() => {})
+        await this.backoff(signal, delay)
+        delay = Math.min(30_000, delay * 2)
       }
     }
   }
@@ -216,18 +255,23 @@ export class WorkforceNode {
     if (!signal || signal.aborted || this.sending || !s.outbox.length || s !== this.state) return
     this.sending = true
     const send = async () => {
+      let delay = 1500
       while (!signal.aborted && s.outbox.length) {
         try {
           const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, {event:s.outbox[0]})
           if (signal.aborted) return
           if (!ok) throw Error('尚未确认回执')
+          this.eventFailed = false
+          delay = 1500
+          s.lastSeenAt = Date.now()
           s.outbox.shift()
           this.save()
         } catch (error) {
           if (signal.aborted) return
-          this.connected = false
+          this.eventFailed = true
           if (error instanceof Refused) { await this.disconnect(); return }
-          await wait(1500, undefined, {signal}).catch(() => {})
+          await this.backoff(signal, delay)
+          delay = Math.min(30_000, delay * 2)
         }
       }
     }
@@ -435,7 +479,8 @@ export class WorkforceNode {
   async dispose() {
     this.controller?.abort()
     this.controller = undefined
-    this.connected = this.sending = false
+    this.retries.clear()
+    this.connected = this.sending = this.eventFailed = false
     this.cleanup?.()
     this.cleanup = undefined
     this.runner = undefined

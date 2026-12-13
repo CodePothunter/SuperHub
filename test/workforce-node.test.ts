@@ -78,15 +78,21 @@ function fixture(promptDelay?: Promise<void>) {
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false,
+  const transport = {polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false,
     context: async () => Response.json({messages:[]}),
     check: async () => Response.json({decision: 'allow', reason: '已核验'})}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     keys.add(body.key)
-    if (url.endsWith('/join')) return Response.json({deviceId: 'device'})
+    if (url.endsWith('/join')) {
+      transport.joins++
+      if (transport.joinOffline) throw Error('sensitive network error')
+      return Response.json({deviceId: 'device'})
+    }
     if (transport.revoked) return Response.json({}, {status: 403})
     if (url.endsWith('/poll')) {
+      transport.polls++
+      if (transport.pollOffline) throw Error('sensitive network error')
       transport.orders = body.orders
       transport.requestedContext = body.context
       transport.requestedFiles = body.files
@@ -116,6 +122,104 @@ function fixture(promptDelay?: Promise<void>) {
       expect(events.some(e => e.kind === kind && e.deliveryId === deliveryId)).toBe(true), {timeout: 3500}),
   }
 }
+
+it('shows only the center host and wakes the existing join attempt without regenerating the key', async () => {
+  const f = fixture()
+  f.transport.joinOffline = true
+  f.transport.confirmed = false
+  const before = Date.now()
+  await f.node.join(invitation('https://hub.example.test:444/private/route'), '测试电脑')
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeGreaterThanOrEqual(before + 2000))
+  expect(f.node.status()).toEqual({name:'测试电脑', centerHost:'hub.example.test:444', pendingEvents:0,
+    active:0, confirmed:false, connected:false, retryAt:expect.any(Number)})
+  f.transport.joinOffline = false
+  f.node.retry()
+  f.node.retry()
+  f.send(f.command('run','pending'))
+  await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+  expect(f.node.status()?.confirmed).toBe(false)
+  expect(f.node.status()?.lastSeenAt).toBeGreaterThanOrEqual(before)
+  expect(f.node.status()?.retryAt).toBeUndefined()
+  expect(f.prompts).toHaveLength(0)
+  expect(f.keys.size).toBe(1)
+  expect(f.transport.joins).toBe(2)
+  expect(f.transport.polls).toBe(1)
+})
+
+it('bounds failed poll retries, never duplicates a listener and resets online state on restart', async () => {
+  const f = fixture()
+  f.transport.pollOffline = true
+  await f.node.join(invitation(), '设备')
+  for (const delay of [2000,4000,8000,16000,30000,30000]) {
+    await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+    const remaining = f.node.status()!.retryAt! - Date.now()
+    expect(remaining).toBeLessThanOrEqual(delay)
+    expect(remaining).toBeGreaterThan(delay - 1000)
+    f.node.retry()
+    f.node.retry()
+  }
+  f.transport.pollOffline = false
+  const run = f.command('run', 'run')
+  f.send(run)
+  await f.seen('run','accepted')
+  const lastSeenAt = f.node.status()?.lastSeenAt
+  expect(lastSeenAt).toBeDefined()
+  expect(f.node.status()?.connected).toBe(true)
+  await vi.waitFor(() => expect(f.transport.polls).toBe(8))
+  f.node.retry()
+  f.node.start()
+  expect(f.transport.polls).toBe(8)
+  await f.restart()
+  expect(f.node.status()).toMatchObject({connected:false,confirmed:true,lastSeenAt,active:1})
+  expect(f.node.status()?.retryAt).toBeUndefined()
+  f.send(run)
+  await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('recovers queued replies without duplicating a prompt or letting a healthy poll hide event failure', async () => {
+  const f = fixture()
+  f.transport.offline = true
+  await f.node.join(invitation(), '设备')
+  const run = f.command('run', 'run')
+  f.send(run)
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  const pending = f.node.status()!.pendingEvents
+  expect(pending).toBeGreaterThan(0)
+  f.send(run)
+  await vi.waitFor(() => expect(f.transport.polls).toBeGreaterThanOrEqual(3))
+  expect(f.node.status()).toMatchObject({pendingEvents:pending,connected:false,active:1})
+  f.transport.offline = false
+  f.node.retry()
+  f.node.retry()
+  await f.seen('run','accepted')
+  expect(f.node.status()).toMatchObject({pendingEvents:0,connected:true,active:1})
+  expect(f.node.status()?.retryAt).toBeUndefined()
+  expect(f.prompts).toHaveLength(1)
+  expect(new Set(f.events.map(e => e.eventId)).size).toBe(pending)
+  expect(f.events).toHaveLength(pending!)
+})
+
+it('cannot reconnect a revoked or deliberately disconnected node via retry', async () => {
+  const f = fixture()
+  f.transport.pollOffline = true
+  await f.node.join(invitation(),'设备')
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  f.transport.revoked = true
+  f.node.retry()
+  await vi.waitFor(() => expect(f.node.status()).toBeUndefined())
+  f.node.retry()
+  await f.restart()
+  expect(f.node.status()).toBeUndefined()
+  f.transport.revoked = false
+  await f.node.join(invitation(),'另一台')
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  await f.node.disconnect()
+  f.node.retry()
+  await f.restart()
+  expect(f.node.status()).toBeUndefined()
+  expect(f.transport.polls).toBe(2)
+})
 
 it('uses a private key, a single native session for continuations and no tool payloads on the wire', async () => {
   const f = fixture()

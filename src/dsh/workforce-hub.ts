@@ -12,6 +12,10 @@ import type { WorkforceCheck, WorkforceCommand, WorkforceContextPage, WorkforceC
 const POLL_MS = 15_000
 const POLL_PAYLOAD_BYTES = 4 * 1024 * 1024 - 1024
 const digest = (s: string) => createHash('sha256').update(s).digest('hex')
+// The owner can identify an outstanding invitation after a reload without receiving the join code or its stored digest.
+const invitationId = (codeHash: string) => digest('invitation:' + codeHash)
+const validName = (value: unknown): value is string => typeof value === 'string' && !!value.trim() &&
+  value.trim().length <= 100 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(value)
 const conflict = (message: string) => Object.assign(new Error(message), {status:409})
 const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v)
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0')
@@ -64,6 +68,7 @@ export class WorkforceHub {
   private closed = false
   private supportsOrders = false
   private supportsFiles = false
+  private supportsContext = false
   private gate?: Pick<WorkforceGate, 'check'>
   private readonly checks = new Set<AbortController>()
 
@@ -110,7 +115,8 @@ export class WorkforceHub {
         CREATE TABLE IF NOT EXISTS pairing (
           singleton INTEGER PRIMARY KEY CHECK (singleton=1),
           code TEXT NOT NULL, expires INTEGER NOT NULL,
-          device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0
+          device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0,
+          pairedAt INTEGER, lastSeenAt INTEGER
         );
         CREATE TABLE IF NOT EXISTS context_grants (delivery TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY);
@@ -121,6 +127,7 @@ export class WorkforceHub {
         );
         CREATE INDEX IF NOT EXISTS deliveries_execution ON deliveries(execution);
         CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(device) WHERE pending=1;
+        CREATE INDEX IF NOT EXISTS deliveries_unsettled ON deliveries(device,kind) WHERE pending<>0;
         CREATE TABLE IF NOT EXISTS events (
           event TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
           fingerprint TEXT NOT NULL, payload TEXT, disposition TEXT NOT NULL
@@ -128,6 +135,10 @@ export class WorkforceHub {
         CREATE INDEX IF NOT EXISTS replay ON events(device,execution) WHERE payload IS NOT NULL;
         CREATE INDEX IF NOT EXISTS event_state ON events(execution,disposition);
       `)
+      // Old pairings have no reliable timestamps. Do not infer them from startup or invitation expiry.
+      const fields = db.prepare('PRAGMA table_info(pairing)').all()
+      if (!fields.some(row => row.name === 'pairedAt')) db.exec('ALTER TABLE pairing ADD COLUMN pairedAt INTEGER')
+      if (!fields.some(row => row.name === 'lastSeenAt')) db.exec('ALTER TABLE pairing ADD COLUMN lastSeenAt INTEGER')
       return this.db = db
     } catch (error) {
       db.close()
@@ -151,7 +162,41 @@ export class WorkforceHub {
     const row = this.db?.prepare('SELECT device, name, confirmed FROM pairing').get()
     if (!row?.device) return {}
     const device = {deviceId:String(row.device), name:String(row.name)}
-    return row.confirmed ? {device:{...device, ...this.supportsOrders && {orders:true}, ...this.supportsFiles && {files:true}, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
+    if (!row.confirmed) return {pending:device}
+    const elapsed = Date.now() - this.lastPoll
+    return {device:{...device, ...this.supportsOrders && {orders:true}, ...this.supportsFiles && {files:true},
+      online:elapsed >= 0 && elapsed < 2 * POLL_MS}}
+  }
+
+  /** Owner-only device view. Do not include these transport details in staff or mobile projections. */
+  management(): WorkforceStatus {
+    const status = this.status()
+    if (!this.db || status.pending) return status
+    const row = this.db.prepare('SELECT code, expires, pairedAt, lastSeenAt FROM pairing').get()
+    if (!row) return status
+    if (!status.device) return {invitation:{id:invitationId(String(row.code)), expiresAt:Number(row.expires)}}
+    const counts = this.db.prepare(`
+      SELECT count(*) FILTER (WHERE kind<>'stop') AS pending, count(*) FILTER (WHERE kind='stop') AS stopping
+      FROM deliveries WHERE device=? AND pending<>0
+    `).get(status.device.deviceId)!
+    return {...status, details:{
+      ...row.pairedAt !== null && {pairedAt:Number(row.pairedAt)},
+      ...row.lastSeenAt !== null && {lastSeenAt:Number(row.lastSeenAt)},
+      pending:Number(counts.pending), stopping:Number(counts.stopping), context:this.supportsContext,
+    }}
+  }
+
+  rename(deviceId: string, name: string) {
+    if (!validName(name)) throw new Error('请填写不超过 100 个字符的单行设备名称')
+    if (!id(deviceId) || !this.db?.prepare('UPDATE pairing SET name=? WHERE device=? AND confirmed=1').run(name.trim(), deviceId).changes)
+      throw conflict('设备已变更，请刷新后再改名')
+  }
+
+  cancelInvite(inviteId: string) {
+    const code = this.db?.prepare('SELECT code FROM pairing WHERE device IS NULL').get()?.code
+    if (typeof code !== 'string' || invitationId(code) !== inviteId ||
+        !this.db?.prepare('DELETE FROM pairing WHERE device IS NULL AND code=?').run(code).changes)
+      throw conflict('邀请已更新或已有设备申请接入，请刷新后核对')
   }
 
   invite(url: string): string {
@@ -167,7 +212,7 @@ export class WorkforceHub {
 
   private join(body: Record<string, unknown>) {
     const {code, key, name} = body
-    if (!token(code) || !token(key) || typeof name !== 'string' || !name.trim() || name.trim().length > 100 || name.includes('\0')) return
+    if (!token(code) || !token(key) || !validName(name)) return
     const db = this.db
     if (!db) return
     // 一次性邀请码只认第一次绑定的密钥。首次响应丢失时同一节点可安全重取编号。
@@ -179,7 +224,15 @@ export class WorkforceHub {
   }
 
   confirm(deviceId: string) {
-    if (!id(deviceId) || !this.db?.prepare('UPDATE pairing SET confirmed=1 WHERE device=?').run(deviceId).changes) throw conflict('请刷新后核对待确认设备')
+    if (!id(deviceId) || !this.db?.prepare(`
+      UPDATE pairing SET pairedAt=CASE WHEN confirmed=0 THEN ? ELSE pairedAt END, confirmed=1 WHERE device=?
+    `).run(Date.now(), deviceId).changes) throw conflict('请刷新后核对待确认设备')
+    this.wake()
+  }
+
+  reject(deviceId: string) {
+    if (!id(deviceId) || !this.db?.prepare('DELETE FROM pairing WHERE device=? AND confirmed=0').run(deviceId).changes)
+      throw conflict('接入申请已变更，请刷新后核对')
     this.wake()
   }
 
@@ -193,6 +246,7 @@ export class WorkforceHub {
     this.lastPoll = -Infinity
     this.supportsOrders = false
     this.supportsFiles = false
+    this.supportsContext = false
     this.cancelChecks()
     this.wake()
   }
@@ -320,8 +374,10 @@ export class WorkforceHub {
       const terminal = (delivery.kind === 'run' || delivery.kind === 'continue') && (kind === 'finished' || kind === 'rejected')
       if (terminal) db.prepare('DELETE FROM context_grants WHERE delivery=?').run(deliveryId)
       // Once the node acknowledges receipt it owns the bytes. Keep only execution metadata for reattachment.
+      // A stop remains unconfirmed until a stopped receipt arrives. A rejection is not evidence of a stop.
+      const awaiting = steer && kind === 'unknown' || delivery.kind === 'stop' && kind !== 'stopped'
       db.prepare("UPDATE deliveries SET pending=?,payload=json_remove(payload,'$.inputs') WHERE delivery=? AND pending<>0")
-        .run(steer && kind === 'unknown' ? 2 : 0, deliveryId)
+        .run(awaiting ? 2 : 0, deliveryId)
       if (kind === 'stopped') {
         db.prepare('DELETE FROM context_grants WHERE delivery IN (SELECT delivery FROM deliveries WHERE execution=?)').run(executionId)
         db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
@@ -462,11 +518,19 @@ export class WorkforceHub {
       json(res, 200, {ok:true})
       return true
     }
+    // A pending request cannot claim capabilities, refresh presence or dequeue work before confirmation.
+    if (!pairing.confirmed) {
+      json(res, 200, {confirmed:false, commands:[]})
+      return true
+    }
+    const now = Date.now()
+    this.db!.prepare('UPDATE pairing SET lastSeenAt=? WHERE device=? AND confirmed=1').run(now,deviceId)
+    this.supportsContext = body.context === true
     const orders = body.orders === true
     const files = body.files === true
     this.supportsFiles = files
     this.supportsOrders = orders
-    this.lastPoll = Date.now()
+    this.lastPoll = now
     let result = this.queue(deviceId, orders, files, body.context === true)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {

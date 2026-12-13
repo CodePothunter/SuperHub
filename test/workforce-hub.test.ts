@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -28,6 +29,7 @@ beforeEach(async () => {
   base = 'http://127.0.0.1:' + address.port + API_PREFIX + '/workforce/'
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   hub.dispose()
   server.close()
   server.closeAllConnections()
@@ -69,6 +71,7 @@ it('不接设备时不建库。一次配对只能绑定一把密钥，确认前�
   expect(() => hub.enqueue(deviceId, command)).toThrow()
   await post('event', {deviceId,key,event:reply}, 403)
   hub.confirm(deviceId)
+  expect(() => hub.reject(deviceId)).toThrow('申请已变更')
   expect(() => invite()).toThrow()
   await post('poll', {deviceId,key:randomBytes(32).toString('base64url')},403)
   expect(hub.status().device?.online).toBe(false)
@@ -409,4 +412,112 @@ it('背景授权在重启后还需要重新绑定，收到终态立即失效，�
   await post('context',next,409)
   expect((await post('poll',{...auth,context:true})).commands[0]).not.toHaveProperty('context')
   expect(read).toHaveBeenCalledTimes(3)
+})
+
+it('管理页只返回邀请版本和过期时间，重发使旧操作失效，取消不能误删已申请的设备', async () => {
+  expect(hub.management()).toEqual({})
+  expect(readdirSync(home)).toEqual([])
+  const now = Date.now()
+  const clock = vi.spyOn(Date,'now').mockReturnValue(now)
+  const original = invite()
+  const first = hub.management().invitation!
+  expect(first.expiresAt).toBe(now + 900_000)
+  expect(first.id).not.toBe(original.code)
+  expect(first.id).not.toBe(createHash('sha256').update(original.code).digest('hex'))
+  expect(hub.status()).toEqual({})
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  expect(hub.management()).toEqual({invitation:first})
+  await post('join',{...original,code:first.id},403)
+  clock.mockReturnValue(first.expiresAt)
+  await post('join',original,403)
+  const replacement = invite()
+  const second = hub.management().invitation!
+  expect(second.id).not.toBe(first.id)
+  expect(() => hub.cancelInvite(first.id)).toThrow('刷新')
+  hub.cancelInvite(second.id)
+  expect(hub.management()).toEqual({})
+  await post('join',replacement,403)
+  const latest = invite()
+  const third = hub.management().invitation!
+  const {deviceId} = await post('join',latest)
+  expect(() => hub.cancelInvite(third.id)).toThrow('刷新')
+  expect(hub.management()).toEqual({pending:{deviceId,name:latest.name}})
+})
+
+it('待确认轮询不刷新在线状态，改名只影响已确认设备，心跳时间跨重启保留，能力需重新协商', async () => {
+  const now = Date.now()
+  const clock = vi.spyOn(Date,'now').mockReturnValue(now)
+  const request = invite()
+  await post('join',{...request,name:'电脑\n已确认'},403)
+  const auth = {deviceId:(await post('join',request)).deviceId,key}
+  const poll = {...auth,orders:true,files:true,context:true}
+  expect(await post('poll',poll)).toEqual({confirmed:false,commands:[]})
+  expect(() => hub.rename(auth.deviceId,'别名')).toThrow('刷新')
+  hub.confirm(auth.deviceId)
+  const initial = {pairedAt:now,pending:0,stopping:0,context:false}
+  expect(hub.management().details).toEqual(initial)
+  expect(hub.status().device).toEqual({name:request.name,deviceId:auth.deviceId,online:false})
+  clock.mockReturnValue(now+1000)
+  hub.confirm(auth.deviceId)
+  expect(() => hub.rename('wrong','别名')).toThrow('刷新')
+  for (const name of ['', '  ', 'a'.repeat(101), '换\n行', 'a\u202eb']) expect(() => hub.rename(auth.deviceId,name)).toThrow('设备名称')
+  hub.rename(auth.deviceId,'  家里电脑  ')
+  expect(await post('join',request)).toEqual({deviceId:auth.deviceId})
+  hub.enqueue(auth.deviceId,command)
+  await post('poll',poll)
+  const device = {name:'家里电脑',deviceId:auth.deviceId}
+  expect(hub.status()).toEqual({device:{...device,online:true,orders:true,files:true}})
+  expect(hub.management().details).toEqual({...initial,pending:1,lastSeenAt:now+1000,context:true})
+  clock.mockReturnValue(now+31_000)
+  expect(hub.status().device?.online).toBe(false)
+  hub.dispose()
+  clock.mockReturnValue(now+2000)
+  hub = new WorkforceHub(home)
+  expect(hub.management()).toEqual({device:{...device,online:false},details:{...initial,pending:1,lastSeenAt:now+1000}})
+  clock.mockReturnValue(now+32_000)
+  await post('poll',poll)
+  hub.revoke(auth.deviceId)
+  expect(hub.management()).toEqual({})
+  const next = await pair()
+  expect(() => hub.rename(auth.deviceId,'旧操作')).toThrow('刷新')
+  expect(hub.management()).toEqual({device:{deviceId:next.deviceId,name:request.name,online:false},details:{...initial,pairedAt:now+32_000}})
+})
+
+it('分别统计未确认投递和等待停止回执，不把未收到停止确认当成已停止', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  const counts = (pending:number, stopping:number) => expect(hub.management().details).toMatchObject({pending,stopping})
+  hub.enqueue(deviceId,command)
+  hub.enqueue(deviceId,{...command,kind:'steer',deliveryId:'add'})
+  counts(2,0)
+  await post('event',{...auth,event:{...reply,kind:'accepted'}})
+  await post('event',{...auth,event:{...reply,eventId:'uncertain',kind:'unknown',deliveryId:'add'}})
+  counts(1,0)
+  hub.enqueue(deviceId,{...command,kind:'stop',deliveryId:'stop'})
+  counts(0,1)
+  await post('event',{...auth,event:{...reply,eventId:'late'}})
+  await post('event',{...auth,event:{...reply,eventId:'waiting',kind:'unknown',deliveryId:'stop'}})
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  counts(0,1)
+  await post('event',{...auth,event:{...reply,eventId:'done',kind:'stopped',deliveryId:'stop'}})
+  counts(0,0)
+})
+
+it('旧数据库可重复打开，保留既有授权和待派任务，不伪造设备时间', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId,command)
+  hub.dispose()
+  const db = new DatabaseSync(join(home,'workforce-hub','hub.db'))
+  try {
+    db.exec('ALTER TABLE pairing DROP COLUMN pairedAt; ALTER TABLE pairing DROP COLUMN lastSeenAt')
+  } finally { db.close() }
+  for (let i=0;i<2;i++) {
+    hub = new WorkforceHub(home)
+    expect(hub.management().details).toEqual({pending:1,stopping:0,context:false})
+    if (!i) hub.dispose()
+  }
+  expect((await post('poll',auth)).commands).toEqual([command])
+  expect(hub.management().details?.lastSeenAt).toBeTypeOf('number')
 })
