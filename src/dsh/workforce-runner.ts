@@ -209,11 +209,11 @@ export class WorkforceRunner implements MemberRunner {
         resolve()
       }
     }
-    if (call.workOrderId) {
-      const device = this.hub.status().device
-      if (!this.gate || !device?.online || !device.orders || device.deviceId !== location.deviceId)
-        throw new MemberInputError('节点离线或版本不支持工单')
-    }
+    // 准备材料期间设备可能离线或被替换。只拦截首次派发，已认领回合仍由原节点回执结算。
+    const device = this.hub.status().device
+    if (device?.deviceId !== location.deviceId) throw new MemberInputError('工作节点已移除或更换，未派发本次任务')
+    if (!device.online) throw new MemberInputError('工作节点离线，未派发本次任务，请在重连后重新点名')
+    if (call.workOrderId && (!this.gate || !device.orders)) throw new MemberInputError('节点版本不支持工单')
     const command: WorkforceCommand = {
       ...group.readContext && !call.planKey && {context:true},
       ...inputs && {inputs}, executionId, deliveryId, kind: 'run', directory: location.directory, sessionKey: executionId,

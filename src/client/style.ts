@@ -276,6 +276,12 @@ export const CSS = `
 .wr-setup-in { width:min(560px,100%); padding:32px 24px; display:flex; flex-direction:column; gap:14px; }
 .wr-setup .wr-node-form, .wr-setup .wr-node-form label { display:grid; gap:10px; min-width:0; }
 .wr-setup-in { overflow-wrap:anywhere; max-height:100%; }
+.wr-setup .wr-node-facts { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:8px 18px;
+  margin:0; padding:14px; border-radius:12px; background:var(--board); font-size:14px; }
+.wr-setup .wr-node-facts:empty { display:none; }
+.wr-setup .wr-node-facts dt { color:var(--dim); }
+.wr-setup .wr-node-facts dd { margin:0; font-variant-numeric:tabular-nums; }
+.wr-setup .wr-node-facts ~ .wr-setup-form { flex-wrap:wrap; }
 .wr-setup .who { display:flex; align-items:center; gap:10px; }
 .wr-avatar { width:32px; height:32px; border-radius:50%; background:var(--ink); color:var(--on-ink); display:inline-flex; align-items:center; justify-content:center; font-size:14px; font-weight:600; }
 .wr-setup .wr-msg p { margin:0 0 10px; }

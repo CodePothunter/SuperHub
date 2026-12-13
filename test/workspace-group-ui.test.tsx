@@ -12,7 +12,7 @@ import { Transcript } from '../src/client/workspace-v2-talk.tsx'
 import { CreateSession, WorkOrderPage } from '../src/client/workspace-v2.tsx'
 import { byMember, PendingCommandApprovals } from '../src/client/workspace-execution.tsx'
 import {
-  busyMembers, GroupDeliveries, GroupStatus, insertMention, mentionKey, MentionMenu, mentionOptions, mentionQuery, type MentionOption,
+  busyMembers, GroupDeliveries, GroupStatus, insertMention, mentionKey, MentionMenu, mentionOptions, mentionQuery, offlineMentionHint, type MentionOption,
 } from '../src/client/workspace-group.tsx'
 import { isApprovalList, isSessionView, pendingApproval, type GroupState, type SessionLine } from '../src/client/workspace-v2-response.ts'
 import { WORKSPACE_V2_STYLE } from '../src/client/workspace-v2-style.ts'
@@ -125,6 +125,19 @@ describe('@ 菜单', () => {
     expect(mentionKey({key:'a'})).toBeUndefined()
   })
 
+  it('warns only when the draft addresses an offline node and clears after reconnect', () => {
+    const remote = {...researcher, location:{deviceId:'n',directory:'/private'},online:false}
+    const group = [remote,liaison]
+    expect(offlineMentionHint(group,'@研究员 查一下')).toContain('研究员 离线')
+    expect(offlineMentionHint(group,'@所有人 查一下')).toContain('仍可在群里发言')
+    expect(offlineMentionHint(group,'@接口人 查一下')).toBeUndefined()
+    expect(offlineMentionHint(group,'`@研究员`\n> @研究员 查一下')).toBeUndefined()
+    expect(offlineMentionHint([remote,{...engineer,location:remote.location,online:false}],'@所有人')).toContain('2 位成员')
+    expect(offlineMentionHint(members,'@所有人')).toBeUndefined()
+    remote.online = true
+    expect(offlineMentionHint(group,'@研究员 查一下')).toBeUndefined()
+  })
+
   it('shows each option with its avatar, marks and duty, and picks on press without taking the focus', () => {
     const options = mentionOptions(members, '')
     const picked: MentionOption[] = []
@@ -157,11 +170,26 @@ describe('群聊对话', () => {
     const html = render()
     expect(html).toContain('工作电脑 · 离线')
     expect(html).toContain('不确定是否做完')
+    expect(html).toContain('等节点重连后核对结果，请勿重复派发')
+    expect(html).not.toContain('你的话会立即送到')
+    expect(html).not.toContain('/srv')
+    remote.online = true
+    const connected = render({compact:true})
+    expect(connected).toContain('节点已连接，正在核对结果')
+    expect(connected).not.toContain('工作电脑 · 离线')
+    remote.status = 'working'
+    expect(render({compact:true})).not.toContain('请勿重复派发')
     expect(html).toContain('aria-label="停止分析师"')
     expect(html).toContain('value="" selected="">会话讨论')
     expect(render({origin:order.id})).toContain('value="d" selected="">核对开通的端点')
     remote.status = 'stopping'
-    expect(render()).toContain('尚未确认停止')
+    const stopping = render({compact:true})
+    expect(stopping).toContain('尚未确认停止')
+    expect(stopping).toContain('等待停止回执。紧急时可在节点上停止本机任务')
+    expect(stopping).toMatch(/aria-label="停止分析师" disabled=""/)
+    expect(stopping).toMatch(/disabled="">全部停止<\/button>/)
+    remote.status = 'idle'
+    expect(render()).not.toContain('等待停止回执')
     const malformed = {...snapshot,group:{members:[{...remote,location:{deviceId:'n'}}],approvals:[]}}
     expect(isSessionView(malformed,sessionPath)).toBe(false)
   })

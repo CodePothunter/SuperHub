@@ -19,6 +19,7 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
     return () => { if (contexts.get(key) === read) contexts.delete(key) }
   })
   const ack = vi.fn()
+  const device = {deviceId:'pc',name:'工作电脑',online:true,orders,files}
   const runner = new WorkforceRunner({
     bindContext,
     enqueue: (deviceId, command) => {
@@ -31,7 +32,7 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
       listeners.set(id, listener)
       return () => { listeners.delete(id) }
     },
-    status: () => ({device:{deviceId:'pc',name:'工作电脑',online:true,orders,files}}), ack,
+    status: () => ({device}), ack,
   }, orders ? gate : undefined, attachments)
   const call: MemberCall = {
     callId:'c1', deliveryId:'a', member:{kind:'dsh', id:'m', name:'后端', location:{deviceId:'pc',directory:'D:\\src'}},
@@ -42,10 +43,34 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
     recoveredSteer:vi.fn(), remoteState:vi.fn()} satisfies MemberCallSink
   const send = ({executionId,deliveryId}:WorkforceCommand, kind:WorkforceEvent['kind'],text?:string,planUsage?:WorkforceEvent['planUsage']) =>
     listeners.get(executionId)?.({executionId,deliveryId,kind,text,planUsage,eventId:crypto.randomUUID()})
-  return {commands, runner, call, sink, send, ack, close, gate, listeners, contexts, bindContext}
+  return {device, commands, runner, call, sink, send, ack, close, gate, listeners, contexts, bindContext}
 }
 
 describe('中心工作节点代理', () => {
+  it('已接回合断线只标一次未知，恢复心跳不重派，等原回合回执再恢复', async () => {
+    vi.useFakeTimers()
+    const {runner,device,commands,call,sink,send} = setup()
+    try {
+      const first = runner.run(call,sink)
+      send(commands[0]!,'accepted')
+      await first
+      device.online = false
+      vi.advanceTimersByTime(4000)
+      expect(sink.remoteState).toHaveBeenLastCalledWith('c1','unknown')
+      device.online = true
+      vi.advanceTimersByTime(4000)
+      expect(sink.remoteState).toHaveBeenCalledTimes(1)
+      expect(commands).toHaveLength(1)
+      send(commands[0]!,'touched')
+      expect(sink.remoteState).toHaveBeenLastCalledWith('c1','online')
+      send(commands[0]!,'finished','完成')
+      expect(sink.finished).toHaveBeenCalledTimes(1)
+    } finally {
+      runner.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('按群版本路由，续推和插话独立编号，位置编辑不改变本轮去向',async () => {
     const {commands,runner,call,sink,send} = setup()
     const first = runner.run(call,sink)
@@ -149,6 +174,21 @@ it('续推重新绑定审批，叫停即关闭命令把关',async () => {
 describe('工作节点材料的投递范围', () => {
   const file = {id:'a',name:'原件.txt',kind:'file' as const,bytes:1}
   const input = {...file,data:'YQ==',sha256:'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb'}
+  it('普通点名准备材料时设备离线或更换，拒绝派发且不留监听', async () => {
+    const workforceInputs = vi.fn(async () => [input])
+    const {runner,device,commands,call,sink,listeners} = setup(false,{workforceInputs})
+    const first = runner.run({...call,inputAttachments:[file]},sink)
+    device.online = false
+    await expect(first).rejects.toThrow('离线')
+    expect(workforceInputs).toHaveBeenCalledOnce()
+    device.online = true
+    device.deviceId = 'other'
+    await expect(runner.run(call,sink)).rejects.toThrow('更换')
+    expect(commands).toHaveLength(0)
+    expect(listeners.size).toBe(0)
+    runner.dispose()
+  })
+
   it('只随首次投递和本次补充发送材料，续推不重复，只有最终回执带回交付', async () => {
     const workforceInputs = vi.fn(async () => [input])
     const {runner,commands,call,sink,send,listeners} = setup(true,{workforceInputs})
