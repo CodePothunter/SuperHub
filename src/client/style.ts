@@ -274,6 +274,8 @@ export const CSS = `
 /* 第一次打开：接口人的开场白 */
 .wr-setup { align-items:center; justify-content:center; overflow:auto; }
 .wr-setup-in { width:min(560px,100%); padding:32px 24px; display:flex; flex-direction:column; gap:14px; }
+.wr-setup .wr-node-form, .wr-setup .wr-node-form label { display:grid; gap:10px; min-width:0; }
+.wr-setup-in { overflow-wrap:anywhere; max-height:100%; }
 .wr-setup .who { display:flex; align-items:center; gap:10px; }
 .wr-avatar { width:32px; height:32px; border-radius:50%; background:var(--ink); color:var(--on-ink); display:inline-flex; align-items:center; justify-content:center; font-size:14px; font-weight:600; }
 .wr-setup .wr-msg p { margin:0 0 10px; }

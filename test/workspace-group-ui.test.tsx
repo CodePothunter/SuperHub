@@ -149,6 +149,22 @@ describe('群聊对话', () => {
       compact={false} back={vi.fn()} openDelegation={vi.fn()} changed={async () => {}} target={vi.fn()} newOrder={vi.fn()} {...props}/>
     </OwnerActions.Provider></api.V2Client.Provider>)
 
+  it('keeps distributed discussion separate from the sole order and shows uncertainty until stop is acknowledged', () => {
+    const remote = member({id:'node',name:'分析师',speakerId:id('n'),location:{deviceId:'n',directory:'/srv'},deviceName:'工作电脑',online:false,status:'unknown'})
+    const snapshot = {...sessionView,group:{hasRemote:true,members:[liaison,remote],approvals:[]}}
+    mockReads({[sessionPath]:snapshot})
+    const html = render()
+    expect(html).toContain('工作电脑 · 离线')
+    expect(html).toContain('不确定是否做完')
+    expect(html).toContain('aria-label="停止分析师"')
+    expect(html).toContain('value="" selected="">会话讨论')
+    expect(render({origin:order.id})).toContain('value="d" selected="">核对开通的端点')
+    remote.status = 'stopping'
+    expect(render()).toContain('尚未确认停止')
+    const malformed = {...snapshot,group:{members:[{...remote,location:{deviceId:'n'}}],approvals:[]}}
+    expect(isSessionView(malformed,sessionPath)).toBe(false)
+  })
+
   it('anchors a question outside the order and offers only the answers for the current conversation', () => {
     const question = '哪位同事有最终签字权？'
     const source = {...lines[2]!, text:question, mentions:undefined, workOrderId:undefined}

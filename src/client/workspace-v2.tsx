@@ -879,12 +879,13 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
   const [session,setSession] = useState('')
   const [planFirst,setPlanFirst] = useState(false)
   const roster = useV2Read(pickingStaff ? staffPath(view.workspace.id) : undefined,isStaffView)
-  const assigned = staff ?? roster.data?.members.find(m => m.id === pickedId)
+  const candidates = roster.data?.members.filter(member=>!member.location) ?? []
+  const assigned = staff ?? candidates.find(m => m.id === pickedId)
   const available = view.sessions.filter(s => !s.closed && (!assigned || s.executor === 'dsh'))
   const existing = available.find(s => s.id === inSession)
   const target = inSession || session
   const canPlan = !assigned && (!target || available.some(s => s.id === target && s.engine === 'roster'))
-  const blocked = write.busy || !!inSession && !existing || !!pickedId && !assigned || planFirst && !canPlan
+  const blocked = write.busy || !!assigned?.location || !!inSession && !existing || !!pickedId && !assigned || planFirst && !canPlan
   return <V2Dialog title="新建工单" meta={existing?.title ?? view.workspace.name} close={close}><form onSubmit={async event => {
     const data = values(event)
     if (blocked) return
@@ -904,8 +905,8 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
     <label>负责人<input key={assigned?.id ?? 'free'} name="owner" defaultValue={assigned?.name} readOnly={!!assigned} maxLength={160} placeholder="接口人"/></label>
     {!staff && (!existing || existing.executor === 'dsh') && <details className="v2-settings-fold" onToggle={e=>{if (e.currentTarget.open) setPickingStaff(true)}}>
       <summary>从本区幕僚中选择</summary><Issue text={roster.error} retry={roster.refresh}/>
-      {roster.data && (roster.data.members.length ? <label>指派幕僚<select value={pickedId} onChange={e=>setPickedId(e.target.value)}>
-        <option value="">自行填写负责人</option>{roster.data.members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
+      {roster.data && (candidates.length ? <label>指派幕僚<select value={pickedId} onChange={e=>setPickedId(e.target.value)}>
+        <option value="">自行填写负责人</option>{candidates.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
         : <p>可在工作区的「幕僚」页邀请一位幕僚。</p>)}</details>}
     {(canPlan || planFirst) && <fieldset>
       <label className="v2-check"><input type="checkbox" checked={planFirst} onChange={e=>setPlanFirst(e.target.checked)}/>先看分工，确认后再派发</label>

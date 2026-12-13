@@ -38,7 +38,7 @@ type Executor = NonNullable<StaffMemberView['executor']>
 const EXECUTORS: Record<Executor,string> = {dsh:'DSH', codex:'Codex', 'claude-code':'Claude Code', remote:'远程'}
 
 export function expectedRun(member: StaffMemberView) {
-  return {executor:member.executor ?? 'dsh',model:member.model ?? '',reasoningEffort:member.reasoningEffort ?? ''}
+  return {executor:member.executor ?? 'dsh',model:member.model ?? '',reasoningEffort:member.reasoningEffort ?? '',...member.location && {location:member.location}}
 }
 
 export function runLabel(member: Pick<StaffMemberView,'unknownExecutor'|'executor'|'model'|'reasoningEffort'|'effectiveModel'|'effectiveReasoningEffort'>) {
@@ -51,9 +51,11 @@ export function runLabel(member: Pick<StaffMemberView,'unknownExecutor'|'executo
 }
 
 /** Compare against the opening snapshot, not a later roster poll. Never send hidden DSH fields. */
-export function executionPatch(saved:StaffMemberView | undefined, executor:Executor, run:ModelValue) {
+export function executionPatch(saved:StaffMemberView | undefined, executor:Executor, run:ModelValue, location:StaffMemberView['location'] | null = saved?.location) {
+  const next = executor === 'dsh' ? location : undefined
   const changedModel = run.model !== (saved?.model ?? '')
   return {
+    ...((next?.deviceId !== saved?.location?.deviceId || next?.directory !== saved?.location?.directory) && {location:next ?? null}),
     ...(executor !== (saved?.executor ?? 'dsh') && {executor}),
     ...(executor === 'dsh' && changedModel && {model:run.model}),
     ...(executor === 'dsh' && run.model && (changedModel || run.effort !== (saved?.reasoningEffort ?? '')) && {reasoningEffort:run.effort}),
@@ -228,8 +230,9 @@ export function StaffBoard(props:Props) {
       <button className="v2-link" onClick={()=>choose()}><V2Icon name="back"/>返回名册</button>
       {member ? <>
         <header className="v2-section-head"><div className="v2-staff-identity"><ChatAvatar portrait={member.portrait ?? defaultStaffPortrait(member.id)}/><div><small>{member.homeWorkspaceId ? label(member.homeWorkspaceId)+'专属' : '全局幕僚'}</small><h2>{member.name}</h2></div></div>
-          {assign && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
+          {assign && !member.location && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
         <p className="v2-staff-brief">{member.brief}</p>
+        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {member.online ? '在线' : '离线'} · <code>{member.location.directory}</code></p>}
         <p className="v2-quiet">{runLabel(member)}{member.modelSource && ' · 来源：'+member.modelSource}
           {member.modelNote && <small>{member.modelNote}</small>}</p>
         {!readOnly && member.unknownExecutor === undefined && (!member.homeWorkspaceId || member.homeWorkspaceId === workspaceId) &&
@@ -266,7 +269,7 @@ export function StaffBoard(props:Props) {
         <button className="v2-button" onClick={()=>open('create')}><V2Icon name="plus"/>{workspace ? '创建专属幕僚' : '创建全局幕僚'}</button></div>}</div>
       {readOnly && <p className="v2-quiet">{ARCHIVED_NOTE}</p>}
       <div className="v2-card">{view.members.map(m=><button key={m.id} className="v2-row" aria-label={m.name} onClick={()=>choose(m.id)}>
-        <span className="v2-row-title"><span className="v2-staff-identity"><ChatAvatar portrait={m.portrait ?? defaultStaffPortrait(m.id)}/><strong>{m.name}</strong></span><V2Icon name="next"/></span>
+        <span className="v2-row-title"><span className="v2-staff-identity"><ChatAvatar portrait={m.portrait ?? defaultStaffPortrait(m.id)}/><strong>{m.name}</strong>{m.location && <small>{m.deviceName ?? '工作节点'}{!m.online && ' · 离线'}</small>}</span><V2Icon name="next"/></span>
         <small>{m.homeWorkspaceId ? label(m.homeWorkspaceId)+'专属' : '全局幕僚'}{m.brief && ' · '+m.brief.split('\n')[0]}</small></button>)}
         {!view.members.length && <p className="v2-quiet">{workspace ? '这个工作区还没有幕僚。' : '尚未建立幕僚名册。'}</p>}</div>
       {!workspace && showShared(sharedMemories)}
@@ -457,12 +460,17 @@ export function StaffForm(props:FormProps) {
   const [executor,setExecutor] = useState<Executor>(editing?.executor ?? 'dsh')
   const saved = {model:editing?.model ?? '',effort:editing?.reasoningEffort ?? ''}
   const [run,setRun] = useState(saved)
-  const settings = executionPatch(editing,executor,run)
+  const [deviceId,setDeviceId] = useState(editing?.location?.deviceId ?? '')
+  const [directory,setDirectory] = useState(editing?.location?.directory ?? '')
+  const location = deviceId && executor === 'dsh' ? {deviceId,directory:directory.trim()} : null
+  const invalidLocation = !!location && (!location.directory || deviceId !== view.device?.deviceId)
+  const settings = executionPatch(editing,executor,run,location)
   const globalRun = action === 'create' ? !workspace : !editing?.homeWorkspaceId
   const canSaveRun = editing && editing.unknownExecutor === undefined && editing.id === member?.id && editing.homeWorkspaceId === member.homeWorkspaceId
     && editing.native === member.native && (globalRun || editing.homeWorkspaceId === workspaceId) && Object.keys(settings).length > 0
   const submit = (event:FormEvent<HTMLFormElement>) => {
     const data = formData(event)
+    if (invalidLocation) return
     const identity = shared ? {audience:'shared'} : {staffId:member?.id}
     if (action === 'execution') {
       if (!canSaveRun) return
@@ -509,6 +517,18 @@ export function StaffForm(props:FormProps) {
           if (isStaffMemberExecutor(value) || (editing?.native && value === 'remote')) setExecutor(value)
         }}>
           {Object.entries(EXECUTORS).map(([id,name])=>(id !== 'remote' || editing?.native) && <option key={id} value={id}>{name}</option>)}</select></label>
+        {!globalRun && executor === 'dsh' && (view.device || deviceId) && <>
+          <label>所在设备<select value={deviceId} disabled={busy} onChange={event=>setDeviceId(event.target.value)}>
+            <option value="">中心本机</option>
+            {view.device && <option value={view.device.deviceId}>{view.device.name}{!view.device.online && ' · 离线'}</option>}
+            {deviceId && deviceId !== view.device?.deviceId && <option value={deviceId} disabled>设备已移除</option>}
+          </select></label>
+          {deviceId && <>
+            <label>设备上的项目目录<input required value={directory} onChange={event=>setDirectory(event.target.value)}
+              disabled={busy} spellCheck={false} placeholder="填写这台设备上的完整路径"/></label>
+            <p className="v2-quiet">这位幕僚只参与无工单群聊，以设备上的账号读写文件、执行命令。群里显示发言和进度。</p>
+          </>}
+        </>}
         {executor === 'dsh' ? <ModelPicker layout="form" label="基础模型（Base Model）" effortLabel="思考深度" follow={FOLLOW_LIAISON}
           savedValue={saved} value={run} onChange={setRun} disabled={busy}/>
           : <p className="v2-quiet">模型和思考深度以{executor === 'remote' ? '远程工作端' : EXECUTORS[executor]}的配置为准，不使用这里的 DSH 模型设置。</p>}
@@ -556,7 +576,7 @@ export function StaffForm(props:FormProps) {
           <p>重置后，原始工单、你的个人资料和人物档案仍可查看。</p></> : !reset.error && <p role="status">正在核对影响范围…</p>}</>}
       <Issue text={error}/>
       {action === 'reset' && error && <button type="button" className="v2-link" onClick={()=>void reset.refresh()}>重新核对影响范围</button>}
-      <button className="v2-button primary" disabled={busy || (action === 'execution' && !canSaveRun) || (action === 'reset' && !impact) || (action === 'share' && !shareReady)}>{submitLabel}</button>
+      <button className="v2-button primary" disabled={busy || invalidLocation || (action === 'execution' && !canSaveRun) || (action === 'reset' && !impact) || (action === 'share' && !shareReady)}>{submitLabel}</button>
     </form>
   </V2Dialog>
 }

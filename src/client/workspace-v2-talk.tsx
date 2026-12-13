@@ -147,7 +147,9 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const prefix = useId()
   const jobs = view.orders.filter(j => j.sessionId === session.id)
   const hadOrigin = origin ? view.orders.find(j => j.id === origin) : undefined
-  const job = origin ? jobs.find(j => j.id === origin) : jobs.length === 1 ? jobs[0] : undefined
+  const group = session.engine === 'roster' ? result?.group : undefined
+  const distributed = group?.hasRemote
+  const job = origin ? jobs.find(j => j.id === origin) : jobs.length === 1 && !distributed ? jobs[0] : undefined
   const readOnlySource = historical || !!origin && !job
   const inputTarget = {workspaceId:session.workspaceId, sessionId:session.id}
   const composerTarget = session.engine === 'roster' ? {...inputTarget, workOrderId:job?.id} : undefined
@@ -155,10 +157,19 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const sessionDraft = 'superhub-v2:draft:' + scope + ':' + session.workspaceId + ':' + session.id
   const draftKey = sessionDraft + ':' + (job?.id ?? 'discussion')
   const usesPreviousDraft = job?.id === session.legacyMessageOrder?.id
-  const [draft, setDraft] = useState(() => {
+  const readDraft = () => {
     try { return sessionStorage.getItem(draftKey) ?? (usesPreviousDraft && sessionStorage.getItem(sessionDraft) || '') }
     catch { return '' }
-  })
+  }
+  // The roster arrives after the workspace index and can change the default destination.
+  const [draft, setDraft] = useState(readDraft)
+  const activeDraft = useRef(draftKey)
+  useLayoutEffect(() => {
+    if (activeDraft.current !== draftKey) {
+      activeDraft.current = draftKey
+      setDraft(readDraft())
+    }
+  }, [draftKey])
   const latestDraft = useRef(draft)
   latestDraft.current = draft
   const [revision, setRevision] = useState<{message: SessionLine; traceId: string}>()
@@ -181,7 +192,6 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const displayedMessages = original && !messages.some(message => message.id === original.id)
     ? [...messages, original].sort((a, b) => a.at.localeCompare(b.at)) : messages
   // A group on the group engine: members, their status, the @ menu and mention chips.
-  const group = session.engine === 'roster' ? result?.group : undefined
   const mention = useMentionMenu(group && !closed && !readOnlySource && !archived ? group.members : undefined, draft, edit)
   const replyDestination = result && JSON.stringify([draftKey, result.traceId])
   const reply = useMessageReplyDraft(draftKey, replyDestination, mention.field)
@@ -306,7 +316,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
       ...(result.activeTraceId && {expectedTraceId:result.activeTraceId}), ...(sentReply && {replySource:sentReply.source}),
       ...(files.ready.length > 0 && {inputAttachments:files.ready.map(row => row.id)}) })
     // Keep whatever the owner typed while the words were on their way.
-    if (receipt?.session.id === session.id) {
+    if (receipt?.session.id === session.id && activeDraft.current === draftKey) {
       if (sent && latestDraft.current.startsWith(sent)) edit(latestDraft.current.slice(sent.length).trimStart())
       files.sent()
       reply.sent(sentReply)
@@ -423,10 +433,10 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
         latest={() => { following.current = true; void paged.toLatest() }}/>
     </div>
     {archived && !readOnlySource && <p className="v2-quiet v2-archived-note">{ARCHIVED_NOTE}</p>}
-    {!closed && !readOnlySource && !archived && <div className="v2-compose">{jobs.length > 1 && <label>发言对象<select value={job?.id ?? ''} onChange={event => target(session.id,event.target.value || undefined)}>
+    {!closed && !readOnlySource && !archived && <div className="v2-compose">{(jobs.length > 1 || distributed && jobs.length === 1 && !embedded) && <label>发言对象<select value={job?.id ?? ''} onChange={event => target(session.id,event.target.value || undefined)}>
       <option value="">会话讨论</option>{jobs.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}</select></label>}
     <form onSubmit={event => { event.preventDefault(); void dispatch() }}>
-      {job && jobs.length === 1 && !embedded && <p className="v2-quiet">当前工单 · {job.title}</p>}
+      {job && jobs.length === 1 && !distributed && !embedded && <p className="v2-quiet">当前工单 · {job.title}</p>}
       {working && <p className="v2-working" role="status">对方正在工作，你的话会立即送达</p>}
       {group && result && <GroupStatus path={path} group={group} portraits={result.portraits} now={result.observedAt ?? Date.now()}
         stop={stopMembers} refresh={async () => { await Promise.all([transcript.refresh(), changed()]) }}/>}

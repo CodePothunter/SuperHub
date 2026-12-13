@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, type SetupState } from './api.ts'
 import { CommandApprovals } from './approvals.tsx'
+import { isNodeStatus } from './workforce.tsx'
 import { Setup } from './setup.tsx'
 import { clearV2PrivateCache } from './workspace-v2-api.ts'
 import { WorkspaceV2 } from './workspace-v2.tsx'
@@ -19,6 +20,7 @@ function validBootstrap(value: unknown): value is Bootstrap {
     return !!setup && typeof setup === 'object'
       && 'suggested' in setup && typeof setup.suggested === 'string'
       && 'git' in setup && typeof setup.git === 'boolean'
+      && (!('node' in setup) || isNodeStatus(setup.node))
       && (!('problem' in setup) || typeof setup.problem === 'string')
   }
   if ('needsDesktopSetup' in value) return value.needsDesktopSetup === true

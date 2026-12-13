@@ -86,7 +86,7 @@ function fileRef(value: unknown): value is V2AttachmentRef {
 }
 const GROUP_LINE_KINDS = ['message', 'progress', 'event']
 const GROUP_MEMBER_KINDS = ['dsh', 'codex', 'claude-code']
-const GROUP_STATUSES = ['idle', 'queued', 'speaking', 'working', 'approval', 'missed']
+const GROUP_STATUSES = ['idle', 'queued', 'speaking', 'working', 'approval', 'missed', 'unknown', 'stopping']
 export const GROUP_DELIVERY_OUTCOMES: readonly GroupDeliveryState['outcome'][] = ['started', 'queued', 'steered', 'pending', 'failed']
 function groupDelivery(value: unknown): value is GroupDeliveryState {
   return record(value) && typeof value.memberId === 'string' && GROUP_DELIVERY_OUTCOMES.some(outcome => outcome === value.outcome) && optionalText(value.detail)
@@ -139,11 +139,13 @@ export function isWorkspaceView(value: Scoped, resource: string): value is V2Wor
     && (value.directories === undefined || record(value.directories) && Object.values(value.directories).every(workDirectory))
 }
 /** A roster group's members and what they do, the idle guard's pause (absent when calls flow), and its pending approval cards. */
-export interface GroupState { members: GroupMemberState[]; paused?: GroupPauseState; approvals: V2PendingApproval[] }
+export interface GroupState { hasRemote?: boolean; members: GroupMemberState[]; paused?: GroupPauseState; approvals: V2PendingApproval[] }
 export type SessionLine = V2Message & Partial<Pick<GroupMessage, 'seq' | 'kind' | 'event' | 'mentions' | 'deliveries'>>
 export type SessionView = Omit<V2SessionView, 'messages'> & { messages: SessionLine[]; group?: GroupState }
 function groupMember(value: unknown): value is GroupMemberState {
   return record(value) && strings(value, 'id', 'speakerId', 'name') && typeof value.admin === 'boolean'
+    && (value.location === undefined || record(value.location) && strings(value.location, 'deviceId', 'directory'))
+    && optionalText(value.deviceName) && (value.online === undefined || typeof value.online === 'boolean')
     && GROUP_MEMBER_KINDS.includes(String(value.kind)) && GROUP_STATUSES.includes(String(value.status)) && Number.isSafeInteger(value.queued)
     && optionalText(value.since) && optionalText(value.note) && optionalText(value.workOrderId) && optionalText(value.duty)
     && (value.tool === undefined || record(value.tool) && strings(value.tool, 'name', 'at') && optionalText(value.tool.detail))
@@ -153,7 +155,7 @@ function groupPause(value: unknown): value is GroupPauseState {
   return record(value) && strings(value, 'reason', 'since') && Number.isSafeInteger(value.parked) && optionalText(value.messageId)
 }
 function groupState(value: unknown, workspace: string, sessionId: string): value is GroupState {
-  return record(value) && Array.isArray(value.members) && value.members.every(groupMember) && (value.paused === undefined || groupPause(value.paused))
+  return record(value) && (value.hasRemote === undefined || typeof value.hasRemote === 'boolean') && Array.isArray(value.members) && value.members.every(groupMember) && (value.paused === undefined || groupPause(value.paused))
     && Array.isArray(value.approvals) && value.approvals.every(row => pendingApproval(row, workspace) && row.sessionId === sessionId)
 }
 export function isSessionView(value: Scoped, resource: string): value is SessionView {

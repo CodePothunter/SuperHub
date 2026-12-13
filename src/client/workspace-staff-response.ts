@@ -67,7 +67,10 @@ export function isStaffView(v:unknown,resource:string): v is StaffView {
   const workspaceId = typeof v.workspaceId === 'string' ? v.workspaceId : undefined
   const sharedOnly = resource === staffPath(workspaceId,true)
   return (sharedOnly || resource === staffPath(workspaceId))
+    && (v.device === undefined || row(v.device) && fields(v.device,'deviceId','name') && typeof v.device.online === 'boolean')
     && items(v.members,x=>row(x) && fields(x,'id','name','brief') && optional(x.homeWorkspaceId)
+      && (x.location === undefined || fields(x.location,'deviceId','directory'))
+      && optional(x.deviceName) && (x.online === undefined || typeof x.online === 'boolean')
       && (x.native === undefined || typeof x.native === 'boolean')
       && (x.executor === undefined ? optional(x.unknownExecutor) : x.unknownExecutor === undefined
         && (isStaffMemberExecutor(x.executor) || (x.native === true && x.executor === 'remote')))

@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type RefObject } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { isMessageReply, type MessageReply } from '../core/message-reply.ts'
 import { V2Icon } from './workspace-v2-elements.tsx'
 
@@ -23,6 +23,14 @@ export function useMessageReplyDraft(draftKey: string, destination: string | und
   const key = draftKey + ':reply-source'
   const [selection, setSelection] = useState(() => readSelection(key))
   const current = useRef(selection)
+  // A roster update can switch the composer between an order and general discussion.
+  const activeKey = useRef(key)
+  useLayoutEffect(() => {
+    if (activeKey.current !== key) {
+      activeKey.current = key
+      update(readSelection(key))
+    }
+  }, [key])
   function update(next: Selection | undefined) {
     current.current = next
     setSelection(next)

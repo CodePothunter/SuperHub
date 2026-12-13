@@ -1,9 +1,11 @@
 /** Choose local storage once before opening the business workspace. */
 import { useState } from 'react'
 import { api, type SetupState } from './api.ts'
+import { NodeSetup } from './workforce.tsx'
 import { CSS } from './style.ts'
 
 export function Setup({ state, refresh }: { state: SetupState; refresh: () => Promise<void> }) {
+  const [joining, setJoining] = useState(false)
   const [dir, setDir] = useState(state.setup.suggested)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
@@ -15,6 +17,7 @@ export function Setup({ state, refresh }: { state: SetupState; refresh: () => Pr
     <div className="wr wr-setup">
       <style>{CSS}</style>
       <div className="wr-setup-in">
+        {state.setup.node || joining ? <NodeSetup node={state.setup.node} refresh={refresh} back={()=>setJoining(false)}/> : <>
         <h1>启用 SuperHub</h1>
         <div className="wr-msg liaison">
           <p>选择这台电脑上存放工作资料的文件夹。工作区、会话、工单和交付物会保存在这里。</p>
@@ -26,6 +29,8 @@ export function Setup({ state, refresh }: { state: SetupState; refresh: () => Pr
         </form>
         {error && <div className="wr-err">{error}</div>}
         <div className="hint">可以选择新文件夹，也可以使用已有的第二大脑。{state.setup.git ? '' : '安装 Git 后可为资料保留版本历史。'}</div>
+        <button type="button" className="quiet" disabled={busy} onClick={()=>setJoining(true)}>作为工作节点加入</button>
+        </>}
       </div>
     </div>
   )

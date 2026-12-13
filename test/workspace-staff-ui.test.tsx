@@ -221,3 +221,25 @@ it('每条规则单独开启观察，以适用任务和实际使用分别显示�
     '未知 8','重复纠正率 0/2','错误套用率 0/2','停止并清除观察','永久清除','逐单核对成果与反馈','列出了报价日期','复杂','再次纠正']) expect(html).toContain(text)
   expect(isStaffView({...local,memories:[{...local.memories[0]!,observation:{...observation,tasks:[{}]}}]},staffPath(space.id))).toBe(false)
 })
+
+it('keeps location separate from the executor and scopes device choices to workspace DSH members',()=>{
+  const device = {deviceId:'node1',name:'工作电脑',online:false}
+  const location = {deviceId:device.deviceId,directory:'D:\\projects\\team'}
+  const own = {...member,homeWorkspaceId:space.id,location,deviceName:device.name,online:false}
+  const data:StaffView = {...local,device,members:[own]}
+  const run = {model:'',effort:''}
+  expect(executionPatch(undefined,'dsh',run,location)).toEqual({location})
+  expect(executionPatch(own,'dsh',run,location)).toEqual({})
+  expect(executionPatch(own,'dsh',run,null)).toEqual({location:null})
+  expect(executionPatch(own,'codex',run)).toEqual({executor:'codex',location:null})
+  expect(expectedRun(own)).toMatchObject({location,executor:'dsh'})
+  expect(isStaffView({...data,device:{...device,online:'offline'}},staffPath(space.id))).toBe(false)
+  expect(card(data,view)).not.toContain('交给这位幕僚')
+  const form = (who?:StaffMemberView) => renderToStaticMarkup(
+    <StaffForm operation={{action:who?'execution':'create'}} member={who} view={data} spaces={[space]} workspace={view}
+      path={staffPath(space.id)} busy={false} close={()=>{}} save={async()=>true}/>)
+  expect(form()).toContain('工作电脑 · 离线')
+  expect(form(own)).toContain(location.directory)
+  expect(form(member)).not.toContain('所在设备')
+  expect(form({...member,homeWorkspaceId:space.id,executor:'codex'})).not.toContain('所在设备')
+})
