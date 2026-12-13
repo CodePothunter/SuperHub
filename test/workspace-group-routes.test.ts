@@ -216,7 +216,65 @@ describe('工作节点专属幕僚', () => {
     expect(roster()?.kind).toBe('codex')
   })
 
-  it('群里唯一一张工单不会自动接走普通对话，工单与计划均排除节点幕僚', async () => {
+  it('显式工单只派给支持工单的在线节点，审批卡留在原工单，普通消息仍不自动归单', async () => {
+    const remote = new FakeRunner()
+    const device: WorkforceDevice = {deviceId:'laptop',name:'开发电脑',orders:true,online:false}
+    const f = fixture({remote,device:() => device})
+    const ws = await f.workspace()
+    const created = await f.call<StaffView>('/'+ws.id+'/staff',{requestId:f.id(),action:'create',name:'后端',brief:'查订单',location})
+    const member = created.data.members.find(m => m.name === '后端')!
+    const staffId = member.id
+    const order = () => f.call<{order:V2Delegation}>('/'+ws.id+'/orders',
+      {requestId:f.id(),title:'检查订单',promise:'交付排查报告',staffId,permission:'ask'})
+    expect((await order()).status).toBe(409)
+    expect(f.store().view(ws.id).orders).toHaveLength(0)
+    device.online = true
+    const result = await order()
+    expect(result.status).toBe(200)
+    const job = result.data.order
+    expect(job).toMatchObject({staffId,permission:'ask'})
+    const session = f.store().session(ws.id,job.sessionId)
+    await vi.waitFor(() => expect(remote.count(staffId)).toBe(1))
+    const run = remote.last(staffId).call
+    expect(run).toMatchObject({workOrderId:job.id,member:{id:staffId,location,online:true,orders:true}})
+    expect(f.dsh.count(staffId)).toBe(0)
+    expect(orderPlanContext(job,session,f.store().view(ws.id),f.host()).members.find(m => m.id === staffId)).toMatchObject({available:true})
+    const state = (await f.view(session)).data.group
+    expect(state.members.find(m => m.id === staffId)).toMatchObject({location,orders:true,online:true})
+    const pending: V2PendingApproval = {id:'a-node',workspaceId:ws.id,sessionId:session.id,workOrderId:job.id,turnId:run.callId,tool:'dsh',
+      memberId:staffId,deviceId:device.deviceId,deviceName:device.name,command:'npm test',cwd:location.directory,reason:'测试',
+      requestedAt:new Date().toISOString(),expiresAt:new Date(Date.now()+60_000).toISOString()}
+    f.pending.push(pending,{...pending,id:'a-stale',traceId:'old-trace'},{...pending,id:'a-discussion',workOrderId:null})
+    expect((await f.view(session)).data.group.approvals).toEqual([pending])
+    const path = '/'+ws.id+'/sessions/'+session.id+'/approvals/'
+    expect((await f.call(path+'a-stale',{requestId:f.id(),allow:true})).status).toBe(409)
+    expect((await f.call(path+'a-discussion',{requestId:f.id(),allow:true})).status).toBe(409)
+    expect((await f.call(path+'a-node',{requestId:f.id(),allow:true})).status).toBe(200)
+    expect(f.answered.map(a => a.id)).toEqual(['a-node'])
+    expect((await f.say(session,'@研究员 查一下公开资料')).status).toBe(200)
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    expect(f.dsh.last('researcher').call.workOrderId).toBeUndefined()
+  })
+
+  it('接口人点名新节点时保留原话与授权档位，能力降级立即停止新派单', async () => {
+    const remote = new FakeRunner()
+    const device: WorkforceDevice = {deviceId:'laptop',name:'开发电脑',orders:true,online:true}
+    const f = fixture({remote,device:() => device})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const staffId = f.staff().apply(ws.id,{requestId:f.id(),action:'create',name:'后端',brief:'查订单',location}).members.find(m => m.name === '后端')!.id
+    const task = {title:'核对',promise:'排查报告'}
+    const original = '检查订单列表，只读，不要修改。'
+    const {delegation} = f.route().assign('handoff',original,undefined,ws.id,session.id,task,staffId,'ask')
+    await vi.waitFor(() => expect(remote.count(staffId)).toBe(1))
+    expect(remote.last(staffId).call.workOrderId).toBe(delegation.id)
+    expect(remote.last(staffId).call.prompt).toContain(original)
+    expect(f.order(ws,delegation.id).permission).toBe('read-only')
+    device.orders = false
+    expect(() => f.route().assign('rejected',original,undefined,ws.id,session.id,task,staffId)).toThrow('无工单')
+    expect(f.store().view(ws.id).orders).toHaveLength(1)
+  })
+
+  it('群里唯一一张工单不会自动接走普通对话，工单与计划均排除旧版节点幕僚', async () => {
     const remote = new FakeRunner()
     const f = fixture({remote, judge:'complete', device:() => ({deviceId:'laptop', name:'开发电脑', online:true})})
     const ws = await f.workspace(), session = await f.group(ws)
@@ -226,7 +284,7 @@ describe('工作节点专属幕僚', () => {
     expect(() => f.route().assign('refused','核对',undefined,ws.id,session.id,task,staffId)).toThrow('无工单')
     const {delegation} = f.route().assign('accepted','核对',undefined,ws.id,session.id,task,'researcher')
     await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
-    expect(orderPlanContext(delegation,session,f.store().view(ws.id),f.host()).members.map(m => m.id)).not.toContain(staffId)
+    expect(orderPlanContext(delegation,session,f.store().view(ws.id),f.host()).members.filter(m => m.available).map(m => m.id)).not.toContain(staffId)
     const current = f.store().session(ws.id,session.id)
     expect(f.store().target(current,undefined)).toBe(delegation.id)
     expect(f.store().target(current,delegation.id,true)).toBe(delegation.id)
@@ -5421,4 +5479,44 @@ it('主人明确暂缓时关闭待回应并暂停工单，不派发下一轮',as
   await vi.waitFor(()=>expect(f.store().delegation(ws.id,delegation.id)).toMatchObject({paused:true,status:'waiting'}))
   expect(f.store().ownerActions(session.id)).toHaveLength(0)
   expect(f.dsh.count('liaison')).toBe(1)
+})
+
+it('工作节点的分工分析断线后只接回原调用，一次扣额，原回执推动汇总', async () => {
+  const remote = new FakeRunner()
+  const device = {deviceId:'office',name:'办公电脑',online:true,orders:true}
+  const f = fixture({remote,device:()=>device,coordinate:async()=>({kind:'none'})})
+  const ws = await f.workspace(), session = await f.group(ws)
+  const location = {deviceId:device.deviceId,directory:'/work/analysis'}
+  const staff = f.staff().apply(ws.id,{action:'create',requestId:f.id(),name:'后台分析员',brief:'分析订单',location})
+  const member = staff.members.find(m=>m.name==='后台分析员')!.id
+  const created = await f.call<{order:V2Delegation}>('/'+ws.id+'/orders',{
+    sessionId:session.id,requestId:f.id(),title:'评估订单',promise:'报告订单问题',planFirst:true})
+  const path = '/'+ws.id+'/orders/'+created.data.order.id+'/plan'
+  const read = async () => (await f.call<{plan:import('../src/core/workspace-plan.ts').PlanContext}>(path)).data.plan
+  const {input} = await read()
+  const {draftPlan} = await import('../src/core/workspace-plan.ts')
+  const options = {mode:'balanced' as const,reviews:0,risk:false,slots:1,stable:false,stopPerformance:false}
+  const directions = ['技术']
+  const proposal = draftPlan(input,directions,options,false)
+  proposal.steps[0]!.preferred = member
+  proposal.steps.at(-1)!.preferred = 'liaison'
+  const start = {action:'start',requestId:f.id(),input,expectedVersion:0,directions,options,performance:false,proposal}
+  expect((await f.call(path,start)).status).toBe(200)
+  await vi.waitFor(()=>expect(remote.calls).toHaveLength(1))
+  const {call,sink} = remote.last(member)
+  expect(call.member.location).toEqual(location)
+  expect(call.planKey).toBeTruthy()
+  device.online=false
+  sink.remoteState!(call.callId,'unknown')
+  remote.alive.add(call.callId)
+  f.restart()
+  await vi.waitFor(async()=>expect((await read()).run?.steps[0]?.state).toBe('unknown'))
+  expect(remote.reattached).toEqual([call.callId])
+  expect((await read()).run?.reserved.turns).toBe(1)
+  device.online=true
+  remote.answer(member,'发现订单服务逐行查询，多出 38 次请求。')
+  await vi.waitFor(()=>expect(f.dsh.count('liaison')).toBe(1))
+  expect(f.dsh.last('liaison').call.prompt).toContain('多出 38 次请求')
+  expect(remote.calls).toHaveLength(1)
+  expect((await read()).run?.used.turns).toBe(1)
 })

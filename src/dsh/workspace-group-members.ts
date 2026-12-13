@@ -246,7 +246,7 @@ export function groupRoster(input: {
     const model = kind === 'dsh' ? teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison : undefined
     const duty = context?.duty ?? membership.duty
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
-      ...member.location && {location:member.location, online:member.online ?? false, ...member.deviceName && {deviceName:member.deviceName}},
+      ...member.location && {location:member.location, online:member.online ?? false, orders:member.orders === true, ...member.deviceName && {deviceName:member.deviceName}},
       ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())
   }

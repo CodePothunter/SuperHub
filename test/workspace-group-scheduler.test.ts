@@ -767,3 +767,76 @@ describe('workspace node dispatch', () => {
     expect(restored.batches).toEqual([])
   })
 })
+
+describe('工作节点工单与分工回执', () => {
+  const location = {deviceId:'office',directory:'/src'}
+  const engineer = {id:'eng',name:'工程师',online:true,orders:true,location}
+  const attempt = {member:'eng',order:'order',version:1,step:'analysis',attempt:1,input:'v1',kind:'work' as const,reserve:{turns:1}}
+  const current = {member:'eng',input:'v1',authorized:true,available:true,guarantees:['turns'] as const}
+  function plan() {
+    const f = setup([engineer])
+    f.sched.replayPlan({type:'revise',limit:{order:'order',version:1,slots:1,hard:{turns:1},reason:'技术分析'}})
+    expect(f.sched.replayPlan({type:'reserve',row:attempt,current}).status).toBe('reserved')
+    const key = f.sched.planBook().receipts[0]!.key
+    const event = {type:'dispatch' as const,key,current,triggerSeq:1,note:'核对技术依据'}
+    return {...f,key,event}
+  }
+
+  it('显式工单仅送入同一工单，停单后保留原设备等待停止回执', () => {
+    const {sched} = setup([engineer])
+    const order = startOf(sched.ownerSaid({text:'@工程师 分析',workOrderId:'order'}).effects,'eng')
+    expect(order).toMatchObject({workOrderId:'order',location})
+    expect(sched.ownerSaid({text:'@工程师 补充',workOrderId:'order',steer:true}).effects).toMatchObject([{type:'steer',callId:order.callId}])
+    expect(sched.ownerSaid({text:'@工程师 另一个问题',steer:true}).effects).toEqual([])
+    expect(sched.stopOrder('order')[0]).toMatchObject({type:'cancel',location,deliveryId:order.deliveryId})
+    expect(sched.activity()[0]).toMatchObject({status:'stopping',queued:1})
+    expect(startOf(sched.finished(order.callId,{status:'cancelled'}),'eng').workOrderId).toBeUndefined()
+  })
+
+  it('分工预留后下线、旧节点和中心项目加测均不派发', () => {
+    const {sched,event} = plan()
+    sched.setMembers([{...engineer,online:false}])
+    expect(sched.replayPlan(event)).toEqual({status:'blocked',effects:[]})
+    for (const member of [{...engineer,orders:false},{...engineer,online:false}]) {
+      sched.setMembers([member])
+      expect(sched.replayPlan({type:'reserve',row:{...attempt,step:'other'},current}).status).toBe('blocked')
+    }
+    sched.setMembers([engineer])
+    expect(sched.replayPlan({type:'reserve',row:{...attempt,step:'perf',performance:true},current}).status).toBe('blocked')
+  })
+
+  it('重启断线的分析保留占用，原回执归账只结算一次', () => {
+    const {sched,event,ledger,advance} = plan()
+    const start = startOf(sched.replayPlan(event).effects,'eng')
+    sched.setMembers([{...engineer,online:false}])
+    advance(GROUP_LIMITS.replyTimeoutMs*2)
+    expect(sched.tick()).toEqual([])
+    expect(sched.nextDeadline()).toBeUndefined()
+    const restored = new GroupScheduler({members:[engineer],say:ledger,state:sched.snapshot()})
+    expect(restored.restart([])).toEqual([])
+    expect(restored.replayPlan(event)).toEqual({status:'unknown',effects:[]})
+    expect(restored.planBook().receipts[0]).toMatchObject({remote:true,state:'unknown',reserve:{turns:1}})
+    restored.finished(start.callId,{text:'依据日志，最长等待时间为 45 秒。',planUsage:{calls:3,tools:2,actions:1}})
+    restored.finished(start.callId,{text:'重复回执',toolCalls:7})
+    expect(restored.planBook().receipts[0]).toMatchObject({state:'settled',actual:{turns:1,calls:3,tools:2},actions:1,result:'1'})
+    expect(ledger.lines).toHaveLength(1)
+    expect(ledger.lines[0]).toMatchObject({workOrderId:'order',memberCompleted:true,planKey:event.key})
+  })
+
+  it.each(['撤权','停止','停单'])('%s后重启仍然叫停，迟到发言无效，收到停止回执才结算', action => {
+    const {sched,key,event,ledger} = plan()
+    const start = startOf(sched.replayPlan(event).effects,'eng')
+    if (action==='撤权') sched.recoverPlan(sched.calls[0]!,undefined,false,false)
+    else if (action==='停止') sched.replayPlan({type:'stop',key})
+    else sched.stopOrder('order')
+    expect(sched.nextDeadline()).toBeUndefined()
+    const restored = new GroupScheduler({members:[engineer],say:ledger,state:sched.snapshot()})
+    expect(restored.restart([])).toMatchObject([{type:'cancel',location,deliveryId:start.deliveryId}])
+    restored.finished(start.callId,{text:'迟到的结果',toolCalls:10})
+    expect(restored.planBook().receipts[0]).toMatchObject({state:'unknown',stopped:true})
+    restored.finished(start.callId,{status:'cancelled',planUsage:{calls:2,tools:4,actions:1}})
+    expect(restored.planBook().receipts[0]).toMatchObject({state:'settled',actual:{turns:1,calls:2,tools:4},actions:1})
+    expect(ledger.lines.some(l=>l.text.includes('迟到的结果'))).toBe(false)
+    expect(restored.calls).toEqual([])
+  })
+})

@@ -45,6 +45,8 @@ const SOCKET_PATH_LIMIT = 100
 export type GateTool = CodingTool | 'dsh'
 export const gateToolLabel = (tool: GateTool) => tool === 'codex' ? 'Codex' : tool === 'claude-code' ? 'Claude Code' : 'DSH'
 export interface GateTurn {
+  /** A node owns its project directory. Its grant is scoped to one delivery. */
+  workforce?: {deviceId: string; deviceName?: string; live(): boolean}
   workspaceId: string
   /** The coding session, or the group conversation of a group member. */
   sessionId: string
@@ -211,6 +213,15 @@ export class CodingGate {
 
   get approvalMs() { return this.options.approvals.timeoutMinutes * 60_000 }
 
+  /** Verify the same brain, trace and active order used by the command gate before native admission. */
+  orderForExecution(scope: string, turn: Pick<GateTurn, 'workspaceId' | 'sessionId' | 'traceId'> & {orderId: string}) {
+    if (this.disposed || scope !== this.options.scope) throw new Error('第二大脑已切换，工单无法执行')
+    const refusal = this.options.executionRefusal?.(turn)
+    if (refusal) throw new Error(refusal)
+    const order = this.options.order(turn.workspaceId, turn.orderId)
+    return {generation: order.generation, revision: order.revision, permission: codingPermission(order)}
+  }
+
   /** Listen on the private socket. A failure leaves hooks on their local fallback (high risk denied). */
   async start() {
     let dir = this.options.socketDir
@@ -250,10 +261,10 @@ export class CodingGate {
       if (!turn.orderId) return false
       try {
         const order = this.options.order(turn.workspaceId, turn.orderId)
-        if (turn.tool === 'dsh' && order.permission === 'read-only' && order.project === turn.cwd &&
+        if (!turn.workforce && turn.tool === 'dsh' && order.permission === 'read-only' && order.project === turn.cwd &&
             (opening || projectWrite === order.projectWrite)) projectWrite = order.projectWrite
         else projectWrite = undefined
-        return entry.restricted ||= restrictedTools(order.permission) || (!!order.project && order.project !== turn.cwd)
+        return entry.restricted ||= restrictedTools(order.permission) || (!turn.workforce && !!order.project && order.project !== turn.cwd)
       }
       catch { projectWrite = undefined; return entry.restricted = true }
     }
@@ -296,13 +307,14 @@ export class CodingGate {
     // Remembered before any decision: the tool reports a run only after the hook answered.
     // Asks no run consumes (denied commands, file edits, MCP calls) pile up; the oldest make way.
     entry.asks++
-    if (entry.asked.push({text: spaced(text), body: bodyOf(text)}) > ASKED_LIMIT) entry.asked.shift()
+    // Remote commands never report raw tool records to pair here, so don't retain their payloads in this cache.
+    if (!turn.workforce && entry.asked.push({text: spaced(text), body: bodyOf(text)}) > ASKED_LIMIT) entry.asked.shift()
     // The record keeps a capped copy; whoever decides sees the whole (redacted) command, so nothing hides past a cut.
     // Approval cards need the entire redacted payload. Keep only the name and digest in durable history.
-    const command = external ? toolName + ' ' + createHash('sha256').update(text).digest('hex') : commandText(text)
+    const command = external || turn.workforce ? toolName + ' ' + createHash('sha256').update(text).digest('hex') : commandText(text)
     const shown = redactSecrets(text)
     const hookCwd = str(request.cwd)
-    const cwd = hookCwd && isAbsolute(hookCwd) ? hookCwd : turn.cwd
+    const cwd = hookCwd && (turn.workforce || isAbsolute(hookCwd)) ? hookCwd : turn.cwd
     const toolUseId = str(request.tool_use_id, 200)
     let risk: CodingRisk
     try { risk = classifyToolCall(toolName, input) } catch { risk = {risk: 'high', reason: '无法可靠解析的写法'} }
@@ -327,7 +339,7 @@ export class CodingGate {
       latest?.revision === order?.revision && codingPermission(latest) === tier &&
       latest?.project === order?.project && latest?.projectWrite === order?.projectWrite
     const refuseExecution = (recheck = true) => {
-      if (signal.aborted || entry.controller.signal.aborted || this.turns.get(token) !== entry)
+      if (signal.aborted || entry.controller.signal.aborted || this.turns.get(token) !== entry || turn.workforce?.live() === false)
         return finish('expired', 'gate', '回合已结束，审批已撤回', 'SuperHub：回合已结束，审批已撤回。' + carryOn)
       const reason = this.options.executionRefusal?.(turn)
       if (reason) return finish('rejected', 'gate', reason, 'SuperHub：' + reason + '，本次工具调用没有执行。' + carryOn)
@@ -337,7 +349,7 @@ export class CodingGate {
         try {
           const latest = recheck ? this.options.order(turn.workspaceId, turn.orderId) : order
           const current = codingPermission(latest)
-          if (restrictedTools(current) || latest?.project && latest.project !== turn.cwd) entry.restricted = true
+          if (restrictedTools(current) || !turn.workforce && latest?.project && latest.project !== turn.cwd) entry.restricted = true
           if (entry.restricted) {
             tier = current === 'report-only' ? current : 'read-only'
             const note = tier === 'report-only' ? REPORT_SCOPE : READ_ONLY_SCOPE
@@ -385,7 +397,7 @@ export class CodingGate {
     const approvalMinutes = minutes(this.approvalMs)
     if (remaining <= 0) return finish('expired', 'gate', [fallback, '审批窗口已到期'].filter(Boolean).join('；'), 'SuperHub：这条命令的审批已过期。' + carryOn)
     const id = 'a-' + randomUUID()
-    const live = () => this.turns.get(token) === entry && !this.options.executionRefusal?.(turn) &&
+    const live = () => this.turns.get(token) === entry && turn.workforce?.live() !== false && !this.options.executionRefusal?.(turn) &&
       (!turn.orderId || matches(this.options.order(turn.workspaceId,turn.orderId)))
     let outcome: ApprovalOutcome
     const waiting = (on: boolean) => { try { entry.observer?.approval?.(on) } catch (error) { this.options.logger?.warn('命令把关的等待提示出错：%s', String(error)) } }
@@ -396,6 +408,7 @@ export class CodingGate {
         staff: turn.member ? turn.member.name + (turn.tool === 'dsh' ? '' : '（' + gateToolLabel(turn.tool) + '）') : gateToolLabel(turn.tool), staffId: turn.member?.id ?? turn.tool,
         command: shown, workdir: cwd, mode: 'danger-full-access', reason: risk.reason + (fallback ? '（' + fallback + '）' : ''),
         workspace: {scope: this.options.scope, workspaceId: turn.workspaceId, sessionId: turn.sessionId, ...(turn.orderId && {orderId: turn.orderId}), turnId: turn.turnId, tool: turn.tool,
+          ...turn.workforce && {deviceId:turn.workforce.deviceId, ...turn.workforce.deviceName && {deviceName:turn.workforce.deviceName}},
           ...(turn.traceId && {traceId: turn.traceId}), ...(turn.member && {memberId: turn.member.id})},
       }, AbortSignal.any([signal, entry.controller.signal]), live, id, remaining)
     } catch (error) {
@@ -437,6 +450,7 @@ export class CodingGate {
       if (filter.sessionId !== undefined && bound.sessionId !== filter.sessionId) return []
       if (filter.orderId !== undefined && (bound.orderId ?? null) !== filter.orderId) return []
       return [{id: row.id, workspaceId: bound.workspaceId, sessionId: bound.sessionId, workOrderId: bound.orderId ?? null, turnId: bound.turnId,
+        ...bound.deviceId && {deviceId:bound.deviceId, ...bound.deviceName && {deviceName:bound.deviceName}},
         tool: bound.tool, ...(bound.traceId && {traceId: bound.traceId}), ...(bound.memberId && {memberId: bound.memberId}), command: row.command, cwd: row.workdir, reason: row.reason, requestedAt: row.requestedAt, expiresAt: row.expiresAt}]
     }).sort((a, b) => a.expiresAt.localeCompare(b.expiresAt))
   }

@@ -24,6 +24,8 @@ export interface PlanAttempt {
 export interface PlanReceipt extends PlanAttempt {
   done?: { seq?:number; error?:string; at:number }
   live?:boolean
+  /** Remote unknown receipts remain attached to their original invocation until reconciliation. */
+  remote?:true
   startedAt?:number
   key: string
   state: 'reserved' | 'dispatched' | 'unknown' | 'settled' | 'void'

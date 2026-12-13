@@ -85,6 +85,7 @@ import { readDocumentMedia } from './workspace-document-media.ts'
 import { createV2DialogueSource } from './workspace-v2-dialogue.ts'
 import { executable } from './workspace-v2-coding.ts'
 import type { WorkforceHub } from './workforce-hub.ts'
+import { WorkforceGate } from './workforce-gate.ts'
 import { WorkforceRunner } from './workforce-runner.ts'
 import { DshMemberRunner } from './workspace-group-dsh-member.ts'
 import { CodingMemberRunner } from './workspace-group-coding-member.ts'
@@ -1432,7 +1433,9 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (!id) return '私聊'
       try { return workspaceStore.workspace(id).name } catch { return '另一个工作区' }
     })
-    const workforceRunner = opts.workforce && new WorkforceRunner(opts.workforce)
+    const workforceGate = opts.workforce && new WorkforceGate(gate)
+    if (opts.workforce && workforceGate) releases.push(opts.workforce.attachGate(workforceGate))
+    const workforceRunner = opts.workforce && new WorkforceRunner(opts.workforce, workforceGate)
     if (workforceRunner) releases.push(() => workforceRunner.dispose())
     const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
       memory: personalMemory, memoryInOrders, memoryZones,

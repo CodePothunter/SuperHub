@@ -100,7 +100,7 @@ export function independentReader(ctx:PlanContext,steps:RunStep[],step:RunStep) 
   if (!ctx.native) return
   const busy=new Set(steps.filter(s=>s!==step && s.state!=='skipped' && s.state!=='stopped' &&
     !(s.kind==='review' && s.state==='gap')).map(s=>s.member))
-  const candidates=ctx.members.filter(m=>m.available && m.executor==='dsh' && !busy.has(m.id))
+  const candidates=ctx.members.filter(m=>m.available && m.executor==='dsh' && m.localReview!==false && !busy.has(m.id))
   return candidates.find(m=>m.id===step.member) ?? candidates[0]
 }
 
@@ -122,5 +122,9 @@ export function projectRun(run:PlanRun,book:PlanBudget,result?:string):PlanRunVi
   const {used,reserved,unknown}=planTotals(book,run.order)
   const {version,input,status,reason,options,directions,draft,performance,performanceFile,hard}=run
   return {version,input,status,reason,options,directions,draft,performance,performanceFile,hard,used,reserved,unknown,
-    steps:run.steps.map(({key:_key,basis:_basis,...step})=>step),...result && {result}}
+    steps:run.steps.map(({key,basis:_basis,...step})=>{
+      const row=receipt(book,key)
+      if (row?.remote && row.state==='unknown') return {...step,state:'unknown',reason:row.stopped?'尚未确认停止':'节点尚未确认结果，已保留额度。'}
+      return step
+    }),...result && {result}}
 }

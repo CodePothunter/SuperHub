@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { draftPlan, guarantees, planModes, previewPlan, readPlan, resources, type PlanContext, type PlanMode, type PlanOptions } from '../src/core/workspace-plan.ts'
+import {orderPlanContext} from '../src/dsh/workspace-plan.ts'
+import type {WorkspaceGroupHost} from '../src/dsh/workspace-group-host.ts'
+import type {V2Delegation,V2Session,V2WorkspaceView} from '../src/core/workspace-v2.ts'
+import {independentReader} from '../src/dsh/workspace-plan-run.ts'
 import { planFinding } from '../src/dsh/workspace-plan-finding.ts'
 import { GroupScheduler, type GroupSchedulerState } from '../src/dsh/workspace-group-scheduler.ts'
 import { planKey, planResult, planTotals, type PlanAttempt, type PlanBudget, type PlanCheck } from '../src/dsh/workspace-plan-budget.ts'
@@ -230,4 +234,32 @@ describe('性能风险的比较依据', () => {
     {unit:''},{relation:'below'},{observed:'112.5'},{relation:'ok'},{limit:null}])('缺少匹配的实测值或有效比较时不触发 %j',patch=>{
     expect(parsed(patch)).toEqual({text:finding})
   })
+})
+
+it('在线节点可参与分析和汇总，不把独立核查、中心项目加测或离线工作交给节点', () => {
+  const order = {id:'order',workspaceId:'w',sessionId:'group',remainingTurns:12,permission:'ask',
+    projectAccess:{project:'center'},accessHistory:[{permission:'ask',project:'center'}]} as V2Delegation
+  const session = {id:'group',engine:'roster'} as V2Session
+  const view = {workspace:{},orders:[],decisions:[]} as unknown as V2WorkspaceView
+  const node = {id:'node',name:'研究员',kind:'dsh',deviceName:'办公电脑',orders:true,online:true,
+    location:{directory:'/project-private',deviceId:'abc'}}
+  const host = {loaded:()=>undefined,lines:()=>[],roster:()=>[node,
+    {id:'local',name:'中心',kind:'dsh'},{id:'other',name:'核查员',kind:'dsh'}]} as unknown as WorkspaceGroupHost
+  const context = () => orderPlanContext(order,session,view,host)
+  const local = context()
+  expect(local.members[0]).toMatchObject({available:true,localReview:false,deviceName:'办公电脑',capabilities:['分析']})
+  expect(JSON.stringify(local)).not.toContain(node.location.directory)
+  expect(local.members[1]?.capabilities).toContain('项目测试')
+  const proposal = draftPlan(local.input,['技术'],options,true)
+  proposal.steps[0]!.preferred='node'
+  const preview = previewPlan(local,proposal,options)
+  expect(preview.rows[0]?.member?.id).toBe('node')
+  expect(preview.rows.filter(r=>r.step.kind==='review').map(r=>r.member?.id)).toEqual(['local','other'])
+  expect(independentReader({...local,native:true},[],{id:'review',kind:'review',label:'核查',basis:'1',state:'pending',attempt:0,member:'node'})?.id).toBe('local')
+  node.online=false
+  expect(context().members[0]?.available).toBe(false)
+  expect(context().input).toBe(local.input)
+  node.online=true
+  node.orders=false
+  expect(context().members[0]?.available).toBe(false)
 })

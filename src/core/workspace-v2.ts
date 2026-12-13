@@ -407,6 +407,8 @@ export interface V2RunRecord {
 export interface V2PermissionChange { at: string; from: V2CodingPermission; to: V2CodingPermission; projectWrite?: boolean }
 /** A high-risk command waiting for the owner, shown as an approval card. */
 export interface V2PendingApproval {
+  deviceId?: string
+  deviceName?: string
   id: string
   workspaceId: string
   sessionId: string

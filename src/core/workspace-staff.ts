@@ -1,7 +1,7 @@
 import type { SpeakerPortrait } from './workspace-avatars.ts'
 import type { ExperienceMemory } from './workspace-experience.ts'
 export interface WorkforceLocation { deviceId: string; directory: string }
-export interface WorkforceDevice { deviceId: string; name: string; online: boolean }
+export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean }
 /** Owner-facing projections. Execution receives only StaffContext. */
 export interface StaffMember {
   id: string
@@ -14,6 +14,8 @@ export interface StaffMember {
   /** How a member without a global role card runs in group chats. Absent: DSH with the liaison's model. */
   executor?: StaffMemberExecutor
   location?: WorkforceLocation
+  /** Runtime projection only. A missing capability means a first-generation chat-only node. */
+  orders?: boolean
   /** provider/model for a DSH member, checked against the DSH catalog. */
   model?: string
   reasoningEffort?: string
@@ -45,6 +47,9 @@ export interface StaffShare {
 export interface LocatedStaffMember extends StaffMember {
   online?: boolean
   deviceName?: string
+}
+export function acceptsStaffOrder(member: Pick<LocatedStaffMember, 'location' | 'online' | 'orders'>) {
+  return !member.location || member.online === true && member.orders === true
 }
 /** The legacy remote executor belongs only to native role cards. */
 export interface StaffMemberView extends Omit<LocatedStaffMember,'executor'> {

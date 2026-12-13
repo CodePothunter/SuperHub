@@ -17,6 +17,9 @@ export interface PlanMember {
   name: string
   executor: V2Executor
   available: boolean
+  deviceName?: string
+  /** A node can contribute analysis, but cannot host the center’s isolated review. */
+  localReview?: false
   capabilities: string[]
   /** Aggregate only over a comparable, owner-visible population. */
   history?: { total: number; passed: number }
@@ -148,11 +151,11 @@ export function previewPlan(ctx: PlanContext, proposal: PlanDraft, options: Plan
     const candidates = ctx.members.filter(m => m.available && m.capabilities.includes(step.capability) &&
       (!step.write || m.capabilities.includes('项目写入')) &&
       (step.kind !== 'performance' || m.capabilities.includes('项目测试')) &&
-      !reviewers.has(m.id) && (!independent || m.executor==='dsh' && !executors.has(m.id)))
+      !reviewers.has(m.id) && (!independent || m.executor==='dsh' && m.localReview!==false && !executors.has(m.id)))
     // Keep enough independent readers available. An extra investigation should queue behind
     // a researcher instead of inadvertently using the last independent reviewer.
     const remaining = requiredReviews - reviewers.size
-    const fresh = ctx.members.filter(m => m.available && m.executor==='dsh' && m.capabilities.includes('分析') && !executors.has(m.id) && !reviewers.has(m.id))
+    const fresh = ctx.members.filter(m => m.available && m.executor==='dsh' && m.localReview!==false && m.capabilities.includes('分析') && !executors.has(m.id) && !reviewers.has(m.id))
     const hold = !independent && remaining > 0 && fresh.length <= remaining
     const score = (m: PlanMember) => {
       const n = scheduled.get(m.id) ?? 0

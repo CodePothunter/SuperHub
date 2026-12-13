@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { HostContext, SessionEventLike } from '../src/dsh/ports.ts'
+import type { HostContext, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
-import type { WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
+import type { WorkforceCheck, WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -20,6 +20,9 @@ function fixture(promptDelay?: Promise<void>) {
   const journal: SessionEventLike[] = []
   const keys = new Set<string>()
   let listener: ((source: {id: string}, event: SessionEventLike) => void) | undefined
+  let before: (call: NativeToolCall, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>
+  const checks: WorkforceCheck[] = []
+  const modes: string[] = []
   let id = ''
   const emit = (type: string, data: unknown) => {
     const event = {type, data, seq: journal.length + 1, time: Date.now()}
@@ -27,11 +30,18 @@ function fixture(promptDelay?: Promise<void>) {
     listener?.({id}, event)
   }
   const cancel = vi.fn()
-  const agent = {get id() { return id }, status: 'running', session: {snapshotEvents: () => journal}}
+  const agent = {get id() { return id }, status: 'running' as const, session: {
+    snapshotEvents: () => journal,
+    append: (name: string, value: unknown) => { if (name === 'sandbox/mode') modes.push((value as {mode:string}).mode) },
+  }}
+  const tool = (name: string, args: object) => before({agent, name, arguments: args, callId: 'tool-id',
+    signal: new AbortController().signal}, async () => ({kind: 'allow'}))
   const ctx = {
-    get: () => undefined, logger: {warn: vi.fn()},
-    on: (name: string, handler: typeof listener) => {
-      if (name === 'session/event') listener = handler
+    get: (name: string) => name === 'sandboxPolicy' ? {resolve: () => ({mode: 'workspace-write'})} : undefined,
+    logger: {warn: vi.fn()},
+    on: (name: string, handler: unknown) => {
+      if (name === 'session/event') listener = handler as typeof listener
+      if (name === 'tools/pre-execute') before = handler as typeof before
       return () => { if (handler === listener) listener = undefined }
     },
     agents: {get: () => agent},
@@ -54,17 +64,23 @@ function fixture(promptDelay?: Promise<void>) {
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {offline: false, revoked: false, confirmed: true}
+  const transport = {offline: false, revoked: false, confirmed: true, orders: false,
+    check: async () => Response.json({decision: 'allow', reason: '已核验'})}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     keys.add(body.key)
     if (url.endsWith('/join')) return Response.json({deviceId: 'device'})
     if (transport.revoked) return Response.json({}, {status: 403})
     if (url.endsWith('/poll')) {
+      transport.orders = body.orders
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
       return Response.json({confirmed: transport.confirmed, commands: pending.splice(0)})
+    }
+    if (url.endsWith('/check')) {
+      checks.push(body.check)
+      return transport.check()
     }
     if (transport.offline) throw Error('offline')
     events.push(body.event)
@@ -72,7 +88,7 @@ function fixture(promptDelay?: Promise<void>) {
   })
   let node = new WorkforceNode(ctx, home)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
-  return {home, command, send, emit, events, prompts, keys, transport, cancel,
+  return {home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
@@ -208,4 +224,84 @@ it('can stop during a slow native prompt acknowledgement and cannot restart afte
   await f.restart()
   expect(f.node.status()).toBeUndefined()
   expect(f.prompts).toHaveLength(1)
+})
+
+it('checks every order delivery and tool against the center, keeping ordinary file inputs on the node', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  const order = {id: 'order', memberId: 'engineer', permission: 'ask' as const}
+  f.send({...f.command('run', 'run'), order})
+  await f.seen('run', 'accepted')
+  expect(f.transport.orders).toBe(true)
+  expect(f.checks).toEqual([{executionId: 'exec', deliveryId: 'run', requestId: expect.any(String)}])
+  expect(await f.tool('read', {file_path: 'local.md'})).toEqual({kind: 'allow'})
+  expect(f.checks[1]?.request).toBeUndefined()
+  expect(await f.tool('bash', {command: 'pwd'})).toEqual({kind: 'allow'})
+  expect(f.checks[2]?.request).toEqual({tool_name: 'bash', tool_input: {command: 'pwd'}, cwd: f.home, tool_use_id: 'tool-id'})
+  f.transport.check = async () => Response.json({decision: 'deny', reason: '主人拒绝'})
+  expect(await f.tool('mcp__local__send', {to: 'peer'})).toEqual({kind: 'deny', reason: '主人拒绝'})
+  expect(await f.tool('edit', {file_path: 'secret.md'})).toMatchObject({kind: 'deny'})
+  expect(JSON.stringify(f.checks)).not.toMatch(/local.md|secret.md/)
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('run', 'finished')
+  f.send({...f.command('continue', 'next'), order})
+  await f.seen('next', 'rejected')
+  expect(f.checks.at(-1)).toMatchObject({deliveryId: 'next', executionId: 'exec'})
+  expect(new Set(f.checks.map(check => check.requestId)).size).toBe(6)
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('denies unavailable checks without replay, and discards approval received after stop', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  const order = {id: 'order', memberId: 'engineer', permission: 'full-access' as const}
+  f.send({...f.command('run', 'run'), order})
+  await f.seen('run', 'accepted')
+  f.transport.check = async () => { throw Error('offline') }
+  expect(await f.tool('read', {})).toMatchObject({kind: 'deny'})
+  expect(await f.tool('bash', {command: 'pwd'})).toMatchObject({kind: 'deny'})
+  expect(f.checks).toHaveLength(3)
+  const late = Promise.withResolvers<Response>()
+  f.transport.check = () => late.promise
+  const result = f.tool('bash', {command: 'pwd'})
+  await f.node.stop()
+  late.resolve(Response.json({decision: 'allow', reason: 'approved'}))
+  expect(await result).toMatchObject({kind: 'deny'})
+  expect(f.checks).toHaveLength(4)
+})
+
+it('retains read-only DSH restrictions after a restart without importing a center project grant', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  const order = {id: 'order', memberId: 'engineer', permission: 'read-only' as const, projectWrite: 'granted'}
+  f.send({...f.command('run', 'run'), order})
+  await f.seen('run', 'accepted')
+  await f.restart()
+  f.send()
+  await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+  expect(f.modes).toEqual(['read-only', 'read-only'])
+  expect(await f.tool('write', {file_path: 'target.txt'})).toMatchObject({kind: 'deny'})
+  expect(await f.tool('bash', {command: 'pwd'})).toMatchObject({kind: 'deny'})
+  expect(await f.tool('read', {file_path: 'target.txt'})).toMatchObject({kind: 'allow'})
+  expect(f.checks).toHaveLength(2)
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('permits only the designated performance test once and forwards native plan counters', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  const order = {id: 'order', memberId: 'engineer', permission: 'ask' as const, planKey: 'plan', performanceFile: 'check.mjs'}
+  writeFileSync(join(f.home, 'check.mjs'), 'export {}')
+  f.send({...f.command('run', 'run'), order})
+  await f.seen('run', 'accepted')
+  expect(await f.tool('bash', {command: 'pwd'})).toMatchObject({kind: 'deny'})
+  const command = 'node --test check.mjs'
+  expect(await f.tool('bash', {command})).toMatchObject({kind: 'allow'})
+  expect(await f.tool('bash', {command})).toMatchObject({kind: 'deny'})
+  f.emit('tool/call', {name: 'bash', callId: 'tool-id'})
+  f.emit('tool/result', {message: {toolCallId: 'tool-id'}})
+  f.emit('assistant/message', {message: {content: '已完成'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('run', 'finished')
+  expect(f.events.at(-1)?.planUsage).toEqual({calls: 1, tools: 1, actions: 1})
 })
