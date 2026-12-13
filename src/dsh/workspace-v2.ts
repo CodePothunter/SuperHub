@@ -55,6 +55,8 @@ import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceRe
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
 import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
+import { checkedRunPatch, staffSettingsView, updateStaffSettings, type CanonicalModel, type StaffBrain } from './staff-settings.ts'
+import type { ModelDefaults } from './staff-models.ts'
 import { experienceImpact, type ExperienceDelivery, type ExperienceEvidence, type ExperienceMemory, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ExperienceLearning, VerifiedExperienceOriginal } from './workspace-experience-learning.ts'
 import { WorkspaceFollowup } from './workspace-followup.ts'
@@ -110,7 +112,9 @@ interface Options {
    * A staff member's model and reasoning effort checked against the DSH catalog (as for global role cards): a field
    * left out keeps the saved value, an empty string means the default. Absent: only the store's format check applies.
    */
-  canonicalModel?: (wanted: {model?: string; effort?: string}, saved: {model?: string; effort?: string}) => Promise<{model: string; effort: string}>
+  canonicalModel?: CanonicalModel
+  staffBrain?: StaffBrain
+  modelDefaults?: () => ModelDefaults
   /**
    * Reminder for the owner in 「一句话交办」 (and push unless `localOnly`), once per key: an order completed, waits for the
    * owner, or stopped short. `order` lets the reminder open the work order.
@@ -229,7 +233,7 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ planNative, syncPractices, wording, agreementReader, reportChecks, staff, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ planNative, syncPractices, wording, agreementReader, reportChecks, staff, staffBrain, modelDefaults, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
@@ -563,7 +567,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       })
       return impact.tasks ? {...visible,impact} : visible
     }
-    return {...view, memories: view.memories.map(measured),
+    return {...view, members:staffSettingsView(view.members,staffBrain,modelDefaults?.()), memories: view.memories.map(measured),
       ...(view.retiredMemories && {retiredMemories: view.retiredMemories.map(experienceReferences)}),
       ...(view.sharedExperiences && {sharedExperiences: view.sharedExperiences.map(measured)})}
   }
@@ -2071,17 +2075,23 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         requestId: 'checkpoint:' + order.generation + ':' + checkpoint, version: workspaceFingerprint([text,attachments]), text, attachments,
         ...deliveredRefs.length && {memoryRefs: deliveredRefs}}
     }
+    // The owner answered a verified pending item. Preserve the same source whether
+    // coordination chose to continue work or simply pass the answer to the liaison.
+    // Never derive authority from the coordinator's text or a member's trigger.
+    const ownerReply = job.turn === 'owner' && decision.resolved?.length && line.speakerId === OWNER_ID && line.requestId
+      ? {replyTo: line.seq} : undefined
     if (decision.kind === 'continue' && decision.text && decision.memberIds?.length) {
       if (store.engagementActive(job.id)) {
         const original = routed.intakeSeq ? engine.ledger.get(routed.intakeSeq) : undefined
         if (original && original.speakerId === OWNER_ID) grantGroupFiles(session, routed.orderId, original.inputAttachments)
         engine.dispatchEngagement(job.id, decision.memberIds, decision.text, routed.orderId, {
+          ...decision.memberIds.includes(LIAISON_MEMBER_ID) && ownerReply,
           experienceRefs: decision.experienceRefs, memoryRefs: decision.memoryRefs,
           ...(original?.speakerId === OWNER_ID && {original: original.text, inputAttachments: original.inputAttachments}),
         })
       }
     } else if (job.turn === 'owner' && decision.resolved?.length && decision.kind === 'none') {
-      if (!order || order.remainingTurns) engine.dispatchEngagement(job.id, [LIAISON_MEMBER_ID], '主人已答复待回应事项：' + line.text, routed.orderId, {replyTo: line.seq})
+      if (!order || order.remainingTurns) engine.dispatchEngagement(job.id, [LIAISON_MEMBER_ID], '主人已答复待回应事项：' + line.text, routed.orderId, ownerReply)
     } else if (job.turn === 'owner' && !decision.resolved?.length && decision.kind === 'none') {
       engine.forwardEngagementOwner(job.id, line)
     } else if (!routed.orderId && job.turn !== 'owner' && decision.kind === 'none' && (line.mentions.length || line.all)) {
@@ -3307,14 +3317,9 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         if (body.audience !== 'shared' && order.staffId !== body.staffId) return workspaceError(409,'这张工单由其他人负责')
       }
       const {expiresOn, ...operation} = body
-      if (canonicalModel && (operation.action === 'create' || operation.action === 'edit') && (operation.model !== undefined || operation.reasoningEffort !== undefined)) {
-        const saved = operation.action === 'edit' ? staff.view(local).members.find(member => member.id === operation.staffId) : undefined
-        const text = (value: unknown) => value === null ? '' : typeof value === 'string' ? value : workspaceError(400,'请选择有效的模型')
-        const {model, effort} = await canonicalModel({...operation.model !== undefined && {model: text(operation.model)},
-          ...operation.reasoningEffort !== undefined && {effort: text(operation.reasoningEffort)}}, {model: saved?.model, effort: saved?.reasoningEffort})
-          .catch(error => workspaceError(400, error instanceof Error ? error.message : '请选择有效的模型'))
-        operation.model = model
-        operation.reasoningEffort = effort
+      if (operation.action === 'create') {
+        Object.assign(operation,await checkedRunPatch(operation,{},canonicalModel))
+        current()
       }
       if (expiresOn !== undefined) {
         if (operation.action !== 'learn' && operation.action !== 'revise' && operation.action !== 'restore') {
@@ -3329,6 +3334,23 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           || result.kind!=='report' && !result.incomplete || result.memoryRefs?.length || result.version!==operation.resultVersion
           || (result.traceId ?? INITIAL_WORKSPACE_TRACE)!==operation.traceId || store.deletedReason(local,result.sessionId,result.orderId)
           || store.traceState(store.session(local,result.sessionId)).active!==operation.traceId) return workspaceError(409,'交付已变化，请重新核对')
+      }
+      if (operation.action === 'edit' && (operation.executor !== undefined || operation.model !== undefined || operation.reasoningEffort !== undefined)) {
+        const {staffId,requestId,name,brief,executor,model,reasoningEffort,staffScope} = operation
+        if (sharedOnly || operation.audience !== undefined || operation.verifier !== undefined || typeof staffId !== 'string') {
+          return workspaceError(400,'请选择要修改执行设置的幕僚')
+        }
+        const member = staff.view(local).members.find(row => row.id === staffId)
+        if (!member) return workspaceError(404,'此处没有这位幕僚')
+        if (local && !member.homeWorkspaceId && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
+          return workspaceError(403,'请确认修改全局执行设置，本区分工请单独保存')
+        }
+        if (staffScope !== undefined && staffScope !== (member.homeWorkspaceId ? 'workspace' : 'global')) {
+          return workspaceError(409,'幕僚所属范围已变化，请重新打开')
+        }
+        await updateStaffSettings({staff,brain:staffBrain,canonicalModel,workspaceId:local,staffId,requestId,expectedRun:operation.expectedRun,
+          patch:{name,brief,executor,model,reasoningEffort},refresh:id => groups?.refresh(id),assertCurrent:current})
+        return ok({...staffReferences(staff.view(local)),timeZone})
       }
       const applied = staff.apply(local,operation,sharedOnly)
       if (['forget','reset','retire','revoke','revise'].includes(String(operation.action))) syncPractices?.()

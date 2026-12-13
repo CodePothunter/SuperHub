@@ -38,11 +38,22 @@ export interface StaffShare {
   expiresAt?: string
   purpose?: string
 }
+/** Web projection only. A remote executor belongs to a native role card, never a stored workspace member. */
+export interface StaffMemberView extends Omit<StaffMember,'executor'> {
+  executor?: StaffMemberExecutor | 'remote'
+  /** Unrecognized legacy executor: display only, not the implicit DSH default. */
+  unknownExecutor?: string
+  native?: boolean
+  effectiveModel?: string
+  effectiveReasoningEffort?: string
+  modelSource?: string
+  modelNote?: string
+}
 export interface StaffView {
   timeZone?: string
   scope: string
   workspaceId?: string
-  members: StaffMember[]
+  members: StaffMemberView[]
   available: { id: string; name: string }[]
   memories: StaffMemory[]
   shares: StaffShare[]

@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 import { button, signIn } from './workspace-browser-fixture.mjs'
 
-const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs'})
+const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs',extraEnv:{CHIEF_STAFF_CATALOG_FIXTURE:'1'}})
 const { chromium } = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const name = '轮值访谈研究员'
 const dialogueStaff = '社区导览员'
@@ -36,7 +36,14 @@ async function checkRosterPortrait(page, name, shape, color) {
   assert.equal(await icon.getAttribute('data-shape'),shape,name)
   if (color) assert.equal(await icon.getAttribute('data-color'),color,name)
 }
-try {
+try { await verifyStaff() } catch (error) {
+  if (pageUnderTest) console.error((await pageUnderTest.locator('.v2-page').ariaSnapshot().catch(()=>'' )).slice(-2600))
+  throw error
+} finally {
+  await browser?.close()
+  await host.dispose()
+}
+async function verifyStaff() {
   copyFileSync(new URL('../templates/dev/staff/ui-smith.md',import.meta.url),join(host.brain,'staff','ui-smith.md'))
   await host.start()
   const password = randomUUID()
@@ -73,11 +80,46 @@ try {
   assert.equal(member.defaultPortrait.shape,'compass')
   assert.deepEqual(member.portrait,member.defaultPortrait)
   const {sessionId} = await host.api('/chat')
-  await host.api('/chat',{scope,sessionId,text:dialogueRequest,mode:'auto',request_id:randomUUID(),context:{surface:'today'}})
+  // A successful tool write is visible before its chat turn finishes. Keep the same request ID on retry.
+  const sendChat = body => until(async () => {
+    try { await host.api('/chat',body); return true }
+    catch (error) {
+      if (error.status === 409 && error.message.includes('原回合仍在收尾')) return false
+      throw error
+    }
+  },'上一条接口人消息完成收尾')
+  await sendChat({scope,sessionId,text:dialogueRequest,mode:'auto',request_id:randomUUID(),context:{surface:'today'}})
   const native = await until(async () => (await api('/v2/staff')).members.find(row=>row.name===dialogueStaff),'接口人新建幕僚')
   assert.equal(native.defaultPortrait.shape,'sprout')
   assert.deepEqual(native.portrait,native.defaultPortrait)
   console.log('PASS 八位内置幕僚轮廓各异，网页和接口人新建幕僚均选用职责头像')
+  await desktop.reload() // The new member was created in a separate conversation, not through this page.
+  const catalog = await host.api('/models')
+  const choice = catalog.models.find(row=>row.ref === 'staff-demo/sample' && row.efforts?.length)
+  assert.ok(choice,JSON.stringify({fixture:catalog.models.filter(row=>row.provider==='staff-demo'),providers:[...new Set(catalog.models.map(row=>row.provider))],empty:catalog.empty,problem:catalog.problem,unavailable:catalog.unavailable.map(row=>row.provider)}))
+  const effort = choice.efforts[0].id
+  const openExecution = async page => {
+    await button(page,dialogueStaff).click()
+    await button(page,'编辑全局执行设置').click()
+    const dialog = page.getByRole('dialog',{name:'编辑执行设置'})
+    await dialog.getByText(/参与的所有工作区/).waitFor()
+    assert.ok(await button(dialog,'保存全局执行设置').isDisabled())
+    return {dialog,model:dialog.getByLabel('基础模型（Base Model）',{exact:true}),depth:dialog.getByLabel('思考深度',{exact:true})}
+  }
+  const saveExecution = async (page,dialog) => {
+    assert.ok(await dialog.locator('.v2-dialog-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await button(dialog,'保存全局执行设置').click()
+    await page.getByText('已保存全局执行设置，下次调用时使用。',{exact:true}).waitFor()
+  }
+  const edit = await openExecution(desktop)
+  await edit.dialog.getByRole('combobox',{name:/^由谁执行/}).selectOption('dsh')
+  await edit.model.selectOption(choice.ref)
+  await edit.depth.selectOption(effort)
+  await saveExecution(desktop,edit.dialog)
+  const readNative = async () => (await api('/v2/staff')).members.find(row=>row.id===native.id)
+  const pinned = await readNative()
+  assert.deepEqual([pinned.model,pinned.reasoningEffort,pinned.brief],[choice.ref,effort,native.brief])
+  await desktop.locator('.v2-staff .v2-quiet').filter({hasText:choice.ref}).first().waitFor()
   const staffId = member.id
   const roleUrl = base => base + '/#v2?' + new URLSearchParams({scope,view:'settings',panel:'staff',item:staffId})
   await desktop.goto(roleUrl(host.base))
@@ -109,26 +151,64 @@ try {
     await button(desktop,'确认邀请').click()
     await until(async () => (await api(staff(id))).members.some(row=>row.id===staffId),'本区参与')
   }
+  for (const [id,executor] of [[source,'codex'],[target,'dsh']]) {
+    await desktop.goto(cardUrl(host.base,id,staffId))
+    await button(desktop,'编辑全局执行设置').click()
+    const dialog = desktop.getByRole('dialog',{name:'编辑执行设置'})
+    const selector = dialog.getByRole('combobox',{name:/^由谁执行/})
+    assert.equal(await selector.inputValue(),id === source ? 'dsh' : 'codex')
+    assert.equal(await selector.locator('option[value=remote]').count(),0)
+    await selector.selectOption(executor)
+    if (executor === 'codex') assert.equal(await dialog.getByLabel('思考深度',{exact:true}).count(),0)
+    await saveExecution(desktop,dialog)
+    const card = (await api('/v2/staff')).members.find(row=>row.id===staffId)
+    assert.equal(card.executor ?? 'dsh',executor)
+    assert.deepEqual(card.memberships.map(row=>row.duty),['核对本区访谈提纲','核对本区访谈提纲'])
+  }
+  const mobile=await browser.newPage({isMobile:true,hasTouch:true,viewport:{width:320,height:740},colorScheme:'dark',timezoneId:'America/Los_Angeles'})
+  pageUnderTest=mobile
+  await mobile.goto(host.mobileBase)
+  await mobile.getByLabel('密码').fill(password)
+  await button(mobile,'进入').click()
+  await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
+  await button(mobile,'设置').click()
+  await button(mobile,'我的幕僚').click()
+  for (const [role,shape,color] of builtInPortraits) await checkRosterPortrait(mobile,role,shape,color)
+  await checkRosterPortrait(mobile,dialogueStaff,'sprout')
+  const reopened = await openExecution(mobile)
+  await reopened.model.locator('optgroup option').first().waitFor({state:'attached'})
+  assert.equal(await reopened.model.inputValue(),choice.ref)
+  assert.equal(await reopened.depth.inputValue(),effort)
+  await reopened.model.selectOption('')
+  assert.ok(await reopened.depth.isDisabled())
+  await saveExecution(mobile,reopened.dialog)
+  const cleared = await readNative()
+  assert.deepEqual([cleared.model,cleared.reasoningEffort,cleared.brief],[undefined,undefined,native.brief])
+  await button(mobile,'返回名册').click()
+  console.log('PASS 桌面设置全局模型和思考深度，手机重开回读并清除，保留职责')
+  console.log('开始核对工作区经验权限和重启恢复')
+  pageUnderTest=desktop
   await desktop.goto(cardUrl(host.base,source,staffId))
   await button(desktop,'添加经验').click()
   await desktop.getByLabel('经验内容',{exact:true}).fill(method+'。'+sourceOnly+'。')
   await button(desktop,'保存经验').click()
   await until(async () => (await api(staff(source))).memories.some(m=>m.text.includes(method)), '来源经验')
-  await host.api('/chat',{scope,sessionId,text:'请轮值访谈研究员记住本区做法：乙的独立经验。',mode:'auto',
+  await sendChat({scope,sessionId,text:'请轮值访谈研究员记住本区做法：乙的独立经验。',mode:'auto',
     request_id:randomUUID(),context:{surface:'workspace',selectedId:target}})
   await until(async ()=>(await api(staff(target))).memories.some(m=>m.staffId===staffId && m.text===independent),'从接口人登记本区原话')
-  await host.api('/chat',{scope,sessionId,text:'以后本区访谈结束都先核对原始录音。',mode:'auto',
+  await sendChat({scope,sessionId,text:'以后本区访谈结束都先核对原始录音。',mode:'auto',
     request_id:randomUUID(),context:{surface:'workspace',selectedId:source}})
   const common = await until(async () => (await api(staff(source))).sharedExperiences?.find(memory=>memory.text.includes('核对原始录音')), '进经验库的原话')
   assert.ok(common.evidence.some(evidence=>evidence.quote === '以后本区访谈结束都先核对原始录音。'))
   async function confirmLiaison(id, message, expected) {
-    const text = '请你自己核对访谈流程' + message
-    await host.api('/chat',{scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
-    await until(async () => {
+    const text = '请你自己核对访谈流程，访谈结束后原始录音怎么处理？' + message
+    await sendChat({scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
+    const reply = await until(async () => {
       const recent = (await host.api('/chat')).messages
       const at = recent.findLastIndex(row=>row.text === text)
-      return at >= 0 && recent.slice(at + 1).some(row=>row.text === expected)
+      return at >= 0 && recent.slice(at + 1).find(row=>row.role==='liaison' && row.text)
     },expected)
+    assert.equal(reply.text, expected)
   }
   await confirmLiaison(source,'（甲区）','已收到本区共同经验。')
   await confirmLiaison(target,'（乙区）','本轮没有这条共同经验。')
@@ -139,7 +219,7 @@ try {
   assert.ok(deliveries.some(row=>row.workspaceId===source && row.executorId==='liaison' &&
     row.entries.some(entry=>entry.id===common.id && entry.version===common.version)))
   assert.ok(!deliveries.some(row=>row.workspaceId===target && row.entries.some(entry=>entry.id===common.id)))
-  const ask = '核对本轮获准的访谈方法和独立经验'
+  const ask = '核对本轮获准的访谈方法和独立经验：访谈结束后如何处理原始录音和复述约定？'
   async function assign(id) {
     const {order} = await api(workspace(id)+'/orders',{staffId,title:ask,promise:'核对当前可用记录'})
     assert.equal(order.staffId,staffId)
@@ -209,16 +289,7 @@ try {
   await replies(source,timedOrder,1)
   assert.ok(deliveredTo(timedOrder,timed.version),'期限内经验应已提供给实际执行者')
 
-  const mobile=await browser.newPage({isMobile:true,hasTouch:true,viewport:{width:320,height:740},colorScheme:'dark',timezoneId:'America/Los_Angeles'})
   pageUnderTest=mobile
-  await mobile.goto(host.mobileBase)
-  await mobile.getByLabel('密码').fill(password)
-  await button(mobile,'进入').click()
-  await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
-  await button(mobile,'设置').click()
-  await button(mobile,'我的幕僚').click()
-  for (const [role,shape,color] of builtInPortraits) await checkRosterPortrait(mobile,role,shape,color)
-  await checkRosterPortrait(mobile,dialogueStaff,'sprout')
   await button(mobile,name).waitFor()
   const inList=button(mobile,name).locator('.v2-chat-avatar')
   assert.equal(await inList.getAttribute('data-color'),chosen.color)
@@ -334,10 +405,4 @@ try {
   await until(async () => (await currentPortrait()).color===member.defaultPortrait.color,'已恢复默认配色')
   await verifyConversationPortrait(desktop,host.base,target,shared,member.defaultPortrait)
   console.log('PASS 手机同步、宿主重启、记忆重置与恢复默认后，历史发言继续使用该成员的头像')
-} catch (error) {
-  if (pageUnderTest) console.error((await pageUnderTest.locator('.v2-page').ariaSnapshot().catch(()=>'' )).slice(-2600))
-  throw error
-} finally {
-  await browser?.close()
-  await host.stop()
 }

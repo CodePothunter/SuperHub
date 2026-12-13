@@ -33,10 +33,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.29.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.29/SuperHub-0.8.29.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.29)
+从发布页下载 [SuperHub-0.8.30.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.30/SuperHub-0.8.30.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.30)
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.29.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.30.tgz
 dsh web
 ```
 
@@ -180,7 +180,9 @@ DSH 可以建议改写，SuperHub 会对照本轮材料、当前约定和上一�
 
 在工作区的「幕僚」页，可以邀请全局名册里的成员并为这个项目设置职责，也可以创建专属幕僚，自己定名字、头像、职责和执行方式。打开成员卡的「成长记录」可查看他从哪些工作中学到了什么，并核对来源。
 
-专属幕僚可以由 DSH 模型执行（可指定模型与思考深度，不指定时沿用接口人的模型），也可以交给 Codex 或 Claude Code。创建或「编辑职责」时选择，改动从下一次在群里叫他时生效。全局名册的成员按各自的全局角色卡执行。也可以直接对接口人说，在私聊或这个工作区的群里都行，例如「给这个工作区加一个六爻卦师，模型用 gpt 6.1 sol，思考深度 high」「把工程师改成 Codex」。在群里，接口人只认你本人在群里说的话，只能管本工作区的幕僚。可用的工具、模型和账号由主机环境提供。
+在「设置 → 我的幕僚」或工作区的「幕僚」页打开成员卡，编辑执行设置。选择 DSH 时可以指定基础模型和思考深度，清空后沿用接口人的设置。也可选择 Codex 或 Claude Code，由对应执行器决定模型。改动从下次调用起生效，不切换正在运行的回合。
+
+**全局幕僚的改动影响所有使用他的工作区**，专属幕僚的改动只影响所属工作区。也可以在接口人私聊或工作区群聊里说「把谋士的全局模型改成 GPT-6.3-Astra，思考深度 max」或「把本区专属的访谈员改用 Codex」。群里只能调整已加入本区的成员。答复工单问题时也可以提出设置要求，接口人按你本人的原话办理。可用的工具、模型和账号由主机环境提供。
 
 除了接口人和幕僚，SuperHub 在后台还会调用模型：判断要不要用记忆、拆出记忆、整理经验、写早报晚报、审核交付和高危命令。这些调用按时效和难度分成「快速判断」「提取与摘要」「整合」「审查」四个槽位，在「设置 → 接口人与团队」里可以各选一个模型和思考深度，比如让召回判断用快模型、每周整理用强模型。不设时沿用接口人模型。[后台模型说明](docs/models.md)
 

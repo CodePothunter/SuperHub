@@ -1439,7 +1439,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => reportChecks.dispose())
     const planNative = new WorkspacePlanNative(ctx)
     releases.push(() => planNative.dispose())
-    const v2Routes = workspaceV2Routes({ planNative, reportChecks, syncPractices, staff:staffStore, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+    const v2Routes = workspaceV2Routes({ planNative, reportChecks, syncPractices, staff:staffStore, staffBrain:brain, modelDefaults, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
       memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
@@ -1516,8 +1516,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           revision: line.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: call!.workspaceId, sessionId: call!.groupId, ...line.traceId && { traceId: line.traceId },
           messageId: 'g-' + line.seq })
         const previous = call && owner ? groupHost.previousOwnerLine(call.groupId, owner.seq) : undefined
-        return { ...call && { workspaceId: call.workspaceId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
-          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text },
+        const prior = call && owner ? groupHost.loaded(call.groupId)?.previousStaffRequest(owner) : undefined
+        return { ...call && { workspaceId: call.workspaceId, groupId: call.groupId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
+          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text,
+            ...prior && {previousText: prior.text, previousRequestId: prior.requestId} },
             memory: { turnId: `group:${call!.groupId}:${call!.callId}`, source: ownerSource(owner),
               ...previous && { previous: { source: ownerSource(previous), text: previous.text } } } } }
       } }))

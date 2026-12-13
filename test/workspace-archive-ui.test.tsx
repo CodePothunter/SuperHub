@@ -126,7 +126,7 @@ describe('已归档工作区页', () => {
       selected={selected} select={vi.fn()} openOrder={vi.fn()} openMembership={vi.fn()} assign={vi.fn()}/>)
     expect(buttons(panel(false))).toEqual(expect.arrayContaining(['邀请幕僚', '创建专属幕僚']))
     const card = (archived: boolean) => buttons(panel(archived, member.id))
-    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '调整本区职责', '添加经验', '共享经验', '更正', '停用', '重置本区记忆']) expect(card(false)).toContain(label)
+    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '编辑执行设置', '调整本区职责', '添加经验', '共享经验', '更正', '停用', '重置本区记忆']) expect(card(false)).toContain(label)
     expect(card(false)).not.toContain('采纳')
     const list = panel(true)
     expect(list).toContain('研究员')
@@ -134,8 +134,11 @@ describe('已归档工作区页', () => {
     for (const label of ['邀请幕僚', '创建专属幕僚']) expect(buttons(list)).not.toContain(label)
     const html = panel(true, member.id)
     expect(html).toContain('确认下一步')
-    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '调整本区职责', '移出本区', '添加经验', '采纳', '共享经验', '更正', '停用', '重置本区记忆', '到来源工作区管理'])
+    for (const label of ['交给这位幕僚', '更换头像', '编辑职责', '编辑执行设置', '调整本区职责', '移出本区', '添加经验', '采纳', '共享经验', '更正', '停用', '重置本区记忆', '到来源工作区管理'])
       expect(buttons(html)).not.toContain(label)
+    staff.members = [{...member,homeWorkspaceId:undefined}]
+    expect(card(false)).toContain('编辑全局执行设置')
+    expect(card(true)).not.toContain('编辑全局执行设置')
   })
 
   it('keeps an open editor read-only after archive and only offers active rows in the organizer', () => {

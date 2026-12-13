@@ -1,6 +1,6 @@
 import {assessments} from '../core/workspace-experience-observation.ts'
 import { isSpeakerPortrait } from '../core/workspace-avatars.ts'
-import type { StaffImpact, StaffView } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, type StaffImpact, type StaffView } from '../core/workspace-staff.ts'
 import type { ExperienceMemory } from '../core/workspace-experience.ts'
 import type { Scoped } from './superhub-api.ts'
 
@@ -68,6 +68,10 @@ export function isStaffView(v:unknown,resource:string): v is StaffView {
   const sharedOnly = resource === staffPath(workspaceId,true)
   return (sharedOnly || resource === staffPath(workspaceId))
     && items(v.members,x=>row(x) && fields(x,'id','name','brief') && optional(x.homeWorkspaceId)
+      && (x.native === undefined || typeof x.native === 'boolean')
+      && (x.executor === undefined ? optional(x.unknownExecutor) : x.unknownExecutor === undefined
+        && (isStaffMemberExecutor(x.executor) || (x.native === true && x.executor === 'remote')))
+      && [x.model,x.reasoningEffort,x.effectiveModel,x.effectiveReasoningEffort,x.modelSource,x.modelNote].every(optional)
       && (x.portrait === undefined || isSpeakerPortrait(x.portrait)) && (x.defaultPortrait === undefined || isSpeakerPortrait(x.defaultPortrait))
       && items(x.memberships,m=>fields(m,'workspaceId','duty')))
     && items(v.available,x=>fields(x,'id','name'))

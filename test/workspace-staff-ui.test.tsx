@@ -2,10 +2,10 @@ import {summarizeObservation} from '../src/core/workspace-experience-observation
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { StaffPortraitPicker } from '../src/client/workspace-staff-portrait.tsx'
-import { runLabel, StaffBoard, StaffForm } from '../src/client/workspace-staff.tsx'
+import { executionPatch, expectedRun, runLabel, StaffBoard, StaffForm } from '../src/client/workspace-staff.tsx'
 import { isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffView, staffPath } from '../src/client/workspace-staff-response.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
-import type { StaffMember, StaffView } from '../src/core/workspace-staff.ts'
+import type { StaffMemberView, StaffView } from '../src/core/workspace-staff.ts'
 import type { ExperienceEvidence, ExperienceMaintenance } from '../src/core/workspace-experience.ts'
 import type { V2WorkspaceView } from '../src/core/workspace-v2.ts'
 
@@ -138,8 +138,8 @@ it('offers the approved ten objects and seven colors with a static saved portrai
   for(const label of ['折扇','指南针','双叶书签','纸飞机','钴蓝','莓红','鸢紫','恢复默认头像','保存头像','预览动效']) expect(picker).toContain(label)
 })
 
-it('shows and edits how a workspace member runs; global members keep their role card',()=>{
-  const own: StaffMember = {...member,id:'liuyao',name:'六爻卦师',homeWorkspaceId:space.id,model:'openai-codex/gpt-6.1-sol',reasoningEffort:'high'}
+it('edits execution separately from duties and reads back configured and inherited models',()=>{
+  const own: StaffMemberView = {...member,id:'liuyao',name:'六爻卦师',homeWorkspaceId:space.id,model:'openai-codex/gpt-6.1-sol',reasoningEffort:'high'}
   expect(runLabel(own)).toBe('执行：DSH · openai-codex/gpt-6.1-sol（思考深度 high）')
   expect(runLabel({executor:'codex'})).toBe('执行：Codex（模型以它自己的配置为准）')
   expect(runLabel({})).toBe('执行：DSH · 沿用接口人的模型')
@@ -147,15 +147,68 @@ it('shows and edits how a workspace member runs; global members keep their role 
   vi.spyOn(api,'useV2Read').mockImplementation((path,valid)=>({data:path && valid(staff,path) ? staff : undefined,refresh:async()=>{},error:undefined}))
   const detail = renderToStaticMarkup(<StaffBoard selected={own.id} workspace={view} spaces={[space]} select={()=>{}} openOrder={()=>{}} openMembership={()=>{}}/>)
   expect(detail).toContain('执行：DSH · openai-codex/gpt-6.1-sol（思考深度 high）')
-  const form = (action:'create'|'edit',who:StaffMember=own) => renderToStaticMarkup(<StaffForm operation={{action}} member={who} view={staff} spaces={[space]} workspace={view}
-    path={staffPath(space.id)} busy={false} close={()=>{}} save={async()=>true}/>)
-  for (const html of [form('create'),form('edit')]) {
+  const form = (action:'create'|'edit'|'execution',who?:StaffMemberView,workspace?:V2WorkspaceView) => renderToStaticMarkup(
+    <StaffForm operation={{action}} member={who} view={workspace ? staff : global} spaces={[space]} workspace={workspace}
+      path={staffPath(workspace?.workspace.id)} busy={false} close={()=>{}} save={async()=>true}/>)
+  for (const html of [form('create'),form('create',undefined,view),form('execution',own,view),form('execution',member),form('execution',member,view)]) {
     expect(html).toContain('由谁执行')
     expect(html).toContain('>Codex</option>')
-    expect(html).toContain('aria-label="模型"')
+    expect(html).toContain('aria-label="基础模型（Base Model）"')
+    expect(html).toContain('沿用接口人模型')
+    expect(html).not.toContain('value="remote"')
   }
-  expect(form('edit',{...own,executor:'claude-code'})).toContain('在群里由 Claude Code 执行，模型和思考深度以 Claude Code 自己的配置为准。')
-  expect(form('edit',member)).not.toContain('由谁执行')
+  expect(form('execution',own,view)).toContain('仅适用于本工作区')
+  expect(form('execution',own,view)).toContain('value="high" selected=""')
+  expect(form('edit',own,view)).not.toContain('由谁执行')
+  const native = {...member,native:true,effectiveModel:'test/one',effectiveReasoningEffort:'low',modelSource:'跟随接口人'}
+  const globalForm = form('execution',native,view)
+  expect(globalForm).toContain('适用于这位幕僚参与的所有工作区')
+  expect(globalForm).toContain('保存全局执行设置')
+  expect(globalForm).toContain('value="remote"')
+  expect(globalForm).not.toContain('test/one')
+  expect(globalForm).not.toContain('name="brief"')
+  for (const html of [card({...global,members:[native]}),card({...local,members:[native]},view)]) {
+    expect(html).toContain('编辑全局执行设置')
+    expect(html).toContain('执行：DSH · test/one（思考深度 low） · 来源：跟随接口人')
+  }
+  for (const executor of ['claude-code','codex','remote'] as const) {
+    const html = form('execution',{...native,executor,model:'hidden/model'})
+    expect(html).toContain('不使用这里的 DSH 模型设置')
+    expect(html).not.toContain('hidden/model')
+    expect(html).not.toContain('aria-label="思考深度"')
+  }
+})
+
+it('keeps unsupported historical executors visible but read-only without blocking other members',()=>{
+  for (const executor of ['legacy-runner','remote','constructor']) {
+    const roster = {...global,members:[{...member,unknownExecutor:executor},{...member,id:'another'}]}
+    expect(isStaffView(roster,staffPath())).toBe(true)
+    const html = card(roster)
+    expect(html).toContain(`执行：${executor}（暂不支持此执行器，执行设置只读）`)
+    expect(html).not.toContain('编辑全局执行设置')
+    expect(html).toContain('编辑职责')
+  }
+})
+
+it('guards the edit with configured values from opening, not inherited effective values',()=>{
+  expect(expectedRun({...member,effectiveModel:'test/a',effectiveReasoningEffort:'high'}))
+    .toEqual({executor:'dsh',model:'',reasoningEffort:''})
+  expect(expectedRun({...member,executor:'codex',model:'test/b',reasoningEffort:'low'}))
+    .toEqual({executor:'codex',model:'test/b',reasoningEffort:'low'})
+})
+
+it('sends only execution changes, including explicit clears, never hidden draft values',()=>{
+  const saved = {...member,model:'test/a',reasoningEffort:'high'}
+  const same = {model:'test/a',effort:'high'}
+  expect(executionPatch(saved,'dsh',same)).toEqual({})
+  expect(executionPatch(saved,'dsh',{...same,effort:''})).toEqual({reasoningEffort:''})
+  expect(executionPatch(saved,'dsh',{model:'',effort:''})).toEqual({model:''})
+  expect(executionPatch(saved,'dsh',{...same,model:'test/b'})).toEqual({model:'test/b',reasoningEffort:'high'})
+  expect(executionPatch(saved,'codex',{model:'test/b',effort:'low'})).toEqual({executor:'codex'})
+  expect(executionPatch({...saved,executor:'codex'},'dsh',same)).toEqual({executor:'dsh'})
+  for (const invalid of [{executor:3},{executor:'remote'},{unknownExecutor:3},{executor:'dsh',unknownExecutor:'old'},{native:1},{model:3},{modelSource:{}},{effectiveReasoningEffort:[]}]) {
+    expect(isStaffView({...global,members:[{...member,...invalid}]},staffPath())).toBe(false)
+  }
 })
 
 it('每条规则单独开启观察，以适用任务和实际使用分别显示反馈分母',()=>{
