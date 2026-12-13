@@ -197,3 +197,54 @@ it('停止请求覆盖尚未收到的结束事件，重启仍保留原回合直�
   hub.ack('stop-event')
   expect(hub.current(deviceId,command.executionId)).toBeUndefined()
 })
+
+it('旧节点不接工单，授权按设备、投递和请求绑定，重启后不能重复批准', async () => {
+  const auth = await pair()
+  const order = {id:'O1', memberId:'alice', permission:'ask' as const}
+  hub.enqueue(auth.deviceId,{...command, order})
+  hub.enqueue(auth.deviceId,{...command, executionId:'chat', deliveryId:'chat'})
+  expect((await post('poll',auth)).commands.map((c:WorkforceCommand)=>c.deliveryId)).toEqual(['chat'])
+  expect(hub.status().device?.orders).toBeFalsy()
+  expect((await post('poll',{...auth,orders:true})).commands[0].order).toEqual(order)
+  expect(hub.status().device?.orders).toBe(true)
+  const check = {executionId:command.executionId,deliveryId:command.deliveryId,requestId:'one'}
+  const decide = vi.fn(async () => ({decision:'allow' as const,reason:'本次有效'}))
+  hub.attachGate({check:decide})
+  await post('check',{...auth,key:'wrong',check},403)
+  await post('check',{...auth,check:{...check,deliveryId:'other'}},409)
+  expect(decide).not.toHaveBeenCalled()
+  expect(await post('check',{...auth,check})).toMatchObject({decision:'allow'})
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  hub.attachGate({check:decide})
+  await post('check',{...auth,check},409)
+  expect(decide).toHaveBeenCalledTimes(1)
+  hub.enqueue(auth.deviceId,{...command,order,kind:'stop',deliveryId:'stop'})
+  await post('check',{...auth,check:{...check,requestId:'two'}},409)
+})
+
+it('审批等待期间撤销设备会关闭请求，迟到的允许不能离开中心', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId,{...command, order:{id:'O2',memberId:'alice',permission:'ask'}})
+  const check = {executionId:command.executionId,deliveryId:command.deliveryId,requestId:'approval'}
+  const started = Promise.withResolvers<void>()
+  hub.attachGate({async check(_device, _input, signal) {
+    started.resolve()
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    return {decision:'allow',reason:'过期'}
+  }})
+  const response = post('check',{...auth,check},403)
+  await started.promise
+  hub.revoke(auth.deviceId)
+  expect(await response).not.toHaveProperty('decision')
+})
+
+it('只持久化合法的计划用量字段', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId,{...command,order:{id:'O3',memberId:'alice',permission:'read-only',planKey:'attempt'}})
+  await post('event',{...auth,event:{...reply,planUsage:{tools:-1}}},400)
+  const sink = vi.fn()
+  hub.subscribe(auth.deviceId,command.executionId,sink)
+  await post('event',{...auth,event:{...reply,planUsage:{tools:2,calls:1,actions:3,output:'private'}}})
+  expect(sink.mock.calls[0]?.[0].planUsage).toEqual({tools:2,calls:1,actions:3})
+})

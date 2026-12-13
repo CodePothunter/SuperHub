@@ -85,7 +85,8 @@ export class WorkspacePlanDispatch {
           row.version!==run.version || row.member!==member || !run.steps.some(s=>s.key===key && s.state==='running')) return false
       const order=this.order(session,id),ctx=this.context(session,order)
       const publicWork=run.steps.some(s=>s.key===key && s.kind==='work')
-      return !ctx.blocked && (ctx.input===run.input || publicWork && this.narrowed(session,run,order)) && ctx.members.some(m=>m.id===member) &&
+      return !ctx.blocked && (ctx.input===run.input || publicWork && this.narrowed(session,run,order)) && ctx.members.some(m=>m.id===member &&
+          (row.remote || m.localReview!==false || m.available) && (!row.performance || m.capabilities.includes('项目测试'))) &&
         (!row.performance || !!(ctx.project && row.performanceFile && run.performanceVersion &&
           inputVersion(this.host.groups.workDir(session),row.performanceFile)===run.performanceVersion))
     } catch { return false }
@@ -405,6 +406,8 @@ export class WorkspacePlanDispatch {
       const row=receipt(book,step.key)
       if (!row) return this.gap(op,step,uncertain)
       if (row.state==='unknown') {
+        // Still attached to the same remote call. A later result can settle it without a new attempt.
+        if (row.remote) continue
         step.state='unknown'
         step.reason=uncertain
       } else if (row.state==='void' || row.state==='settled') {

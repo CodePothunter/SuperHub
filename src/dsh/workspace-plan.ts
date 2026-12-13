@@ -1,4 +1,5 @@
 import { orderEnded, workspaceArchived, type V2Delegation, type V2Session, type V2WorkspaceView } from '../core/workspace-v2.ts'
+import { acceptsStaffOrder } from '../core/workspace-staff.ts'
 import type { PlanContext, PlanMember } from '../core/workspace-plan.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { workspaceFingerprint } from './superhub-goals.ts'
@@ -9,8 +10,12 @@ export function orderPlanContext(order: V2Delegation, session: V2Session, view: 
   const owner = order.staffId ?? 'liaison'
   const engine = groups?.loaded(session.id)
   const group = engine?.started ? engine.view() : undefined
-  const roster = groups?.roster(order.workspaceId).filter(m => !m.location).map(m => ({id:m.id,name:m.name,executor:m.kind,
-    available:group?.members.find(r => r.memberId === m.id)?.status !== 'missed'})) ??
+  const roster: Omit<PlanMember, 'capabilities'>[] = groups?.roster(order.workspaceId).map(m => {
+    const activity = group?.members.find(r => r.memberId === m.id)?.status
+    return {id:m.id,name:m.name,executor:m.kind,
+      ...m.location && {localReview:false as const,deviceName:m.deviceName ?? m.location.deviceId},
+      available:acceptsStaffOrder(m) && activity !== 'missed' && activity !== 'unknown' && activity !== 'stopping'}
+  }) ??
     (session.engine === 'roster' ? [] : [{id:owner,name:order.owner,executor:session.executor,available:true}])
   const access = order.accessHistory?.at(-1)
   // A time-limited edit grant cannot authorize command execution. Require a bound
@@ -21,7 +26,7 @@ export function orderPlanContext(order: V2Delegation, session: V2Session, view: 
     const samples = view.orders.filter(row => row.id !== order.id && !row.sessionDeletedAt &&
       row.staffId === m.id && row.reporting === order.reporting && row.deliveryKind === order.deliveryKind &&
       row.acceptance && row.acceptance.verdict !== 'failed')
-    return {...m, capabilities:project && m.executor === 'dsh' ? ['分析','项目测试'] : ['分析'],
+    return {...m, capabilities:project && m.executor === 'dsh' && m.localReview !== false ? ['分析','项目测试'] : ['分析'],
       ...samples.length && {history:{total:samples.length,passed:samples.filter(s => s.acceptance?.verdict === 'pass').length}}}
   })
   const latest = (engine?.started ? engine.ledger.all() : groups?.lines(session,session.traceId,true))?.findLast(row => row.workOrderId === order.id && row.speakerId === 'owner')

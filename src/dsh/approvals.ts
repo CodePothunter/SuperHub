@@ -28,6 +28,8 @@ export interface PendingCommand {
 }
 
 export interface WorkspaceApprovalBinding {
+  deviceId?: string
+  deviceName?: string
   scope: string
   workspaceId: string
   sessionId: string

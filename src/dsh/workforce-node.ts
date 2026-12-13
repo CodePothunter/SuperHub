@@ -2,11 +2,13 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
+import { restrictedTools } from '../core/workspace-access.ts'
+import { CODING_PERMISSIONS } from '../core/workspace-v2.ts'
 import { commandApprovals } from './approvals.ts'
-import { CodingGate } from './coding-gate.ts'
+import { CodingGate, type GateAnswer } from './coding-gate.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
-import type { WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import type { WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
 import { GroupMemberSessions, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
@@ -71,16 +73,33 @@ export class WorkforceNode {
     renameSync(tmp, this.file)
   }
 
-  private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event', signal: AbortSignal, event?: Event): Promise<T> {
+  private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check', signal: AbortSignal, event?: Event, check?: WorkforceCheck): Promise<T> {
+    // Owner approvals can remain open for up to 24 hours. A closed transport always denies.
+    const timeout = check?.request ? 25 * 3600_000 : action === 'poll' ? 25_000 : 12_000
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
       headers: {'content-type': 'application/json', 'x-chief-request': '1'},
-      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event}),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(action === 'poll' ? 25_000 : 12_000)]),
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event, check, ...action === 'poll' && {orders: true}}),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
     if (!response.ok) throw Error('工作节点连接失败')
     return await response.json() as T
+  }
+
+  /** Never retry an authorization: a stale approval cannot grant a later tool invocation. */
+  private async authorize(s: NodeState, row: Active, signal?: AbortSignal, request?: WorkforceCheck['request']): Promise<GateAnswer> {
+    const denied = {decision: 'deny' as const, reason: '无法确认中心工单授权，未执行操作。'}
+    const connection = this.controller?.signal
+    const live = () => s === this.state && !row.stopping && this.calls.has(row) && !connection?.aborted && !signal?.aborted
+    if (!connection || !live()) return denied
+    const {executionId, deliveryId} = row.command
+    try {
+      const check = {executionId, deliveryId, requestId: randomUUID(), request}
+      const result = await this.post<GateAnswer>(s, 'check', signal ? AbortSignal.any([signal, connection]) : connection, undefined, check)
+      if (live() && (result.decision === 'allow' || result.decision === 'deny') && typeof result.reason === 'string') return result
+    } catch { /* Do not echo private transport errors or tool arguments into the dialogue. */ }
+    return denied
   }
 
   async join(invite: string, name: string) {
@@ -143,9 +162,21 @@ export class WorkforceNode {
     const approvals = commandApprovals(this.ctx, () => undefined)
     // Only in-process DSH gate leases. Never start the coding-tool socket.
     const gate = new CodingGate({scope, socketDir: this.home, hookScript: '', approvals,
-      order() { throw Error('工作节点不接工单') }, logger: this.ctx.logger})
+      order() { throw Error('节点工单必须在中心核权') }, logger: this.ctx.logger})
     const runner = this.runner = new DshMemberRunner(this.ctx, {
       scope, gate, durableDeliveries: true, logger: this.ctx.logger, hostRecords: [this.home],
+      openOrder: call => {
+        const row = s.active.find(item => item.command.deliveryId === call.callId)
+        const order = row?.command.order
+        if (!row || !order || order.id !== call.workOrderId || order.memberId !== call.member.id) throw Error('工作节点工单已变化')
+        const lease = new AbortController()
+        return {
+          readOnly: restrictedTools(order.permission),
+          check: signal => this.authorize(s, row, AbortSignal.any([signal, lease.signal])),
+          decide: (request, signal) => this.authorize(s, row, signal ? AbortSignal.any([signal, lease.signal]) : lease.signal, request),
+          close: () => lease.abort(),
+        }
+      },
     })
     this.cleanup = () => { runner.dispose(); gate.dispose(); approvals.dispose() }
     for (const row of [...s.active]) {
@@ -181,7 +212,7 @@ export class WorkforceNode {
   }
 
   private emit(s: NodeState, {executionId, deliveryId}: Pick<Command, 'executionId' | 'deliveryId'>, kind: Event['kind'],
-    extra: Pick<Event, 'text' | 'status' | 'toolCalls'> = {}) {
+    extra: Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage'> = {}) {
     if (s !== this.state || !this.controller) return
     const event = {eventId: randomUUID(), executionId, deliveryId, kind, ...extra}
     // Keep an unusually long reply from blocking all later receipts at the HTTP body limit.
@@ -242,13 +273,14 @@ export class WorkforceNode {
     const sessions = new GroupMemberSessions(dir)
     const call: MemberCall = {
       callId: deliveryId, identity, prompt: text,
-      member: {id: 'member', name: '工作节点幕僚', kind: 'dsh', model},
+      workOrderId: cmd.order?.id, planKey: cmd.order?.planKey, performanceFile: cmd.order?.performanceFile,
+      member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: 'dsh', model},
       group: {scope, workspaceId: scope, groupId: sessionKey, workspaceName: '工作节点', title: '群聊', workDir,
         sessions, commandsPath: join(dir, 'commands.jsonl'),
         canStart: () => this.calls.has(row) && !row.stopping},
     }
     this.calls.set(row, call)
-    const finish = (kind: 'finished' | 'rejected', extra?: Pick<Event, 'text' | 'status' | 'toolCalls'>) => {
+    const finish = (kind: 'finished' | 'rejected', extra?: Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage'>) => {
       if (!this.calls.delete(row)) return
       const waiting = sessions.live(deliveryId)?.inputSteers ?? []
       for (const id of row.steers ?? []) {
@@ -270,7 +302,7 @@ export class WorkforceNode {
         this.emit(s, cmd, 'touched')
       },
       approval() {},
-      finished: (_, {status, text, toolCalls}) => finish('finished', {status, text, toolCalls}),
+      finished: (_, {status, text, toolCalls, planUsage}) => finish('finished', {status, text, toolCalls, planUsage}),
     }
     const submit = async () => {
       try {
@@ -286,6 +318,12 @@ export class WorkforceNode {
           if (!attached) return this.emit(s, cmd, 'unknown')
         } else {
           if (!isAbsolute(workDir) || !statSync(workDir, {throwIfNoEntry: false})?.isDirectory()) return finish('rejected', {text: '节点项目目录不可用'})
+          if (cmd.order !== undefined) {
+            if (!cmd.order?.id || !cmd.order.memberId || !CODING_PERMISSIONS.includes(cmd.order.permission))
+              return finish('rejected', {text: '节点工单权限无效'})
+            const answer = await this.authorize(s, row)
+            if (answer.decision !== 'allow') return finish('rejected', {text: answer.reason})
+          }
           await this.runner!.run(call, sink)
         }
         if (this.calls.has(row) && !row.stopping) this.emit(s, cmd, 'accepted')

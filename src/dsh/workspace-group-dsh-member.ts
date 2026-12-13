@@ -24,7 +24,7 @@ import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { dirname, isAbsolute, resolve, sep } from 'node:path'
 import { classifyToolCall } from '../core/coding-risk.ts'
 import { chatAttachmentError, type ChatAttachments } from './chat-attachments.ts'
-import type { CodingGate, GateLease } from './coding-gate.ts'
+import type { CodingGate, GateAnswer, GateLease } from './coding-gate.ts'
 import { knownDeny } from './liaison.ts'
 import { applySelection } from './models.ts'
 import type { Agent, HostContext, Logger, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from './ports.ts'
@@ -98,6 +98,11 @@ function planCounters(events: readonly SessionEventLike[], tracker: Tracker) {
   return {tools:Math.max(tools.size,tracker.toolCalls),actions:completed.size,...attempts.size && {calls:attempts.size}}
 }
 
+/** Remote orders retain native DSH restrictions, but all grants come from the center. */
+interface MemberLease extends Pick<GateLease, 'readOnly' | 'projectWrite' | 'decide' | 'close'> {
+  check?(signal: AbortSignal): Promise<GateAnswer>
+}
+
 interface Tracker {
   key: string
   call: MemberReattach
@@ -118,7 +123,7 @@ interface Tracker {
   pending?: string
   toolCalls: number
   cancelled: boolean
-  lease?: GateLease
+  lease?: MemberLease
   eventSeq: number
   observed?: Executions
   approvedTest?: string
@@ -137,6 +142,7 @@ export interface DshMemberRunnerOptions {
   inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>
   /** SuperHub 命令把关（与编程会话同一个）；缺省时高危命令一律拒绝。 */
   gate?: Pick<CodingGate, 'open'>
+  openOrder?: (call: MemberReattach) => MemberLease & Required<Pick<MemberLease, 'check'>>
   /** 算作团队协作、不算开工的工具名。 */
   teamTools?: ReadonlySet<string>
   /** 宿主内部记录的绝对路径（大脑 ops/、DSH 会话日志与配置、插件私有目录）：群成员的工具参数碰到就拒绝。 */
@@ -159,7 +165,8 @@ export class DshMemberRunner implements MemberRunner {
   private readonly releases: (() => void)[] = []
   private disposed = false
   private fileGuards = false
-  private readonly edits = new WeakMap<symbol, {lease:GateLease; name:string; path:string}>()
+  private toolGuard = false
+  private readonly edits = new WeakMap<symbol, {lease:MemberLease; name:string; path:string}>()
 
   constructor(private readonly ctx: HostContext, private readonly options: DshMemberRunnerOptions) {
     this.prefix = memberSessionPrefix(options.scope)
@@ -169,6 +176,8 @@ export class DshMemberRunner implements MemberRunner {
       const id=call.agent?.id
       const tracker=id ? this.bySession.get(id) : undefined
       // The grant can be revoked between approval and the native tool invocation.
+      if (id?.startsWith(this.prefix) && this.options.openOrder && (!tracker || tracker.cancelled ||
+          tracker.call.group.canStart?.() === false || call.signal.aborted)) throw Error('工作节点回合已结束')
       if (id?.startsWith(this.prefix+'plan-')) {
         if (!tracker?.call.planKey || this.readDenied(id,tracker,call.name,call.arguments)) throw Error(READ_ONLY_SCOPE)
         if (call.name==='bash') {
@@ -189,6 +198,7 @@ export class DshMemberRunner implements MemberRunner {
     }))
     const pre = ctx.on?.('tools/pre-execute', (call, next) => this.preExecute(call, next))
     add(pre)
+    this.toolGuard = typeof pre === 'function'
     // The host resolves file paths after tool approval. Validate its final target and the grant again.
     const intents = (['fs/write-intent','fs/edit-intent','fs/delete-intent'] as const).map(event => {
       const off = ctx.on?.(event, (target, actor, next) => {
@@ -240,6 +250,7 @@ export class DshMemberRunner implements MemberRunner {
 
   async run(call: MemberCall, sink: MemberCallSink): Promise<void> {
     if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
+    if (call.workOrderId && this.options.openOrder && !this.toolGuard) throw new Error('节点工具把关未启动')
     const latest = call.group.sessions.member(call.member.id)
     const binding = call.group.sessions.native(call.member.id, call.workOrderId)
     const bindingGroup = call.group.traceId && call.group.traceId !== INITIAL_WORKSPACE_TRACE ? call.group.groupId + ':' + call.group.traceId : call.group.groupId
@@ -633,6 +644,7 @@ export class DshMemberRunner implements MemberRunner {
   }
 
   private readDenied(id: string, tracker: Tracker | undefined, tool: string, input: unknown) {
+    if (this.options.openOrder && (!tracker || tracker.cancelled || tracker.call.group.canStart?.() === false)) return true
     if (!tracker && id.startsWith(this.prefix+'plan-')) return true
     if (tracker?.call.planKey) {
       if (tracker.cancelled || tracker.call.group.canStart?.() === false) return true
@@ -695,8 +707,9 @@ export class DshMemberRunner implements MemberRunner {
     else this.options.logger?.warn('群成员 %s 的身份说明没有生效：这个版本的 DSH 不支持按会话追加系统提示', id)
   }
 
-  private lease(tracker: Tracker): GateLease | undefined {
+  private lease(tracker: Tracker): MemberLease | undefined {
     const { call } = tracker
+    if (this.options.openOrder && call.workOrderId) return this.options.openOrder(call)
     try {
       return this.options.gate?.open({ workspaceId: call.group.workspaceId, sessionId: call.group.groupId, traceId: call.group.traceId, ...call.workOrderId && { orderId: call.workOrderId },
         turnId: `${call.callId}.${tracker.push}`, tool: 'dsh', cwd: call.group.workDir, member: { id: call.member.id, name: call.member.name }, title: call.group.title },
@@ -911,7 +924,13 @@ export class DshMemberRunner implements MemberRunner {
       if (result.kind !== 'allow') this.edits.delete(call.token)
       return result
     }
-    if (!(GATED_TOOLS as readonly string[]).includes(call.name) && !externalTool(call.name)) return next()
+    if (!(GATED_TOOLS as readonly string[]).includes(call.name) && !externalTool(call.name)) {
+      if (tracker?.lease?.check) {
+        const result = await tracker.lease.check(call.signal)
+        if (result.decision !== 'allow') return {kind: 'deny', reason: result.reason}
+      }
+      return next()
+    }
     const args = obj(call.arguments)
     const lease = tracker?.lease
     if (!lease) {

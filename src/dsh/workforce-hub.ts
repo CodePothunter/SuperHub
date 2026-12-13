@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { json, type Route } from './http.ts'
-import type { WorkforceCommand, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
+import type { WorkforceGate } from './workforce-gate.ts'
+import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
 const digest = (s: string) => createHash('sha256').update(s).digest('hex')
@@ -21,7 +22,13 @@ function readEvent(value: unknown): WorkforceEvent {
     || (e.toolCalls !== undefined && (!Number.isSafeInteger(e.toolCalls) || e.toolCalls < 0))) {
     throw new Error('节点事件格式错误')
   }
+  const usage = e.planUsage
+  if (usage !== undefined && (e.kind !== 'finished' && e.kind !== 'stopped' || !usage ||
+    !Number.isSafeInteger(usage.tools) || [usage.tools, usage.calls, usage.actions].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0)))) {
+    throw new Error('节点计划用量无效')
+  }
   return {
+    ...usage && {planUsage:{tools:usage.tools, calls:usage.calls, actions:usage.actions}},
     executionId: e.executionId, deliveryId: e.deliveryId, eventId: e.eventId, kind: e.kind,
     text: e.kind === 'tool' || e.kind === 'touched' ? undefined : e.text,
     status: e.status, toolCalls: e.toolCalls,
@@ -39,6 +46,23 @@ export class WorkforceHub {
   private readonly listeners = new Map<string, Listener>()
   private lastPoll = -Infinity
   private closed = false
+  private supportsOrders = false
+  private gate?: Pick<WorkforceGate, 'check'>
+  private readonly checks = new Set<AbortController>()
+
+  attachGate(gate: Pick<WorkforceGate, 'check'>) {
+    this.gate = gate
+    return () => {
+      if (this.gate !== gate) return
+      this.gate = undefined
+      this.cancelChecks()
+    }
+  }
+
+  private cancelChecks() {
+    for (const check of this.checks) check.abort()
+    this.checks.clear()
+  }
 
   constructor(home: string, private readonly warn?: (message: string) => void) {
     this.home = join(home, 'workforce-hub')
@@ -59,6 +83,7 @@ export class WorkforceHub {
           code TEXT NOT NULL, expires INTEGER NOT NULL,
           device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS deliveries (
           delivery TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
           kind TEXT NOT NULL, binding TEXT NOT NULL, payload TEXT, pending INTEGER NOT NULL DEFAULT 1,
@@ -96,7 +121,7 @@ export class WorkforceHub {
     const row = this.db?.prepare('SELECT device, name, confirmed FROM pairing').get()
     if (!row?.device) return {}
     const device = {deviceId:String(row.device), name:String(row.name)}
-    return row.confirmed ? {device:{...device, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
+    return row.confirmed ? {device:{...device, ...this.supportsOrders && {orders:true}, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
   }
 
   invite(url: string): string {
@@ -134,6 +159,8 @@ export class WorkforceHub {
       db.prepare('UPDATE deliveries SET pending=0, payload=NULL WHERE device=?').run(deviceId)
     })
     this.lastPoll = -Infinity
+    this.supportsOrders = false
+    this.cancelChecks()
     this.wake()
   }
 
@@ -150,7 +177,7 @@ export class WorkforceHub {
     const {executionId, deliveryId, kind, sessionKey, directory} = command
     if (this.status().device?.deviceId !== deviceId || !id(deviceId)) throw conflict('工作节点尚未确认或已移除')
     if (!id(executionId) || !id(deliveryId)) throw new Error('缺少节点执行或投递编号')
-    const binding = digest(JSON.stringify([deviceId, sessionKey, directory]))
+    const binding = digest(JSON.stringify([deviceId, sessionKey, directory, ...command.order ? [command.order.id,command.order.planKey] : []]))
     this.transaction(db => {
       const previous = db.prepare('SELECT execution,kind,binding FROM deliveries WHERE delivery=?').get(deliveryId)
       if (previous) {
@@ -171,7 +198,7 @@ export class WorkforceHub {
     this.wake()
   }
 
-  private queue(deviceId: string) {
+  private queue(deviceId: string, orders: boolean) {
     const db = this.db!
     // 同一执行的插话不可越过尚未确认的首次投递。停止已在入队时原子覆盖所有未送达的消息。
     const rows = db.prepare(`SELECT delivery,retryAt,payload FROM deliveries WHERE rowid IN
@@ -180,9 +207,12 @@ export class WorkforceHub {
     const commands: WorkforceCommand[] = []
     let delay = POLL_MS
     for (const row of rows) {
+      const item: WorkforceCommand = JSON.parse(String(row.payload))
+      // Old nodes ignore unknown fields and would run an order with ordinary chat privileges.
+      if (item.order && !orders && item.kind !== 'stop') continue
       const remaining = Number(row.retryAt) - now
       if (remaining > 0 && remaining <= 3000) delay = Math.min(delay, remaining)
-      else commands.push(JSON.parse(String(row.payload)))
+      else commands.push(item)
     }
     if (commands.length) this.transaction(db => {
       const defer = db.prepare('UPDATE deliveries SET retryAt=? WHERE delivery=?')
@@ -276,7 +306,7 @@ export class WorkforceHub {
   }
 
   readonly route: Route = async ({path, method, body, via}, res) => {
-    if (!['/workforce/join','/workforce/poll','/workforce/event'].includes(path)) return false
+    if (!['/workforce/join','/workforce/poll','/workforce/event','/workforce/check'].includes(path)) return false
     const deny = () => { json(res, 403, {error:'工作节点凭据或邀请码无效'}); return true }
     const closing = () => { json(res, 503, {error:'中心正在关闭'}); return true }
     if (this.closed) return closing()
@@ -292,14 +322,46 @@ export class WorkforceHub {
     const authenticate = () => this.db?.prepare('SELECT confirmed FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))
     let pairing = authenticate()
     if (!pairing) return deny()
+    if (path === '/workforce/check') {
+      if (!pairing.confirmed) return deny()
+      const input = body.check as WorkforceCheck | undefined
+      if (!input || !id(input.executionId) || !id(input.deliveryId) || !id(input.requestId)) throw new Error('缺少工单核验编号')
+      const gate = this.gate
+      const current = () => {
+        const command = this.current(deviceId, input.executionId)
+        return command?.order && command.deliveryId === input.deliveryId && !this.stopping(deviceId, input.executionId)
+      }
+      if (!gate || !current()) throw conflict('工作节点回合已变化')
+      // Persist only an opaque one-use receipt. Neither the arguments nor the grant can be replayed.
+      const receipt = digest(JSON.stringify([deviceId, input.requestId]))
+      if (!this.db!.prepare('INSERT OR IGNORE INTO authorization_receipts VALUES (?)').run(receipt).changes)
+        throw conflict('核验请求已处理，不能重复授权')
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      this.checks.add(controller)
+      res.once('close', abort)
+      try {
+        const answer = await gate.check(deviceId, input, controller.signal)
+        if (res.destroyed) return true
+        if (!authenticate()?.confirmed) return deny()
+        if (controller.signal.aborted || this.gate !== gate || !current()) throw conflict('工作节点回合已结束')
+        json(res, 200, answer)
+      } finally {
+        this.checks.delete(controller)
+        res.off('close', abort)
+      }
+      return true
+    }
     if (path === '/workforce/event') {
       if (!pairing.confirmed) return deny()
       this.receive(deviceId, readEvent(body.event))
       json(res, 200, {ok:true})
       return true
     }
+    const orders = body.orders === true
+    this.supportsOrders = orders
     this.lastPoll = Date.now()
-    let result = this.queue(deviceId)
+    let result = this.queue(deviceId, orders)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {
         const resume = () => {
@@ -316,7 +378,7 @@ export class WorkforceHub {
       if (this.closed) return closing()
       pairing = authenticate()
       if (!pairing) return deny()
-      result = this.queue(deviceId)
+      result = this.queue(deviceId, orders)
     }
     json(res, 200, {confirmed: !!pairing.confirmed, commands:result.commands})
     return true
@@ -324,6 +386,7 @@ export class WorkforceHub {
 
   dispose() {
     this.closed = true
+    this.cancelChecks()
     this.wake()
     this.listeners.clear()
     this.db?.close()

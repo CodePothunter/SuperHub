@@ -1,3 +1,4 @@
+import type { WorkforceGate } from './workforce-gate.ts'
 import type { WorkforceHub } from './workforce-hub.ts'
 import type { WorkforceCommand, WorkforceEvent } from './workforce-protocol.ts'
 import { groupCallKey, MemberInputError, type GroupIdentity, type MemberCall, type MemberCallSink,
@@ -5,6 +6,8 @@ import { groupCallKey, MemberInputError, type GroupIdentity, type MemberCall, ty
 
 type Broker = Pick<WorkforceHub, 'enqueue' | 'subscribe' | 'ack' | 'current' | 'stopping' | 'status'>
 interface Binding {
+  call: MemberReattach
+  closeGate?: () => void
   callId: string
   memberId: string
   deviceId: string
@@ -22,15 +25,16 @@ export class WorkforceRunner implements MemberRunner {
   private readonly bindings = new Map<string, Binding>()
   private timer?: NodeJS.Timeout
 
-  constructor(private readonly hub: Broker) {}
+  constructor(private readonly hub: Broker, private readonly gate?: Pick<WorkforceGate, 'snapshot' | 'bind'>) {}
 
   private bind(call: MemberReattach, sink: MemberCallSink, command: WorkforceCommand, deviceId: string) {
     const { executionId } = command
     this.release(executionId)
     const binding: Binding = {
-      callId: call.callId, memberId: call.member.id, deviceId, command, sink,
+      call, callId: call.callId, memberId: call.member.id, deviceId, command, sink,
       stopping: this.hub.stopping(deviceId, executionId), unsubscribe: () => {},
     }
+    if (command.order && !binding.stopping) binding.closeGate = this.gate?.bind(call, command, sink)
     this.bindings.set(executionId, binding)
     binding.unsubscribe = this.hub.subscribe(deviceId, executionId, event => {
       // Replayed terminal events can synchronously start the next delivery. Keep the
@@ -57,7 +61,9 @@ export class WorkforceRunner implements MemberRunner {
   }
 
   private release(id: string) {
-    this.bindings.get(id)?.unsubscribe()
+    const binding = this.bindings.get(id)
+    binding?.unsubscribe()
+    binding?.closeGate?.()
     this.bindings.delete(id)
     if (!this.bindings.size) {
       clearInterval(this.timer)
@@ -101,6 +107,7 @@ export class WorkforceRunner implements MemberRunner {
         sink.finished(callId, {
           status: kind === 'stopped' ? 'cancelled' : kind === 'rejected' ? 'failed' : event.status ?? 'completed',
           text: kind === 'finished' ? text : '', toolCalls: event.toolCalls ?? 0,
+          ...command.order?.planKey && event.planUsage && {planUsage: event.planUsage},
           ...kind === 'rejected' && { detail: text || '工作节点未接收任务' },
         })
         admission?.reject(new MemberInputError(kind === 'stopped' ? '工作已停止' : text || '节点未接收任务'))
@@ -112,24 +119,35 @@ export class WorkforceRunner implements MemberRunner {
   async run(call: MemberCall, sink: MemberCallSink): Promise<void> {
     const { member, group, callId, deliveryId } = call
     const location = member.location
-    if (!location || member.kind !== 'dsh' || call.planKey || call.workOrderId || !deliveryId || group.canStart?.() === false)
-      throw new MemberInputError('工作节点仅支持无工单群聊的专属 DSH 幕僚')
+    if (!location || member.kind !== 'dsh' || member.admin || !deliveryId || group.canStart?.() === false)
+      throw new MemberInputError('工作节点需要有效的专属 DSH 幕僚回合')
+    if (call.performanceFile || (call.planKey && !call.workOrderId))
+      throw new MemberInputError('节点无法接收这项计划任务')
+    if (call.workOrderId) {
+      const device = this.hub.status().device
+      if (!this.gate || !device?.online || !device.orders || device.deviceId !== location.deviceId)
+        throw new MemberInputError('节点离线或版本不支持工单')
+    }
     const executionId = groupCallKey(group, callId)
     const command: WorkforceCommand = {
       executionId, deliveryId, kind: 'run', directory: location.directory, sessionKey: executionId,
+      ...call.workOrderId && {order:this.gate!.snapshot(call)},
       identity: call.identity, text: call.prompt, ...member.model && { model: member.model },
     }
-    this.hub.enqueue(location.deviceId, command)
     const binding = this.bind(call, sink, command, location.deviceId)
+    try { this.hub.enqueue(location.deviceId, command) }
+    catch (error) { this.release(executionId); throw error }
     binding.admission = Promise.withResolvers<void>()
     return binding.admission.promise
   }
 
   async reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean> {
     const location = call.member.location
-    if (!location || call.planKey || call.workOrderId) return false
+    if (!location) return false
     const command = this.hub.current(location.deviceId, groupCallKey(call.group, call.callId))
     if (!command || command.directory !== location.directory || (call.deliveryId && call.deliveryId !== command.deliveryId)) return false
+    if (command.order?.id !== call.workOrderId || command.order?.planKey !== call.planKey ||
+        (command.order && (!this.gate || command.order.memberId !== call.member.id))) return false
     const binding = this.bind(call, sink, command, location.deviceId)
     binding.offline = true
     sink.remoteState?.(call.callId, binding.stopping ? 'stopping' : 'unknown')
@@ -138,9 +156,14 @@ export class WorkforceRunner implements MemberRunner {
 
   async continue(callId: string, text: string, group: GroupIdentity, deliveryId?: string): Promise<void> {
     const binding = this.bindings.get(groupCallKey(group, callId))
-    if (!binding || binding.stopping || !deliveryId) throw new Error('工作节点回合无法续推')
+    if (!binding || binding.stopping || binding.command.order?.planKey || !deliveryId) throw new Error('工作节点回合无法续推')
     const command: WorkforceCommand = { ...binding.command, kind: 'continue', text, deliveryId }
-    this.hub.enqueue(binding.deviceId, command)
+    if (command.order) {
+      binding.closeGate?.()
+      binding.closeGate = this.gate!.bind({...binding.call, deliveryId}, command, binding.sink)
+    }
+    try { this.hub.enqueue(binding.deviceId, command) }
+    catch (error) { binding.closeGate?.(); throw error }
     binding.command = command
     binding.admission = Promise.withResolvers<void>()
     return binding.admission.promise
@@ -149,7 +172,7 @@ export class WorkforceRunner implements MemberRunner {
   async steer(callId: string, words: MemberWords, group: GroupIdentity): Promise<MemberSteer> {
     const executionId = groupCallKey(group, callId)
     const binding = this.bindings.get(executionId)
-    if (!binding || binding.stopping) throw new MemberInputError('工作节点回合已结束或正在停止')
+    if (!binding || binding.stopping || binding.command.order?.planKey) throw new MemberInputError('工作节点回合已结束或正在停止')
     try {
       this.hub.enqueue(binding.deviceId, { ...binding.command, kind: 'steer', text: words.text, deliveryId: executionId + ':' + words.id })
     } catch {
@@ -163,6 +186,8 @@ export class WorkforceRunner implements MemberRunner {
     const binding = this.bindings.get(executionId)
     if (!binding) return
     binding.stopping = true
+    binding.closeGate?.()
+    binding.closeGate = undefined
     try {
       this.hub.enqueue(binding.deviceId, { ...binding.command, kind: 'stop', deliveryId: executionId + ':stop', text: '' })
     } catch {

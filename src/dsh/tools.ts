@@ -60,7 +60,7 @@ import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import { updateStaffSettings, staffRunView } from './staff-settings.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import { isStaffMemberExecutor } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, isStaffMemberExecutor } from '../core/workspace-staff.ts'
 import type { ExperienceLearning } from './workspace-experience-learning.ts'
 import type { RoomExperienceGrant, RoomExperienceScope } from './rooms.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
@@ -921,7 +921,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             const native = cards.find(card => card.id === member.id)
             const run = runView(native ?? member, defaults, !member.homeWorkspaceId)
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
-              ...member.location && {location:member.location,deviceName:member.deviceName,online:member.online,groupChatOnly:true},
+              ...member.location && {location:member.location,deviceName:member.deviceName,online:member.online,orders:member.orders,groupChatOnly:!acceptsStaffOrder(member)},
               scope: member.homeWorkspaceId ? 'workspace' : 'global', ...run, ...native && {modelSource:'全局角色卡 · '+run.modelSource}}
           })}
         }

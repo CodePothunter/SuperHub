@@ -21,7 +21,8 @@ import { orderPlanContext } from './workspace-plan.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
-import { GroupMemberSessions, LIAISON_MEMBER_ID } from './workspace-group-members.ts'
+import { acceptsStaffOrder, type WorkforceLocation } from '../core/workspace-staff.ts'
+import { GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember } from './workspace-group-members.ts'
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
@@ -157,7 +158,8 @@ export interface GroupDeliveryState { memberId: string; outcome: GroupDeliveryOu
 /** A member of a roster group and what it is doing now. */
 export interface GroupMemberState {
   id: string; speakerId: string; name: string; admin: boolean; kind: 'dsh' | 'codex' | 'claude-code'
-  location?: import('../core/workspace-staff.ts').WorkforceLocation
+  location?: WorkforceLocation
+  orders?: boolean
   deviceName?: string
   online?: boolean
   status: 'idle' | 'queued' | 'speaking' | 'working' | 'approval' | 'missed' | 'unknown' | 'stopping'
@@ -397,8 +399,15 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
   const archived = (workspaceId: string) => store.list().some(space => space.id === workspaceId && workspaceArchived(space))
   function currentApproval(row: V2PendingApproval) {
     if (archived(row.workspaceId) || store.deletedReason(row.workspaceId, row.sessionId, row.workOrderId ?? undefined)) return false
-    try { store.assertActiveTrace({workspaceId: row.workspaceId, id: row.sessionId}, row.traceId ?? INITIAL_WORKSPACE_TRACE) }
-    catch { return false }
+    try {
+      store.assertActiveTrace({workspaceId: row.workspaceId, id: row.sessionId}, row.traceId ?? INITIAL_WORKSPACE_TRACE)
+      // Use the running turn's binding. A later staff edit only moves future calls.
+      if (row.deviceId !== undefined) {
+        if (!row.deviceId || !row.workOrderId || !row.memberId || row.tool !== 'dsh') return false
+        const order = store.delegation(row.workspaceId,row.workOrderId)
+        if (order.sessionId !== row.sessionId || order.paused || orderEnded(order)) return false
+      }
+    } catch { return false }
     return true
   }
   /** Work in flight in a workspace: a coding turn (running or waiting for its directory) or a group member not idle. */
@@ -575,7 +584,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       ...(view.sharedExperiences && {sharedExperiences: view.sharedExperiences.map(measured)})}
   }
 
-  function activeMember(workspaceId:string,staffId:unknown,forOrder = true) {
+  function activeMember(workspaceId:string,staffId:unknown,forOrder: boolean | 'group-order' = true) {
     if (typeof staffId !== 'string' || !staffId || !staff) return workspaceError(400,'请选择本区可接单的幕僚')
     const {name,token} = staff.context(workspaceId,staffId,forOrder)
     return {id:staffId,name,token}
@@ -690,7 +699,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const view = engine.view()
     const iso = (at: number) => new Date(at).toISOString()
     const members: GroupMemberState[] = view.members.map(row => ({id: row.memberId, speakerId: groupSpeaker(session, row.memberId), name: row.name, admin: row.admin, kind: row.kind,
-      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false},
+      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false, orders:row.orders === true},
       status: row.status, queued: row.queued, ...row.since !== undefined && {since: iso(row.since)}, ...row.note && {note: row.note},
       ...row.workOrderId && {workOrderId: row.workOrderId}, ...row.duty && {duty: row.duty},
       ...row.tool && {tool: {name: row.tool.name, ...row.tool.detail && {detail: row.tool.detail}, at: iso(row.tool.at)}},
@@ -873,13 +882,14 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
    * (its `StaffContext` token), and a call on an order uses one turn of the order's budget (refused when it is used up,
    * or the order is finished, cancelled or paused).
    */
-  function admitCall(session: V2Session, call: {planKey?:string; member: {id: string; name: string; token?: string; location?: unknown}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
+  function admitCall(session: V2Session, call: {planKey?:string; member: Pick<GroupRosterMember, 'id' | 'name' | 'token' | 'location' | 'online' | 'orders'>; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
     if (disposed) return '工作区运行环境已切换'
     const deleted = store.deletedReason(session.workspaceId, session.id, call.workOrderId)
     if (deleted) return deleted
     // An archived workspace takes no new work, also from calls that belong to no order.
     if (archived(session.workspaceId)) return WORKSPACE_ARCHIVED
-    if (call.member.location && (call.workOrderId || call.planKey)) return '工作节点幕僚只能在无工单群聊中接话'
+    if (call.planKey && !call.workOrderId) return '分工步骤缺少所属工单'
+    if (call.workOrderId && !acceptsStaffOrder(call.member)) return '工作节点离线或不支持工单'
     if (call.member.id !== LIAISON_MEMBER_ID && staff) {
       let context
       try { context = staff.context(session.workspaceId, call.member.id) } catch { return call.member.name + ' 已不在本工作区' }
@@ -1773,8 +1783,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           ...(order && {order: {id: order.id, title: order.title, promise: order.promise, agreement:agreementView(store.agreement(order)), original: original || order.promise, reporting: order.reporting,
             generation: order.generation, remainingTurns: order.remainingTurns}}),
           pending, activeMembers, ...(order && {deliveredCheckpoints: store.engagementCheckpoints(order.id, order.generation, job.traceId)}),
-          members: engine.members().filter(member => !order || !member.location).map(({id,name,location,online,deviceName}) =>
-            ({id,name,...location && {location,online,deviceName}})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
+          members: engine.members().filter(member => !order || acceptsStaffOrder(member)).map(({id,name,location,online,deviceName,orders}) =>
+            ({id,name,...location && {location,online,deviceName,orders}})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
         decision=await verify('coordinate',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>coordinate!(input,signal))
       } catch (error) {
         if (disposed || !store.engagementActive(job.id)) return
@@ -1811,7 +1821,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         }
       }
       const modelAsk = decision.kind === 'ask' ? decision : undefined
-      const selected = new Set(engine.members().filter(member => !order || !member.location).map(member => member.id))
+      const selected = new Set(engine.members().filter(member => !order || acceptsStaffOrder(member)).map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       delete decision.nativeReview
       delete decision.publication
@@ -3504,7 +3514,9 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         return ok(remove(mutation, workspaceId, child === 'sessions' ? 'session' : 'order', childId))
       }
       if (child === 'delegations' && seg.length === 4) {
-        const member = body.staffId !== undefined ? activeMember(workspaceId,body.staffId) : undefined
+        const groupOrder = body.staffId !== undefined && (typeof body.sessionId === 'string'
+          ? roster(store.session(workspaceId,body.sessionId)) : store.rosterGroups)
+        const member = body.staffId !== undefined ? activeMember(workspaceId,body.staffId,groupOrder ? 'group-order' : true) : undefined
         const {delegation: created} = store.createDelegation(mutation, workspace, !coordinate ? body : {...body, reporting: body.reporting ?? 'final'}, member)
         if (roster(store.session(workspaceId, created.sessionId))) void postGroupStarts(created.sessionId)
         else if (member) {
@@ -3770,7 +3782,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     if (!refs?.length) return {refs: refs ? [] : undefined, handoff: false, brief: false}
     const space = workspaceId ? store.list().find(row => row.id === workspaceId) : undefined
     let members: ReturnType<NonNullable<typeof groups>['roster']> = []
-    try { members = space && store.rosterGroups && groups ? groups.roster(space.id).filter(member => !member.location) : [] } catch { members = [] }
+    try { members = space && store.rosterGroups && groups ? groups.roster(space.id).filter(acceptsStaffOrder) : [] } catch { members = [] }
     if (!space || !members.length) return {refs: [] as MemoryRef[], handoff: true, brief: true, note: {receiver: '执行这张工单的成员', refs: [...refs]}}
     const readable = (member: (typeof members)[number]) => memoryReadable(refs, groupMemoryReader(member, space.id))
     const staffMembers = members.filter(member => member.id !== LIAISON_MEMBER_ID)
@@ -3795,7 +3807,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     if (dialogue && liaisonPosts.has(dialogue.ref)) return workspaceError(409, '原问题正在送往会话，请核对送达状态后再继续')
     const grouped = store.rosterGroups
     if (staffId && (!selected || (!grouped && executor && executor !== 'dsh'))) return workspaceError(400,'请从幕僚加入的工作区交办，具名幕僚使用 DSH 受限会话')
-    const member = staffId && selected ? activeMember(selected,staffId) : undefined
+    const member = staffId && selected ? activeMember(selected,staffId,grouped ? 'group-order' : true) : undefined
     const { firstRequestId, ...job } = store.assign(sourceId,text,member && !grouped ? 'dsh' : executor,selected,selectedSession,brief,member,permission,handoff,directory,refs,grouped ? reporting ?? (coordinate ? 'final' : undefined) : undefined,ownerContext)
     const redrafted = plan.note && {memoryRedraft: {receiver: plan.note.receiver}}
     if (roster(job.session)) {

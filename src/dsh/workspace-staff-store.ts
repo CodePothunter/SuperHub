@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
-import { isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
 import { checkApplies, EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerCheckTask, ownerConfirmedExperience, relevantExperience,
   type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
   type ExperienceMemory, type ExperienceQuery, type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection,
@@ -461,6 +461,13 @@ export class WorkspaceStaffStore {
       ...(replacementPending && {replacementPending})} as T
   }
 
+  private connectivity(member: StaffMember, device: WorkforceDevice | undefined) {
+    if (!member.location) return {}
+    return device?.deviceId === member.location.deviceId
+      ? {online:device.online,deviceName:device.name,orders:device.orders === true}
+      : {online:false,orders:false}
+  }
+
   private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:LocatedStaffMember[]} {
     const active = activeMembers(db)
     const local = active.filter(m => !workspaceId || m.memberships.some(p => p.workspaceId === workspaceId))
@@ -488,7 +495,7 @@ export class WorkspaceStaffStore {
     const device = workspaceId ? this.device() : undefined
     return {scope:this.scope,workspaceId, ...device && {device},
       members:local.map(m => ({...m,...memberPortraits(m),
-        ...m.location && (device?.deviceId === m.location.deviceId ? {online:device.online,deviceName:device.name} : {online:false}),
+        ...this.connectivity(m,device),
         memberships:m.memberships.filter(p => !workspaceId || p.workspaceId === workspaceId)})),
       available:workspaceId ? active.filter(m => !m.homeWorkspaceId && !local.includes(m)).map(({id,name})=>({id,name})) : [],
       memories:scoped.filter((m): m is ExperienceMemory & StaffMemory => byMember(m) && m.status!=='retired').map(project),
@@ -1146,10 +1153,19 @@ export class WorkspaceStaffStore {
     return {...brief,token}
   }
 
-  context(workspaceId: string,staffId: string, forOrder = false) {
+  context(workspaceId: string,staffId: string, forOrder: boolean | 'group-order' = false) {
     this.workspace(workspaceId)
     const db = this.read()
-    if (forOrder && memberIn(db,staffId,workspaceId).location) return workspaceError(409,'工作节点幕僚只能在无工单群聊中接话')
+    if (forOrder) {
+      const member = memberIn(db,staffId,workspaceId)
+      if (member.location) {
+        if (forOrder !== 'group-order') return workspaceError(409,'工作节点幕僚只支持工作区群聊工单')
+        const state = this.connectivity(member,this.device())
+        if (!acceptsStaffOrder({location:member.location,...state})) {
+          return workspaceError(409,state.online ? '此节点仅支持无工单群聊，请更新节点插件' : '工作节点离线，暂时无法接单')
+        }
+      }
+    }
     return this.buildContext(db,workspaceId,staffId)
   }
 
