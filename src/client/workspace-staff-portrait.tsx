@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { avatarColors, avatarShapes, defaultStaffPortrait, type AvatarShape, type AvatarColor, type SpeakerPortrait } from '../core/workspace-avatars.ts'
-import type { StaffMember } from '../core/workspace-staff.ts'
+import type { StaffMemberView } from '../core/workspace-staff.ts'
 import { ChatAvatar } from './workspace-chat-avatar.tsx'
 import { animatePortrait } from './workspace-avatar-motion.ts'
 import { Issue, V2Dialog } from './workspace-v2-elements.tsx'
@@ -14,7 +14,7 @@ const colorNames:Record<AvatarColor,string> = {
 }
 
 interface Props {
-  member:StaffMember
+  member:StaffMemberView
   busy:boolean
   error?:string
   close:()=>void

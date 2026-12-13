@@ -2236,6 +2236,87 @@ describe('已归档的工作区与接口人', () => {
       expect.objectContaining({name: '六爻卦师', executor: 'dsh', effectiveModel: 'openai-codex/gpt-6.1-sol'})]))
   })
 
+  it('工作区修改全局执行设置：本人点名、全局影响与成员身份分别核验，短确认承接上一句，私聊回读同一卡', async () => {
+    const f = host({groups: true, llm: {
+      listProviders: () => [{id:'vendor',name:'Vendor'}], listModels: async () => [{id:'sample',name:'Sample'}],
+      resolveModelInfo: async () => ({reasoning:{efforts:[{id:'high',name:'High'}]}}),
+    }})
+    vi.mocked(f.brain.staff).mockRestore()
+    const brief = '调查公开资料并核对来源，说明结论的适用条件以及未确认的事项。'
+    f.brain.saveStaff({...role('observer'), name:'观察员', brief})
+    const space = archived(f,'项目甲')
+    const group = (text:string, previousText?:string, liaison=true) => {
+      f.groupTurns.set('admin', {workspaceId:space.id, liaison, callId:'call', owner:{requestId:'rq-'+text,text,previousText}})
+      return {agent:{id:'admin',session:{snapshotEvents:()=>[]}},signal:new AbortController().signal} as never
+    }
+    const update = {action:'update', id:'observer', model:'sample', reasoning_effort:'high'}
+    const text = '工单保留，观察员换成 sample，思考深度 high'
+    const confirmed = {...update,global_scope_quote:'确认'}
+    await expect(f.call('chief_staff',confirmed,group('确认',text))).rejects.toThrow('没有幕僚')
+    f.staffStore.apply(space.id,{action:'join',staffId:'observer',duty:'核对项目材料',requestId:'join-observer'})
+    await expect(f.call('chief_staff',{...update,global_scope_quote:'全局'},group('观察员不要改全局'))).rejects.toThrow('整条原话')
+    await expect(f.call('chief_staff',{...update,global_scope_quote:'别改'},group('先别改','观察员在吗'))).rejects.toThrow('整条原话')
+    await expect(f.call('chief_staff',confirmed,group('确认','观察员在吗'))).rejects.toThrow('待确认全局修改')
+    await expect(f.call('chief_staff',update,group(text))).rejects.toThrow('影响所有工作区')
+    await expect(f.call('chief_staff',confirmed,group('确认','观察员在吗'))).rejects.toThrow('待确认全局修改')
+    await expect(f.call('chief_staff',{...confirmed,model:''},group('确认',text))).rejects.toThrow('待确认全局修改')
+    await expect(f.call('chief_staff',confirmed,group(text))).rejects.toThrow('影响所有工作区')
+    await expect(f.call('chief_staff',confirmed,group('确认',text,false))).rejects.toThrow('主人亲口提出')
+    await expect(f.call('chief_staff',confirmed,group('确认','工单保留'))).rejects.toThrow('没有点明')
+    await expect(f.call('chief_staff',{...confirmed,name:'其他人'},group('确认',text))).rejects.toThrow('称呼不一致')
+    await expect(f.call('chief_staff',{...confirmed,brief},group('确认',text))).rejects.toThrow('不能改全局职责')
+    expect(f.brain.staff()[0]).not.toHaveProperty('model')
+    const save = vi.spyOn(f.brain,'saveStaff')
+    const owner = group('确认',text)
+    const result = plain(await f.call('chief_staff',confirmed,owner))
+    expect(result).toMatchObject({scope:'global',staff:{name:'观察员',model:'vendor/sample',effectiveReasoningEffort:'high'}})
+    expect(await f.call('chief_staff',confirmed,owner)).toEqual(result)
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(new BrainRepo(f.root).staff()[0]).toMatchObject({model:'vendor/sample',reasoningEffort:'high',brief})
+    await f.call('chief_staff',{action:'update',workspace:'项目甲',name:'观察员',model:'',global_scope_quote:'项目甲的观察员全局恢复默认模型'},
+      f.liaison(f.ownerTurn('项目甲的观察员全局恢复默认模型')))
+    expect(f.brain.staff()[0]?.model).toBeUndefined()
+    expect(f.brain.staff()[0]?.reasoningEffort).toBeUndefined()
+    const direct = {action:'update',id:'observer',executor:'codex',global_scope_quote:'所有工作区的观察员改成 Codex'}
+    // A different group: the liaison asked the scope question without first calling the tool.
+    const answer = group('可以','观察员改成 Codex')
+    f.groupTurns.get('admin')!.groupId = 'second-group'
+    f.groupTurns.get('admin')!.owner!.previousRequestId = 'previous-change'
+    await expect(f.call('chief_staff',{...direct,executor:'dsh',global_scope_quote:'可以'},answer)).rejects.toThrow('待确认全局修改')
+    await f.call('chief_staff',{...direct,global_scope_quote:'可以'},answer)
+    expect(f.brain.staff()[0]).toMatchObject({executor:'codex',brief})
+    await expect(f.call('chief_staff',{...direct,model:'sample'},group('所有工作区的观察员改成 Codex'))).rejects.toThrow('只有 DSH')
+    await f.call('chief_staff',direct,group('所有工作区的观察员改成 Codex'))
+    expect(f.brain.staff()[0]).toMatchObject({executor:'codex',brief})
+    await f.call('chief_staff',{action:'update',id:'observer',executor:'dsh'},f.liaison(f.ownerTurn('把观察员改回 DSH')))
+    expect(f.brain.staff()[0]).toMatchObject({executor:'dsh',brief})
+    await f.call('chief_staff',{action:'update',id:'observer',executor:'codex'},f.liaison(f.ownerTurn('把观察员改成 Codex')))
+    expect(f.brain.staff()[0]).toMatchObject({executor:'codex',brief})
+    f.staffStore.apply(space.id,{action:'create',name:'观察员',brief,requestId:'local-observer'})
+    await expect(f.call('chief_staff',{action:'update',name:'观察员',executor:'dsh'},group('把观察员切回 DSH'))).rejects.toThrow('同名')
+    await expect(f.call('chief_staff',confirmed,group('确认',text))).rejects.toThrow('同名')
+  })
+
+  it('校验模型期间群回合结束，不能用旧的本人原话落盘', async () => {
+    const ready = Promise.withResolvers<void>()
+    const proceed = Promise.withResolvers<void>()
+    const f = host({groups:true, llm:{
+      listProviders: () => [{id:'vendor',name:'Vendor'}],
+      listModels: async () => {ready.resolve(); await proceed.promise; return [{id:'sample',name:'Sample'}]},
+    }})
+    const space = archived(f,'项目乙')
+    f.staffStore.apply(space.id,{action:'join',staffId:'researcher',duty:'',requestId:'join-researcher'})
+    f.groupTurns.set('admin',{liaison:true,workspaceId:space.id,callId:'before',owner:{requestId:'owner-1',text:'researcher 全局改用 sample'}})
+    const execution = {agent:{id:'admin',session:{snapshotEvents:()=>[]}},signal:new AbortController().signal} as never
+    const save = vi.spyOn(f.brain,'saveStaff')
+    const pending = f.call('chief_staff',{action:'update',name:'researcher',model:'sample',global_scope_quote:'researcher 全局改用 sample'},execution)
+    await ready.promise
+    f.groupTurns.set('admin',{liaison:true,workspaceId:space.id,callId:'after'})
+    proceed.resolve()
+    await expect(pending).rejects.toThrow('主人亲口提出')
+    expect(save).not.toHaveBeenCalled()
+  })
+
   it('群里主人原话授权接口人给本群工作区加人、改执行方式；没有主人来源、别的工作区和全局写都被拒', async () => {
     const llm = {
       listProviders: () => [{id: 'openai-codex', name: 'OpenAI Codex'}],
@@ -2247,7 +2328,7 @@ describe('已归档的工作区与接口人', () => {
     const local = () => f.staffStore.view(space.id).members.filter(m => m.homeWorkspaceId === space.id)
     const member = (id: string, turn: GroupTurn) => { f.groupTurns.set(id, turn); return {agent: {id, session: {snapshotEvents: () => []}}, signal: new AbortController().signal} as never }
     const said = '接口人你创建一个幕僚 叫做六爻卦师 给他一些六爻解卦原则 模型设置为 gpt 的 6.1 sol high'
-    const owner = member('group-liaison', {workspaceId: space.id, owner: {requestId: 'owner-14', text: said}})
+    const owner = member('group-liaison', {workspaceId: space.id, liaison: true, owner: {requestId: 'owner-14', text: said}})
     const card = {action: 'create', name: '六爻卦师', brief: '依据六爻解卦原则解读卦象，先调用六爻引擎排盘，区分盘面与解读。', model: 'gpt-6.1-sol', reasoning_effort: 'high'}
 
     await expect(f.call('chief_staff', card, member('group-review', {workspaceId: space.id}))).rejects.toThrow('群里只有主人亲口提出、正由接口人接手的这一回合')
@@ -2260,7 +2341,7 @@ describe('已归档的工作区与接口人', () => {
     expect(local()).toHaveLength(1)
     expect(f.staffStore.view(other.id).members).toEqual([])
 
-    const confirm = member('group-liaison', {workspaceId: space.id, owner: {requestId: 'owner-17', text: '六爻卦师改用 Codex'}})
+    const confirm = member('group-liaison', {workspaceId: space.id, liaison: true, owner: {requestId: 'owner-17', text: '六爻卦师改用 Codex'}})
     plain(await f.call('chief_staff', {action: 'update', name: '六爻卦师', executor: 'codex'}, confirm))
     expect(local()).toEqual([expect.objectContaining({name: '六爻卦师', executor: 'codex'})])
     // A group session outside a running call has no workspace and no owner words.

@@ -722,7 +722,7 @@ describe('工作交接', () => {
       expect(f.host().ownerTurn(session.id,previous)).toBeUndefined()
       const source = f.host().ownerTurn(session.id,f.dsh.last('liaison').call.callId)
       expect(source).toMatchObject({speakerId:'owner',text,requestId})
-      expect(f.host().loaded(session.id)!.previousStaffRequest(source!)).toBe(previousText)
+      expect(f.host().loaded(session.id)!.previousStaffRequest(source!)?.text).toBe(previousText)
       previousText = text
       expect((await reply()).status).toBe(200)
       expect(f.dsh.count('liaison')).toBe(count + 1)

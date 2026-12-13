@@ -58,14 +58,14 @@ import type { Notice, Outbox } from './outbox.ts'
 import type { MessageReplySource } from '../core/message-reply.ts'
 import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
+import { updateStaffSettings, staffRunView } from './staff-settings.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import { isStaffMemberExecutor, type StaffMember } from '../core/workspace-staff.ts'
-import { memberRunCard } from './workspace-group-members.ts'
+import { isStaffMemberExecutor } from '../core/workspace-staff.ts'
 import type { ExperienceLearning } from './workspace-experience-learning.ts'
 import type { RoomExperienceGrant, RoomExperienceScope } from './rooms.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
 import type { workspaceV2Routes } from './workspace-v2.ts'
-import { effectiveModel, type ModelDefaults } from './staff-models.ts'
+import type { ModelDefaults } from './staff-models.ts'
 import { ownerGaveDirectory } from './project-directory.ts'
 import { DIRECTORY_SOURCE_LABEL, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { homedir } from 'node:os'
@@ -197,7 +197,7 @@ export interface ScheduleAccess {
  * words that call acts on (only for the liaison's call that an owner line started or that hands over an owner reply).
  */
 export interface GroupTurn {
-  workspaceId?: string; owner?: { requestId: string; text: string }
+  workspaceId?: string; groupId?: string; owner?: { requestId: string; text: string; previousText?: string; previousRequestId?: string }
   /** 这一回合是群接口人的（chief_memory 只给接口人）。 */
   liaison?: boolean
   callId?: string
@@ -494,7 +494,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     // In a workspace group only the owner's own line (or its hand-over) authorizes, and only for the group's workspace.
     const group = groupTurnOf(execution)
     if (group) {
-      if (!group.owner || !group.workspaceId) throw new Error('群里只有主人亲口提出、正由接口人接手的这一回合，才能给本工作区加人或改幕僚。未改动；需要时请主人在群里直接说。')
+      if (!group.owner || !group.workspaceId || !group.liaison) throw new Error('群里只有主人亲口提出、正由接口人接手的这一回合，才能给本工作区加人或改幕僚。未改动；需要时请主人在群里直接说。')
       const space = deps.workspaceStore.workspace(group.workspaceId)
       const named = str(args.workspace)
       const selectedId = str(args.workspace_id)
@@ -503,14 +503,14 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       }
       if (workspaceArchived(space)) throw new Error(archivedRefusal(space.name))
       if (!deps.staffStore) throw new Error('当前宿主无法管理工作区幕僚。')
-      return { source: { requestId: group.owner.requestId, text: group.owner.text }, space, store: deps.staffStore }
+      return { source: group.owner, previous: group.owner.previousText, callId: group.callId, space, store: deps.staffStore }
     }
     const turn = activeWorkspaceOwner(execution, refusal)
     if (deps.superhub?.ownerTurnOrigin(turn.source)?.operation === 'read') throw new Error('主人在本次交办中指定了只读，请按只读方式回答。')
     const space = workspaceSelection({...args, name: args.workspace}, turn, true, true).space!
     if (workspaceArchived(space)) throw new Error(archivedRefusal(space.name))
     if (!deps.staffStore) throw new Error('当前宿主无法管理工作区幕僚。')
-    return { source: turn.source, space, store: deps.staffStore }
+    return { source: turn.source, previous: ownerWordsOf(turn.source, turn.events)[1], callId: undefined, space, store: deps.staffStore }
   }
   /** Executor, model and effort as given by the liaison, the model checked against the DSH catalog. */
   const workspaceRunSettings = async (args: Record<string, unknown>, saved: { model?: string; effort?: string } = {}) => {
@@ -524,11 +524,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     return { ...given('executor') && { executor: args.executor as string },
       ...chosen && { model: chosen.model, reasoningEffort: chosen.effort } }
   }
-  const runView = (member: StaffMember, defaults: ModelDefaults) => {
-    const effective = effectiveModel(memberRunCard(member), defaults)
-    return { executor: member.executor ?? 'dsh', ...member.model && { model: member.model }, ...member.reasoningEffort && { reasoningEffort: member.reasoningEffort },
-      ...effective.model && { effectiveModel: effective.model }, ...effective.reasoningEffort && { effectiveReasoningEffort: effective.reasoningEffort },
-      modelSource: effective.source === '幕僚卡' ? '专属幕僚配置' : effective.source }
+  const runView = (member: Parameters<typeof staffRunView>[0], defaults: ModelDefaults, global = false) => {
+    const run = staffRunView(member, defaults)
+    return { ...run, ...!global && run.modelSource === '幕僚卡' && {modelSource: '专属幕僚配置'} }
   }
   const executorName = (executor?: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code' } as Record<string, string>)[executor ?? ''] ?? 'DSH'
   const createWorkspaceStaff = async (args: Record<string, unknown>, execution: ToolExecution) => {
@@ -551,27 +549,99 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     return { workspace: { id: space.id, name: space.name }, ...(member && { staff: { id: member.id, name: member.name, brief: member.brief, ...runView(member, defaults) } }),
       message: `已在「${space.name}」加入专属幕僚「${name}」，由 ${executorName(member?.executor)} 执行。下一张工单起生效。` }
   }
-  const updateWorkspaceStaff = async (args: Record<string, unknown>, execution: ToolExecution) => {
-    const { source, space, store } = ownerWorkspace(args, execution, '修改工作区专属幕僚需要本轮接口人会话中经宿主确认的主人原话。这次调用不在主人本轮消息之内，未改动。请等主人亲自提出。')
-    const wanted = str(args.id) ?? str(args.name)
-    const members = store.view(space.id).members
-    const member = members.find(row => row.id === wanted) ?? members.find(row => row.name.normalize('NFC') === wanted?.normalize('NFC'))
-    if (!wanted || !member) throw new Error('「' + space.name + '」里没有幕僚「' + (wanted ?? '') + '」。本区现有：' + (members.map(row => row.name).join('、') || '（没有）') + '。name 照录称呼。')
-    if (member.homeWorkspaceId !== space.id) throw new Error('「' + member.name + '」是全局幕僚，以全局角色卡为准：不带 workspace、用它的 id 调用 update。未改动。')
+  // Remember only a digest of the latest proposed change, never the owner text. If the liaison
+  // asked directly, verify the proposed values instead against the preceding human message.
+  const pendingStaffScope = new Map<string, {source: string; fingerprint: string; answer?: string}>()
+  const mentionsSettings = (text: string, args: Record<string, unknown>) => {
+    const normalize = (value: string) => value.normalize('NFC').toLowerCase().replaceAll(' ', '')
+    const original = normalize(text)
+    return ['executor','model','reasoning_effort'].every(field => {
+      const value = args[field]
+      if (value === undefined) return true
+      if (typeof value !== 'string' || !value.trim()) return false
+      const literal = normalize(value)
+      return original.includes(literal) || field === 'executor' && original.includes(literal.replaceAll('-', ''))
+    })
+  }
+  const updateStaff = async (args: Record<string, unknown>, execution: ToolExecution, scoped: boolean) => {
+    const refusal = '修改幕僚需要本轮接口人会话中经宿主确认的主人原话，未改动。'
+    const id = str(args.id), name = str(args.name), wanted = id ?? name
+    const scopeQuote = str(args.global_scope_quote)
+    const resolve = () => {
+      guard(execution)
+      execution.signal?.throwIfAborted()
+      const agentId = execution.agent?.id
+      if (agentId && deps.readOnlyExecution?.(agentId)) throw new Error('当前回合只读，未改动。')
+      const workspace = scoped ? ownerWorkspace(args, execution, refusal) : undefined
+      const turn = workspace ?? (() => {
+        if (groupTurnOf(execution)) throw new Error(refusal)
+        const {source, events} = activeWorkspaceOwner(execution, refusal)
+        return {source, previous: ownerWordsOf(source, events)[1]}
+      })()
+      const space = workspace?.space
+      const members = deps.staffStore?.view(space?.id).members ?? brain.staff().map(card => ({...card, homeWorkspaceId: undefined}))
+      const matches = members.filter(row => id ? row.id === id : row.id === wanted || row.name.normalize('NFC') === wanted?.normalize('NFC'))
+      const member = matches[0]
+      if (!member || (!space && member.homeWorkspaceId)) throw new Error(space
+        ? '「' + space.name + '」里没有幕僚「' + (wanted ?? '') + '」。本区现有：' + (members.map(row => row.name).join('、') || '（没有）') + '。name 照录称呼。'
+        : '没有这位全局幕僚：' + wanted + '。专属幕僚请提供所属工作区。')
+      if (space && id && name && member.name.normalize('NFC') !== name.normalize('NFC')) throw new Error('幕僚 id 与称呼不一致，未改动。')
+      // Only a short confirmation without a new target can refer back to the preceding owner turn.
+      const current = turn.source.text.normalize('NFC')
+      const currentNamesMember = members.some(row => current.includes(row.id) || current.includes(row.name.normalize('NFC')))
+      const words = !currentNamesMember && scopeQuote && turn.previous ? turn.previous.normalize('NFC') : current
+      const namedId = words.includes(member.id)
+      const sameName = members.filter(row => row.name.normalize('NFC') === member.name.normalize('NFC'))
+      if (matches.length !== 1 || sameName.length > 1 && !namedId) throw new Error('有同名幕僚，请主人点明幕僚 id 后再改：' + sameName.map(row => row.id).join('、'))
+      const global = !member.homeWorkspaceId
+      if (!global && scopeQuote) throw new Error('这是专属幕僚，不能改为全局配置。')
+      if (space && global && !namedId && !words.includes(member.name.normalize('NFC'))) throw new Error('主人原话没有点明这位幕僚，未改动。')
+      if (space && global && (args.brief !== undefined || args.verifier !== undefined)) throw new Error('从工作区只能改全局幕僚的执行器、模型和思考深度，不能改全局职责或验收人。')
+      if (global && (space || scopeQuote)) {
+        const group = groupTurnOf(execution)
+        const key = JSON.stringify([group?.groupId ?? agentId, space?.id, group?.workOrderId])
+        const fingerprint = (text: string) => createHash('sha256').update(JSON.stringify([text, member.id,
+          {executor:args.executor, model:args.model, effort:args.reasoning_effort}])).digest('hex')
+        if (!scopeQuote || scopeQuote !== turn.source.text.trim()) {
+          if (!scopeQuote && currentNamesMember && [args.executor, args.model, args.reasoning_effort].some(value => typeof value === 'string')) {
+            pendingStaffScope.set(key, {source:turn.source.requestId, fingerprint:fingerprint(turn.source.text)})
+          }
+          throw new Error(`「${member.name}」是全局幕僚，以全局角色卡为准，影响所有工作区。请完整引用主人本轮明确全局生效的整条原话；范围未明确时只确认一次。未改动。`)
+        }
+        if (!currentNamesMember) {
+          const pending = pendingStaffScope.get(key)
+          const previousId = group?.owner?.previousRequestId
+          const matchingTurn = pending && (!previousId || pending.source === previousId)
+          if (!turn.previous || (matchingTurn
+            ? pending.fingerprint !== fingerprint(turn.previous) || pending.answer && pending.answer !== turn.source.requestId
+            : !mentionsSettings(turn.previous, args))) {
+            throw new Error('没有与上一条主人请求一致的待确认全局修改，请核对成员和执行配置。')
+          }
+          if (matchingTurn) pending.answer = turn.source.requestId
+        }
+      }
+      return {space, source: turn.source, member, global, callId: workspace?.callId}
+    }
+    const {space, source, member, global, callId} = resolve()
+    if (space && args.verifier !== undefined) throw new Error('专属幕僚由接口人在群里验收，不设 verifier。未改动。')
     const brief = str(args.brief)
-    if (brief !== undefined && brief.length < 20) throw new Error('角色卡太短：brief 要给改完后的全文')
-    const settings = await workspaceRunSettings(args, { model: member.model, effort: member.reasoningEffort })
-    const current = ownerWorkspace(args, execution, '主人回合已结束，请重新核对要更新的本区幕僚。')
-    if (current.source.requestId !== source.requestId || current.space.id !== space.id) throw new Error('主人消息或目标工作区已变更，请重新核对。')
-    if (brief === undefined && !Object.keys(settings).length) throw new Error('update 需要至少一项要改的内容：brief、executor、model 或 reasoning_effort。')
-    const change = { ...brief !== undefined && { brief }, ...settings }
-    const requestId = createHash('sha256').update(JSON.stringify(['staff-workspace-update', space.id, source.requestId, member.id, change])).digest('hex')
-    const view = store.apply(space.id, { action: 'edit', staffId: member.id, requestId, ...change })
-    deps.groups?.refresh(space.id)
-    const saved = view.members.find(row => row.id === member.id) ?? member
-    const defaults = deps.modelDefaults?.() ?? { liaisonPinned: false }
-    return { workspace: { id: space.id, name: space.name }, staff: { id: saved.id, name: saved.name, brief: saved.brief, ...runView(saved, defaults) },
-      message: `已更新「${space.name}」的专属幕僚「${saved.name}」，由 ${executorName(saved.executor)} 执行。下次在群里叫它时生效。` }
+    if (args.brief !== undefined && (!brief || brief.length < 20)) throw new Error('角色卡太短：brief 要给改完后的全文')
+    const patch = { ...brief && {brief}, ...!space && id && name && {name}, ...!space && str(args.verifier) && {verifier: str(args.verifier)},
+      ...args.executor !== undefined && {executor: args.executor}, ...args.model !== undefined && {model: args.model},
+      ...args.reasoning_effort !== undefined && {reasoningEffort: args.reasoning_effort} }
+    if (!Object.keys(patch).length) throw new Error('update 需要至少一项要改的内容：brief、executor、model 或 reasoning_effort。')
+    const requestId = createHash('sha256').update(JSON.stringify(['staff-workspace-update', space?.id, source.requestId, member.id, patch])).digest('hex')
+    const saved = await updateStaffSettings({brain, staff: deps.staffStore, workspaceId: space?.id, staffId: member.id, patch, requestId,
+      canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), refresh: id => deps.groups?.refresh(id),
+      assertCurrent: () => {
+        const now = resolve()
+        if (now.source.requestId !== source.requestId || now.source.text !== source.text || now.callId !== callId || now.space?.id !== space?.id || now.member.id !== member.id || now.global !== global) throw new Error('主人消息或幕僚已变更，请重新核对。')
+      }})
+    const run = runView(saved, deps.modelDefaults?.() ?? {liaisonPinned: false}, global)
+    return { ...space && {workspace: {id: space.id, name: space.name}}, scope: global ? 'global' : 'workspace',
+      staff: {id: saved.id, name: saved.name, brief: saved.brief, ...run},
+      message: global ? `已更新全局幕僚「${saved.name}」，适用于所有工作区。下次调用时生效。`
+        : `已更新「${space!.name}」的专属幕僚「${saved.name}」，由 ${executorName(saved.executor)} 执行。下次在群里叫它时生效。` }
   }
   return [
     ...(deps.liaisonConnectors ? [register({
@@ -848,10 +918,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           const cards = brain.staff()
           return {workspace: {id: space.id, name: space.name}, members:deps.staffStore.view(space.id).members.map(member => {
             const native = cards.find(card => card.id === member.id)
-            const effective = native && effectiveModel(native, defaults)
+            const run = runView(native ?? member, defaults, !member.homeWorkspaceId)
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
-              ...native && effective ? {executor:native.executor,...effective.model && {effectiveModel:effective.model},modelSource:'全局角色卡 · '+effective.source}
-                : runView(member, defaults)}
+              scope: member.homeWorkspaceId ? 'workspace' : 'global', ...run, ...native && {modelSource:'全局角色卡 · '+run.modelSource}}
           })}
         }
         if (args.action === 'remember_experience') {
@@ -1835,7 +1904,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         'action=list 看现有幕僚：每位的执行器、幕僚卡配置的模型，以及实际生效的模型 effectiveModel、思考深度 effectiveReasoningEffort 和来源 modelSource（幕僚卡 / DSH 默认 / 跟随接口人 / Codex 配置 / 远程，未知）。主人问「谁用什么模型」时用它和 chief_settings show 直接回答，不用建单或开讨论；读不到的如实说读不到；',
         'create 加一位：主人往往只说一句"加个盯竞品的"，由你把角色卡写完整——id（小写英文短横线，如 competitor-watch）、name（中文称呼）、brief（第一行一句话职责，后面 3 到 6 条做事方式，写具体：查什么、产出什么、什么时候该停下来问主人）、executor（dsh 默认；写代码用 claude-code）、verifier（默认 reviewer）；',
         '主人要给某个工作区加人时用 create。带主人点名的 workspace，或者先用 chief_workspace list 核实 workspace_id 和目标依据。这里的幕僚只属于该区。填 name、brief、portrait_shape；主人点名执行方式或模型时照填 executor（dsh、codex、claude-code）、model、reasoning_effort，不点名就用默认值。专属幕僚的 id 和 verifier 由系统处理。',
-        '修改专属幕僚时给出工作区依据和幕僚称呼。可用 chief_workspace list_staff 核实成员。只给要改的 brief、executor、model、reasoning_effort。主人明确调整全局幕僚时用全局角色 id。工作区群里的操作属于本区。',
+        '工作区内用 name 或 id 核实成员（群内自动限定本区，私聊给出工作区依据）。专属幕僚只改本区；全局幕僚影响所有工作区，工作区内只能改执行配置。范围不清只确认一次，主人已明确就直接办。私聊不带工作区按全局 id 更新，name 是新称呼。',
         `创建时按主要职责选择 portrait_shape：${staffAvatarGuidance}。多个造型同样贴切时，优先选名册里容易区分的轮廓，list 可查 defaultPortrait。不确定时留空，由系统推荐。配色由系统分配，主人已经手选的头像优先显示。`,
         'update 改一位：给 id 和要改的字段（brief 要给改完后的全文）；model（厂商/模型，空串表示用默认）和 reasoning_effort（思考深度，取该模型支持的档位，空串表示模型默认）只在主人点名时填；',
         'retire 让一位退休：给 id。研判官（chief）和审查官（reviewer）不能退休。',
@@ -1849,27 +1918,28 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           id: { type: 'string' }, name: { type: 'string' }, brief: { type: 'string' },
           executor: { type: 'string', enum: ['dsh', 'claude-code', 'codex', 'remote'] }, verifier: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
           portrait_shape: { type: 'string', enum: staffAvatarShapes, description: '仅用于创建。选择与主要职责贴切、在名册中易区分的默认头像造型。' },
-          workspace: { type: 'string', description: 'create 或 update 专属幕僚时照录主人明确提供的工作区名。也可使用 workspace_id 和目标依据。' },
+          global_scope_quote: { type: 'string', description: '从工作区修改全局成员：主人明确要求或确认所有工作区生效时逐字引用本轮整条消息，不截取、不引用转述。范围不清只确认一次，主人确认后沿用紧邻上一条请求的成员和配置。' },
+          workspace: { type: 'string', description: 'create 或 update 工作区幕僚时照录主人明确提供的工作区名。也可使用 workspace_id 和目标依据。' },
           ...workspaceTargetProperties,
         },
       },
       output: workspaceOutput,
       execute: async (args, execution) => {
         const defaults = deps.modelDefaults?.() ?? { liaisonPinned: false }
-        const list = () => brain.staff().map(s => {
-          const effective = effectiveModel(s, defaults)
-          return { id: s.id, name: s.name, executor: s.executor, verifier: s.verifier, ...s.model ? { model: s.model } : {}, ...s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {},
-            ...effective.model ? { effectiveModel: effective.model } : {}, ...effective.reasoningEffort ? { effectiveReasoningEffort: effective.reasoningEffort } : {},
-            modelSource: effective.source, ...effective.note ? { modelNote: effective.note } : {}, brief: s.brief,
-            defaultPortrait: defaultStaffPortrait(s.id,s.defaultPortrait) }
-        })
+        const list = () => {
+          const cards = brain.staff()
+          const native = cards.map(s => ({id: s.id, name: s.name, verifier: s.verifier, brief: s.brief,
+            ...staffRunView(s, defaults), defaultPortrait: defaultStaffPortrait(s.id,s.defaultPortrait)}))
+          const other = deps.staffStore?.view().members.filter(m => !m.homeWorkspaceId && !cards.some(card => card.id === m.id)) ?? []
+          return [...native, ...other.map(m => ({id:m.id, name:m.name, brief:m.brief, ...staffRunView(m,defaults), defaultPortrait:m.defaultPortrait}))]
+        }
         if (args.action === 'list') return { staff: list() }
         guard(execution)
         const inGroup = !!groupTurnOf(execution)
-        if (inGroup && args.action !== 'create' && args.action !== 'update') throw new Error('群里不能让全局幕僚退休或改全局角色卡，未改动。请主人在作战台私聊提出。')
+        if (inGroup && args.action !== 'create' && args.action !== 'update') throw new Error('群里不能让全局幕僚退休或改全局角色卡的职责，未改动。请主人在作战台私聊提出。')
         if (inGroup || hasWorkspaceTarget({...args, name: args.workspace ?? undefined})) {
           if (args.action === 'create') return createWorkspaceStaff(args, execution)
-          if (args.action === 'update') return updateWorkspaceStaff(args, execution)
+          if (args.action === 'update') return updateStaff(args, execution, true)
           throw new Error('workspace 只用于 create 和 update：给工作区加或改专属幕僚。退休专属幕僚请主人在工作区的幕僚卡操作。')
         }
         const id = str(args.id) ?? ''
@@ -1881,18 +1951,22 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           return { message: `${found.name} 已退休（角色卡移到 staff/.retired/，需要时可以恢复）。` }
         }
         if (args.action === 'create' && found) throw new Error(`已经有 ${id} 了，要改用 update`)
-        if (args.action === 'update' && !found) throw new Error(`没有这位幕僚：${id}，要加用 create`)
-        const brief = str(args.brief) ?? found?.brief ?? ''
+        if (args.action === 'update') {
+          const result = await updateStaff(args, execution, false)
+          return {...result, updated: result.staff, staff: list()}
+        }
+        if (args.action !== 'create') throw new Error('未知的幕僚操作。')
+        const brief = str(args.brief) ?? ''
         if (brief.length < 20) throw new Error('角色卡太短：第一行写职责，后面写做事方式')
-        const portraitShape = args.action === 'create' ? args.portrait_shape : undefined
+        const portraitShape = args.portrait_shape
         if (portraitShape !== undefined && !isStaffAvatarShape(portraitShape)) throw new Error('请选择素材库中可用于幕僚的头像造型')
-        // 幕僚的模型和思考深度和作战台上一样经 DSH 目录校验；没给就保留原来的（换了模型时档位回到模型默认）
-        const { model, effort } = await canonicalSelection(ctx.get('llm'), { ...typeof args.model === 'string' ? { model: args.model } : {}, ...typeof args.reasoning_effort === 'string' ? { effort: args.reasoning_effort } : {} }, { model: found?.model, effort: found?.reasoningEffort })
+        // 创建原生角色卡的模型和思考深度也经过 DSH 目录校验。
+        const { model, effort } = await canonicalSelection(ctx.get('llm'), { ...typeof args.model === 'string' ? { model: args.model } : {}, ...typeof args.reasoning_effort === 'string' ? { effort: args.reasoning_effort } : {} }, {})
         brain.saveStaff({
-          id, name: str(args.name) ?? found?.name ?? id, executor: str(args.executor) ?? found?.executor ?? 'dsh',
-          verifier: str(args.verifier) ?? found?.verifier ?? 'reviewer', brief, ...model ? { model } : {}, ...effort ? { reasoningEffort: effort } : {},
+          id, name: str(args.name) ?? id, executor: str(args.executor) ?? 'dsh',
+          verifier: str(args.verifier) ?? 'reviewer', brief, ...model ? { model } : {}, ...effort ? { reasoningEffort: effort } : {},
         }, portraitShape)
-        return { message: `${args.action === 'create' ? '已加入' : '已更新'}：${str(args.name) ?? found?.name ?? id}。下一张工单起生效。`, staff: list() }
+        return { message: `已加入：${str(args.name) ?? id}。下一张工单起生效。`, staff: list() }
       },
     }),
     register({

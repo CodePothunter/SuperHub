@@ -447,7 +447,7 @@ export class WorkspaceStaffStore {
       ...(replacementPending && {replacementPending})} as T
   }
 
-  private present(db: StaffState, workspaceId?: string, sharedOnly = false): StaffView {
+  private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:StaffMember[]} {
     const active = activeMembers(db)
     const local = active.filter(m => !workspaceId || m.memberships.some(p => p.workspaceId === workspaceId))
     const byMember = (memory: ExperienceMemory) => memory.audience === 'staff' && local.some(s=>s.id===memory.staffId)
@@ -486,6 +486,42 @@ export class WorkspaceStaffStore {
   view(workspaceId?: string, sharedOnly = false) {
     if (workspaceId) this.workspace(workspaceId)
     return this.present(this.read(),workspaceId,sharedOnly)
+  }
+
+  /** Bind an edit to the source membership, including a leave/rejoin while checking the model catalog. */
+  settingsTarget(workspaceId: string | undefined, staffId: string, mutation: ReturnType<typeof mutationKey>) {
+    if (workspaceId) {
+      this.workspace(workspaceId)
+      if (this.archived(workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
+    }
+    const db = this.read()
+    const authority = this.authorityFor(db,workspaceId,staffId)
+    const member = memberIn(db,staffId,workspaceId)
+    const prior = db.receipts[mutation.key]
+    if (prior && prior !== mutation.hash) return workspaceError(409,'此请求已用于另一项幕僚操作')
+    return {member, authority, replay: !!prior, native: !!db.native['role-' + staffId]}
+  }
+
+  /** The receipt belongs to the original request, not to a catalog result derived from mutable defaults. */
+  saveSettings(workspaceId: string | undefined, staffId: string, mutation: ReturnType<typeof mutationKey>, patch: Body, saveNative?: () => void) {
+    const db = this.read()
+    const member = memberIn(db,staffId,workspaceId)
+    const baseline = db.native['role-' + staffId]
+    if (member.homeWorkspaceId && member.homeWorkspaceId !== workspaceId) return workspaceError(403,'专属幕僚需要已确认的工作区')
+    if (workspaceId && this.archived(workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
+    if (!!baseline !== !!saveNative || db.receipts[mutation.key]) return workspaceError(409,'幕僚资料已变化，请重新核对')
+    if (saveNative && baseline) {
+      // Only the native card owns run settings. Keep existing workspace aliases unless explicitly edited.
+      saveNative()
+      if (patch.name !== undefined) member.name = baseline.name
+      if (patch.brief !== undefined) member.brief = baseline.brief
+      advance(db,staffId)
+    } else {
+      this.change(db,member.homeWorkspaceId,{...patch,action:'edit',staffId},'manual')
+      this.invalidateDependencies(db)
+    }
+    db.receipts[mutation.key] = mutation.hash
+    this.save(db)
   }
 
   /** Only a native teammate actually initialized with its staff identity creates this binding. */

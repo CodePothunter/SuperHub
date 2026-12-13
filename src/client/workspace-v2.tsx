@@ -32,7 +32,7 @@ import { NoticeDocumentBody, OrderResultInbox } from './workspace-notices.tsx'
 import { OwnerActions, useOwnerActions } from './workspace-owner-actions.tsx'
 import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { unreadBadge } from '../core/liaison-unread.ts'
-import type { StaffMember } from '../core/workspace-staff.ts'
+import type { StaffMemberView } from '../core/workspace-staff.ts'
 import { StaffBoard } from './workspace-staff.tsx'
 import { isStaffView, staffPath } from './workspace-staff-response.ts'
 import { WorkspaceSettings } from './workspace-settings.tsx'
@@ -140,7 +140,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
   const sourceLookup = useV2Read(oldLiaisonSource ? resourceQuery('/chat/source',
     new URLSearchParams({sessionId:liaisonSource.sessionId, messageId:liaisonSource.messageId})) : undefined, isLiaisonSource)
   const shownLiaisonSource = oldLiaisonSource ? sourceLookup.data : liaisonSource
-  const [orderStaff,setOrderStaff] = useState<StaffMember>()
+  const [orderStaff,setOrderStaff] = useState<StaffMemberView>()
   const [orderSession, setOrderSession] = useState<string>()
   const [visibleSession, setVisibleSession] = useState<string>()
   const [notice, setNotice] = useState('')
@@ -349,7 +349,7 @@ function Home({ scope, native, configure, version, reloadBrain }: Props) {
     returnScroll.current = parent?.scrollTop
     go(parent?.place ?? {view:'today'}, parent?.fromLiaison ? 'liaison-button' : 'transfer-import')
   }
-  function newOrder(sessionId?: string, staff?: StaffMember) { setOrderStaff(staff); setOrderSession(sessionId); setPopup('delegate') }
+  function newOrder(sessionId?: string, staff?: StaffMemberView) { setOrderStaff(staff); setOrderSession(sessionId); setPopup('delegate') }
   const staffPanel = place.panel === 'staff'
   const experiencePanel = place.panel === 'experience'
   const outputsPanel = place.panel === 'outputs'
@@ -866,7 +866,7 @@ function values(event: FormEvent<HTMLFormElement>) { event.preventDefault(); ret
 const field = (data: FormData, key: string) => String(data.get(key) ?? '').trim()
 
 function CreateWorkOrder({ view, inSession, staff, close, done }: {
-  view: V2WorkspaceView; inSession?: string; staff?: StaffMember; close: () => void; done: (order: V2Delegation) => Promise<void>
+  view: V2WorkspaceView; inSession?: string; staff?: StaffMemberView; close: () => void; done: (order: V2Delegation) => Promise<void>
 }) {
   const write = useV2Write()
   const [pickingStaff,setPickingStaff] = useState(false)
