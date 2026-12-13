@@ -21,12 +21,21 @@ function mcpFields(body: Record<string,unknown>, ...fields: string[]) {
   }
 }
 
-/** Plain HTTP on the separate LAN port can carry approved actions and aliases. The write-only form requires a secure hop. */
-function credentialTransport(request:IncomingMessage | undefined, writing = false) {
+/**
+ * Plain HTTP on the separate LAN port can carry approved actions and aliases. The write-only form requires a secure hop:
+ * TLS on this socket, a same-machine localhost page, or HTTPS terminated by a reverse proxy on this machine.
+ */
+export function credentialTransport(request:IncomingMessage | undefined, writing = false) {
   if ((request?.socket as TLSSocket | undefined)?.encrypted === true) return true
   const loopbacks = ['127.0.0.1','::1','::ffff:127.0.0.1']
   const socket = request?.socket
   if (!socket || !loopbacks.includes(socket.remoteAddress ?? '') || !loopbacks.includes(socket.localAddress ?? '')) return false
+  // Only a loopback peer (the local proxy) may claim HTTPS; remote clients cannot reach this branch to spoof the header.
+  if (request.headers['x-forwarded-proto'] === 'https') {
+    const proxied = URL.parse(`https://${request.headers.host ?? ''}`)
+    if (!proxied?.hostname) return false
+    return !writing || request.headers.origin === proxied.origin
+  }
   const address = URL.parse(`http://${request.headers.host ?? ''}`)
   if (!address || !['localhost','127.0.0.1','[::1]'].includes(address.hostname) || Number(address.port || 80) !== socket.localPort) return false
   return !writing || request.headers.origin === address.origin
