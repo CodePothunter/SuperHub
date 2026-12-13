@@ -288,5 +288,13 @@ async function* stream(block) {
 }
 export function apply(ctx) {
   ctx.on('ready', () => ctx.get('settings').update('ui-settings-account', { step:'done', completion:'skipped' }))
+  if (process.env.CHIEF_STAFF_CATALOG_FIXTURE === '1') ctx.on('ready', () => {
+    // Bare CI hosts have no signed-in provider. Only supply catalog data; the real plugin validates and saves it.
+    const llm = ctx.get('llm')
+    const providers = llm.listProviders.bind(llm), models = llm.listModels.bind(llm), info = llm.resolveModelInfo.bind(llm)
+    llm.listProviders = () => [...providers(), {id:'staff-demo',name:'Staff demo'}]
+    llm.listModels = (id,...rest) => id === 'staff-demo' ? Promise.resolve([{id:'sample',name:'Sample'}]) : models(id,...rest)
+    llm.resolveModelInfo = (id,...rest) => id === 'staff-demo' ? Promise.resolve({id:'sample',name:'Sample',reasoning:{efforts:[{id:'high',name:'High'}]}}) : info(id,...rest)
+  })
   ctx.on('llm/stream', request => stream(response(request)))
 }

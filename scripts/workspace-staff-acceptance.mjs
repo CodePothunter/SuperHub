@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 import { button, signIn } from './workspace-browser-fixture.mjs'
 
-const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs'})
+const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs',extraEnv:{CHIEF_STAFF_CATALOG_FIXTURE:'1'}})
 const { chromium } = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const name = '轮值访谈研究员'
 const dialogueStaff = '社区导览员'
@@ -78,7 +78,8 @@ try {
   assert.equal(native.defaultPortrait.shape,'sprout')
   assert.deepEqual(native.portrait,native.defaultPortrait)
   console.log('PASS 八位内置幕僚轮廓各异，网页和接口人新建幕僚均选用职责头像')
-  const choice = (await host.api('/models')).models.find(row=>row.efforts?.length && row.ref !== native.model)
+  await desktop.reload() // The new member was created in a separate conversation, not through this page.
+  const choice = (await host.api('/models')).models.find(row=>row.ref === 'staff-demo/sample' && row.efforts?.length)
   assert.ok(choice,'隔离宿主需提供至少一个可调节思考深度的模型')
   const effort = choice.efforts[0].id
   const openExecution = async page => {
