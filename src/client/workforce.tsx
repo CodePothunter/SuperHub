@@ -1,4 +1,5 @@
 import { useContext, useEffect, useRef, useState } from 'react'
+import { WORKFORCE_FILE_NOTE } from './workforce-files.ts'
 import type { WorkforceStatus } from '../dsh/workforce-protocol.ts'
 import { scopedResource, V2Client } from './workspace-v2-api.ts'
 import { api, ApiError, chiefApiBase } from './api.ts'
@@ -12,7 +13,8 @@ export function isNodeStatus(v: unknown): v is NonNullable<WorkforceStatus['node
 
 export function isWorkforceStatus(v: unknown): v is WorkforceStatus {
   return object(v) && (v.device === undefined || object(v.device) && named(v.device) && typeof v.device.online === 'boolean'
-    && (v.device.orders === undefined || typeof v.device.orders === 'boolean'))
+    && (v.device.orders === undefined || typeof v.device.orders === 'boolean')
+    && (v.device.files === undefined || typeof v.device.files === 'boolean'))
     && (v.pending === undefined || named(v.pending)) && (v.node === undefined || isNodeStatus(v.node))
     && (v.invite === undefined || typeof v.invite === 'string')
 }
@@ -78,7 +80,8 @@ export function WorkforceCenter() {
     {device ? <>
       <p role="status"><strong>{device.name}</strong> · {status?.device ? status.device.online ? '在线' : '离线' : '等待确认'}</p>
       {status?.device?.online && !status.device.orders && <small>当前节点仅支持群聊讨论。更新节点插件后可接工单。</small>}
-      {status?.pending && <p>请核对设备名称。确认后，这台设备可以接收幕僚的任务和群聊上下文。</p>}
+      {status?.device?.online && <small>{status.device.files ? WORKFORCE_FILE_NOTE : '当前节点不能收发附件，请更新节点插件。'}</small>}
+      {status?.pending && <p>请核对设备名称。确认后，这台设备可以接收任务、群聊上下文和获准使用的附件。</p>}
       <div className="v2-actions">
         {status?.pending && <button type="button" className="v2-button primary" disabled={busy}
           onClick={() => void send({action:'confirm',deviceId:device.deviceId})}>确认接入</button>}
@@ -118,7 +121,7 @@ export function NodeSetup({node,refresh,back}: {node?: WorkforceStatus['node']; 
         <button type="button" disabled={busy} onClick={()=>void send({action:'disconnect'})}>断开并退出节点</button>
       </div>
     </> : <form className="wr-node-form" onSubmit={e=>{e.preventDefault();void send({action:'join',invite:invite.trim(),name:name.trim()})}}>
-      <p>只加入你自己的中心。幕僚将以本机账号读取文件和运行命令，发言和进度会传回中心。</p>
+      <p>只加入你自己的中心。幕僚将以本机账号读取文件和运行命令，可接收获准使用的群附件。发言、进度和交付文件会传回中心。</p>
       <label>本机名称<input required maxLength={100} value={name} onChange={e=>setName(e.target.value)} placeholder="工作电脑" disabled={busy}/></label>
       <label>一次性邀请码<input type="password" required autoComplete="off" value={invite} onChange={e=>setInvite(e.target.value)} disabled={busy}/></label>
       <div className="wr-setup-form">

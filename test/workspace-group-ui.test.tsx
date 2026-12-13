@@ -7,6 +7,7 @@ import type { V2Delegation, V2PendingApproval, V2Session, V2WorkspaceView } from
 import type { GroupMemberState } from '../src/dsh/workspace-v2.ts'
 import type { Scoped } from '../src/client/superhub-api.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
+import { DocumentBody, documentResource, workspaceDocument } from '../src/client/workspace-document.tsx'
 import { Transcript } from '../src/client/workspace-v2-talk.tsx'
 import { CreateSession, WorkOrderPage } from '../src/client/workspace-v2.tsx'
 import { byMember, PendingCommandApprovals } from '../src/client/workspace-execution.tsx'
@@ -227,6 +228,29 @@ describe('群聊对话', () => {
     pagedReadsFromV2Read()
     mockReads({[sessionPath]: {...sessionView, messages:[lines[3]!], pinned:[note]}})
     expect(render({}, [item])).not.toContain('<section class="v2-pending-elsewhere"')
+  })
+
+  it('keeps node delivery feedback, owner downloads and the versioned center document together',()=>{
+    const remote = {...researcher,location:{deviceId:'n',directory:'/private/node'},deviceName:'项目电脑',online:true,orders:true,files:true}
+    const file = {id:'f',name:'input.txt',kind:'file' as const,bytes:6}
+    const attachment = {id:'g-2-0',label:'结果.md',version:'v2'}
+    const sent = {...lines[0]!,inputAttachments:[file],deliveries:[{memberId:remote.id,outcome:'failed',detail:'附件超出上限'}]}
+    const reply = {...lines[2]!,id:'g-2',speakerId:remote.speakerId,author:remote.name,traceId:'trace',attachments:[attachment],
+      deliveryIssues:['过大的材料未回传'],text:'已交付'}
+    const snapshot = {...sessionView,group:{hasRemote:true,members:[liaison,remote],approvals:[]},messages:[sent,reply]}
+    const request = workspaceDocument('w',{sessionId:'g',traceId:'trace',messageId:'g-2',orderId:'d',attachment})
+    const path = documentResource(request.target)
+    expect(path).toBe(sessionPath+'/attachments/g-2-0?message=g-2&trace=trace&version=v2')
+    mockReads({[sessionPath]:snapshot,[path]:{scope:'brain',attachment:{...attachment,format:'markdown',content:'中心保留的报告'}}})
+    const html = render()
+    expect(html).toContain('未送达研究员 · 附件超出上限')
+    expect(html).toContain('download="input.txt"')
+    expect(html).toContain('结果.md</button>')
+    expect(html).toContain('过大的材料未回传')
+    expect(html).not.toContain('/private/node')
+    expect(renderToStaticMarkup(<DocumentBody request={request}/>)).toContain('中心保留的报告')
+    const invalid = {...snapshot,group:{...snapshot.group,members:[{...remote,files:'yes'}]}}
+    expect(isSessionView(invalid,sessionPath)).toBe(false)
   })
 
   it('reopens input files with the owning message’s order even when reading a different order in the same group', () => {

@@ -275,7 +275,7 @@ export function PlanEditor({ctx,title,resource,save,busy}:EditorProps & {save?:S
       </>}
       <details><summary>成员、执行限制与输入版本</summary>
         <p>DSH、Codex、Claude Code 均可控制派发并发和回合准入。内部重试、模型与工具调用次数、总时长及费用无硬保证，缺少回执时实际用量未知。独立核查须使用隔离会话。</p>
-        {ctx.members.some(m=>m.localReview === false) && <p>工作节点可以分析和汇总。独立核查和项目性能加测由中心执行。</p>}
+        {ctx.members.some(m=>m.localReview === false) && <p>工作节点可以分析和汇总，分工步骤不跨机传递附件。独立核查和项目性能加测由中心执行。</p>}
         <ul className="v2-plan-steps">{ctx.members.map(m => <li key={m.id}>{m.name}{m.deviceName && ' · '+m.deviceName} · {m.available ? '可用' : '暂不可用'} · {m.capabilities.join('、') || '能力待核实'}</li>)}</ul>
         <small>输入版本 {ctx.input} · 历史仅统计同一工作区相同汇报方式与交付类别的有效验收。</small>
       </details>

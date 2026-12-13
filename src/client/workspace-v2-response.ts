@@ -146,6 +146,7 @@ function groupMember(value: unknown): value is GroupMemberState {
   return record(value) && strings(value, 'id', 'speakerId', 'name') && typeof value.admin === 'boolean'
     && (value.location === undefined || record(value.location) && strings(value.location, 'deviceId', 'directory'))
     && (value.orders === undefined || typeof value.orders === 'boolean')
+    && (value.files === undefined || typeof value.files === 'boolean')
     && optionalText(value.deviceName) && (value.online === undefined || typeof value.online === 'boolean')
     && GROUP_MEMBER_KINDS.includes(String(value.kind)) && GROUP_STATUSES.includes(String(value.status)) && Number.isSafeInteger(value.queued)
     && optionalText(value.since) && optionalText(value.note) && optionalText(value.workOrderId) && optionalText(value.duty)
