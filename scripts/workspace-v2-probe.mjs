@@ -169,8 +169,8 @@ function response({ messages, sessionId, tools, system }) {
     return text('已记录本区共同做法。')
   }
   if (sessionId?.startsWith('chief-liaison-') && words?.startsWith('请你自己核对访谈流程')) {
-    const prompted = messages.some(message => (message.role === 'system' || message.source?.kind === 'runtime-context') && said(message).includes('〔SuperHub 经验版本〕')
-      && said(message).includes('先核对原始录音'))
+    const prompted = [systemPrompt,...messages.filter(message => message.role === 'system' || message.source?.kind === 'runtime-context').map(said)]
+      .some(input => input.includes('〔SuperHub 经验版本〕') && input.includes('先核对原始录音'))
     return text(prompted ? '已收到本区共同经验。' : '本轮没有这条共同经验。')
   }
   if (history.includes('核对本轮获准的访谈方法')) {

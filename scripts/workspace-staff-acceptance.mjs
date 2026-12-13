@@ -36,7 +36,14 @@ async function checkRosterPortrait(page, name, shape, color) {
   assert.equal(await icon.getAttribute('data-shape'),shape,name)
   if (color) assert.equal(await icon.getAttribute('data-color'),color,name)
 }
-try {
+try { await verifyStaff() } catch (error) {
+  if (pageUnderTest) console.error((await pageUnderTest.locator('.v2-page').ariaSnapshot().catch(()=>'' )).slice(-2600))
+  throw error
+} finally {
+  await browser?.close()
+  await host.dispose()
+}
+async function verifyStaff() {
   copyFileSync(new URL('../templates/dev/staff/ui-smith.md',import.meta.url),join(host.brain,'staff','ui-smith.md'))
   await host.start()
   const password = randomUUID()
@@ -158,6 +165,29 @@ try {
     assert.equal(card.executor ?? 'dsh',executor)
     assert.deepEqual(card.memberships.map(row=>row.duty),['核对本区访谈提纲','核对本区访谈提纲'])
   }
+  const mobile=await browser.newPage({isMobile:true,hasTouch:true,viewport:{width:320,height:740},colorScheme:'dark',timezoneId:'America/Los_Angeles'})
+  pageUnderTest=mobile
+  await mobile.goto(host.mobileBase)
+  await mobile.getByLabel('密码').fill(password)
+  await button(mobile,'进入').click()
+  await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
+  await button(mobile,'设置').click()
+  await button(mobile,'我的幕僚').click()
+  for (const [role,shape,color] of builtInPortraits) await checkRosterPortrait(mobile,role,shape,color)
+  await checkRosterPortrait(mobile,dialogueStaff,'sprout')
+  const reopened = await openExecution(mobile)
+  await reopened.model.locator('optgroup option').first().waitFor({state:'attached'})
+  assert.equal(await reopened.model.inputValue(),choice.ref)
+  assert.equal(await reopened.depth.inputValue(),effort)
+  await reopened.model.selectOption('')
+  assert.ok(await reopened.depth.isDisabled())
+  await saveExecution(mobile,reopened.dialog)
+  const cleared = await readNative()
+  assert.deepEqual([cleared.model,cleared.reasoningEffort,cleared.brief],[undefined,undefined,native.brief])
+  await button(mobile,'返回名册').click()
+  console.log('PASS 桌面设置全局模型和思考深度，手机重开回读并清除，保留职责')
+  console.log('开始核对工作区经验权限和重启恢复')
+  pageUnderTest=desktop
   await desktop.goto(cardUrl(host.base,source,staffId))
   await button(desktop,'添加经验').click()
   await desktop.getByLabel('经验内容',{exact:true}).fill(method+'。'+sourceOnly+'。')
@@ -173,11 +203,12 @@ try {
   async function confirmLiaison(id, message, expected) {
     const text = '请你自己核对访谈流程' + message
     await sendChat({scope,sessionId,text,mode:'auto',request_id:randomUUID(),context:{surface:'workspace',selectedId:id}})
-    await until(async () => {
+    const reply = await until(async () => {
       const recent = (await host.api('/chat')).messages
       const at = recent.findLastIndex(row=>row.text === text)
-      return at >= 0 && recent.slice(at + 1).some(row=>row.text === expected)
+      return at >= 0 && recent.slice(at + 1).find(row=>row.role==='liaison' && row.text)
     },expected)
+    assert.equal(reply.text, expected)
   }
   await confirmLiaison(source,'（甲区）','已收到本区共同经验。')
   await confirmLiaison(target,'（乙区）','本轮没有这条共同经验。')
@@ -258,28 +289,7 @@ try {
   await replies(source,timedOrder,1)
   assert.ok(deliveredTo(timedOrder,timed.version),'期限内经验应已提供给实际执行者')
 
-  const mobile=await browser.newPage({isMobile:true,hasTouch:true,viewport:{width:320,height:740},colorScheme:'dark',timezoneId:'America/Los_Angeles'})
   pageUnderTest=mobile
-  await mobile.goto(host.mobileBase)
-  await mobile.getByLabel('密码').fill(password)
-  await button(mobile,'进入').click()
-  await mobile.getByRole('heading',{name:'今天',exact:true}).waitFor()
-  await button(mobile,'设置').click()
-  await button(mobile,'我的幕僚').click()
-  for (const [role,shape,color] of builtInPortraits) await checkRosterPortrait(mobile,role,shape,color)
-  await checkRosterPortrait(mobile,dialogueStaff,'sprout')
-  const reopened = await openExecution(mobile)
-  // Wait for catalog groups, not just the temporary saved option rendered during loading.
-  await reopened.model.locator('optgroup option').first().waitFor({state:'attached'})
-  assert.equal(await reopened.model.inputValue(),choice.ref)
-  assert.equal(await reopened.depth.inputValue(),effort)
-  await reopened.model.selectOption('')
-  assert.ok(await reopened.depth.isDisabled())
-  await saveExecution(mobile,reopened.dialog)
-  const cleared = await readNative()
-  assert.deepEqual([cleared.model,cleared.reasoningEffort,cleared.brief],[undefined,undefined,native.brief])
-  await button(mobile,'返回名册').click()
-  console.log('PASS 桌面设置全局模型和思考深度，手机重开回读并清除，保留职责')
   await button(mobile,name).waitFor()
   const inList=button(mobile,name).locator('.v2-chat-avatar')
   assert.equal(await inList.getAttribute('data-color'),chosen.color)
@@ -395,10 +405,4 @@ try {
   await until(async () => (await currentPortrait()).color===member.defaultPortrait.color,'已恢复默认配色')
   await verifyConversationPortrait(desktop,host.base,target,shared,member.defaultPortrait)
   console.log('PASS 手机同步、宿主重启、记忆重置与恢复默认后，历史发言继续使用该成员的头像')
-} catch (error) {
-  if (pageUnderTest) console.error((await pageUnderTest.locator('.v2-page').ariaSnapshot().catch(()=>'' )).slice(-2600))
-  throw error
-} finally {
-  await browser?.close()
-  await host.stop()
 }
