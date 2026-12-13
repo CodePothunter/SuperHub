@@ -11,7 +11,8 @@ export function isNodeStatus(v: unknown): v is NonNullable<WorkforceStatus['node
 }
 
 export function isWorkforceStatus(v: unknown): v is WorkforceStatus {
-  return object(v) && (v.device === undefined || object(v.device) && named(v.device) && typeof v.device.online === 'boolean')
+  return object(v) && (v.device === undefined || object(v.device) && named(v.device) && typeof v.device.online === 'boolean'
+    && (v.device.orders === undefined || typeof v.device.orders === 'boolean'))
     && (v.pending === undefined || named(v.pending)) && (v.node === undefined || isNodeStatus(v.node))
     && (v.invite === undefined || typeof v.invite === 'string')
 }
@@ -76,6 +77,7 @@ export function WorkforceCenter() {
   return <div className="v2-settings-field">
     {device ? <>
       <p role="status"><strong>{device.name}</strong> · {status?.device ? status.device.online ? '在线' : '离线' : '等待确认'}</p>
+      {status?.device?.online && !status.device.orders && <small>当前节点仅支持群聊讨论。更新节点插件后可接工单。</small>}
       {status?.pending && <p>请核对设备名称。确认后，这台设备可以接收幕僚的任务和群聊上下文。</p>}
       <div className="v2-actions">
         {status?.pending && <button type="button" className="v2-button primary" disabled={busy}

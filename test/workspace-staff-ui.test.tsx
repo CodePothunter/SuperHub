@@ -2,8 +2,9 @@ import {summarizeObservation} from '../src/core/workspace-experience-observation
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, it, vi } from 'vitest'
 import { StaffPortraitPicker } from '../src/client/workspace-staff-portrait.tsx'
+import { CreateWorkOrder } from '../src/client/workspace-v2.tsx'
 import { executionPatch, expectedRun, runLabel, StaffBoard, StaffForm } from '../src/client/workspace-staff.tsx'
-import { isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffView, staffPath } from '../src/client/workspace-staff-response.ts'
+import { canTakeOrder, isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffView, staffPath } from '../src/client/workspace-staff-response.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
 import type { StaffMemberView, StaffView } from '../src/core/workspace-staff.ts'
 import type { ExperienceEvidence, ExperienceMaintenance } from '../src/core/workspace-experience.ts'
@@ -242,4 +243,24 @@ it('keeps location separate from the executor and scopes device choices to works
   expect(form(own)).toContain(location.directory)
   expect(form(member)).not.toContain('所在设备')
   expect(form({...member,homeWorkspaceId:space.id,executor:'codex'})).not.toContain('所在设备')
+})
+
+it('enables remote assignment only for an online node advertising order support in a roster group',()=>{
+  const own = {...member,homeWorkspaceId:space.id,deviceName:'项目电脑',location:{deviceId:'n',directory:'/work/demo'},online:true,orders:true}
+  const data = {...local,members:[own]}
+  expect(canTakeOrder(own)).toBe(true)
+  expect(canTakeOrder({})).toBe(true)
+  expect(canTakeOrder({...own,online:false})).toBe(false)
+  expect(canTakeOrder({...own,orders:undefined})).toBe(false)
+  expect(isStaffView({...data,members:[{...own,orders:'yes'}]},staffPath(space.id))).toBe(false)
+  expect(card(data,view)).toContain('交给这位幕僚')
+  const form = (inSession?:string) => renderToStaticMarkup(
+    <CreateWorkOrder staff={own} view={{...view,sessions:[{id:'legacy',workspaceId:space.id,title:'旧会话',kind:'group',executor:'dsh',delegationIds:[],closed:false,createdAt:space.createdAt}]}}
+      inSession={inSession} close={()=>{}} done={async()=>{}}/>)
+  expect(form()).toContain('执行设备 · 项目电脑')
+  expect(form()).toContain('/work/demo')
+  expect(form('legacy')).toContain('所选幕僚当前无法接单')
+  own.online = false
+  expect(form()).toContain('所选幕僚当前无法接单')
+  expect(form()).toContain('disabled="">交给团队')
 })

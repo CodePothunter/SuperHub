@@ -34,7 +34,7 @@ import type { OwnerAction } from '../core/workspace-engagement.ts'
 import { unreadBadge } from '../core/liaison-unread.ts'
 import type { StaffMemberView } from '../core/workspace-staff.ts'
 import { StaffBoard } from './workspace-staff.tsx'
-import { isStaffView, staffPath } from './workspace-staff-response.ts'
+import { canTakeOrder, isStaffView, staffPath } from './workspace-staff-response.ts'
 import { WorkspaceSettings } from './workspace-settings.tsx'
 import { DEFAULT_SETTINGS_SECTION, isSettingsSection, type SettingsSection } from './workspace-settings-sections.ts'
 import { WorkspaceConnectors, type ConnectorDrawerName } from './workspace-connectors.tsx'
@@ -870,7 +870,7 @@ function OrderOriginal({path}:{path:string}) {
 function values(event: FormEvent<HTMLFormElement>) { event.preventDefault(); return new FormData(event.currentTarget) }
 const field = (data: FormData, key: string) => String(data.get(key) ?? '').trim()
 
-function CreateWorkOrder({ view, inSession, staff, close, done }: {
+export function CreateWorkOrder({ view, inSession, staff, close, done }: {
   view: V2WorkspaceView; inSession?: string; staff?: StaffMemberView; close: () => void; done: (order: V2Delegation) => Promise<void>
 }) {
   const write = useV2Write()
@@ -878,14 +878,16 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
   const [pickedId,setPickedId] = useState('')
   const [session,setSession] = useState('')
   const [planFirst,setPlanFirst] = useState(false)
-  const roster = useV2Read(pickingStaff ? staffPath(view.workspace.id) : undefined,isStaffView)
-  const candidates = roster.data?.members.filter(member=>!member.location) ?? []
-  const assigned = staff ?? candidates.find(m => m.id === pickedId)
-  const available = view.sessions.filter(s => !s.closed && (!assigned || s.executor === 'dsh'))
-  const existing = available.find(s => s.id === inSession)
+  const roster = useV2Read(pickingStaff || staff?.location ? staffPath(view.workspace.id) : undefined,isStaffView,5000)
   const target = inSession || session
-  const canPlan = !assigned && (!target || available.some(s => s.id === target && s.engine === 'roster'))
-  const blocked = write.busy || !!assigned?.location || !!inSession && !existing || !!pickedId && !assigned || planFirst && !canPlan
+  const rosterTarget = !target || view.sessions.some(s => s.id === target && s.engine === 'roster')
+  const candidates = roster.data?.members.filter(member=>canTakeOrder(member) && (!member.location || rosterTarget)) ?? []
+  const assigned = staff?.location ? candidates.find(m=>m.id === staff.id) : staff ?? candidates.find(m => m.id === pickedId)
+  const unavailable = !!(pickedId || staff?.location) && !assigned || !!assigned?.location && !!roster.error
+  const available = view.sessions.filter(s => !s.closed && (!assigned || s.executor === 'dsh') && (!assigned?.location || s.engine === 'roster'))
+  const existing = available.find(s => s.id === inSession)
+  const canPlan = !unavailable && !assigned && (!target || available.some(s => s.id === target && s.engine === 'roster'))
+  const blocked = write.busy || unavailable || !!target && !available.some(s=>s.id === target) || planFirst && !canPlan
   return <V2Dialog title="新建工单" meta={existing?.title ?? view.workspace.name} close={close}><form onSubmit={async event => {
     const data = values(event)
     if (blocked) return
@@ -903,10 +905,14 @@ function CreateWorkOrder({ view, inSession, staff, close, done }: {
     {!staff && !inSession && available.length > 0 && <label>所属会话<select name="session" value={session} onChange={e=>setSession(e.target.value)}><option value="">新建会话</option>
       {available.map(s => <option value={s.id} key={s.id}>{s.title}</option>)}</select></label>}
     <label>负责人<input key={assigned?.id ?? 'free'} name="owner" defaultValue={assigned?.name} readOnly={!!assigned} maxLength={160} placeholder="接口人"/></label>
+    {assigned?.location && <p className="v2-quiet">执行设备 · {assigned.deviceName ?? '工作节点'} · <code>{assigned.location.directory}</code></p>}
+    {staff?.location && <Issue text={roster.error} retry={roster.refresh}/>}
+    {unavailable && !roster.error && (roster.data ? <Issue text="所选幕僚当前无法接单，请重新选择。"/> : <p role="status">正在核对工作节点…</p>)}
     {!staff && (!existing || existing.executor === 'dsh') && <details className="v2-settings-fold" onToggle={e=>{if (e.currentTarget.open) setPickingStaff(true)}}>
       <summary>从本区幕僚中选择</summary><Issue text={roster.error} retry={roster.refresh}/>
-      {roster.data && (candidates.length ? <label>指派幕僚<select value={pickedId} onChange={e=>setPickedId(e.target.value)}>
-        <option value="">自行填写负责人</option>{candidates.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
+      {roster.data && (candidates.length || pickedId ? <label>指派幕僚<select value={pickedId} onChange={e=>setPickedId(e.target.value)}>
+        <option value="">自行填写负责人</option>{pickedId && !assigned && <option value={pickedId} disabled>幕僚暂不可用</option>}
+        {candidates.map(m=><option key={m.id} value={m.id}>{m.name}{m.location && ' · '+(m.deviceName ?? '工作节点')}</option>)}</select></label>
         : <p>可在工作区的「幕僚」页邀请一位幕僚。</p>)}</details>}
     {(canPlan || planFirst) && <fieldset>
       <label className="v2-check"><input type="checkbox" checked={planFirst} onChange={e=>setPlanFirst(e.target.checked)}/>先看分工，确认后再派发</label>

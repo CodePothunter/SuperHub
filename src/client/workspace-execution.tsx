@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { PROJECT_SCOPE, READ_ONLY_SCOPE, REPORT_SCOPE } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS, codingPermission, orderEnded, type V2CodingPermission, type V2CommandDecision, type V2CommandRecord, type V2Delegation, type V2PendingApproval,
   type V2PermissionChange, type V2RunRecord, type V2Session } from '../core/workspace-v2.ts'
+import type { GroupMemberState } from '../dsh/workspace-v2.ts'
 import type { Scoped } from './superhub-api.ts'
 import { segment, useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
@@ -91,7 +92,7 @@ export function OrderPermission({ base, job, changed, archived = false }: { base
  * One high-risk command waiting for the owner: full command, absolute directory, reason and expiry. `actor` names the
  * group member that asked (a DSH member has no tool name of its own).
  */
-export function ApprovalCard({ row, path, decided, actor }: { row: V2PendingApproval; path: string; decided: () => Promise<void>; actor?: string }) {
+export function ApprovalCard({ row, path, decided, actor, orderTitle }: { orderTitle?: string; row: V2PendingApproval; path: string; decided: () => Promise<void>; actor?: string }) {
   const write = useV2Write(undefined, false)
   async function answer(allow: boolean) {
     const receipt = await write.post<Scoped>(path + '/approvals/' + segment(row.id), {allow, ...(row.traceId && {expectedTraceId:row.traceId})})
@@ -102,8 +103,12 @@ export function ApprovalCard({ row, path, decided, actor }: { row: V2PendingAppr
     <div className="v2-approval-head"><strong>等你决定</strong><span>{who} 申请运行</span>
       <time dateTime={row.expiresAt}>{readableTime(row.expiresAt)} 前未处理会过期</time></div>
     {/* Long commands scroll inside the card; the region takes keyboard focus so the whole text can be read. */}
-    <pre className="v2-exec-pre v2-approval-command" tabIndex={0} aria-label="命令全文">{row.command}</pre>
+    <pre className="v2-exec-pre v2-approval-command" tabIndex={0} aria-label={row.deviceId ? '节点命令' : '命令全文'}>{row.command}</pre>
     <dl className="v2-approval-facts">
+      {row.deviceId && <>
+        <div><dt>设备</dt><dd>{row.deviceName ?? '工作节点'}</dd></div>
+        {row.workOrderId && <div><dt>工单</dt><dd>{orderTitle ?? row.workOrderId}</dd></div>}
+      </>}
       <div><dt>目录</dt><dd><code>{row.cwd}</code></dd></div>
       <div><dt>理由</dt><dd>{row.reason}</dd></div>
     </dl>
@@ -138,7 +143,7 @@ export function SessionExecution({ base, session, members }: { base: string; ses
     session={session} tier="full-access" discussion active={!session.closed} pending={pending} refreshPending={approvals.refresh} {...members && { members }}/>
 }
 /** A member of a roster group, as the execution record names it. */
-export interface RecordMember { id: string; name: string; kind: string }
+export interface RecordMember { id: string; name: string; kind: string; location?: GroupMemberState['location'] }
 
 /**
  * A roster group's record per member, in roster order (members with no command left out); commands of someone no longer
@@ -195,6 +200,7 @@ function ExecutionRecord({ path, matches, session, tier, projectWrite, active, d
       {opened && !data && !query.error && <p role="status" className="v2-quiet">正在读取执行记录…</p>}
       {data && <>
         <p className="v2-exec-note">{projectWrite ? PROJECT_SCOPE : <>{TIER_LABEL[tier]}：{name} 以你的本机配置运行。{TIER_NOTE[tier]}</>}</p>
+        {members?.some(member=>member.location) && <p className="v2-exec-note">工作节点使用所在设备的账号和配置。群聊讨论中的命令记录保存在节点上。</p>}
         {model && <p className="v2-exec-note">最近一轮的实际模型：<code>{model}</code></p>}
         {resume && <p className="v2-exec-note">原生会话可在终端打开：<code>{resume}</code></p>}
         {!entries.length ? <p className="v2-quiet">{members ? '还没有执行记录。成员在群里（不为某张工单）运行命令后会按成员列在这里。' : '还没有执行记录。编程工具运行命令后会出现在这里。'}</p>
@@ -275,7 +281,7 @@ export function PendingCommandApprovals({ today, goToday, open, openOrder, list,
       {rows.length > 0 && <div className="v2-card">{rows.map(row => <button type="button" key={row.id} className="v2-row" onClick={() => open(row)}>
         <span className="v2-row-title"><strong>{row.orderTitle ?? row.sessionTitle}</strong><V2Icon name="next"/></span>
         <code className="v2-exec-command">{row.command.length > LONG_COMMAND ? row.command.slice(0, LONG_COMMAND) + '…' : row.command}</code>
-        <small>{row.workspaceName} · {row.memberName ? row.memberName + (row.tool === 'dsh' ? '' : '（' + toolName(row.tool) + '）') : toolName(row.tool)} · {row.reason} · {readableTime(row.expiresAt)} 前未处理会过期</small>
+        <small>{row.workspaceName} · {row.deviceId && (row.deviceName ?? '工作节点')+' · '}{row.memberName ? row.memberName + (row.tool === 'dsh' ? '' : '（' + toolName(row.tool) + '）') : toolName(row.tool)} · {row.reason} · {readableTime(row.expiresAt)} 前未处理会过期</small>
       </button>)}</div>}
     </section>}
   </div>

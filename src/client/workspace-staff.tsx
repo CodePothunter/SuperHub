@@ -11,7 +11,7 @@ import { defaultStaffPortrait } from '../core/workspace-avatars.ts'
 import { ChatAvatar } from './workspace-chat-avatar.tsx'
 import { StaffPortraitPicker } from './workspace-staff-portrait.tsx'
 import { DreamScheduleNote } from './workspace-schedules.tsx'
-import { isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffRecipients, isStaffView, staffPath } from './workspace-staff-response.ts'
+import { canTakeOrder, isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffRecipients, isStaffView, staffPath } from './workspace-staff-response.ts'
 import { useOpenDocument } from './workspace-document.tsx'
 
 interface Props {
@@ -230,9 +230,9 @@ export function StaffBoard(props:Props) {
       <button className="v2-link" onClick={()=>choose()}><V2Icon name="back"/>返回名册</button>
       {member ? <>
         <header className="v2-section-head"><div className="v2-staff-identity"><ChatAvatar portrait={member.portrait ?? defaultStaffPortrait(member.id)}/><div><small>{member.homeWorkspaceId ? label(member.homeWorkspaceId)+'专属' : '全局幕僚'}</small><h2>{member.name}</h2></div></div>
-          {assign && !member.location && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
+          {assign && canTakeOrder(member) && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
         <p className="v2-staff-brief">{member.brief}</p>
-        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {member.online ? '在线' : '离线'} · <code>{member.location.directory}</code></p>}
+        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {member.online ? member.orders ? '在线，可接工单' : '在线，仅限群聊讨论' : '离线'} · <code>{member.location.directory}</code></p>}
         <p className="v2-quiet">{runLabel(member)}{member.modelSource && ' · 来源：'+member.modelSource}
           {member.modelNote && <small>{member.modelNote}</small>}</p>
         {!readOnly && member.unknownExecutor === undefined && (!member.homeWorkspaceId || member.homeWorkspaceId === workspaceId) &&
@@ -526,7 +526,8 @@ export function StaffForm(props:FormProps) {
           {deviceId && <>
             <label>设备上的项目目录<input required value={directory} onChange={event=>setDirectory(event.target.value)}
               disabled={busy} spellCheck={false} placeholder="填写这台设备上的完整路径"/></label>
-            <p className="v2-quiet">这位幕僚只参与无工单群聊，以设备上的账号读写文件、执行命令。群里显示发言和进度。</p>
+            <p className="v2-quiet">幕僚使用这台设备的账号读写文件、执行命令。
+              {view.device?.orders ? '工单按本单命令档位执行，中心的项目信任仅适用于中心目录。' : view.device?.online ? '请更新工作节点后再接工单。' : '设备上线后才能接活。'}</p>
           </>}
         </>}
         {executor === 'dsh' ? <ModelPicker layout="form" label="基础模型（Base Model）" effortLabel="思考深度" follow={FOLLOW_LIAISON}
