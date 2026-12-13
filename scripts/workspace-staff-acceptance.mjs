@@ -79,8 +79,9 @@ try {
   assert.deepEqual(native.portrait,native.defaultPortrait)
   console.log('PASS 八位内置幕僚轮廓各异，网页和接口人新建幕僚均选用职责头像')
   await desktop.reload() // The new member was created in a separate conversation, not through this page.
-  const choice = (await host.api('/models')).models.find(row=>row.ref === 'staff-demo/sample' && row.efforts?.length)
-  assert.ok(choice,'隔离宿主需提供至少一个可调节思考深度的模型')
+  const catalog = await host.api('/models')
+  const choice = catalog.models.find(row=>row.ref === 'staff-demo/sample' && row.efforts?.length)
+  assert.ok(choice,JSON.stringify({fixture:catalog.models.filter(row=>row.provider==='staff-demo'),providers:[...new Set(catalog.models.map(row=>row.provider))],empty:catalog.empty,problem:catalog.problem,unavailable:catalog.unavailable.map(row=>row.provider)}))
   const effort = choice.efforts[0].id
   const openExecution = async page => {
     await button(page,dialogueStaff).click()
