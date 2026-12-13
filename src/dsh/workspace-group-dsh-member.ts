@@ -15,6 +15,7 @@
  * - bash 在 `tools/pre-execute` 里经 `CodingGate` 判定（同一份高危清单与工单档位；请求批准时在这里等 SuperHub 的审批卡，
  *   拒绝或过期返回 deny）。DSH 自己的审批请求对成员会话一律拒绝：成员会话在 SuperHub 里看不到 DSH 的弹窗。
  */
+import { CONTEXT_TOOL } from './workforce-context-tool.ts'
 import {observeExecution,bindExecutions,inputVersion,type Executions} from './workspace-native-execution.ts'
 import { nativeTurn, reportMode } from './workspace-native-report.ts'
 import { externalTool, PROJECT_SCOPE, READ_ONLY_SCOPE } from '../core/workspace-access.ts'
@@ -663,6 +664,7 @@ export class DshMemberRunner implements MemberRunner {
         args.workdir !== undefined && args.workdir !== cwd || args.sandbox_permissions !== undefined ||
         !inputVersion(cwd,file)
     }
+    if (tool === CONTEXT_TOOL && this.options.openOrder && tracker) return false
     if (!(tracker ? this.restricted(tracker) : this.scoped.has(id))) return false
     if (['read','glob','grep','chief_read_attachment'].includes(tool)) return false
     if (!tracker || !['edit','write'].includes(tool) || !this.canEditProject(tracker)) return true

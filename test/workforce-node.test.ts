@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
+import type { Agent, Tools, HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceInput } from '../src/dsh/workforce-protocol.ts'
 
@@ -38,7 +38,19 @@ function fixture(promptDelay?: Promise<void>) {
   }}
   const tool = (name: string, args: object) => before({agent, name, arguments: args, callId: 'tool-id',
     signal: new AbortController().signal}, async () => ({kind: 'allow'}))
+  const contexts: Record<string, unknown>[] = []
+  let declaration: Parameters<Tools['register']>[0]
+  let options: Parameters<Tools['register']>[1]
+  const register: Tools['register'] = (def, scope) => {
+    declaration = def
+    options = scope
+    return () => { options = undefined }
+  }
+  const context = (args: Record<string,unknown>, session = id, signal = new AbortController().signal) =>
+    declaration.execute(args, {agent:{id:session} as Agent,signal})
+  const visible = (session = id) => !!options?.when({agent:{id:session} as Agent})
   const ctx = {
+    tools:{register},
     get: (name: string) => name === 'sandboxPolicy' ? {resolve: () => ({mode: 'workspace-write'})} : services.get(name),
     logger: {warn: vi.fn()},
     on: (name: string, handler: unknown) => {
@@ -66,7 +78,8 @@ function fixture(promptDelay?: Promise<void>) {
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false,
+  const transport = {offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false,
+    context: async () => Response.json({messages:[]}),
     check: async () => Response.json({decision: 'allow', reason: '已核验'})}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
@@ -75,11 +88,16 @@ function fixture(promptDelay?: Promise<void>) {
     if (transport.revoked) return Response.json({}, {status: 403})
     if (url.endsWith('/poll')) {
       transport.orders = body.orders
+      transport.requestedContext = body.context
       transport.requestedFiles = body.files
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
       return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, commands: pending.splice(0)})
+    }
+    if (url.endsWith('/context')) {
+      contexts.push(body)
+      return transport.context()
     }
     if (url.endsWith('/check')) {
       checks.push(body.check)
@@ -91,7 +109,7 @@ function fixture(promptDelay?: Promise<void>) {
   })
   let node = new WorkforceNode(ctx, home)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
-  return {home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
+  return {context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
@@ -415,4 +433,81 @@ it.each([true,false])('freezes files=%s on dispatch, survives reboot and persist
   if (files) expect(Buffer.from(event.files![0]!.data,'base64').toString()).toBe('first version')
   else expect(event.files).toBeUndefined()
   expect(JSON.stringify(f.events)).not.toContain(f.home)
+})
+
+it('按原生回合绑定背景工具，校验参数并只取本次中心授权的文字', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '节点')
+  f.send({...f.command('run','first'),context:true})
+  await f.seen('first','accepted')
+  expect(f.transport.requestedContext).toBe(true)
+  expect(f.definition().name).toBe('chief_workforce_context')
+  expect(f.visible()).toBe(true)
+  expect(f.visible('another')).toBe(false)
+  await expect(f.context({},'another')).rejects.toThrow('无法读取')
+  for (const invalid of [{deliveryId:'other'},{query:' '},{limit:13},{before:0}]) await expect(f.context(invalid)).rejects.toThrow()
+  const controller = new AbortController()
+  controller.abort()
+  await expect(f.context({}, undefined, controller.signal)).rejects.toThrow('无法读取')
+  expect(f.contexts).toHaveLength(0)
+  const row = {seq:8,author:'主人',text:'背景样本'}
+  f.transport.context = async () => Response.json({messages:[{...row,secret:'hidden'}],nextBefore:8,scope:'private'})
+  const page = await f.context({query:' 原文 ',before:12,limit:2})
+  expect(page).toEqual({messages:[row],nextBefore:8})
+  expect(JSON.stringify(f.definition().output.render({},page))).toContain(row.text)
+  expect(f.contexts[0]).toEqual({query:'原文',before:12,limit:2,executionId:'exec',deliveryId:'first',key:[...f.keys][0],deviceId:'device'})
+  expect(readFileSync(join(f.home,'workforce-node.json'),'utf8')).not.toMatch(/背景样本|原文/)
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await f.seen('first','finished')
+  expect(f.visible()).toBe(false)
+  await expect(f.context({})).rejects.toThrow('无法读取')
+  f.send({...f.command('continue','next'),context:true})
+  await f.seen('next','accepted')
+  await f.context({})
+  expect(f.contexts.at(-1)).toMatchObject({deliveryId:'next',limit:8})
+  expect(JSON.stringify(f.events)).not.toMatch(/背景样本|原文/)
+  const previous = f.definition()
+  await f.restart()
+  await vi.waitFor(() => expect(f.visible()).toBe(true))
+  await expect(previous.execute({}, {agent:{id:f.prompts[0]!.sessionId} as Agent,signal:new AbortController().signal})).rejects.toThrow('无法读取')
+  await f.context({})
+  expect(f.contexts.at(-1)).toMatchObject({deliveryId:'next'})
+  await f.node.disconnect()
+  expect(f.visible()).toBe(false)
+})
+
+it('只读节点工单仍经权限复核，叫停后不接收迟到的背景', async () => {
+  const f = fixture()
+  await f.node.join(invitation(),'节点')
+  f.send({...f.command('run','run'),context:true,order:{id:'order',memberId:'engineer',permission:'read-only'}})
+  await f.seen('run','accepted')
+  expect(await f.tool('chief_workforce_context',{})).toEqual({kind:'allow'})
+  expect(f.checks).toHaveLength(2)
+  f.transport.context = async () => { throw Error('private URL') }
+  await expect(f.context({})).rejects.toThrow('无法读取')
+  f.transport.context = async () => Response.json({messages:[{seq:3, author:'主人', text:'too new'}]})
+  await expect(f.context({before:3})).rejects.toThrow('无法读取')
+  const late = Promise.withResolvers<Response>()
+  f.transport.context = () => late.promise
+  const page = f.context({})
+  await f.node.stop()
+  expect(f.visible()).toBe(false)
+  late.resolve(Response.json({messages:[{seq:3, author:'主人', text:'private'}]}))
+  await expect(page).rejects.toThrow('无法读取')
+})
+
+it('旧中心和计划回合不开放背景工具', async () => {
+  const f = fixture()
+  await f.node.join(invitation(),'节点')
+  f.send(f.command('run','run'))
+  await f.seen('run','accepted')
+  expect(f.visible()).toBe(false)
+  await expect(f.context({})).rejects.toThrow('无法读取')
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await f.seen('run','finished')
+  f.send({...f.command('run','plan','other'),context:true,order:{id:'order',memberId:'engineer',permission:'read-only',planKey:'step'}})
+  await f.seen('plan','accepted')
+  expect(f.visible()).toBe(false)
+  await expect(f.context({})).rejects.toThrow('无法读取')
+  expect(f.contexts).toHaveLength(0)
 })
