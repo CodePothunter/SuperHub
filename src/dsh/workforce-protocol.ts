@@ -1,3 +1,4 @@
+import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { ModelSelection } from './ports.ts'
 
 import type { WorkforceDevice } from '../core/workspace-staff.ts'
@@ -17,7 +18,21 @@ export interface WorkforceCheck {
   requestId: string
   request?: Omit<import('./coding-gate.ts').GateRequest, 'token'>
 }
+export interface WorkforceInput extends ChatInputAttachment {
+  data: string
+  sha256: string
+  /** Historical, already-authorized material. Do not attach it as a new owner input. */
+  readOnly?: boolean
+}
+export interface WorkforceFile {
+  name: string
+  /** A relative link from the node project. Never a path on the center. */
+  path: string
+  data: string
+  sha256: string
+}
 export interface WorkforceCommand {
+  inputs?: WorkforceInput[]
   order?: WorkforceOrder
   executionId: string
   deliveryId: string
@@ -29,6 +44,8 @@ export interface WorkforceCommand {
   model?: ModelSelection
 }
 export interface WorkforceEvent {
+  files?: WorkforceFile[]
+  deliveryIssues?: string[]
   executionId: string
   deliveryId: string
   eventId: string

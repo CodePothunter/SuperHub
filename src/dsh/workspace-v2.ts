@@ -160,6 +160,7 @@ export interface GroupMemberState {
   id: string; speakerId: string; name: string; admin: boolean; kind: 'dsh' | 'codex' | 'claude-code'
   location?: WorkforceLocation
   orders?: boolean
+  files?: boolean
   deviceName?: string
   online?: boolean
   status: 'idle' | 'queued' | 'speaking' | 'working' | 'approval' | 'missed' | 'unknown' | 'stopping'
@@ -699,7 +700,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const view = engine.view()
     const iso = (at: number) => new Date(at).toISOString()
     const members: GroupMemberState[] = view.members.map(row => ({id: row.memberId, speakerId: groupSpeaker(session, row.memberId), name: row.name, admin: row.admin, kind: row.kind,
-      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false, orders:row.orders === true},
+      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false, orders:row.orders === true, files:row.files === true},
       status: row.status, queued: row.queued, ...row.since !== undefined && {since: iso(row.since)}, ...row.note && {note: row.note},
       ...row.workOrderId && {workOrderId: row.workOrderId}, ...row.duty && {duty: row.duty},
       ...row.tool && {tool: {name: row.tool.name, ...row.tool.detail && {detail: row.tool.detail}, at: iso(row.tool.at)}},

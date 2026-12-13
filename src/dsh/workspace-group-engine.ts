@@ -28,8 +28,9 @@ import { changedFiles, writesFile, type MemoryFileMarks } from './memory-file-ma
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { Logger } from './ports.ts'
-import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupSay } from './workspace-group-ledger.ts'
-import type { WorkforceLocation } from './workforce-protocol.ts'
+import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from './workspace-group-ledger.ts'
+import { GROUP_FILE_TYPES } from './workforce-files.ts'
+import type { WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
 import { experienceHistory, experiencePrompt, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
 import {
   GroupScheduler, HOST_ID, HOST_NAME, OWNER_ID, OWNER_NAME, type GroupCall, type GroupCallReason, type GroupCallStatus, type GroupEffect, type GroupLimits, type GroupMember, type GroupSchedulerOptions, type GroupSchedulerState, type MemberActivity,
@@ -72,6 +73,7 @@ export interface GroupEngineOptions {
   inheritedLegacyThrough?: number
   idPrefix?: string
   canStart?: () => boolean
+  archiveRemoteFiles?: (files: WorkforceFile[], source: GroupLineInput) => Pick<GroupLineInput, 'attachments' | 'deliveryIssues'>
   archiveFiles?: (files: GroupAttachment[], workDir: string, source: GroupLineInput, inputImages: ReadonlySet<string>) => Pick<GroupLineInput, 'attachments' | 'deliveryIssues'>
   /** 成员干活的目录：工作区绑定的项目目录，未绑定时 SuperHub 工作目录（每次被叫时现读）。 */
   workDir: () => string
@@ -129,6 +131,7 @@ export interface GroupMemberView extends MemberActivity {
   deviceName?: string
   online?: boolean
   orders?: boolean
+  files?: boolean
   name: string; admin: boolean; kind: GroupMemberKind
   /** 在本工作区的分工。 */
   duty?: string
@@ -199,7 +202,7 @@ const minutesSince = (now: number, since?: number) => since === undefined ? unde
 const cut = (text: string, max = GROUP_LINE_READ) => text.length > max ? text.slice(0, max) + `…（后面还有 ${text.length - max} 字）` : text
 
 /** 成员发言里可以作为附件的文件：文稿与网页，单个不超过 512 KB，最多 12 个。 */
-export const GROUP_FILE_TYPES = ['.md', '.txt', '.html', '.htm'] as const
+export { GROUP_FILE_TYPES }
 const GROUP_FILE_MAX = 512 * 1024
 
 /**
@@ -256,7 +259,9 @@ export function memberIdentity(member: GroupRosterMember, info: GroupInfo, workD
     `- ${GROUP_CALLS}`,
     `- ${GROUP_REPLY}`,
     `- 你以主人的身份在 ${workDir} 里真实执行命令、读写文件；高危命令由 SuperHub 按本工作区的命令档位把关，被拒绝的不要换写法绕过，继续做其余的并说明这一步没做。`,
-    member.location ? '- 你在工作节点上执行。群里只回传发言和进度，文件留在此设备，群附件不会传到此处。' : `- ${GROUP_DELIVERY}`,
+    member.location ? member.files
+      ? '- 群材料由节点以只读原件提供。交付时在最终回复用 `[名称](项目相对路径)` 链接 UTF-8 的 .md、.txt、.html 或 .htm 文件。每次最多 12 份，单份 512 KiB，总计 2 MiB。不要使用本机绝对路径或依赖其他图片和资源。'
+      : '- 你在工作节点上执行。群里只回传发言和进度，文件留在此设备，群附件不会传到此处。' : `- ${GROUP_DELIVERY}`,
     !member.location && `- ${DOCUMENT_MEDIA_GUIDE}`,
     '- 一件活只在本群里做、结果在本群交回；不要另开子代理、定时任务或弹窗提问。',
   ].filter(Boolean).join('\n')
@@ -332,7 +337,7 @@ function writeState(path: string, state: GroupSchedulerState) {
 
 const RUNNING: readonly GroupCallStatus[] = ['speaking', 'working', 'approval', 'missed', 'unknown', 'stopping']
 const asMember = (row: GroupRosterMember): GroupMember => ({ id: row.id, name: row.name, ...row.admin && { admin: true },
-  ...row.location && {location: row.location, online: row.online, orders: row.orders} })
+  ...row.location && {location: row.location, online: row.online, orders: row.orders, files: row.files} })
 
 export class GroupEngine {
   readonly ledger: GroupLedger
@@ -455,7 +460,7 @@ export class GroupEngine {
       state.batches = state.batches.filter(batch => !blocked(batch.workOrderId))
     }
     // Members' lines link their files (`[名字](相对路径)`): those inside the group's working directory become attachments.
-    const say: GroupSay = { say: input => this.stampMemory(this.ledger.say(this.withFiles(input))) }
+    const say: GroupSay = { say: (input, delivery) => this.stampMemory(this.ledger.say(this.withFiles(input, delivery))) }
     const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage,
       checkOwnerQuestions: this.options.checkOwnerQuestions, idPrefix: this.options.idPrefix, ...state && { state }, ...this.options.limits && { limits: this.options.limits },
       ...this.options.holdOrderWakes && { holdOrderWakes: true },
@@ -897,7 +902,7 @@ export class GroupEngine {
       const duty = row.duty?.trim() ? activityText(row.duty, 300) : undefined
       const location = running ? scheduler.calls.find(call => call.id === now.callId)?.location : row.location
       const known = location && location.deviceId === row.location?.deviceId
-      return { ...now, ...location && { location, online: known && row.online, orders: known && row.orders, deviceName: known ? row.deviceName : undefined }, name: row.name, admin: row.admin === true, kind: row.kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
+      return { ...now, ...location && { location, online: known && row.online, orders: known && row.orders, files: known && row.files, deviceName: known ? row.deviceName : undefined }, name: row.name, admin: row.admin === true, kind: row.kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
         ...progress && progress.text && { progress } }
     })
     return {
@@ -924,7 +929,7 @@ export class GroupEngine {
   // -------------------------------------------------------------------------------------------
 
   /** A member's message or progress line: the files it links inside the working directory, as its attachments. */
-  private withFiles(input: GroupLineInput): GroupLineInput {
+  private withFiles(input: GroupLineInput, delivery?: GroupRemoteDelivery): GroupLineInput {
     const remote = input.memberCallId && this.scheduler?.calls.find(call => call.id === input.memberCallId)?.location
     const memory = input.memberCallId ? this.callMemory.get(input.memberCallId) : undefined
     if (memory && this.options.memory) {
@@ -937,7 +942,20 @@ export class GroupEngine {
       input = {...input, experienceRefs: experienceHistory(selected, captured)}
     }
     // Host-written lines (hand-overs, verdicts: they carry a `ref`) never publish files as the member's own.
-    if (remote || input.kind === 'event' || input.ref !== undefined || input.attachments?.length || !this.kinds.has(input.speakerId)) return input
+    if (input.kind === 'event' || input.ref !== undefined || input.attachments?.length || !this.kinds.has(input.speakerId)) return input
+    if (remote) {
+      if (!delivery || input.kind !== 'message' || input.planKey) return input
+      const issues = [...delivery.deliveryIssues ?? []]
+      if (delivery.remoteFiles?.length) {
+        try {
+          const archived = this.options.archiveRemoteFiles?.(delivery.remoteFiles, input)
+          if (archived?.attachments?.length) input = {...input, attachments: archived.attachments}
+          if (archived?.deliveryIssues?.length) issues.push(...archived.deliveryIssues)
+          else if (!archived?.attachments?.length) issues.push('工作节点文件未能保存，请补交。')
+        } catch { issues.push('工作节点文件未能保存，请补交。') }
+      }
+      return issues.length ? {...input, deliveryIssues: issues.slice(0, 12).map(issue => activityText(issue, 500).slice(0, 500))} : input
+    }
     let workDir: string
     try { workDir = this.options.workDir() } catch { return input }
     const missing: string[] = []
@@ -1056,7 +1074,7 @@ export class GroupEngine {
 
   /** Location is fixed at dispatch. A settings change applies only to the next call. */
   private atExecution(member: GroupRosterMember, call: Pick<GroupCall, 'location' | 'planKey'>): GroupRosterMember {
-    if (call.location) return {...member, ...call.planKey && {memories:undefined}, kind: 'dsh', location: call.location,
+    if (call.location) return {...member, ...call.planKey && {memories:undefined,files:false}, kind: 'dsh', location: call.location,
       deviceName: member.location?.deviceId === call.location.deviceId ? member.deviceName : undefined}
     return {...member, location: undefined, ...call.planKey && {memories: undefined}}
   }
@@ -1438,7 +1456,7 @@ export class GroupEngine {
   }
 
   private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[],
-    allow?: (line:GroupLine)=>boolean): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
+    allow?: (line:GroupLine)=>boolean, remote = false): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
     if (!this.ledger.hasInputs) return {materials: {}, note: '', memoryRefs: []}
     const sequences = new Set<number>()
     let primary: ChatInputAttachment[] | undefined
@@ -1457,7 +1475,12 @@ export class GroupEngine {
     }
     include(triggerSeq, true)
     for (const line of lines) {
-      if (line.speakerId === memberId && line.replyTo !== undefined || line.mentions.includes(memberId) || this.deliveryOf(line.seq)?.some(row => row.memberId === memberId)) include(line.seq)
+      const delivery = this.deliveryOf(line.seq)?.find(row => row.memberId === memberId)
+      if (remote) {
+        // Seeing a message in the discussion does not grant its files. Include only this
+        // handoff chain and materials explicitly assigned to this member in the shown history.
+        if (delivery?.outcome !== 'failed' && (line.mentions.includes(memberId) || delivery)) include(line.seq)
+      } else if (line.speakerId === memberId && line.replyTo !== undefined || line.mentions.includes(memberId) || delivery) include(line.seq)
     }
     const inputs = new Map<string, ChatInputAttachment>()
     const sources: string[] = []
@@ -1472,7 +1495,7 @@ export class GroupEngine {
     }
     for (const ref of primary ?? []) inputs.delete(ref.id)
     return {materials: {...primary?.length && {inputAttachments: primary}, ...inputs.size && {readAttachments: [...inputs.values()]}},
-      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') + '\n' + GROUP_DOCUMENT_INPUT_GUIDE : '', memoryRefs: mergeMemoryRefs(...carried)}
+      note: sources.length ? '\n\n〔按来源消息列出的只读材料〕\n' + sources.join('\n') + (remote ? '' : '\n' + GROUP_DOCUMENT_INPUT_GUIDE) : '', memoryRefs: mergeMemoryRefs(...carried)}
   }
 
   /**
@@ -1532,7 +1555,9 @@ export class GroupEngine {
     lines = lines.map(line => this.projectReply(line,receiver,effect.workOrderId,target => effect.memberId === LIAISON_MEMBER_ID
       ? this.liaisonReadable(target,quoteScope) : this.replayAllowed(target,steeringExperience)))
     let sent: Promise<MemberSteer>
-    const refs = effect.location ? {materials: {}, note: '', memoryRefs: []} : this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, lines)
+    // The active node session already has its original inputs. A supplement sends only new materials.
+    const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, effect.location ? [] : lines,
+      effect.location ? line => line.seq === effect.seq && !line.planKey : undefined, !!effect.location)
     const steerRefs = mergeMemoryRefs(refs.memoryRefs, ...lines.map(line => line.memoryRefs))
     // 插进来的群行用过个人记忆：这一回合之后的发言同样盖章。
     if (steerRefs.length) {
@@ -1543,7 +1568,7 @@ export class GroupEngine {
     const steered = this.ownerSources(lines)
     if (steered.length) this.callSources.set(effect.callId, [...new Set([...this.callSources.get(effect.callId) ?? [], ...steered])])
     const text = effect.location
-      ? [lines.filter(row => row.seq !== effect.seq && row.speakerId !== OWNER_ID).map(lineText).join('\n'), `〔主人补充原话〕\n${lines.find(row => row.seq === effect.seq)?.text ?? ''}`].filter(Boolean).join('\n')
+      ? [lines.filter(row => row.seq !== effect.seq && row.speakerId !== OWNER_ID).map(lineText).join('\n'), `〔主人补充原话〕\n${lines.find(row => row.seq === effect.seq)?.text ?? ''}`].filter(Boolean).join('\n') + refs.note
       : steerText(lines) + refs.note
     try { sent = runner.steer(effect.callId, { id: `steer-${effect.seq}`, text, ...refs.materials, ...steerRefs.length && {memoryRefs: steerRefs} }, this.groupIdentity) }
     catch (error) { sent = Promise.reject(error) }
@@ -1580,7 +1605,6 @@ export class GroupEngine {
   private executionContext(group: GroupContext, call: Pick<GroupCall, 'workOrderId' | 'planKey' | 'memberId' | 'location'>, callId: string) {
     if (!call.location) return !call.planKey ? group : {...group,canStart:() => group.canStart?.() !== false && this.planAllowed(call) &&
       !!this.scheduler?.calls.some(active => active.planKey === call.planKey)}
-    if (!call.workOrderId) return group
     // The remote command gate calls this again after an approval or reconnect.
     return {...group, canStart: () => {
       const scheduler = this.scheduler
@@ -1588,7 +1612,8 @@ export class GroupEngine {
       return !!scheduler && !!active && active.status !== 'stopping' && active.planKey === call.planKey &&
         active.workOrderId === call.workOrderId && active.memberId === call.memberId &&
         !this.retired && !this.disposed && group.canStart?.() !== false &&
-        scheduler.currentEngagement(active) && !this.options.recoveryRefusal?.(active.workOrderId) && this.planAllowed(active)
+        scheduler.currentEngagement(active) && !this.options.recoveryRefusal?.(active.workOrderId) && this.planAllowed(active) &&
+        this.canPublishMemory(active) && this.canPublishExperience(active)
     }}
   }
 
@@ -1714,6 +1739,7 @@ export class GroupEngine {
   private prepareRemote(call: MemberCall) {
     const {memory, experience, deliveryId, callId, member} = call
     if (!deliveryId) throw new Error('工作节点投递缺少编号')
+    if (!member.files && call.inputAttachments?.length) throw new MemberInputError('工作节点暂不支持群附件，请更新节点插件')
     if (experience) call.group.experience?.assertExperienceCurrent(experience)
     const prepared = memory?.prepared
     if (memory && prepared?.outcome === 'used') memory.port.assertCurrent(prepared)
@@ -1793,10 +1819,14 @@ export class GroupEngine {
       const shown = new Set(lines.map(line => line.seq))
       const results = (effect.results ?? []).filter(seq => !shown.has(seq)).flatMap(seq => this.ledger.get(seq) ?? [])
         .flatMap(line => line.workOrderId === effect.workOrderId && visible(line) || [])
-      const {materials, note, memoryRefs: materialRefs} = effect.location ? {materials: {} as MemberInputs, note: '', memoryRefs: []} : this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, [...lines, ...results],planInput)
+      const materialAllowed = effect.location
+        ? (line: GroupLine) => !effect.planKey && !line.planKey && line.traceId === called?.traceId && this.replayAllowed(line, experience, authorizedOnly)
+        : planInput
+      const history = effect.location && !member.files ? [] : [...lines, ...results]
+      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, history, materialAllowed, !!effect.location)
       const owner = effect.location && this.remoteOwner(called, effect.workOrderId, visible)
       let originalNote = owner ? '\n\n〔本次任务的主人原话〕\n' + owner.text : ''
-      if (!effect.location && redrafted && called && effect.workOrderId && !effect.planKey && !materials.inputAttachments?.length) {
+      if (redrafted && called && effect.workOrderId && !effect.planKey && !materials.inputAttachments?.length) {
         // A group start grants these original files to this order separately from the liaison's private brief.
         const original = this.ledger.all().findLast(row=>row.seq<=called.seq && row.workOrderId===effect.workOrderId &&
           row.ownerFiles && row.traceId===called.traceId && row.speakerId===LIAISON_MEMBER_ID && row.ref && row.quote?.label==='主人原话' &&
@@ -1805,8 +1835,8 @@ export class GroupEngine {
         if (words && original?.quote?.text.trim()===words && original.inputAttachments &&
           !this.ledger.all().some(row=>row.seq>original.seq && row.seq<=called.seq && row.speakerId===OWNER_ID)) {
           materials.inputAttachments = original.inputAttachments
-          originalNote = '\n本次材料为主人随本工单交办的原件：' + JSON.stringify(original.inputAttachments.map(({id,name})=>({id,name}))) + '\n' + GROUP_DOCUMENT_INPUT_GUIDE
-        } else if (!materials.readAttachments?.length) originalNote = '\n未核实独立授权的原件。需要原件时请说明缺失，勿在共享目录查找替代文件。'
+          originalNote += '\n本次材料为主人随本工单交办的原件：' + JSON.stringify(original.inputAttachments.map(({id,name})=>({id,name}))) + (effect.location ? '' : '\n' + GROUP_DOCUMENT_INPUT_GUIDE)
+        } else if (!materials.readAttachments?.length) originalNote += '\n未核实独立授权的原件。需要原件时请说明缺失，勿在共享目录查找替代文件。'
       }
       return {text: memberPrompt({ member, members: this.roster, info, start: effect, lines, results, busy, fresh: asFresh }) + note + originalNote, inputs: materials,
         memoryRefs: mergeMemoryRefs(materialRefs, owner?.refs, ...[...lines, ...results].map(line => line.memoryRefs)), sources: this.ownerSources([...lines, ...results])}

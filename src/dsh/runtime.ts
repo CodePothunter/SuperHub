@@ -1435,7 +1435,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     })
     const workforceGate = opts.workforce && new WorkforceGate(gate)
     if (opts.workforce && workforceGate) releases.push(opts.workforce.attachGate(workforceGate))
-    const workforceRunner = opts.workforce && new WorkforceRunner(opts.workforce, workforceGate)
+    const workforceRunner = opts.workforce && new WorkforceRunner(opts.workforce, workforceGate, inputAttachments)
     if (workforceRunner) releases.push(() => workforceRunner.dispose())
     const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
       memory: personalMemory, memoryInOrders, memoryZones,

@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -247,4 +247,81 @@ it('只持久化合法的计划用量字段', async () => {
   hub.subscribe(auth.deviceId,command.executionId,sink)
   await post('event',{...auth,event:{...reply,planUsage:{tools:2,calls:1,actions:3,output:'private'}}})
   expect(sink.mock.calls[0]?.[0].planUsage).toEqual({tools:2,calls:1,actions:3})
+})
+
+const content = (bytes: Buffer) => ({data:bytes.toString('base64'),sha256:createHash('sha256').update(bytes).digest('hex')})
+const note = {name:'报告',path:'report.md',...content(Buffer.from('节点报告'))}
+const input = {id:'a',name:'input.txt',kind:'file' as const,bytes:4,...content(Buffer.from('abcd'))}
+
+it('旧节点可接文字但不能领附件或回传文件。新节点领到的原件在回执后清除，重启仅恢复待入账的交付', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  const first = {...command,inputs:[input]}
+  hub.enqueue(deviceId, first)
+  hub.enqueue(deviceId, {...command,executionId:'plain',deliveryId:'text'})
+  expect((await post('poll',auth)).commands.map((item:WorkforceCommand)=>item.deliveryId)).toEqual(['text'])
+  expect(hub.status().device?.files).toBeFalsy()
+  await post('event',{...auth,event:{...reply,files:[note]}},409)
+  const poll = await post('poll',{...auth,files:true})
+  expect(poll).toMatchObject({confirmed:true,files:true,commands:[first]})
+  expect(hub.status().device?.files).toBe(true)
+  await post('event',{...auth,event:{...reply,eventId:'a1',kind:'accepted'}})
+  expect(hub.current(deviceId, command.executionId)).not.toHaveProperty('inputs')
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  hub.enqueue(deviceId, first)
+  expect(() => hub.enqueue(deviceId, {...first,inputs:[{...input,readOnly:true}]})).toThrow('附件')
+  const event = {...reply,files:[note],deliveryIssues:['第二份文件无法读取']}
+  await post('event',{...auth,key:'bad',event},403)
+  await post('event',{...auth,event:{...event,kind:'stepped'}},400)
+  await post('event',{...auth,event:{...event,files:[{...note,path:'../private.md'}]}},400)
+  await post('event',{...auth,event})
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  const received: WorkforceEvent[] = []
+  hub.subscribe(deviceId,command.executionId,e => received.push(e))
+  await post('event',{...auth,event})
+  await post('event',{...auth,event:{...event,eventId:'retry'}})
+  expect(received.filter(e => e.kind === 'finished')).toEqual([event])
+  await post('event',{...auth,event:{...event,eventId:'retry',files:[{...note,name:'改名'}]}},409)
+  hub.ack(reply.eventId)
+  const afterAck: WorkforceEvent[] = []
+  hub.subscribe(deviceId,command.executionId,e => afterAck.push(e))
+  await post('event',{...auth,event})
+  expect(afterAck.some(e => e.files)).toBe(false)
+})
+
+it('满额 2 MiB 输入分次轮询，回传可越过普通 JSON 限额，其他请求仍受限', async () => {
+  const auth = await pair()
+  const binary = content(Buffer.alloc(512*1024,65))
+  const inputs = Array.from({length:4},(_,i) => ({...input,...binary,bytes:512*1024,id:'source-'+i}))
+  const files = inputs.map(item => ({...note,...binary,path:item.id + '.md'}))
+  hub.enqueue(auth.deviceId,{...command,inputs})
+  hub.enqueue(auth.deviceId,{...command,inputs,executionId:'other',deliveryId:'other'})
+  for (const id of ['run1','other']) {
+    const poll = await post('poll',{...auth,files:true})
+    expect(poll.commands).toHaveLength(1)
+    expect(poll.commands[0].deliveryId).toBe(id)
+    expect(poll.commands[0].inputs).toHaveLength(4)
+  }
+  await post('event',{...auth,event:{...reply,files,text:'文'.repeat(80_000)}})
+  await post('event',{...auth,event:{...reply,text:'x'.repeat(260*1024)}},413)
+  await post('check',{...auth,pad:'x'.repeat(260*1024)},413)
+})
+
+it('计划投递拒绝双向传递文件，取消指令不会携带原件', async () => {
+  const auth = await pair()
+  const plan = {...command,order:{id:'o1',memberId:'m',permission:'ask' as const,planKey:'p1'}}
+  expect(() => hub.enqueue(auth.deviceId,{...plan,inputs:[input]})).toThrow()
+  hub.enqueue(auth.deviceId,plan)
+  await post('poll',{...auth,files:true,orders:true})
+  await post('event',{...auth,event:{...reply,deliveryIssues:['文件不可用']}},409)
+  await post('event',{...auth,event:{...reply,files:[note]}},409)
+  const other = {...command,executionId:'other',deliveryId:'other',inputs:[input]}
+  hub.enqueue(auth.deviceId,other)
+  hub.enqueue(auth.deviceId,{...other,kind:'stop',deliveryId:'stop'})
+  const {commands} = await post('poll',auth)
+  expect(commands[0].kind).toBe('stop')
+  expect(commands[0]).not.toHaveProperty('inputs')
+  expect(hub.current(auth.deviceId,'other')).not.toHaveProperty('inputs')
 })

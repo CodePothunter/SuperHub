@@ -2,17 +2,20 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { redactSecrets } from '../core/redact.ts'
+import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
 import { json, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
+const POLL_PAYLOAD_BYTES = 4 * 1024 * 1024 - 1024
 const digest = (s: string) => createHash('sha256').update(s).digest('hex')
 const conflict = (message: string) => Object.assign(new Error(message), {status:409})
 const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v)
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0')
 
-/** 只接收文字和进度。工具参数、附件和原生命令输出不落到中心。 */
+/** 只允许最终回话携带交付物。工具参数和原生命令输出不落到中心。 */
 function readEvent(value: unknown): WorkforceEvent {
   const e = value as Partial<WorkforceEvent> | undefined
   if (!e || !id(e.executionId) || !id(e.deliveryId) || !id(e.eventId)
@@ -22,12 +25,21 @@ function readEvent(value: unknown): WorkforceEvent {
     || (e.toolCalls !== undefined && (!Number.isSafeInteger(e.toolCalls) || e.toolCalls < 0))) {
     throw new Error('节点事件格式错误')
   }
+  if ((e.files !== undefined || e.deliveryIssues !== undefined) && e.kind !== 'finished')
+    throw new Error('仅最终回话可附带交付文件')
+  if (e.text && Buffer.byteLength(e.text) > 256 * 1024) throw Object.assign(new Error('节点回话过长'), {status:413})
+  const files = e.files === undefined ? undefined : validateFiles(e.files)
+  const issues = e.deliveryIssues
+  if (issues !== undefined && (!Array.isArray(issues) || issues.length > MAX_WORKFORCE_FILES ||
+      issues.some(issue => typeof issue !== 'string' || !issue.trim() || issue.length > 500 || /[\x00-\x1f]/.test(issue))))
+    throw new Error('节点交付问题格式错误')
   const usage = e.planUsage
   if (usage !== undefined && (e.kind !== 'finished' && e.kind !== 'stopped' || !usage ||
     !Number.isSafeInteger(usage.tools) || [usage.tools, usage.calls, usage.actions].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0)))) {
     throw new Error('节点计划用量无效')
   }
   return {
+    ...files && {files}, ...issues && {deliveryIssues:issues.map(issue => /[\\/]/.test(issue) ? '工作节点交付文件不可用，请核对后重新交付。' : redactSecrets(issue))},
     ...usage && {planUsage:{tools:usage.tools, calls:usage.calls, actions:usage.actions}},
     executionId: e.executionId, deliveryId: e.deliveryId, eventId: e.eventId, kind: e.kind,
     text: e.kind === 'tool' || e.kind === 'touched' ? undefined : e.text,
@@ -47,6 +59,7 @@ export class WorkforceHub {
   private lastPoll = -Infinity
   private closed = false
   private supportsOrders = false
+  private supportsFiles = false
   private gate?: Pick<WorkforceGate, 'check'>
   private readonly checks = new Set<AbortController>()
 
@@ -78,6 +91,10 @@ export class WorkforceHub {
     try {
       chmodSync(this.file, 0o600)
       db.exec(`
+        PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS file_receipts (
+          delivery TEXT PRIMARY KEY, inputs TEXT, capable INTEGER NOT NULL DEFAULT 0, finished TEXT
+        );
         CREATE TABLE IF NOT EXISTS pairing (
           singleton INTEGER PRIMARY KEY CHECK (singleton=1),
           code TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -121,7 +138,7 @@ export class WorkforceHub {
     const row = this.db?.prepare('SELECT device, name, confirmed FROM pairing').get()
     if (!row?.device) return {}
     const device = {deviceId:String(row.device), name:String(row.name)}
-    return row.confirmed ? {device:{...device, ...this.supportsOrders && {orders:true}, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
+    return row.confirmed ? {device:{...device, ...this.supportsOrders && {orders:true}, ...this.supportsFiles && {files:true}, online:this.lastPoll > Date.now() - 2 * POLL_MS}} : {pending:device}
   }
 
   invite(url: string): string {
@@ -160,6 +177,7 @@ export class WorkforceHub {
     })
     this.lastPoll = -Infinity
     this.supportsOrders = false
+    this.supportsFiles = false
     this.cancelChecks()
     this.wake()
   }
@@ -177,11 +195,19 @@ export class WorkforceHub {
     const {executionId, deliveryId, kind, sessionKey, directory} = command
     if (this.status().device?.deviceId !== deviceId || !id(deviceId)) throw conflict('工作节点尚未确认或已移除')
     if (!id(executionId) || !id(deliveryId)) throw new Error('缺少节点执行或投递编号')
+    const inputs = kind === 'stop' || command.inputs === undefined ? [] : validateInputs(command.inputs)
+    if (inputs.length && kind === 'continue') throw conflict('续推不能重复发送输入附件')
+    if (inputs.length && command.order?.planKey) throw conflict('分工计划不接收节点附件')
+    const inputHash = inputs.length ? digest(JSON.stringify(inputs)) : null
+    const payload = JSON.stringify({...command, inputs:inputs.length ? inputs : undefined})
+    if (Buffer.byteLength(payload) > POLL_PAYLOAD_BYTES) throw new Error('工作节点投递内容过大')
     const binding = digest(JSON.stringify([deviceId, sessionKey, directory, ...command.order ? [command.order.id,command.order.planKey] : []]))
     this.transaction(db => {
       const previous = db.prepare('SELECT execution,kind,binding FROM deliveries WHERE delivery=?').get(deliveryId)
       if (previous) {
         if (previous.execution !== executionId || previous.kind !== kind || previous.binding !== binding) throw conflict('投递编号已用于其他工作')
+        const original = db.prepare('SELECT inputs FROM file_receipts WHERE delivery=?').get(deliveryId)
+        if ((original?.inputs ?? null) !== inputHash) throw conflict('投递编号已用于其他附件')
         return
       }
       const first = db.prepare('SELECT binding FROM deliveries WHERE execution=? LIMIT 1').get(executionId)
@@ -189,34 +215,50 @@ export class WorkforceHub {
       if (this.stopping(deviceId, executionId)
         || db.prepare("SELECT 1 FROM events WHERE execution=? AND disposition='stopped'").get(executionId)) throw conflict('已叫停的工作不能再次投递')
       if (kind === 'stop') {
-        db.prepare('UPDATE deliveries SET pending=0 WHERE execution=?').run(executionId)
+        db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
         db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
       }
       db.prepare('INSERT INTO deliveries (delivery,device,execution,kind,binding,payload) VALUES (?,?,?,?,?,?)')
-        .run(deliveryId, deviceId, executionId, kind, binding, JSON.stringify(command))
+        .run(deliveryId, deviceId, executionId, kind, binding, payload)
+      if (inputHash) db.prepare('INSERT INTO file_receipts (delivery,inputs) VALUES (?,?)').run(deliveryId,inputHash)
     })
     this.wake()
   }
 
-  private queue(deviceId: string, orders: boolean) {
+  private queue(deviceId: string, orders: boolean, files: boolean) {
     const db = this.db!
     // 同一执行的插话不可越过尚未确认的首次投递。停止已在入队时原子覆盖所有未送达的消息。
-    const rows = db.prepare(`SELECT delivery,retryAt,payload FROM deliveries WHERE rowid IN
-      (SELECT MIN(rowid) FROM deliveries WHERE device=? AND pending=1 GROUP BY execution) ORDER BY rowid`).all(deviceId)
+    // Sort small metadata, not entire base64 documents, then read at most one response worth of rows.
+    const read = db.prepare('SELECT payload FROM deliveries WHERE delivery=?')
+    const rows = db.prepare(`SELECT delivery,retryAt FROM deliveries WHERE rowid IN
+      (SELECT MIN(rowid) FROM deliveries WHERE device=? AND pending=1 GROUP BY execution) ORDER BY kind='stop' DESC,rowid`).iterate(deviceId)
     const now = Date.now()
     const commands: WorkforceCommand[] = []
     let delay = POLL_MS
+    let budget = POLL_PAYLOAD_BYTES
     for (const row of rows) {
-      const item: WorkforceCommand = JSON.parse(String(row.payload))
-      // Old nodes ignore unknown fields and would run an order with ordinary chat privileges.
-      if (item.order && !orders && item.kind !== 'stop') continue
       const remaining = Number(row.retryAt) - now
-      if (remaining > 0 && remaining <= 3000) delay = Math.min(delay, remaining)
-      else commands.push(item)
+      if (remaining > 0 && remaining <= 3000) {
+        delay = Math.min(delay, remaining)
+        continue
+      }
+      const payload = String(read.get(row.delivery!)!.payload)
+      const item: WorkforceCommand = JSON.parse(payload)
+      // The capabilities belong to this poll, not to another simultaneous connection using the same key.
+      if (item.kind !== 'stop' && ((item.order && !orders) || (item.inputs?.length && !files))) continue
+      budget -= Buffer.byteLength(payload)
+      if (budget < 0) break
+      commands.push(item)
+      if (commands.length === 32) break
     }
     if (commands.length) this.transaction(db => {
       const defer = db.prepare('UPDATE deliveries SET retryAt=? WHERE delivery=?')
-      for (const command of commands) defer.run(now + 3000, command.deliveryId)
+      const grant = db.prepare(`INSERT INTO file_receipts (delivery,capable) VALUES (?,1)
+        ON CONFLICT(delivery) DO UPDATE SET capable=1`)
+      for (const command of commands) {
+        defer.run(now + 3000, command.deliveryId)
+        if (files && !command.order?.planKey && (command.kind === 'run' || command.kind === 'continue')) grant.run(command.deliveryId)
+      }
     })
     return {commands, delay}
   }
@@ -236,13 +278,30 @@ export class WorkforceHub {
         if (previous.device !== deviceId || previous.fingerprint !== fingerprint) throw conflict('事件编号已被占用')
         return
       }
+      if (kind === 'finished') {
+        // Capability is per actual delivery. An offline outbox can arrive before the next poll, even after restart.
+        const receipt = db.prepare('SELECT capable,finished FROM file_receipts WHERE delivery=?').get(deliveryId)
+        if ((event.files || event.deliveryIssues) && !receipt?.capable) throw conflict('这次投递未启用文件传递')
+        if (receipt?.capable) {
+          const result = digest(JSON.stringify({...event, eventId:undefined}))
+          if (receipt.finished) {
+            if (receipt.finished !== result) throw conflict('同一投递的交付内容已改变')
+            db.prepare("INSERT INTO events (event,device,execution,fingerprint,disposition) VALUES (?,?,?,?,'duplicate')")
+              .run(eventId, deviceId, executionId, fingerprint)
+            return
+          }
+          db.prepare('UPDATE file_receipts SET finished=? WHERE delivery=?').run(result, deliveryId)
+        }
+      }
       // 插话去向不明时，既不能再次投递，也不能让稍早返回的结束事件释放本回合。
       // 1 表示等待送达，2 表示只等待对账。两者都要在结束前处理掉。
       const steer = delivery.kind === 'steer'
       const terminal = (delivery.kind === 'run' || delivery.kind === 'continue') && (kind === 'finished' || kind === 'rejected')
-      db.prepare('UPDATE deliveries SET pending=? WHERE delivery=?').run(steer && kind === 'unknown' ? 2 : 0, deliveryId)
+      // Once the node acknowledges receipt it owns the bytes. Keep only execution metadata for reattachment.
+      db.prepare("UPDATE deliveries SET pending=?,payload=json_remove(payload,'$.inputs') WHERE delivery=? AND pending<>0")
+        .run(steer && kind === 'unknown' ? 2 : 0, deliveryId)
       if (kind === 'stopped') {
-        db.prepare('UPDATE deliveries SET pending=0 WHERE execution=?').run(executionId)
+        db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
         db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
       }
       const waiting = db.prepare("SELECT 1 FROM deliveries WHERE execution=? AND kind='steer' AND pending<>0").get(executionId)
@@ -359,9 +418,11 @@ export class WorkforceHub {
       return true
     }
     const orders = body.orders === true
+    const files = body.files === true
+    this.supportsFiles = files
     this.supportsOrders = orders
     this.lastPoll = Date.now()
-    let result = this.queue(deviceId, orders)
+    let result = this.queue(deviceId, orders, files)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {
         const resume = () => {
@@ -378,9 +439,9 @@ export class WorkforceHub {
       if (this.closed) return closing()
       pairing = authenticate()
       if (!pairing) return deny()
-      result = this.queue(deviceId, orders)
+      result = this.queue(deviceId, orders, files)
     }
-    json(res, 200, {confirmed: !!pairing.confirmed, commands:result.commands})
+    json(res, 200, {confirmed: !!pairing.confirmed, ...files && {files:true}, commands:result.commands})
     return true
   }
 

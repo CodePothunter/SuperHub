@@ -62,7 +62,7 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'|'archiveRemoteFiles'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
@@ -1210,7 +1210,7 @@ describe('工单分工的真实成员回合', () => {
   }
 
   const location = {deviceId:'laptop',directory:'/remote/engineering'}
-  const roster = [ROSTER[0]!, {...ROSTER[2]!,location,orders:true,online:true,memories:['不应注入的私人经验']}]
+  const roster = [ROSTER[0]!, {...ROSTER[2]!,location,orders:true,files:true,online:true,memories:['不应注入的私人经验']}]
   const workDir = () => { throw new Error('不能核对中心目录') }
 
   it('远程计划通过认领后只传本单公开原话、指令和文本，重启只接回原调用并按用量结算', async () => {
@@ -1223,13 +1223,17 @@ describe('工单分工的真实成员回合', () => {
     }
     const t = await plan({roster, remote, handoff, workDir})
     t.engine.note({speaker:'owner',text:'群聊私事'})
+    t.engine.ledger.say({kind:'message',speakerId:'owner',author:'我',text:'公开背景',mentions:['res'],workOrderId:'order',
+      inputAttachments:[{id:'excluded',name:'不进入计划.md',kind:'file',bytes:10}]})
     t.engine.note({speaker:'owner',text:'其他工单资料', workOrderId:'other'})
     expect(t.engine.replayPlan(t.event)).toBe('dispatched')
     const {call} = remote.last('res')
     expect(call).toMatchObject({callId:claimed,workOrderId:'order',planKey:t.event.key,member:{location}})
     expect(call.prompt).toContain('核对价格，仅供团队讨论')
     expect(call.prompt).toContain(t.event.note)
-    expect(call.prompt + call.identity).not.toMatch(/群聊私事|其他工单资料|私人经验|任务草稿/)
+    expect(call.prompt + call.identity).not.toMatch(/群聊私事|其他工单资料|私人经验|任务草稿|不进入计划.md/)
+    expect(call.inputAttachments).toBeUndefined()
+    expect(call.readAttachments).toBeUndefined()
     expect(call.deliveryId).toBeTruthy()
     t.engine.dispose()
     remote.alive.add(claimed)
@@ -1478,16 +1482,76 @@ describe('工作节点的群聊回合', () => {
   const remoteMember = {...ROSTER[2]!, location, online: true, deviceName:'工作电脑'}
   const roster = [ROSTER[0]!, remoteMember]
   class NodeRunner extends FakeRunner {
-    words: {id:string; text:string}[] = []
+    words: {id:string; text:string; inputAttachments?:ChatInputAttachment[]; readAttachments?:ChatInputAttachment[]}[] = []
     async steer(_id:string, words:{id:string; text:string}) {
       this.words.push(words)
       return 'pending' as const
     }
   }
 
-  it('已支持工单的节点能接力，按工单隔离原话和补充要求，不暴露附件句柄', async () => {
+  const material = (id:string): ChatInputAttachment => ({id,name:id + '.md',kind:'file',bytes:20})
+  it('无附件能力的旧节点明确拒绝新附件，随后纯文字仍可派发', async () => {
     const remote = new NodeRunner()
-    const t = setup({roster:[ROSTER[0]!,{...remoteMember,orders:true}],remote})
+    const t = setup({roster,remote})
+    await t.engine.start()
+    const line = t.engine.ownerSay('@研究员 阅读资料',{inputAttachments:[material('first')]})
+    await flush()
+    expect(remote.calls).toHaveLength(0)
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{memberId:'res',outcome:'failed',detail:expect.stringContaining('更新节点插件')}])
+    t.engine.ownerSay('@研究员 换个话题')
+    expect(remote.calls).toHaveLength(1)
+    expect(remote.calls[0]?.readAttachments).toBeUndefined()
+  })
+
+  it('历史原件只来自同一工单内本人获派的消息，不从群窗口或已失效授权收集', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster:[ROSTER[0]!, {...remoteMember,orders:true,files:true}],remote})
+    await t.engine.start()
+    t.engine.note({speaker:'owner',text:'未派发的上下文',workOrderId:'o',inputAttachments:[material('private')]})
+    t.engine.ledger.say({kind:'message',speakerId:'owner',author:'我',text:'@研究员 有个人背景的原件',mentions:['res'],workOrderId:'o',
+      inputAttachments:[material('memory')],memoryRefs:[{factId:'f-1',revision:1}]})
+    t.engine.ledger.say({kind:'message',speakerId:'owner',author:'我',text:'@研究员 另一张工单',mentions:['res'],workOrderId:'other',
+      inputAttachments:[material('other')]})
+    t.engine.ownerSay('@研究员 核对初版',{workOrderId:'o',inputAttachments:[material('first')]})
+    const {call,sink} = remote.last('res')
+    expect(call.readAttachments).toBeUndefined()
+    sink.finished(call.callId,{status:'completed',text:'初版结果',toolCalls:1})
+    t.engine.ownerSay('@研究员 对比修订版',{workOrderId:'o',inputAttachments:[material('second')]})
+    expect(remote.last('res').call).toMatchObject({inputAttachments:[material('second')],readAttachments:[material('first')]})
+    expect(remote.last('res').call.prompt).not.toMatch(/private.md|memory.md|other.md/)
+  })
+
+  it('只为已采纳的远程终稿保存节点版本，重复进度也能交付，账本不记录原始字节', async () => {
+    const remote = new NodeRunner()
+    const file = {name:'报告',path:'result.md',sha256:'f'.repeat(64),data:'bm9kZQ=='}
+    const archived:string[] = []
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,files:true}],remote,workDir:()=>{ throw Error('中心目录不可用') },
+      handoff:{archiveRemoteFiles:(files,source)=>{
+        archived.push(source.text)
+        return {attachments:files.map(f=>({name:f.name,path:f.path,version:f.sha256})),deliveryIssues:['另一个文件缺失']}
+      }}})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 出报告')
+    const {call,sink} = remote.last('res')
+    const text = '[报告](result.md)'
+    sink.stepped(call.callId,text)
+    expect(archived).toEqual([])
+    sink.finished(call.callId,{text,status:'completed',toolCalls:1,remoteFiles:[file],deliveryIssues:['一份文件超过限制']})
+    sink.finished(call.callId,{text,status:'completed',toolCalls:1,remoteFiles:[file]})
+    expect(archived).toEqual([text])
+    expect(t.engine.ledger.all().at(-1)).toMatchObject({kind:'message',attachments:[{name:'报告',path:'result.md',version:file.sha256}],
+      deliveryIssues:['一份文件超过限制','另一个文件缺失']})
+    expect(JSON.stringify(t.engine.ledger.all())).not.toContain(file.data)
+    t.engine.ownerSay('@研究员 重做')
+    const stopped = remote.last('res')
+    t.engine.stop('res')
+    stopped.sink.finished(stopped.call.callId,{text,status:'completed',toolCalls:1,remoteFiles:[file]})
+    expect(archived).toEqual([text])
+  })
+
+  it('已支持附件的节点能接力，按工单隔离原话、原件和补充要求', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,orders:true,files:true}],remote})
     await t.engine.start()
     t.engine.note({speaker:'owner', text:'另一单的原话',workOrderId:'other'})
     t.engine.note({speaker:'owner', text:'无工单群聊内容'})
@@ -1500,10 +1564,13 @@ describe('工作节点的群聊回合', () => {
     expect(call.prompt).toContain('工单回报')
     expect(call.prompt).toContain('交给中心把关')
     expect(call.prompt).toContain('〔本次任务的主人原话〕\n核对本单报价，只看不改')
-    expect(call.prompt).not.toMatch(/另一单的原话|无工单群聊内容|报价.md/)
-    expect(call.inputAttachments).toBeUndefined()
+    expect(call.prompt).not.toMatch(/另一单的原话|无工单群聊内容|chief-attachment:/)
+    expect(call.prompt).toContain('报价.md')
+    expect(call.inputAttachments?.map(file=>file.id)).toEqual(['doc'])
     expect(call.readAttachments).toBeUndefined()
-    t.engine.ownerSay('@研究员 只查北区',{workOrderId:'order'})
+    t.engine.ownerSay('@研究员 只查北区',{workOrderId:'order', inputAttachments:[{id:'north',name:'补充.md',kind:'file',bytes:42}]})
+    expect(remote.words[0]?.inputAttachments?.map(file=>file.id)).toEqual(['north'])
+    expect(remote.words[0]?.readAttachments).toBeUndefined()
     expect(remote.words[0]?.text).toContain('只查北区')
     expect(remote.words[0]?.text).not.toMatch(/另一单的原话|无工单群聊内容/)
   })

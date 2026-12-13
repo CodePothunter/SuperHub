@@ -34,18 +34,20 @@ import { pageQuery } from '../core/paging.ts'
 
 export const API_PREFIX = '/chief/api'
 const MAX_BODY = 256 * 1024
+// 2 MiB of binary material expands to ~2.67 MiB in JSON. Only the node's file return needs this room.
+const MAX_WORKFORCE_EVENT = 4 * 1024 * 1024
 
 export function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(JSON.stringify(value))
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, workforceEvent: boolean): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req as AsyncIterable<Buffer>) {
     size += chunk.length
-    if (size > MAX_BODY) throw Object.assign(new Error('请求体过大'), { status: 413 })
+    if (size > (workforceEvent ? MAX_WORKFORCE_EVENT : MAX_BODY)) throw Object.assign(new Error('请求体过大'), { status: 413 })
     chunks.push(chunk)
   }
   if (!size) return {}
@@ -53,7 +55,13 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) }
   catch { throw Object.assign(new Error('请求体不是有效的 JSON。'), { status: 400 }) }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Object.assign(new Error('请求体应为 JSON 对象'), { status: 400 })
-  return value as Record<string, unknown>
+  const body = value as Record<string, unknown>
+  if (size > MAX_BODY) {
+    const event = body.event as {kind?: unknown; files?: unknown} | undefined
+    if (event?.kind !== 'finished' || !Array.isArray(event.files) || !event.files.length)
+      throw Object.assign(new Error('请求体过大'), {status:413})
+  }
+  return body
 }
 
 const text = (v: unknown, max = 8000) => typeof v === 'string' ? v.trim().slice(0, max) : ''
@@ -85,7 +93,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
     let body: Record<string, unknown> = {}
     if (method === 'POST') {
       if (req.headers['x-chief-request'] !== '1') return json(res, 403, { error: '缺少请求标记' })
-      if (path !== '/input-attachments') body = await readBody(req)
+      if (path !== '/input-attachments') body = await readBody(req, via === 'dsh' && path === '/workforce/event')
     } else if (method !== 'GET') return json(res, 405, { error: '只支持 GET / POST' })
     const call: ApiCall = { method, path, seg, url, via, body, owner, request: req }
     for (const route of routes) if (await route(call, res)) return

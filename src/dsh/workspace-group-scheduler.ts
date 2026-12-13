@@ -17,7 +17,7 @@ import {progressOnly} from './workspace-revision.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
 import { acceptsStaffOrder } from '../core/workspace-staff.ts'
 import type { WorkforceLocation } from './workforce-protocol.ts'
-import type { GroupLine, GroupLineInput, GroupSay } from './workspace-group-ledger.ts'
+import type { GroupLine, GroupLineInput, GroupRemoteDelivery, GroupSay } from './workspace-group-ledger.ts'
 
 /** 时限与上限，数值与 DS-Bot 一致。 */
 export const GROUP_LIMITS = {
@@ -101,6 +101,7 @@ export interface GroupMember extends Mentionable {
   location?: WorkforceLocation
   online?: boolean
   orders?: boolean
+  files?: boolean
 }
 
 /** `queued` 排队；`speaking` 正在答；`working` 15 秒后转入后台仍在干；`approval` 等主人批准；`missed` 无动静超时、会话仍在跑。 */
@@ -735,7 +736,7 @@ export class GroupScheduler {
 
   /** 以成员身份写一行并处理其中的 `@`。 */
   private post(call: GroupCall, kind: 'message' | 'progress', text: string, effects: GroupEffect[],
-    terminal?: {substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; planRisk?:GroupLine['planRisk']}) {
+    terminal?: {delivery?: GroupRemoteDelivery; substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; planRisk?:GroupLine['planRisk']}) {
     if (this.canPublish && !this.canPublish(call)) return
     const member = this.member(call.memberId)!
     const { ids, all } = call.planKey ? {ids:[],all:false} : parseMentions(text, this.members, { except: member.id })
@@ -752,7 +753,7 @@ export class GroupScheduler {
       ...terminal?.substantiveReply && { memberCompleted: true as const },
       ...terminal?.ownerQuestionCheck && { ownerQuestionCheck: true as const },
       ...terminal && call.engagement && { engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement } },
-    })
+    }, terminal?.delivery)
     call.posted.push(line.seq)
     if (!this.retired && !call.planKey && !call.engagement && !terminal?.repeated) this.callFrom(call, text, line.seq, effects)
     return line
@@ -884,7 +885,7 @@ export class GroupScheduler {
    *   （groups.js:1611-1635）；主人直接叫的批次不唤醒任何人。
    * `toolCalls` 给只在结束时报工具数的执行器用（多出的按非团队工具算）。
    */
-  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage }: { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage'] } = {}): GroupEffect[] {
+  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage, remoteFiles, deliveryIssues }: GroupRemoteDelivery & { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage'] } = {}): GroupEffect[] {
     const call = this.running(callId)
     if (!call) {
       // A requested cancellation removes the call immediately, but its runner may settle later.
@@ -948,10 +949,12 @@ export class GroupScheduler {
     const final = held === '' ? (repeated || isPass(reply) ? '' : reply) : (isPass(reply) || repeated ? held : `${held}\n\n${reply}`)
     const substantiveReply = !isPass(reply) && !promisesWork(reply) && !isIdleRelayText(reply, this.members, [])
     const ownerQuestionCheck = this.checkOwnerQuestions && substantiveReply && call.workOrderId === undefined && !call.engagement && !member.admin
-    const terminal = {substantiveReply, ownerQuestionCheck, nativeTurn}
+    // A repeated final reply may carry its first verified file snapshot. Never archive from a progress event.
+    const delivery = call.location && (remoteFiles?.length || deliveryIssues?.length) ? {remoteFiles,deliveryIssues} : undefined
+    const terminal = {substantiveReply, ownerQuestionCheck, nativeTurn, delivery}
     if (final !== '') this.post(call, 'message', final, effects, terminal)
     // A repeated progress line still needs a durable completion, with no second pass through the relay.
-    else if (ownerQuestionCheck || call.engagement && !isPass(reply)) this.post(call, 'message', reply, effects, {...terminal, repeated: true})
+    else if (ownerQuestionCheck || (call.engagement || delivery) && !isPass(reply)) this.post(call, 'message', reply, effects, {...terminal, repeated: true})
     else if (call.engagement?.generation !== undefined) this.event('failed', member.name + ' 本轮没有交回可核实的结果。', effects, call)
     const posted = call.posted.length > 0
     const admin = this.admin

@@ -140,6 +140,7 @@ export interface DshMemberRunnerOptions {
   durableDeliveries?: boolean
   scope: string
   inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>
+  nodeInputs?: (sessionId: string, refs: ReturnType<typeof memberInputs>, signal: AbortSignal) => Promise<NativePromptPart[]>
   /** SuperHub 命令把关（与编程会话同一个）；缺省时高危命令一律拒绝。 */
   gate?: Pick<CodingGate, 'open'>
   openOrder?: (call: MemberReattach) => MemberLease & Required<Pick<MemberLease, 'check'>>
@@ -331,7 +332,11 @@ export class DshMemberRunner implements MemberRunner {
     const body = [scope, mode === 'queue' && selection ? experiencePrompt(selection) : '', memoryText, text].filter(Boolean).join('\n\n')
     const content: NativePromptPart[] = [{type: 'text', text: body}]
     const refs = memberInputs(materials)
-    if (refs.length) {
+    if (refs.length && this.options.nodeInputs) {
+      tracker.call.group.sessions.scopeInputs(tracker.call.member.id, tracker.call.workOrderId, tracker.sessionId)
+      try { content.push(...await this.options.nodeInputs(tracker.sessionId, refs, signal)) }
+      catch { throw new MemberInputError('工作节点无法向 DSH 投递附件') }
+    } else if (refs.length) {
       const service = this.options.inputAttachments
       if (!service) throw new MemberInputError('当前宿主无法向群成员投递附件')
       tracker.call.group.sessions.scopeInputs(tracker.call.member.id, tracker.call.workOrderId, tracker.sessionId)
@@ -380,8 +385,8 @@ export class DshMemberRunner implements MemberRunner {
       const accepted = agent?.session?.snapshotEvents().some(event => claims(event, requestId))
         || [...agent?.inbox?.nextTurn ?? [], ...agent?.inbox?.nextStep ?? []].some(item => item.source?.rpcId === requestId)
       if (!accepted) {
-        if (!answered && this.options.durableDeliveries) throw new NativeDeliveryUnknown()
         if (error instanceof MemberInputError || refs?.length && obj(error).code === 'session/attachment-invalid') throw new MemberInputError(chatAttachmentError(error))
+        if (!answered && this.options.durableDeliveries) throw new NativeDeliveryUnknown()
         throw new Error(`${tracker.call.member.name} 的会话没有接下这句话：${chatAttachmentError(error)}`)
       }
     }
@@ -401,7 +406,7 @@ export class DshMemberRunner implements MemberRunner {
       ...refs?.length && {inputAttachments: refs}, ...call.experience && {experience: experienceHistory([], call.experience.entries)} })
     try {
       await this.submit(tracker, tracker.request, 'queue', text, materials)
-      if (refs?.length) this.options.inputAttachments!.allowRead(tracker.sessionId, refs)
+      if (refs?.length) this.options.inputAttachments?.allowRead(tracker.sessionId, refs)
     } catch (error) {
       if (!(error instanceof NativeDeliveryUnknown)) this.forget(tracker)
       throw error
