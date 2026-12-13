@@ -2071,17 +2071,23 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         requestId: 'checkpoint:' + order.generation + ':' + checkpoint, version: workspaceFingerprint([text,attachments]), text, attachments,
         ...deliveredRefs.length && {memoryRefs: deliveredRefs}}
     }
+    // The owner answered a verified pending item. Preserve the same source whether
+    // coordination chose to continue work or simply pass the answer to the liaison.
+    // Never derive authority from the coordinator's text or a member's trigger.
+    const ownerReply = job.turn === 'owner' && decision.resolved?.length && line.speakerId === OWNER_ID && line.requestId
+      ? {replyTo: line.seq} : undefined
     if (decision.kind === 'continue' && decision.text && decision.memberIds?.length) {
       if (store.engagementActive(job.id)) {
         const original = routed.intakeSeq ? engine.ledger.get(routed.intakeSeq) : undefined
         if (original && original.speakerId === OWNER_ID) grantGroupFiles(session, routed.orderId, original.inputAttachments)
         engine.dispatchEngagement(job.id, decision.memberIds, decision.text, routed.orderId, {
+          ...decision.memberIds.includes(LIAISON_MEMBER_ID) && ownerReply,
           experienceRefs: decision.experienceRefs, memoryRefs: decision.memoryRefs,
           ...(original?.speakerId === OWNER_ID && {original: original.text, inputAttachments: original.inputAttachments}),
         })
       }
     } else if (job.turn === 'owner' && decision.resolved?.length && decision.kind === 'none') {
-      if (!order || order.remainingTurns) engine.dispatchEngagement(job.id, [LIAISON_MEMBER_ID], '主人已答复待回应事项：' + line.text, routed.orderId, {replyTo: line.seq})
+      if (!order || order.remainingTurns) engine.dispatchEngagement(job.id, [LIAISON_MEMBER_ID], '主人已答复待回应事项：' + line.text, routed.orderId, ownerReply)
     } else if (job.turn === 'owner' && !decision.resolved?.length && decision.kind === 'none') {
       engine.forwardEngagementOwner(job.id, line)
     } else if (!routed.orderId && job.turn !== 'owner' && decision.kind === 'none' && (line.mentions.length || line.all)) {

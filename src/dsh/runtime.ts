@@ -1517,7 +1517,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           messageId: 'g-' + line.seq })
         const previous = call && owner ? groupHost.previousOwnerLine(call.groupId, owner.seq) : undefined
         return { ...call && { workspaceId: call.workspaceId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
-          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text },
+          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text,
+            previousText: groupHost.loaded(call!.groupId)?.previousStaffRequest(owner) },
             memory: { turnId: `group:${call!.groupId}:${call!.callId}`, source: ownerSource(owner),
               ...previous && { previous: { source: ownerSource(previous), text: previous.text } } } } }
       } }))

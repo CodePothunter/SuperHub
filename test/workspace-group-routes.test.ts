@@ -699,6 +699,37 @@ describe('工作交接', () => {
     expect((await f.view(session)).data.messages.map(row => row.text)).not.toContain(question + '（再次）')
   })
 
+  it('保留工单并改模型：连续两次答复经继续派发仍分别绑定本人原话，而非协调员转述', async () => {
+    const f = fixture({turnLimit: 12, coordinate: async ({turn,source}) => {
+      if (turn === 'liaison') return {kind:'ask',text:source.text,sourceSeq:source.seq}
+      if (turn === 'owner') return {kind:'continue',memberIds:['liaison'],text:'请处理这项设置'}
+      return {kind:'none'}
+    }})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const {delegation} = f.route().assign(f.id(),'整理笔记',undefined,ws.id,session.id,
+      {title:'整理笔记',promise:'保存笔记'},undefined,'full-access')
+    await waitFor(() => expect(f.dsh.count('liaison')).toBe(1))
+    let previousText: string | undefined
+    for (const [question,text] of [['是否保留工单？','工单先留着，另外把研究员切换到模型 A，思考深度 high'],
+      ['确认全局设置吗？','确认，全局生效']] as const) {
+      const previous = f.dsh.last('liaison').call.callId, count = f.dsh.count('liaison')
+      f.dsh.answer('liaison',question,false)
+      await waitFor(() => expect(f.store().ownerActions(session.id)).toHaveLength(1))
+      const action = f.store().ownerActions(session.id)[0]!, requestId = f.id()
+      const reply = () => f.call('/owner-actions/' + action.id + '/reply',{requestId,text},true)
+      expect((await reply()).status).toBe(200)
+      await waitFor(() => expect(f.dsh.count('liaison')).toBe(count + 1))
+      expect(f.host().ownerTurn(session.id,previous)).toBeUndefined()
+      const source = f.host().ownerTurn(session.id,f.dsh.last('liaison').call.callId)
+      expect(source).toMatchObject({speakerId:'owner',text,requestId})
+      expect(f.host().loaded(session.id)!.previousStaffRequest(source!)).toBe(previousText)
+      previousText = text
+      expect((await reply()).status).toBe(200)
+      expect(f.dsh.count('liaison')).toBe(count + 1)
+      expect(f.order(ws,delegation.id).status).not.toBe('done')
+    }
+  })
+
   it('群里未选工单的主人答复后绑定时，协调员转述不能覆盖原文只读要求', async () => {
     const f = fixture({coordinate:async ({turn,source,pending}) => {
       if (turn === 'liaison' && source.text === '先核对') return {kind:'continue',text:'请核对',memberIds:['engineer']}

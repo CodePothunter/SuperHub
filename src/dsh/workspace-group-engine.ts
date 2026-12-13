@@ -785,6 +785,14 @@ export class GroupEngine {
       : call.by === HOST_ID && trigger?.speakerId === LIAISON_MEMBER_ID && trigger.replyTo !== undefined ? owner(this.ledger.get(trigger.replyTo)) : undefined
   }
 
+  /** Context for a short confirmation, never authority on its own. Do not skip
+   * over a newer owner message from another order or an edited branch. */
+  previousStaffRequest(owner: GroupLine) {
+    const prior = this.ledger.all().findLast(line => line.seq < owner.seq && line.speakerId === OWNER_ID)
+    if (prior?.requestId && prior.kind === 'message' && prior.workOrderId === owner.workOrderId &&
+        prior.traceId === owner.traceId && prior.engagement?.generation === owner.engagement?.generation) return prior.text
+  }
+
   /** 这一行之前、最近的一句主人原话（chief_memory 的“刚才那句”）。工单里的行不算。 */
   previousOwnerLine(seq: number): GroupLine | undefined {
     return this.ledger.all().findLast(line => line.seq < seq && line.speakerId === OWNER_ID && line.kind === 'message' && !!line.requestId && !line.workOrderId)
