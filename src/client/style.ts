@@ -58,6 +58,8 @@ export const CSS = `
 .wr-msg.notice.result small { color:var(--dim); }
 .wr-notice-summary { margin:7px 0; overflow-wrap:anywhere; line-height:1.65; }
 .wr-notice-actions { display:flex; flex-wrap:wrap; gap:7px; margin-top:8px; }
+.wr-notice-actions svg { width:15px; height:15px; vertical-align:middle; margin-right:4px; }
+.wr-notice-actions .notice-mark { background:transparent; color:inherit; border:1px solid currentColor; }
 .wr-notice-actions button { min-height:32px; font-size:12px; }
 .wr-notice-detail, .wr-notice-history { font-size:12px; color:var(--dim); }
 .wr-notice-detail summary, .wr-notice-history>summary { cursor:pointer; padding:6px 0; }

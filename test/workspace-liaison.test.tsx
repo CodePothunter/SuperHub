@@ -66,6 +66,10 @@ describe('一句话交办', () => {
       say:vi.fn(), refresh:vi.fn(), tick:0, ...noPaging})
     const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()} openProfileImport={vi.fn()} openWorkspace={vi.fn()}/>)
     const line = (id: string) => html.match(new RegExp('data-message-id="' + id + '"[^]*?</li>'))?.[0]
+    expect(line('notice-reminder-A')).toContain('class="notice-read" role="status"')
+    expect(line('notice-reminder-A')).not.toContain('标为已读')
+    expect(line('notice-reminder-B')).toContain('class="v2-receipt-actions"')
+    expect(line('notice-reminder-B')).toContain('class="v2-link notice-mark"')
     expect(line('notice-reminder-A')).toContain('>已读</small>')
     expect(line('notice-reminder-B')).toContain('>标为已读</button>')
     for (const id of ['liaison-1', 'you-4', 'notice-reminder-A', 'notice-reminder-B', 'result-1']) expect(line(id)).toContain('>回复</button>')
@@ -158,8 +162,8 @@ describe('一句话交办', () => {
     })
     const html = renderToStaticMarkup(<WorkspaceLiaison scope="brain" surface="today" changed={vi.fn()} close={vi.fn()}
       openProfileImport={vi.fn()} openWorkspace={vi.fn()} openSession={vi.fn()}/>)
-    expect(html).toMatch(/<button [^>]*>打开对话「访谈发现」<\/button>/)
-    expect(html).toMatch(/<button [^>]*>打开对话「回访建议」<\/button>/)
+    expect(html).toMatch(/<button [^>]*><svg [^>]*aria-hidden="true"[^>]*>[^]*?<\/svg>打开对话「访谈发现」<\/button>/)
+    expect(html).toMatch(/<button [^>]*><svg [^>]*aria-hidden="true"[^>]*>[^]*?<\/svg>打开对话「回访建议」<\/button>/)
     expect(html).toContain('「初版核对」 · 对话已删除')
     expect(html).toContain('「其他反馈」 · 对话已不可用')
     expect(html).not.toMatch(/打开对话「初版核对|打开对话「其他反馈|打开工作区/)

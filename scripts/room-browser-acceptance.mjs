@@ -34,7 +34,7 @@ try {
   const notice = async () => (await host.api('/chat')).notices.find(n => n.roomId === room.id)
   browser = await chromium.launch({ headless:true, executablePath:process.env.CHIEF_CHROMIUM_PATH })
   const desktop = await browser.newPage({ viewport:{width:1440,height:900}, locale:'zh-CN' })
-  const phone = await browser.newPage({ viewport:{width:390,height:844}, isMobile:true, hasTouch:true, locale:'zh-CN' })
+  const phone = await browser.newPage({ viewport:{width:390,height:844}, isMobile:true, hasTouch:true, colorScheme:'dark', locale:'zh-CN' })
   for (const page of [desktop, phone]) page.on('pageerror', e => errors.push(e.message))
   await signIn(desktop, host)
   await desktop.goto(host.base)
@@ -44,12 +44,23 @@ try {
   const turn = page => page.getByRole('listitem').filter({has:button(page,'打开讨论'),hasText:question})
   for (const page of [desktop, phone]) {
     await button(page,/^一句话交办(，|$)/).click()
-    await button(turn(page),'标为已读').waitFor()
+    const mark = button(turn(page),'标为已读')
+    await mark.waitFor()
+    const box = await mark.boundingBox()
+    const link = await button(turn(page),'打开讨论').boundingBox()
+    assert.ok(box.height >= (page === phone ? 44 : 34))
+    assert.ok(box.x >= link.x + link.width + 6 || box.y >= link.y + link.height + 6)
+    if (dir) await turn(page).locator('.v2-bubble').screenshot({path:join(dir,page === phone ? 'unread-mobile.png' : 'unread.png')})
   }
   assert.equal((await notice()).readAt, null)
   pass('两端可见同一问题，打开未自动标读')
   await button(turn(phone),'标为已读').click()
   for (const page of [phone, desktop]) await turn(page).getByText('已读',{exact:true}).waitFor()
+  for (const page of [phone, desktop]) {
+    assert.equal(await button(turn(page),'标为已读').count(), 0)
+    await turn(page).locator('.notice-read[role="status"]').waitFor()
+    if (dir) await turn(page).locator('.v2-bubble').screenshot({path:join(dir,page === phone ? 'read-mobile.png' : 'read.png')})
+  }
   const stamp = (await notice()).readAt
   assert.ok(Number.isFinite(Date.parse(stamp)))
   pass('手机显式已读，桌面同步')

@@ -107,10 +107,10 @@ export function NoticeScheduleActions({ schedule, status, openSchedules, openCon
   return <div className="v2-notice-actions">
     <ConnectorIssueAction issue={schedule.connectorIssue} open={openConnectorIssue}/>
     {gone ? stopped && !status && <small className="v2-notice-status" role="status">已停用</small>
-      : <button type="button" className="v2-link" disabled={write.busy} onClick={async () => {
+      : <button type="button" className="v2-link notice-stop" disabled={write.busy} onClick={async () => {
         if (await write.post(SCHEDULES + '/' + encodeURIComponent(schedule.id), { action: 'disable' })) setStopped(true)
       }}>停用这条安排</button>}
-    {openSchedules && <button type="button" className="v2-link" onClick={openSchedules}>在设置中查看</button>}
+    {openSchedules && <button type="button" className="v2-link" onClick={openSchedules}><V2Icon name="forward"/>在设置中查看</button>}
     <Issue text={write.error}/>
   </div>
 }

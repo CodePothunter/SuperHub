@@ -54,6 +54,31 @@ const style = `
 .wv2 .v2-liaison .wr-room-receipts button { color:var(--v-green); font-weight:650; text-align:left; min-height:34px; }
 .wv2 .v2-liaison .wr-room-receipts button { display:flex; align-items:center; gap:5px; }
 .wv2 .v2-liaison .wr-room-receipts small { margin-inline-end:4px; }
+.wv2 .v2-liaison .v2-receipt-actions {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:10px; padding-top:10px; border-top:1px solid var(--v-soft);
+}
+.wv2 .v2-liaison .v2-receipt-actions:empty { display:none; }
+.wv2 .v2-liaison .v2-receipt-actions .v2-notice-actions { display:contents; }
+.wv2 .v2-liaison .v2-receipt-actions :is(.v2-link,.v2-button) {
+  min-width:0; max-width:100%; min-height:34px; padding:6px 10px; border:1px solid transparent; border-radius:9px;
+  font-size:13px; line-height:1.45; gap:5px; overflow-wrap:anywhere; white-space:normal;
+  background:color-mix(in srgb,var(--hub-brand) 11%,transparent); color:var(--hub-brand-text);
+}
+.wv2 .v2-liaison .v2-receipt-actions .v2-icon { width:16px; height:16px; flex:none; }
+.wv2 .v2-liaison .v2-receipt-actions .v2-link:is(.notice-mark,.notice-stop) {
+  background:transparent; border-color:var(--v-line); color:var(--v-muted); font-weight:500;
+}
+.wv2 .v2-liaison .v2-receipt-actions .notice-mark[data-error] { color:var(--v-alert); }
+.wv2 .v2-liaison .v2-receipt-actions :is(.v2-link,.v2-button):enabled:hover {
+  background:color-mix(in srgb,currentColor 15%,transparent); text-decoration:none;
+}
+.wv2 .v2-liaison .v2-receipt-actions .notice-stop:enabled:hover { color:var(--v-alert); }
+.wv2 .v2-liaison .v2-receipt-actions :is(.notice-mark,.notice-read) { margin-inline-start:auto; }
+.wv2 .v2-liaison .notice-read { display:inline-flex; align-items:center; gap:3px; color:var(--v-muted); font-size:12px; font-weight:400; }
+.wv2 .v2-liaison .notice-read .v2-icon { color:var(--v-green); }
+@media (max-width:700px), (pointer:coarse) {
+  .wv2 .v2-liaison .v2-receipt-actions :is(.v2-link,.v2-button) { min-height:44px; }
+}
 .wv2 .v2-liaison .v2-notice-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
 .wv2 .v2-liaison .v2-notice-status { display:block; color:var(--v-muted); font-size:13px; margin-top:4px; }
 .wv2 .v2-liaison .v2-conversation-receipt { display:flex; width:fit-content; max-width:100%; min-height:44px; overflow-wrap:anywhere; }
@@ -75,7 +100,7 @@ function WorkspaceReceipts({ receipts, openWorkspace, openDelegation, openSessio
     }
     if (delegationId && openDelegation) {
       return <button type="button" key={id + '/' + delegationId} className="v2-link" onClick={() => openDelegation(id, delegationId)}>
-        {delegationTitle ? '打开工单「' + delegationTitle + '」' : '打开工单'}
+        <V2Icon name="file"/>{delegationTitle ? '打开工单「' + delegationTitle + '」' : '打开工单'}
         {orderStatus && (orderStatus === 'closed' ? ' · 已关闭' : ' · 已完成')}</button>
     }
     if (sessionId) {
@@ -84,9 +109,9 @@ function WorkspaceReceipts({ receipts, openWorkspace, openDelegation, openSessio
         {sessionTitle && '「' + sessionTitle + '」 · '}{sessionDeletedAt ? '对话已删除' : '对话已不可用'}</small>
       if (openSession) return <button type="button" key={key} className="v2-link v2-conversation-receipt"
         onClick={() => openSession(id, sessionId, sourceMessageId, sessionTraceId)}>
-        {sessionTitle ? '打开对话「' + sessionTitle + '」' : '打开对话'}</button>
+        <V2Icon name="chat"/>{sessionTitle ? '打开对话「' + sessionTitle + '」' : '打开对话'}</button>
     }
-    return <button type="button" key={id} className="v2-link" onClick={() => openWorkspace(id)}>打开工作区「{name}」</button>
+    return <button type="button" key={id} className="v2-link" onClick={() => openWorkspace(id)}><V2Icon name="work"/>打开工作区「{name}」</button>
   })
 }
 
@@ -101,14 +126,11 @@ function WorkspaceReceiptDocuments({receipts}: {receipts:ChatMessage['workspaces
 }
 
 /** A reminder the liaison sends on its own (an order completed, waits for the owner, or stopped short), as one of its turns. */
-function NoticeBody({ notice, openRoom, openDelegation, openSchedules, openConnectorIssue }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules' | 'openConnectorIssue'> & { notice: ChatNotice }) {
+function NoticeActions({ notice, openRoom, openDelegation, openSchedules, openConnectorIssue }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules' | 'openConnectorIssue'> & { notice: ChatNotice }) {
   return <>
-    <p className="v2-notice-text">{notice.text}</p>
-    {notice.schedule?.summary && <Markdown text={notice.schedule.summary} className="v2-markdown"/>}
-    {notice.status && <small className="v2-notice-status">{notice.status}</small>}
     {notice.order?.orderDeletedAt ? <small className="v2-notice-status">工单已删除</small>
-      : notice.order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(notice.order!.workspaceId, notice.order!.orderId)}>打开工单</button>}
-    {notice.roomId && openRoom && <button type="button" className="v2-link" onClick={() => openRoom(notice.roomId!)}>打开讨论</button>}
+      : notice.order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(notice.order!.workspaceId, notice.order!.orderId)}><V2Icon name="file"/>打开工单</button>}
+    {notice.roomId && openRoom && <button type="button" className="v2-link" onClick={() => openRoom(notice.roomId!)}><V2Icon name="chat"/>打开讨论</button>}
     {notice.schedule && <NoticeScheduleActions schedule={notice.schedule} status={notice.status} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
   </>
 }
@@ -127,15 +149,22 @@ function LiaisonTurn({ message, result, notice, onRead, id, scope, sessionId, ma
       <strong>{mine ? '我' : '接口人'}</strong><time dateTime={at}>{readableTime(at)}</time></MessageByline>
       {editor ?? <div className="v2-bubble">
         {projectedReply && <MessageReplyQuote reply={projectedReply} locate={() => locate(projectedReply.source)} unavailable={quoteUnavailable} jumping={jumping}/>}
-        {notice && <NoticeBody notice={notice} openRoom={openRoom} openDelegation={openDelegation} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
+        {notice && <>
+          <p className="v2-notice-text">{notice.text}</p>
+          {notice.schedule?.summary && <Markdown text={notice.schedule.summary} className="v2-markdown"/>}
+          {notice.status && <small className="v2-notice-status">{notice.status}</small>}
+        </>}
         {result && <DiscussionReply result={result} open={openRoom} className="v2-markdown"/>}
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
         <RoomReceipts discussions={message.discussions} open={openRoom}/>
-        {notice && <NoticeRead scope={scope} notice={notice} onRead={onRead}/>}
-        <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
-        <WorkspaceReceiptDocuments receipts={message.workspaces}/>
-        {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}>核对资料</button>)}
+        <div className="v2-receipt-actions">
+          {notice && <NoticeActions notice={notice} openRoom={openRoom} openDelegation={openDelegation} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
+          <WorkspaceReceipts receipts={message.workspaces ?? notice?.schedule?.workspaces} openWorkspace={openWorkspace} openDelegation={openDelegation} openSession={openSession}/>
+          <WorkspaceReceiptDocuments receipts={message.workspaces}/>
+          {(message.profileImports ?? notice?.schedule?.profileImports)?.map(({importId}) => <button type="button" key={importId} className="v2-link" onClick={() => openProfileImport(importId)}><V2Icon name="book"/>核对资料</button>)}
+          {notice && <NoticeRead scope={scope} notice={notice} onRead={onRead}/>}
+        </div>
         {material && <SaveMaterialButton source={material}/>}
       </div>}
     </div>
