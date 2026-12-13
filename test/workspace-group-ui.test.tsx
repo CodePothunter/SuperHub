@@ -165,6 +165,22 @@ describe('群聊对话', () => {
     expect(isSessionView(malformed,sessionPath)).toBe(false)
   })
 
+  it('shows the actual approval device and order even if the member now works elsewhere',()=>{
+    const remote = {...researcher,location:{deviceId:'n2',directory:'/new'},deviceName:'新电脑',online:true,orders:true}
+    const request = {...approval,deviceId:'n1',deviceName:'派工电脑',cwd:'/work/project'}
+    const snapshot = {...sessionView,group:{hasRemote:true,members:[liaison,remote],approvals:[request]}}
+    mockReads({[sessionPath]:snapshot})
+    const html = render({origin:order.id,view:{...view,orders:[{...order,staffId:remote.id}]}})
+    expect(html).toContain('负责人设备 · 新电脑')
+    expect(html).toContain('<dt>设备</dt><dd>派工电脑</dd>')
+    expect(html).toContain('<dt>工单</dt><dd>核对开通的端点</dd>')
+    expect(html).toContain('/work/project')
+    expect(html).not.toContain('仅讨论')
+    expect(pendingApproval({...request,deviceName:{}})).toBe(false)
+    const malformed = {...snapshot,group:{...snapshot.group,members:[{...remote,orders:'true'}]}}
+    expect(isSessionView(malformed,sessionPath)).toBe(false)
+  })
+
   it('anchors a question outside the order and offers only the answers for the current conversation', () => {
     const question = '哪位同事有最终签字权？'
     const source = {...lines[2]!, text:question, mentions:undefined, workOrderId:undefined}

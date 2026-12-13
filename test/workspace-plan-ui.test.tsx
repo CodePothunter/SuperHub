@@ -74,3 +74,14 @@ it('读取计划检查工单身份、已存提案、用量和尝试号', () => {
     expect(check({...ctx,run:{...run,...forged}})).toBe(false)
   }
 })
+
+it('标注节点可做的分工和中心专属核查，并校验设备标记',()=>{
+  const plan:PlanContext = {...ctx,members:[{...ctx.members[0]!,deviceName:'项目电脑',localReview:false}]}
+  const html = panel(plan)
+  expect(html).toContain('研究员 · 项目电脑')
+  expect(html).toContain('独立核查和项目性能加测由中心执行')
+  const response = {scope:'brain',plan}
+  expect(planResponse(response,resource)).toBe(true)
+  const bad = {...response,plan:{...plan,members:[{...plan.members[0]!,deviceName:123}]}}
+  expect(planResponse(bad,resource)).toBe(false)
+})

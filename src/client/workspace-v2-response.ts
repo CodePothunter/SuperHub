@@ -145,6 +145,7 @@ export type SessionView = Omit<V2SessionView, 'messages'> & { messages: SessionL
 function groupMember(value: unknown): value is GroupMemberState {
   return record(value) && strings(value, 'id', 'speakerId', 'name') && typeof value.admin === 'boolean'
     && (value.location === undefined || record(value.location) && strings(value.location, 'deviceId', 'directory'))
+    && (value.orders === undefined || typeof value.orders === 'boolean')
     && optionalText(value.deviceName) && (value.online === undefined || typeof value.online === 'boolean')
     && GROUP_MEMBER_KINDS.includes(String(value.kind)) && GROUP_STATUSES.includes(String(value.status)) && Number.isSafeInteger(value.queued)
     && optionalText(value.since) && optionalText(value.note) && optionalText(value.workOrderId) && optionalText(value.duty)
@@ -213,6 +214,7 @@ function permissionChange(value: unknown): value is V2PermissionChange {
 }
 export function pendingApproval(value: unknown, workspace?: string, order?: string | null): value is V2PendingApproval {
   return record(value) && strings(value, 'id', 'workspaceId', 'sessionId', 'turnId', 'command', 'cwd', 'reason', 'requestedAt', 'expiresAt')
+    && optionalText(value.deviceId) && optionalText(value.deviceName)
     // `dsh`: a DSH member of a roster group asked (`memberId` names it).
     && (value.tool === 'codex' || value.tool === 'claude-code' || value.tool === 'dsh') && optionalText(value.memberId) && optionalText(value.traceId)
     && (value.workOrderId === null || typeof value.workOrderId === 'string')

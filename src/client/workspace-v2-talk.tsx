@@ -9,6 +9,7 @@ import { ARCHIVED_NOTE, executorName, Issue, readableTime, sessionKind, useArchi
 import { isSessionView, type SessionLine, type SessionView } from './workspace-v2-response.ts'
 import { ChatAvatar, chatAvatarStyle, usePortraitArrivals } from './workspace-chat-avatar.tsx'
 import { SessionExecution } from './workspace-execution.tsx'
+import { canTakeOrder } from './workspace-staff-response.ts'
 import { GroupDeliveries, GroupRoster, GroupStatus, MemberBadges, MentionMenu, mentionDecorator, useMentionMenu } from './workspace-group.tsx'
 import { ChatComposer, MessageInputAttachments, useChatAttachments } from './chat-attachments.tsx'
 import { MessageReplyQuote, ReplyDraft, useMessageReplyDraft } from './chat-reply.tsx'
@@ -192,7 +193,9 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const displayedMessages = original && !messages.some(message => message.id === original.id)
     ? [...messages, original].sort((a, b) => a.at.localeCompare(b.at)) : messages
   // A group on the group engine: members, their status, the @ menu and mention chips.
-  const mention = useMentionMenu(group && !closed && !readOnlySource && !archived ? group.members : undefined, draft, edit)
+  const assignee = job?.staffId && group?.members.find(member=>member.id === job.staffId)
+  const recipients = job ? group?.members.filter(canTakeOrder) : group?.members
+  const mention = useMentionMenu(!closed && !readOnlySource && !archived ? recipients : undefined, draft, edit)
   const replyDestination = result && JSON.stringify([draftKey, result.traceId])
   const reply = useMessageReplyDraft(draftKey, replyDestination, mention.field)
   const memberBySpeaker = new Map(group?.members.map(member => [member.speakerId, member]))
@@ -336,6 +339,10 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
       <div className="v2-chat-meta">{compact && !embedded && view.workspace.name + ' · '}{sessionKind(session)}{group ? ' · 你和 ' + group.members.length + ' 位成员'
         : session.kind === 'group' && session.engine !== 'roster' && authors.length > 0 && ' · ' + authors.join('、')}{closed && ' · 已关闭'}</div>
       {job?.status === 'waiting' && job.reason && <p className="v2-order-wait-reason" role="status">{job.reason}</p>}
+      {job && distributed && <p className="v2-quiet">
+        {assignee && assignee.location && <>负责人设备 · {assignee.deviceName ?? '工作节点'} · <code>{assignee.location.directory}</code>。 </>}
+        工单信息中的运行目录和项目信任仅适用于中心。工作节点使用各自的项目目录。
+      </p>}
       {group && <GroupRoster members={group.members} portraits={result?.portraits}/>}</header>
     <div className="v2-chat-history" ref={history}>
       <Issue text={transcript.error} retry={transcript.refresh}/>
@@ -438,7 +445,7 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     <form onSubmit={event => { event.preventDefault(); void dispatch() }}>
       {job && jobs.length === 1 && !distributed && !embedded && <p className="v2-quiet">当前工单 · {job.title}</p>}
       {working && <p className="v2-working" role="status">对方正在工作，你的话会立即送达</p>}
-      {group && result && <GroupStatus path={path} group={group} portraits={result.portraits} now={result.observedAt ?? Date.now()}
+      {group && result && <GroupStatus path={path} group={group} orders={jobs} portraits={result.portraits} now={result.observedAt ?? Date.now()}
         stop={stopMembers} refresh={async () => { await Promise.all([transcript.refresh(), changed()]) }}/>}
       {waiting && <div className="v2-waiting" role="status"><span>等待『{waiting.title}』完成后开始下一轮（同一项目目录一次只运行一张工单）。现在说的话会一起排到下一轮，开始时一并送达。</span>
         <button type="button" className="v2-link" disabled={stopWait.busy} onClick={async () => {

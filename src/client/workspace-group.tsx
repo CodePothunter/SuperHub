@@ -44,10 +44,10 @@ export function GroupDeliveries({ deliveries, members }: { deliveries?: readonly
 }
 
 /** Small marks next to a member's name: the admin, and the coding tool behind a member. */
-export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online'> }) {
+export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online' | 'orders'> }) {
   const kind = MEMBER_KIND_LABEL[member.kind]
   return <>{member.admin && <span className="v2-member-badge" data-badge="admin">管理员</span>}
-    {member.location && <span className="v2-member-badge" data-badge="device">{member.deviceName ?? '工作节点'}{!member.online && ' · 离线'}</span>}
+    {member.location && <span className="v2-member-badge" data-badge="device">{member.deviceName ?? '工作节点'}{!member.online ? ' · 离线' : !member.orders && ' · 仅讨论'}</span>}
     {kind && <span className="v2-member-badge" data-badge={member.kind}>{kind}</span>}</>
 }
 
@@ -243,8 +243,8 @@ export interface StopWriter { post: (resource: string, body: Record<string, unkn
  * Above the composer: the idle-guard notice, members' approval cards and the status capsule (busy members, each with
  * 「停止」, and 「全部停止」).
  */
-export function GroupStatus({ path, group, portraits, now, stop, refresh }: {
-  path: string; group: GroupState; portraits?: SpeakerPortraits; now: number
+export function GroupStatus({ path, group, orders, portraits, now, stop, refresh }: {
+  path: string; group: GroupState; orders?: readonly {id:string;title:string}[]; portraits?: SpeakerPortraits; now: number
   stop: StopWriter; refresh: () => Promise<void>
 }) {
   const busy = busyMembers(group.members)
@@ -258,7 +258,7 @@ export function GroupStatus({ path, group, portraits, now, stop, refresh }: {
       <span>{group.paused.reason}</span><small>{[group.paused.parked > 0 && '挂起的叫人 ' + group.paused.parked + ' 次', '你发言后恢复'].filter(Boolean).join(' · ')}</small></div>}
     {group.approvals.length > 0 && <div className="v2-approvals v2-group-approvals" aria-live="polite">{group.approvals.map(row => {
       const member = nameOf(row.memberId)
-      return <ApprovalCard key={row.id} row={row} path={path} decided={refresh}
+      return <ApprovalCard key={row.id} orderTitle={orders?.find(job=>job.id === row.workOrderId)?.title} row={row} path={path} decided={refresh}
         {...member && { actor: member.name + (MEMBER_KIND_LABEL[member.kind] ? '（' + MEMBER_KIND_LABEL[member.kind] + '）' : '') }}/>
     })}</div>}
     {busy.length > 0 && <details className="v2-group-status">
