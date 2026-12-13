@@ -40,8 +40,6 @@ jobs:
           pkg=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP")
           test -s "$RUNNER_TEMP/$pkg"
           echo "CHIEF_ACCEPTANCE_PACKAGE=$RUNNER_TEMP/$pkg" >> "$GITHUB_ENV"
-      - name: Packaged plugin on DSH Web
-        run: node scripts/packaged-check.mjs pr
       - name: Prepare Chromium for staff and release verification
         if: github.event_name != 'push'
         run: |
@@ -53,6 +51,8 @@ jobs:
       - name: Verify desktop and mobile staff settings on the packaged plugin
         if: github.event_name != 'push'
         run: node scripts/workspace-staff-acceptance.mjs
+      - name: Packaged plugin on DSH Web
+        run: node scripts/packaged-check.mjs pr
       - name: Release verification on the same package
         if: github.event_name == 'workflow_dispatch'
         run: |
