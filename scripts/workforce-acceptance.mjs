@@ -1,7 +1,7 @@
 /** Two isolated packaged DSH hosts behind a loopback TLS proxy. No live model or external service. */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { request } from 'node:http'
@@ -60,6 +60,8 @@ try {
   },'原群收到节点读取、命令和补充的结果')
   assert.equal(readFileSync(join(directory,'shell-result.txt'),'utf8'),'command-token')
   assert.doesNotMatch(transcript,/command-token|file-token/)
+  const offlineContent = '离线交付 '+randomUUID()
+  writeFileSync(join(directory,'offline.txt'),offlineContent)
   await send('@后端工程师 再看一次')
   await until(active,'第二次点名')
   // Interrupt the center while the node owns the second turn. Its final reply
@@ -67,6 +69,7 @@ try {
   offline = true
   await center.stop(true)
   await until(async () => await active() === 0,'离线完成')
+  writeFileSync(join(directory,'offline.txt'),'节点文件已经改变')
   await center.start()
   assert.match(JSON.stringify(await api(group)), /"status":"unknown"/)
   offline = false
@@ -78,13 +81,63 @@ try {
   await until(async () => await active() === 0,'本地 DSH 停止')
   await until(async () => !JSON.stringify(await api(group)).includes('"status":"stopping"'),'中心收到停止回执')
   const {messages} = await api(group)
-  for (const text of ['yes-yes-yes', '重连后的唯一回话']) {
+  for (const text of ['yes-yes-yes', '重连后的唯一回话 [离线交付](offline.txt)']) {
     const matching = messages.filter(row => row.text === text)
     assert.equal(matching.length,1)
     assert.equal(matching[0].author,'后端工程师')
-    assert.equal(matching[0].attachments?.length ?? 0,0)
+    const attachments = matching[0].attachments ?? []
+    if (text === 'yes-yes-yes') assert.equal(attachments.length,0)
+    else {
+      assert.equal(attachments.length,1)
+      const saved = await api(group+'/attachments/'+attachments[0].id)
+      assert.equal(saved.attachment.content,offlineContent)
+    }
   }
   assert.equal((await manage()).device.orders,true)
+  assert.equal((await manage()).device.files,true)
+  const fresh = (await api(root+'/sessions',{title:'跨机附件'})).session
+  const filesGroup = root+'/sessions/'+fresh.id
+  const target = {scope,workspaceId:workspace.id,sessionId:fresh.id}
+  const upload = async (name,kind,type,body) => {
+    const response = await fetch(center.base+'/chief/api/input-attachments?'+new URLSearchParams({...target,name,kind}), {
+      method:'POST', headers:{cookie:center.cookie(),'x-chief-request':'1','content-type':type}, body,
+    })
+    assert.equal(response.status,201)
+    return (await response.json()).attachment.id
+  }
+  const hash = data => createHash('sha256').update(data).digest('hex')
+  const material = Buffer.from(randomUUID()+'\n'+'q'.repeat(270000))
+  const document = await upload('说明 & 1.txt','file','text/plain',material)
+  const image = await upload('引用图.png','image','image/png',readFileSync(new URL('../test/fixtures/chat-input/figure.png',import.meta.url)))
+  const normalized = await center.api('/input-attachments/'+image+'?'+new URLSearchParams(target),undefined,{raw:true})
+  assert.equal(normalized.status,200)
+  const imageHash = hash(Buffer.from(await normalized.arrayBuffer()))
+  const expected = '# '+randomUUID()+'\n'+'a'.repeat(310000)
+  writeFileSync(join(directory,'result.md'),expected)
+  const message = {text:'@后端工程师 WF-FILES 核对所附材料并交回结果文件',inputAttachments:[document,image]}
+  await assert.rejects(api(group+'/messages',message), {status:404})
+  await api(filesGroup+'/messages',message)
+  const row = await until(async () => (await api(filesGroup)).messages.find(item => item.text.startsWith('节点材料核对')), '收到节点的原生附件核对结果')
+  assert.ok(row.text.includes('file='+hash(material)), row.text)
+  assert.ok(row.text.includes('image='+imageHash), row.text)
+  assert.equal(row.attachments?.length,1)
+  const ref = row.attachments[0]
+  assert.ok(!JSON.stringify(row).includes(directory))
+  writeFileSync(join(directory,'result.md'),'原件已变更')
+  const {attachment} = await api(filesGroup+'/attachments/'+ref.id)
+  assert.equal(hash(attachment.content),hash(expected))
+  assert.equal(attachment.format,'markdown')
+  assert.equal(attachment.version,ref.version)
+  console.log('PASS 跨群拒绝、节点原生文档与图片字节、超过旧事件限额的交付和中心版本快照')
+  const oversized = await upload('过大.txt','file','text/plain',Buffer.alloc(512*1024+1,97))
+  const failed = await api(filesGroup+'/messages',{text:'@后端工程师 核对超限文件',inputAttachments:[oversized]})
+  const failure = await until(async () => {
+    const sent = (await api(filesGroup)).messages.find(item => item.id === failed.messageId)
+    return sent?.deliveries?.find(item => item.outcome === 'failed')
+  }, '超限附件显示成员投递失败')
+  assert.match(failure.detail,/512/)
+  assert.equal(await active(),0)
+  console.log('PASS 超限原件保留在中心，显示成员投递失败')
   const staffId = (await api(root+'/staff')).members.find(row=>row.name==='后端工程师').id
   for (const action of ['allow','deny','withdraw']) {
     const file = join(directory,'wf-'+action+'.tmp')
