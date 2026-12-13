@@ -493,3 +493,40 @@ describe('HTTP', () => {
     expect(ticks).toEqual([now])
   })
 })
+
+describe('定时链接器核对与补偿', () => {
+  it.each(['applied','not-applied'] as const)('历史阻塞 %s，跨重启按原时段补跑且不重复提醒',async outcome => {
+    const {ConnectorBlocked} = await import('../src/dsh/connector-recovery.ts')
+    const f = runnerFixture({start:'2026-12-09T12:00'})
+    const {schedule} = f.store.upsert({title:'同步',content:'connector',when:'daily 10:00',
+      connector:{scope:'scope',connection:'service',connectorId:'connector',tool:'search',toolFingerprint:'version',
+        ownerRequestId:'request',ownerMessageId:'message',instruction:'同步前一天',outputs:['profile']}},'owner')
+    const block = new ConnectorBlocked('run-private',local('2026-12-10T10:01').toISOString(),'search')
+    f.store.recordRun(schedule.id,{slot:'2026-12-12T10:00',at:local('2026-12-12T10:15').toISOString(),status:'failed',detail:'相同的写入正在进行或结果待核对。'})
+    f.clock.set('2026-12-13T12:00')
+    let resolved = false
+    const tick = async () => {
+      const store = new ScheduleStore(f.root,{timeZone:TZ,now:f.clock.now})
+      const runner = new ScheduleRunner({store,timeZone:TZ,now:f.clock.now,outbox:f.outbox,produce:f.produce,
+        legacyBlock:()=>block,reconciliation:id=>resolved && id===block.runId ? outcome : undefined})
+      await runner.tick()
+      runner.dispose()
+    }
+    await tick()
+    await tick()
+    expect(f.produce).not.toHaveBeenCalled()
+    expect(f.outbox.recent(10)).toHaveLength(1)
+    const entry = f.outbox.recent(10)[0]!
+    expect(entry.key).toMatch(/^schedule:/)
+    expect(JSON.stringify(entry)).not.toContain(block.runId)
+    const issue = {connectorId:'connector',runId:block.runId}
+    expect(f.outbox.forOwner(entry).schedule?.connectorIssue).toEqual(issue)
+    const reopened = new ScheduleStore(f.root,{timeZone:TZ,now:f.clock.now})
+    expect(scheduleRow(reopened.get(schedule.id)!,f.clock.now(),TZ).connectorTask?.issue).toEqual(issue)
+    expect(scheduleRow(reopened.get(schedule.id)!,f.clock.now(),TZ).connectorTask?.pendingSlots).toHaveLength(4)
+    expect(readFileSync(f.store.file,'utf8')).not.toContain(block.runId)
+    resolved = true
+    for (let i=0;i<6;i++) await tick()
+    expect(f.produce.mock.calls.map(call=>call[1])).toEqual((outcome==='applied'?[11,12,13]:[10,11,12,13]).map(day=>'2026-12-'+day+'T10:00'))
+  })
+})

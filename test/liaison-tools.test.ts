@@ -60,7 +60,7 @@ const settings: Settings = { timeZone: 'Asia/Shanghai', concurrency: 2, mobile: 
 /** 周三上午 10 点（上海）：定时安排的回执按这个时刻算下一次。 */
 const SCHEDULE_NOW = new Date('2026-11-25T02:00:00Z')
 
-function host(options: { groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: (id: string) => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
+function host(options: { documentText?:string; groups?: boolean; push?: boolean; llm?: unknown; activeLiaison?: (id: string) => boolean; workspaceHistory?: () => SessionEventLike[]; memoryTouched?: (id: string) => boolean
   memoryRefsOf?: (id: string) => MemoryRef[] | undefined; memoryUsed?: (id: string) => boolean; memoryInOrders?: () => boolean
   memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void; orderJudge?: CommandJudge
   liaisonConnectors?: LiaisonConnectors; bindConnector?: ScheduleAccess['bindConnector']
@@ -166,6 +166,7 @@ function host(options: { groups?: boolean; push?: boolean; llm?: unknown; active
     control: { show: () => ({ ...publicSettings(settings), dev: false, git: true, mobile: { ...publicSettings(settings).mobile, running: false, addresses: [] } }), update: async () => '已保存' },
     importer: { prompt: '把你对我的了解写出来', submit: submitImport, ...options.importReview },
     exporter: { build: () => ({ empty: true }) as never },
+    ...options.documentText && {inputAttachments:{resolve:()=>[],readDocument:async()=>({text:options.documentText})}},
     superhub, workspaceStore, staffStore, ...(groups && {groups}), groupTurn: (id: string) => groupTurns.get(id), orderFollowup:workspaceRoutes.followup, assign:workspaceRoutes.assign, follow:workspaceRoutes.follow,
     workspaceDialogue: workspaceRoutes.liaisonDialogue, workspaceDialogueStatus: workspaceRoutes.liaisonDialogueStatus,
     workspaceDialogueCancel: workspaceRoutes.liaisonDialogueCancel,
@@ -2817,4 +2818,35 @@ describe('从普通接口人私聊读取工作区对象并办理其当前可用�
     }
     expect(f.workspaceStore.delegation(other.workspaceId,other.id)).toMatchObject({generation:other.generation,boundary:other.boundary})
   })
+})
+
+it('文档提炼先保存候选，仅同一分支主人确认后由本区目标成员召回',async()=>{
+  const f = host({documentText:'当结果不明确时，先核对外部状态，再重试。'})
+  const body = {requestId:'doc-space',name:'项目'}
+  const workspaceId = f.workspaceStore.createWorkspace(mutationKey(['v2','workspaces'],body),body).workspace.id
+  f.staffStore.apply(workspaceId,{action:'join',staffId:'strategist',requestId:'join-doc'})
+  f.staffStore.apply(workspaceId,{action:'join',staffId:'engineer',requestId:'join-other'})
+  const call = (args:Record<string,unknown>,text='把附件整理为谋士经验',revision='trace',liaison=true)=>{
+    f.groupTurns.set('admin',{workspaceId,groupId:'group',callId:'call',liaison,
+      owner:{requestId:'req-'+text,text,fileIds:['file']},
+      memory:{turnId:'turn',source:{channel:'group',sourceId:'src',messageId:'g-1',revision}}})
+    return f.call('chief_document_experience',args,{agent:{id:'admin',session:{snapshotEvents:()=>[]}},signal:new AbortController().signal} as never)
+  }
+  const proposal = {action:'propose',staff_name:'谋士',file_id:'file',quote:'先核对外部状态',text:'结果不明先核对外部状态',boundary:'仅限外部操作'}
+  await expect(call(proposal,'保存','trace',false)).rejects.toThrow('仅群接口人')
+  await expect(call({...proposal,file_id:'other'})).rejects.toThrow('授权原件')
+  await expect(call({...proposal,quote:'不存在的内容'})).rejects.toThrow('原文')
+  const draft = await call(proposal)
+  expect(draft).toMatchObject({status:'candidate',validation:'unverified',staffId:'strategist'})
+  expect(await call(proposal)).toEqual(draft)
+  const confirm = {action:'confirm',candidate_id:draft.candidateId}
+  await expect(call(confirm,'先暂缓')).rejects.toThrow('确认指令')
+  await expect(call(confirm,String(draft.confirmation),'edited')).rejects.toThrow('分支')
+  const recall = (staffId:string)=>f.staffStore.selectExperience({workspaceId,staffId,task:proposal.text}).entries
+  expect(recall('strategist')).toEqual([])
+  const receipt = await call(confirm,String(draft.confirmation))
+  expect(receipt).toMatchObject({experienceId:expect.any(String),version:1,status:'active',workspaceId})
+  expect(await call(confirm,String(draft.confirmation))).toEqual(receipt)
+  expect(recall('strategist')).toMatchObject([{id:receipt.experienceId,text:proposal.text}])
+  expect(recall('engineer')).toEqual([])
 })

@@ -34,6 +34,10 @@ function version(value: unknown): value is ConnectorVersion {
 function receipt(value: unknown): value is ConnectorReceipt {
   return record(value) && strings(value, 'id', 'version', 'operation', 'at')
     && ['running', 'succeeded', 'failed', 'uncertain', 'cancelled'].some(status => status === value.status)
+    && optional(value.schedule, job => record(job) && strings(job,'id','slot','fingerprint')
+      && (job.effect === 'verified-read' || job.effect === 'unknown'))
+    && optional(value.failure, failure => record(failure) && (failure.phase === 'prepared' || failure.phase === 'dispatched')
+      && ['authorization','timeout','service','interrupted'].some(category => category === failure.category))
     && optional(value.count, count => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)
     && optional(value.service,text) && optional(value.resource,text) && optional(value.credentialLabel,text)
     && contentMode(value.outputMode)

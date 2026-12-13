@@ -1515,10 +1515,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
         const ownerSource = (line: { seq: number; traceId?: string }): MemorySourceRef => ({ sourceId: groupSourceId(call!.groupId, line.seq), channel: 'group',
           revision: line.traceId ?? INITIAL_WORKSPACE_TRACE, workspaceId: call!.workspaceId, sessionId: call!.groupId, ...line.traceId && { traceId: line.traceId },
           messageId: 'g-' + line.seq })
+        const documentHandoff = call && liaison && !owner ? groupHost.loaded(call.groupId)?.documentHandoff(call.callId) : undefined
         const previous = call && owner ? groupHost.previousOwnerLine(call.groupId, owner.seq) : undefined
         const prior = call && owner ? groupHost.loaded(call.groupId)?.previousStaffRequest(owner) : undefined
-        return { ...call && { workspaceId: call.workspaceId, groupId: call.groupId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
-          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text,
+        return { documentHandoff, ...call && { workspaceId: call.workspaceId, groupId: call.groupId, callId: call.callId, liaison, ...call.workOrderId && { workOrderId: call.workOrderId } },
+          ...owner?.requestId && { owner: { requestId: owner.requestId, text: owner.text, fileIds:owner.inputAttachments?.map(file=>file.id),
             ...prior && {previousText: prior.text, previousRequestId: prior.requestId} },
             memory: { turnId: `group:${call!.groupId}:${call!.callId}`, source: ownerSource(owner),
               ...previous && { previous: { source: ownerSource(previous), text: previous.text } } } } }
@@ -1527,6 +1528,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, readNotices, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
     const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
+      reconciliation: id => studioStore?.reconciliation(id),
+      legacyBlock: s => s.connector && s.lastRun && studioStore?.legacyBlock(s.connector.connectorId,s.connector.connection,s.connector.tool,s.lastRun.at),
       produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'),
         calendarWeek: day => calendarRoutes.week(day), runConnector:scheduledConnectors?.runConnector }) })
     releases.push(() => scheduleRunner.dispose())

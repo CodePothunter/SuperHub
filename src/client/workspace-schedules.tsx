@@ -5,6 +5,15 @@ import { useV2Read, useV2Write } from './workspace-v2-api.ts'
 import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 import { isScheduleList, isScheduleReceipt, type ScheduleListView } from './workspace-v2-response.ts'
 
+export type OpenConnectorIssue = (connectorId:string,runId?:string)=>void
+
+function ConnectorIssueAction({issue,open}:{issue?:NoticeSchedule['connectorIssue']; open?:OpenConnectorIssue}) {
+  if (!open || !issue?.connectorId) return null
+  return <button type="button" className="v2-button" onClick={()=>open(issue.connectorId,issue.runId)}>
+    {issue.runId ? '核对回执' : '查看链接器'}
+  </button>
+}
+
 const SCHEDULES = '/v2/schedules'
 type Row = ScheduleListView['schedules'][number]
 
@@ -17,6 +26,7 @@ export const SCHEDULE_STYLE = `
 function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
   const run = row.lastRun
   if (!run) return { text: '还没有触发过' }
+  if (run.recovery?.runId) return {text:run.detail ?? '请在链接器中核对原回执',tone:'failed'}
   const time = run.at ? readableTime(run.at) : run.slot.replace('T', ' ')
   if (run.status === 'failed' && row.retryLabel) return { text: `失败，第 ${run.attempts ?? 1} 次，将在 ${row.retryLabel} 重试：${run.detail ?? '原因未知'}`, tone: 'failed' }
   if (run.status === 'failed') return { text: `失败（${time}${run.attempts && run.attempts > 1 ? `，已试 ${run.attempts} 次` : ''}）：${run.detail ?? '原因未知'}`, tone: 'failed' }
@@ -27,7 +37,7 @@ function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
 }
 
 /** 「设置 → 定时安排」：全部安排，可开关、删除（删除需确认）；修改经接口人。 */
-export function ScheduleSettings({ active = true, openTime }: { active?:boolean; openTime?:() => void }) {
+export function ScheduleSettings({ active = true, openTime, openConnectorIssue }: { openConnectorIssue?:OpenConnectorIssue; active?:boolean; openTime?:() => void }) {
   const query = useV2Read(active ? SCHEDULES : undefined, isScheduleList, 30_000)
   const write = useV2Write(isScheduleReceipt, false)
   const [message, setMessage] = useState('')
@@ -60,12 +70,14 @@ export function ScheduleSettings({ active = true, openTime }: { active?:boolean;
               {row.connectorTask && <>
                 <dt>执行要求</dt><dd>{row.connectorTask.instruction}</dd>
                 <dt>结果去向</dt><dd>{['接口人对话', ...row.connectorTask.outputs.map(o => connectorOutputLabel[o])].join('、')}</dd>
+                {row.connectorTask.pendingSlots && <><dt>待补时段</dt><dd>{row.connectorTask.pendingSlots.map(slot=>slot.replace('T',' ')).join('、')}{row.connectorTask.pendingSlots.length===31 && '（仅列前 31 次）'}</dd></>}
               </>}
-              <dt>下一次</dt><dd>{row.enabled ? row.nextLabel ?? '近期没有' : '停用中'}</dd>
+              <dt>下一次</dt><dd>{row.enabled ? row.lastRun?.recovery?.runId ? '等待核对回执' : row.nextLabel ?? '近期没有' : '停用中'}</dd>
               <dt>上一次</dt><dd className={last.tone}>{last.text}</dd>
               <dt>建立者</dt><dd>{BY_LABEL[row.by]}</dd>
             </dl>
             <div className="v2-actions">
+              <ConnectorIssueAction issue={row.connectorTask?.issue} open={openConnectorIssue}/>
               <button type="button" className="v2-button" disabled={write.busy} aria-label={(row.enabled ? '停用' : '开启') + '「' + row.title + '」'}
                 onClick={() => { void act(row, row.enabled ? 'disable' : 'enable') }}>{row.enabled ? '停用' : '开启'}</button>
               {row.removable && <button type="button" className="v2-link" disabled={write.busy} aria-label={'删除「' + row.title + '」'}
@@ -87,12 +99,13 @@ export function ScheduleSettings({ active = true, openTime }: { active?:boolean;
   </div>
 }
 
-/** 接口人对话里定时提醒下面的两个操作：停用这条安排、到设置里查看。 */
-export function NoticeScheduleActions({ schedule, status, openSchedules }: { schedule: NoticeSchedule; status?: string; openSchedules?: () => void }) {
+/** 接口人对话里定时提醒的处理入口。 */
+export function NoticeScheduleActions({ schedule, status, openSchedules, openConnectorIssue }: { openConnectorIssue?:OpenConnectorIssue; schedule: NoticeSchedule; status?: string; openSchedules?: () => void }) {
   const write = useV2Write(isScheduleReceipt, false)
   const [stopped, setStopped] = useState(false)
   const gone = !!status || stopped
   return <div className="v2-notice-actions">
+    <ConnectorIssueAction issue={schedule.connectorIssue} open={openConnectorIssue}/>
     {gone ? stopped && !status && <small className="v2-notice-status" role="status">已停用</small>
       : <button type="button" className="v2-link" disabled={write.busy} onClick={async () => {
         if (await write.post(SCHEDULES + '/' + encodeURIComponent(schedule.id), { action: 'disable' })) setStopped(true)

@@ -13,7 +13,7 @@ import type { ChatView } from '../dsh/chat.ts'
 import { useMarkLiaisonSeen } from './workspace-liaison-unread.tsx'
 import { ChatComposer, MessageInputAttachments, useChatAttachments } from './chat-attachments.tsx'
 import { MessageReplyQuote, ReplyDraft, useMessageReplyDraft } from './chat-reply.tsx'
-import { NoticeScheduleActions, SCHEDULE_STYLE } from './workspace-schedules.tsx'
+import { type OpenConnectorIssue, NoticeScheduleActions, SCHEDULE_STYLE } from './workspace-schedules.tsx'
 import { NewerEdge, OlderEdge, historyEdgeStyle } from './history-edge.tsx'
 import { useEdgeSentinel, usePrependAnchor } from './scroll-anchor.ts'
 import { speechCursor } from '../core/paging.ts'
@@ -31,6 +31,7 @@ interface Links {
   openSession?: (workspaceId: string, sessionId: string, messageId?: string, traceId?: string) => void
   /** 「设置 → 定时安排」：定时提醒下的「在设置中查看」。 */
   openSchedules?: () => void
+  openConnectorIssue?: OpenConnectorIssue
 }
 interface Props extends Links {
   scope: string; surface: SuperhubSurface; selectedId?: string; sessionId?: string; sessionTraceId?: string; workOrderId?: string; changed: () => void; close: () => void
@@ -100,7 +101,7 @@ function WorkspaceReceiptDocuments({receipts}: {receipts:ChatMessage['workspaces
 }
 
 /** A reminder the liaison sends on its own (an order completed, waits for the owner, or stopped short), as one of its turns. */
-function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules'> & { notice: ChatNotice }) {
+function NoticeBody({ notice, openRoom, openDelegation, openSchedules, openConnectorIssue }: Pick<Links, 'openRoom' | 'openDelegation' | 'openSchedules' | 'openConnectorIssue'> & { notice: ChatNotice }) {
   return <>
     <p className="v2-notice-text">{notice.text}</p>
     {notice.schedule?.summary && <Markdown text={notice.schedule.summary} className="v2-markdown"/>}
@@ -108,12 +109,12 @@ function NoticeBody({ notice, openRoom, openDelegation, openSchedules }: Pick<Li
     {notice.order?.orderDeletedAt ? <small className="v2-notice-status">工单已删除</small>
       : notice.order && openDelegation && <button type="button" className="v2-link" onClick={() => openDelegation(notice.order!.workspaceId, notice.order!.orderId)}>打开工单</button>}
     {notice.roomId && openRoom && <button type="button" className="v2-link" onClick={() => openRoom(notice.roomId!)}>打开讨论</button>}
-    {notice.schedule && <NoticeScheduleActions schedule={notice.schedule} status={notice.status} openSchedules={openSchedules}/>}
+    {notice.schedule && <NoticeScheduleActions schedule={notice.schedule} status={notice.status} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
   </>
 }
 
 function LiaisonTurn({ message, result, notice, onRead, id, scope, sessionId, material, editMessage, replyMessage, locate, highlighted, quoteUnavailable, jumping,
-  sending, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules }: Links & {
+  sending, editor, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules, openConnectorIssue }: Links & {
   id?: string; scope: string; sessionId?: string; message: LiaisonSpeech; result?: DiscussionResult; notice?: ChatNotice; onRead: () => void; editMessage?: () => void; editor?: ReactNode
   material?: MaterialSource; replyMessage?: () => void; locate: (source: MessageReplySource) => void; highlighted?: boolean; quoteUnavailable?: boolean; jumping?: boolean; sending?: boolean
 }) {
@@ -126,7 +127,7 @@ function LiaisonTurn({ message, result, notice, onRead, id, scope, sessionId, ma
       <strong>{mine ? '我' : '接口人'}</strong><time dateTime={at}>{readableTime(at)}</time></MessageByline>
       {editor ?? <div className="v2-bubble">
         {projectedReply && <MessageReplyQuote reply={projectedReply} locate={() => locate(projectedReply.source)} unavailable={quoteUnavailable} jumping={jumping}/>}
-        {notice && <NoticeBody notice={notice} openRoom={openRoom} openDelegation={openDelegation} openSchedules={openSchedules}/>}
+        {notice && <NoticeBody notice={notice} openRoom={openRoom} openDelegation={openDelegation} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>}
         {result && <DiscussionReply result={result} open={openRoom} className="v2-markdown"/>}
         {message.text && <Markdown text={message.text} className="v2-markdown"/>}
         <MessageInputAttachments scope={scope} target={sessionId ? {sessionId} : undefined} attachments={message.inputAttachments}/>
@@ -141,7 +142,7 @@ function LiaisonTurn({ message, result, notice, onRead, id, scope, sessionId, ma
   </li>
 }
 
-export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules, workspace, surface, selectedId, sessionId, sessionTraceId, workOrderId, changed, pending, trace, sourceMessage, sourceSession, currentTrace, presentation }: Props) {
+export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, openWorkspace, openDelegation, openSession, openSchedules, openConnectorIssue, workspace, surface, selectedId, sessionId, sessionTraceId, workOrderId, changed, pending, trace, sourceMessage, sourceSession, currentTrace, presentation }: Props) {
   const { revoke } = useContext(V2Client)
   const following = useRef(!sourceMessage)
   const chat = useChat(changed, scope, revoke, () => following.current, {trace, message:sourceMessage, sessionId:sourceSession})
@@ -341,7 +342,7 @@ export function WorkspaceLiaison({ scope, close, openProfileImport, openRoom, op
                   else { following.current = true; setSavedMessage(receipt.messageId); void chat.toLatest() }
                 }}/>}
               openProfileImport={openProfileImport} openRoom={openRoom} openWorkspace={openWorkspace} openDelegation={openDelegation}
-              openSession={openSession} openSchedules={openSchedules}/>
+              openSession={openSession} openSchedules={openSchedules} openConnectorIssue={openConnectorIssue}/>
           })}
         </ol>}
         <NewerEdge edge={bottom} hasNewer={chat.hasNewer} loading={chat.loadingNewer} error={chat.newerError} load={loadNewer}

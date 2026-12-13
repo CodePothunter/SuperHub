@@ -47,6 +47,7 @@ function search(message) {
       content:[{type:'text',text:'当前日期范围共有一条结果，已返回全部。\n'+liaisonFact}]}
   }
   if (scheduledDate && message.method === 'tools/call' && message.params?.name === 'memo_search' && args?.start_date === scheduledDate && args.end_date === scheduledDate) {
+    if (scheduledCase==='blocked') return {isError:true,content:[{type:'text',text:'fixture: unknown outcome'}]}
     const [year,month,day] = scheduledDate.split('-')
     const header = '#日志/'+year+'/'+Number(month)+'月'+Number(day)+'日'
     const matching = scheduledCase === 'empty' ? [] : [{id:'fixture-diary',created_at:scheduledDate,
@@ -363,6 +364,30 @@ try {
     const serviceCalls = () => managedRequests.filter(row => row.method === 'tools/call')
     // The follow-up that accepts “刚才那一份” needs to precede the two independent diary imports.
     const afterRevoke = workflow && await connectorWorkflowCase({host,scope,call,serviceCalls,profileId,real:!!liveLiaison,
+      checkBlocked: process.env.CHIEF_PLAYWRIGHT_PATH && !liveLiaison && !reviewModel ? async runId => {
+        for (const width of [1440,390]) {
+          const page = await (await acceptanceBrowser()).newPage({viewport:{width,height:900},isMobile:width===390})
+          try {
+            await page.goto(host.mobileBase)
+            await page.getByLabel('密码').fill(mobilePassword)
+            await button(page,'进入').click()
+            await button(page,/^一句话交办(，|$)/).click()
+            const dialog = page.getByRole('dialog',{name:'接口人'})
+            await button(dialog,'核对回执').click()
+            const card = page.locator('.connector-receipt').filter({hasText:runId})
+            await button(card,'确认未写入').waitFor()
+            assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(4)).get('item'),studioId)
+            assert.ok(await card.evaluate(el=>el.getBoundingClientRect().top < innerHeight && el.contains(document.activeElement)))
+            assert.equal(await button(card,'确认已写入').isVisible(),true)
+            assert.ok((await detail(studioId)).connector.pendingWrites.some(row=>row.id===runId))
+            if (width===390) {
+              await button(card,'确认未写入').click()
+              await until(async()=>!(await detail(studioId)).connector.pendingWrites?.length,'核对完成')
+            }
+          } finally { await page.close() }
+        }
+        proof('桌面和手机从定时失败通知直达原回执，展开核对选项，确认前未重发')
+      } : undefined,
       dailyFixture:(date,kind) => { scheduledDate=date; scheduledCase=kind }})
     if (reviewModel) {
       writeFileSync(reviewLive, '1', {mode:0o600})

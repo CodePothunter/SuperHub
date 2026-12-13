@@ -354,9 +354,12 @@ export function hasMutationObject(value: Scoped, resource: string) {
 export type ScheduleListView = Scoped & { timeZone: string; push: boolean; schedules: ScheduleRow[] }
 const scheduleTask = (v: unknown) => record(v) && typeof v.instruction === 'string' && Array.isArray(v.outputs)
   && v.outputs.every(output => CONNECTOR_OUTPUTS.includes(output))
+  && (v.issue===undefined || record(v.issue) && strings(v.issue,'connectorId') && optionalText(v.issue.runId))
+  && (v.pendingSlots===undefined || Array.isArray(v.pendingSlots) && v.pendingSlots.every(slot=>typeof slot==='string'))
 function scheduleRun(value: unknown) {
   return value === undefined || record(value) && strings(value, 'slot', 'at') && ['delivered', 'failed', 'missed'].includes(String(value.status)) && optionalText(value.detail)
     && (value.attempts === undefined || Number.isInteger(value.attempts)) && optionalText(value.retryAt)
+    && (value.recovery===undefined || record(value.recovery) && strings(value.recovery,'slot') && optionalText(value.recovery.runId))
 }
 export function isScheduleList(value: unknown): value is ScheduleListView {
   return record(value) && typeof value.scope === 'string' && typeof value.timeZone === 'string' && typeof value.push === 'boolean'

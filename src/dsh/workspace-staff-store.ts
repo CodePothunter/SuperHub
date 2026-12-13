@@ -18,6 +18,7 @@ import { mutationKey } from './workspace-v2-store.ts'
 type Body = Record<string, unknown>
 type RosterEntry = Pick<Staff, 'id' | 'name' | 'brief' | 'defaultPortrait'>
 interface StaffState {
+  documentDrafts?: Record<string,{key:string; authority:string; workspaceId:string; staffId:string; text?:string; boundary?:string; evidence:ExperienceEvidence[]; activeId?:string}>
   studies?: Record<string,ObservationWindow>
   schema: 1 | 2
   members: StaffMember[]
@@ -595,6 +596,62 @@ export class WorkspaceStaffStore {
     return this.present(db,workspaceId,sharedOnly)
   }
 
+  /** Document drafts are deliberately outside the selectable memories and the retired candidate API. */
+  documentExperience(scope: {workspaceId:string; sessionId:string; orderId?:string; traceId:string; generation?:number},
+    owner: {requestId:string; messageId:string; text:string},
+    input: {action:'propose'; staffId:string; fileId:string; version:string; quote:string; text:string; boundary:string}
+      | {action:'inspect'|'confirm'|'discard'; id:string}) {
+    const {workspaceId} = scope
+    this.workspace(workspaceId)
+    if (this.archived(workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
+    const db = this.read()
+    const drafts = db.documentDrafts ??= {}
+    const key = workspaceFingerprint([workspaceId,scope.sessionId,scope.orderId,scope.traceId,scope.generation])
+    const id = input.action === 'propose' ? 'doc-' + workspaceFingerprint([key,this.authorityFor(db,workspaceId,input.staffId),input.staffId,input.fileId,input.version,input.quote,input.text,input.boundary]).slice(0,32)
+      : field(input.id,'候选编号',80)
+    let draft = drafts[id]
+    if (input.action === 'propose' && !draft) {
+      memberIn(db,input.staffId,workspaceId)
+      const evidence = experienceEvidence([{kind:'artifact',id:owner.requestId,workspaceId,sessionId:scope.sessionId,
+        traceId:scope.traceId,orderId:scope.orderId,messageId:owner.messageId,fileId:input.fileId,staffId:input.staffId,
+        version:input.version,quote:input.quote}],workspaceId)!
+      draft = drafts[id] = {key,authority:this.authorityFor(db,workspaceId,input.staffId),workspaceId,staffId:input.staffId,text:field(input.text,'文档提炼',3000),
+        boundary:'文档建议，未经实践验证。' + field(input.boundary,'适用边界',450),evidence}
+      this.save(db)
+    }
+    if (!draft || draft.key !== key) return workspaceError(404,'本会话当前分支和工单没有该候选')
+    const {staffId} = draft
+    const member = memberIn(db,staffId,workspaceId)
+    if (!draft.activeId && draft.authority!==this.authorityFor(db,workspaceId,staffId)) return workspaceError(409,'成员授权已变化，请重新提取。')
+    const confirmation = '确认经验 ' + member.name + ' ' + id + ' v1'
+    const discard = '撤回候选 ' + id + ' v1'
+    const receipt = {workspaceId,staffId,audience:'staff',validation:'unverified',candidateId:id}
+    if (input.action === 'discard') {
+      if (owner.text.trim() !== discard || draft.activeId) return workspaceError(403,'撤回须由主人逐字发送撤回指令。已生效经验请在幕僚卡停用。')
+      delete drafts[id]
+      this.save(db)
+      return {...receipt,status:'discarded'}
+    }
+    if (input.action === 'confirm' && !draft.activeId) {
+      if (owner.text.trim() !== confirmation || owner.requestId === draft.evidence[0]?.id) return workspaceError(403,'请主人核对完整候选后另发确认指令。暂缓时不要再问。')
+      const evidence = [...draft.evidence,{kind:'owner-acceptance',id:owner.requestId,workspaceId,sessionId:scope.sessionId,
+        traceId:scope.traceId,orderId:scope.orderId,messageId:owner.messageId,staffId,quote:confirmation}]
+      this.change(db,workspaceId,{action:'learn',staffId,text:draft.text,boundary:draft.boundary,source:'suggestion',
+        orderId:scope.orderId,evidence,reason:'主人确认采用文档建议，尚未验证效果'},'owner')
+      draft.activeId = db.memories.at(-1)!.id
+      delete draft.text
+      delete draft.boundary
+      draft.evidence = []
+      this.save(db)
+    }
+    if (draft.activeId) {
+      const memory = db.memories.find(m=>m.id===draft.activeId && m.workspaceId===workspaceId && m.staffId===staffId && m.text)
+      if (!memory) return workspaceError(404,'该经验已清除')
+      return {...receipt,experienceId:memory.id,status:memory.status,version:memory.version}
+    }
+    return {...receipt,status:'candidate',version:1,text:draft.text,boundary:draft.boundary,evidence:draft.evidence,confirmation,discard}
+  }
+
   hasExperienceBatch(workspaceId: string | undefined, id: string, changes: Body[]) {
     if (workspaceId) this.workspace(workspaceId)
     const key = 'experience-' + workspaceFingerprint([workspaceId ?? null,id])
@@ -705,6 +762,9 @@ export class WorkspaceStaffStore {
     if (action === 'reset') {
       const impact = affected(db,staff.id,workspaceId)
       if (body.confirmation !== impact.token) return workspaceError(409,'重置范围已有变化，请重新查看影响后确认')
+      for (const [id,draft] of Object.entries(db.documentDrafts ?? {})) {
+        if (draft.staffId===staff.id && (!workspaceId || draft.workspaceId===workspaceId)) delete db.documentDrafts![id]
+      }
       for (const [index,memory] of db.memories.entries()) {
         if (memory.staffId!==staff.id || workspaceId && memory.workspaceId!==workspaceId || !memory.text) continue
         db.memories[index] = {id:memory.id,version:memory.version+1,audience:'staff',staffId:staff.id,

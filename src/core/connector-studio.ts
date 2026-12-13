@@ -80,6 +80,8 @@ export interface ConnectorMcpSetup {
 }
 
 export interface ConnectorReceipt {
+  schedule?: {id:string; slot:string; fingerprint:string; effect:'verified-read'|'unknown'}
+  failure?: {phase:'prepared'|'dispatched'; category:'authorization'|'timeout'|'service'|'interrupted'}
   id: string
   version: string
   operation: string

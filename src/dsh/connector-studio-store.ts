@@ -1,3 +1,4 @@
+import { connectorFailure, ConnectorBlocked, ConnectorAuthorizationError } from './connector-recovery.ts'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -79,6 +80,7 @@ interface StoredRun {
   permit: Permit
   phase: 'prepared' | 'dispatched' | 'finished'
   writeFingerprint?: string
+  uncertainAt?: string
   resolution?: 'applied' | 'not-applied'
   receipt: ConnectorReceipt
 }
@@ -260,6 +262,8 @@ function finish(run: StoredRun, status: ConnectorReceipt['status'], at: string, 
   const { id, version, operation, service, resource, credentialLabel, outputMode } = run.receipt
   run.receipt = {
     id, version, operation, status, at,
+    ...run.receipt.schedule && {schedule:run.receipt.schedule},
+    ...run.receipt.failure && {failure:run.receipt.failure},
     ...(service ? { service } : {}), ...(resource ? { resource } : {}), ...(credentialLabel ? { credentialLabel } : {}),
     ...(outputMode ? { outputMode } : {}),
     ...(message ? { message } : {}),
@@ -268,6 +272,7 @@ function finish(run: StoredRun, status: ConnectorReceipt['status'], at: string, 
 }
 
 function invalidate(run: StoredRun, at: string, reason: string) {
+  if (run.receipt.schedule && run.phase!=='finished') run.receipt.failure = {phase:run.phase,category:'interrupted'}
   if (run.phase === 'dispatched' && run.writeFingerprint) finish(run, 'uncertain', at, `${reason}${pendingWrite}`)
   else finish(run, 'cancelled', at, reason)
 }
@@ -643,10 +648,22 @@ export class ConnectorStudioStore {
   async awaitMcpReady(id: string, connection: string, signal: AbortSignal) {
     const mcp = this.currentMcp(id, connection)
     const managed = this.options.managedMcp
-    if (!mcp?.direct || !managed || !await connectorAbortable(this.mountMcp(id, mcp), signal)) {
+    if (!mcp?.direct || !managed) throw new ConnectorAuthorizationError('定时读取工具已停用，请核对链接器授权。')
+    const mounted = this.mountMcp(id,mcp)
+    if (!await connectorAbortable(mounted,signal)) {
+      if (this.mountedMcp.get(connection)===mounted) this.unmountMcp(connection)
       return workspaceError(409, '定时读取工具的连接已停用或尚未就绪，请核对链接器。')
     }
-    await managed.awaitConnected?.(connection, signal)
+    try {
+      await managed.awaitConnected?.(connection, signal)
+    } catch (error) {
+      // The native manager has exhausted its own reconnect attempts. Discover afresh on the next scheduled retry.
+      if (!signal.aborted && !(error instanceof ConnectorAuthorizationError) && managed.status(connection).status==='failed'
+        && this.currentMcp(id,connection) && !this.state.runs.some(run=>run.permit.connectorId===id && run.phase!=='finished')) {
+        this.unmountMcp(connection)
+      }
+      throw error
+    }
     signal.throwIfAborted()
     if (!this.currentMcp(id, connection)?.direct) return workspaceError(409, mcpUnavailable)
   }
@@ -894,7 +911,7 @@ export class ConnectorStudioStore {
     return receipt
   }
 
-  async callMcp(id: string, requestId: string, tool: string, input: unknown, caller: AbortSignal, exact?: RequestedMcpCall, scheduledFingerprint?: string) {
+  async callMcp(id: string, requestId: string, tool: string, input: unknown, caller: AbortSignal, exact?: RequestedMcpCall, scheduledFingerprint?: string, job?: {id:string; slot:string}) {
     this.open()
     const mcp = this.currentMcp(id)
     const bridge = this.options.managedMcp
@@ -955,24 +972,30 @@ export class ConnectorStudioStore {
       }
       checkScheduled()
       return readConnectorMcpContent(reply.data, await this.knownMask(reply.sensitive))
-    }), {declaredReadOnly: scheduled?.declaredReadOnly})
+    }), {declaredReadOnly: scheduled?.declaredReadOnly, schedule: job && scheduled && {
+      ...job, fingerprint:scheduled.toolFingerprint, effect:scheduled.declaredReadOnly ? 'verified-read' : 'unknown'}})
   }
 
   private async runOperation<T>(req: string, fingerprint: string, permit: Permit, spec: ConnectorSpec,
     execute: (runId: string, dispatch: () => void) => Promise<T>,
-    {trial = false, sample, declaredReadOnly = false}: {trial?: boolean; sample?: (value: T) => ConnectorRow[]; declaredReadOnly?: boolean} = {}) {
+    {trial = false, sample, schedule, declaredReadOnly = false}: {schedule?:ConnectorReceipt['schedule']; trial?: boolean; sample?: (value: T) => ConnectorRow[]; declaredReadOnly?: boolean} = {}) {
     const { connectorId: id, version } = permit
     const writeFingerprint = declaredReadOnly ? undefined : writeAddress(spec, permit.grant, this.currentMcp(id))
-    if (writeFingerprint && this.state.runs.some(run => run.writeFingerprint
+    const blocker = writeFingerprint && this.state.runs.find(run => run.writeFingerprint
       && (run.permit.connectorId === id || run.writeFingerprint === writeFingerprint)
-      && (run.phase !== 'finished' || run.receipt.status === 'uncertain' && !run.resolution))) {
+      && (run.phase !== 'finished' || run.receipt.status === 'uncertain' && !run.resolution))
+    if (blocker) {
+      const prior = blocker.receipt
+      if (schedule && prior.status === 'uncertain') {
+        throw new ConnectorBlocked(prior.id, prior.at, prior.operation, prior.schedule?.id === schedule.id && prior.schedule.fingerprint===schedule.fingerprint ? prior.schedule.slot : undefined)
+      }
       return workspaceError(409, '相同的写入正在进行或结果待核对。请先核对原运行回执。')
     }
     const runId = `run-${randomUUID()}`
     const next = this.snapshot()
     const credentialLabel = permit.grant.keyId ? chooseKey(next, permit.grant.keyId).label : undefined
     next.runs.push({ permit, phase: 'prepared', writeFingerprint, receipt: {
-      id: runId, version, operation: spec.operation, service: spec.service, resource: spec.resource,
+      ...schedule && {schedule}, id: runId, version, operation: spec.operation, service: spec.service, resource: spec.resource,
       ...(spec.output.mode === 'content' ? { outputMode: spec.output.mode } : {}),
       ...(credentialLabel ? { credentialLabel } : {}), status: 'running', at: this.time(),
     } })
@@ -1006,7 +1029,9 @@ export class ConnectorStudioStore {
       if (!this.closed && chooseRun(this.state, runId).phase !== 'finished') {
         const failed = this.snapshot()
         const run = chooseRun(failed, runId)
-        const reason = error instanceof ConnectorExecutionError ? error.message : '未能取得服务的结果，请检查连接及操作范围。'
+        const category = connectorFailure(error)
+        if (schedule && run.phase !== 'finished') run.receipt.failure = {phase:run.phase,category}
+        const reason = category === 'authorization' ? '请核对服务凭据和权限。' : category === 'timeout' ? '服务请求超时。' : error instanceof ConnectorExecutionError ? error.message : '未能取得服务的结果，请检查连接及操作范围。'
         if (run.phase === 'dispatched' && run.writeFingerprint) finish(run, 'uncertain', this.time(), `${reason}${pendingWrite}`)
         else finish(run, 'failed', this.time(), reason)
         this.commit(failed)
@@ -1016,6 +1041,18 @@ export class ConnectorStudioStore {
     return { receipt, ...(receipt.status === 'succeeded' && value !== undefined ? { result: value } : {}) }
   }
 
+  legacyBlock(id:string, connection:string, tool:string, failedAt:string) {
+    const matches = this.state.runs.filter(run => run.permit.connectorId === id && run.permit.version === connection
+      && !run.receipt.schedule && run.receipt.operation === tool && (run.receipt.status === 'uncertain' || run.uncertainAt)
+      && Date.parse(run.uncertainAt ?? run.receipt.at) <= Date.parse(failedAt))
+    const run = matches.length === 1 && matches[0]
+    if (run) return new ConnectorBlocked(run.receipt.id,run.uncertainAt ?? run.receipt.at,tool)
+  }
+
+  reconciliation(runId: string) {
+    return this.state.runs.find(run => run.receipt.id === runId)?.resolution
+  }
+
   reconcileWrite(id: string, requestId: string, runId: string, outcome: 'applied' | 'not-applied'): ConnectorReceipt {
     if (outcome !== 'applied' && outcome !== 'not-applied') return workspaceError(400, '请确认服务端是否实际处理了写入。')
     const key = requestKey(requestId), fingerprint = workspaceFingerprint(['reconcile', id, runId, outcome])
@@ -1023,6 +1060,7 @@ export class ConnectorStudioStore {
     if (run.permit.connectorId !== id) return workspaceError(404, '找不到该运行回执。')
     if (this.replay(key, fingerprint)) return structuredClone(run.receipt)
     if (run.receipt.status !== 'uncertain' || run.resolution) return workspaceError(409, '该运行回执已确认或不需要核对。')
+    run.uncertainAt = run.receipt.at
     run.resolution = outcome
     const connector = chooseConnector(next, id)
     if (outcome === 'applied' && run.permit.role === 'candidate' && stillGranted(next, run.permit)) {
@@ -1081,8 +1119,9 @@ export class ConnectorStudioStore {
       signal.throwIfAborted()
       return result
     } catch (error) {
-      if (deadline.aborted) throw new ConnectorExecutionError('等待服务回应超时。')
+      if (deadline.aborted || connectorFailure(error)==='timeout') throw new DOMException('等待服务回应超时。','TimeoutError')
       if (this.lifetime.signal.aborted || controller.signal.aborted || caller?.aborted) throw new ConnectorExecutionError(permissionChanged)
+      if (connectorFailure(error)==='authorization') throw new ConnectorAuthorizationError('请核对服务凭据和权限。')
       if (error instanceof ConnectorExecutionError) throw error
       if (error instanceof ConnectorPublicHttpError) throw new ConnectorExecutionError(error.message)
       throw new ConnectorExecutionError('未能取得服务结果，请核对连接、密钥和操作范围。')
@@ -1403,6 +1442,7 @@ export class ConnectorStudioStore {
         () => this.verifyOrdinaryInput(url, mask)), signal)
       return (await connectorAbortable(this.knownMask(), signal)).text(result).slice(0, CONNECTOR_DOC_MAX_CHARS).trim()
     } catch (error) {
+      if (connectorFailure(error)==='authorization') throw new ConnectorAuthorizationError('请核对服务凭据和权限。')
       if (error instanceof ConnectorExecutionError) throw error
       if (error instanceof ConnectorPublicHttpError) throw new ConnectorExecutionError(error.message)
       throw new ConnectorExecutionError('无法读取公开 HTTPS 文档，请核对地址或粘贴公开说明。')

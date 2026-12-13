@@ -195,8 +195,9 @@ export async function startConnectorMcpRelay(entry: { connection: string; url: U
   const path = '/' + randomBytes(32).toString('hex')
   let host: string | undefined
   let problem: string | undefined
+  let needsCredentials = false
   let session: { local: string; upstream: string } | undefined
-  let active: (RelayCall & { claimed: boolean; sent: boolean }) | undefined
+  let active: (RelayCall & { claimed: boolean; sent: boolean; denied:boolean }) | undefined
   const discoveredTools = new Map<string, DiscoveredTool | null>()
   const server = createServer({ requestTimeout: CONNECTOR_TIMEOUT_MS, headersTimeout: 5_000, keepAliveTimeout: 1_000 }, (req, res) => {
     void handle(req, res).catch(() => response(res, 502))
@@ -259,6 +260,8 @@ export async function startConnectorMcpRelay(entry: { connection: string; url: U
     if (entry.credential) {
       try { secret = await connectorAbortable(entry.credential(), current) } catch { /* The native response contains a fixed diagnostic. */ }
       if (!secret || /[^\u0020-\u007e\u0080-\u00ff]/.test(secret) || secret !== secret.trim()) {
+        if (call) call.denied = true
+        else needsCredentials = true
         if (!current.aborted) problem = '无法读取此连接的密钥，请检查密钥区并重新确认。'
         return response(res, 401)
       }
@@ -299,7 +302,9 @@ export async function startConnectorMcpRelay(entry: { connection: string; url: U
             ...(status < 300 && rpc.method === 'initialize' && upstreamSession ? { upstreamSession } : {}) }
         }, probe)
       current.throwIfAborted()
+      if (call) call.denied = reply.status === 401 || reply.status === 403
       if (!business) {
+        needsCredentials = reply.status === 401 || reply.status === 403
         if (reply.status === 401 || reply.status === 403) problem = '服务拒绝了连接，请核对密钥区别名和服务权限。'
         else if (reply.status === 404) problem = '服务找不到该 MCP 地址，请核对完整地址。'
         else if (reply.status < 300) problem = undefined
@@ -354,6 +359,7 @@ export async function startConnectorMcpRelay(entry: { connection: string; url: U
   return {
     url: `http://${host}${path}`,
     problem: () => problem,
+    needsCredentials: () => needsCredentials,
     toolFingerprint(name: string) {
       const definition = discoveredTools.get(name)
       return definition && upstreamToolFingerprint(definition.name) || undefined
@@ -361,8 +367,8 @@ export async function startConnectorMcpRelay(entry: { connection: string; url: U
     scheduledDefinition: (name: string) => discoveredTools.get(name) ?? undefined,
     acquire(call: RelayCall) {
       if (!host || signal.aborted || active) return
-      const permit = active = { ...call, claimed: false, sent: false }
-      return { sent: () => permit.sent, release: () => { if (active === permit) active = undefined } }
+      const permit = active = { ...call, claimed: false, sent: false, denied:false }
+      return { denied: () => permit.denied, sent: () => permit.sent, release: () => { if (active === permit) active = undefined } }
     },
     close,
   }

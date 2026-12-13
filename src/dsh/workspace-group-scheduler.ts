@@ -411,6 +411,7 @@ export class GroupScheduler {
       ...all && { all: true as const },
       ...input.workOrderId !== undefined && { workOrderId: input.workOrderId },
       ...input.quote !== undefined && { quote: input.quote },
+      ...input.onBehalfOfOwner && input.inputAttachments?.length && {ownerFiles:true as const},
       ...input.inputAttachments?.length && { inputAttachments: input.inputAttachments },
       ...input.ref !== undefined && { ref: input.ref },
       ...input.experienceRefs && { experienceRefs:input.experienceRefs },

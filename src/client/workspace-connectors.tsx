@@ -15,6 +15,7 @@ import { Issue, readableTime, V2Icon } from './workspace-v2-elements.tsx'
 
 export type ConnectorDrawerName = 'keys' | 'records' | 'mcp' | 'mcp-details' | 'skills'
 interface StudioProps {
+  receiptId?: string
   selected?: string; context?: 'calendar'; drawer?: ConnectorDrawerName
   choose: (id?: string) => void; showDrawer: (drawer?: ConnectorDrawerName) => void; back: () => void; home: () => void
 }
@@ -151,6 +152,9 @@ function RunReceipt({ result, heading, reconciling, reconcile, summarize, summar
       {result.credentialLabel && <><dt>账号</dt><dd>{result.credentialLabel}</dd></>}
       {result.count !== undefined && <><dt>结果</dt><dd>{result.count ? `${result.count} 项` : '0 项（没有符合条件的数据）'}</dd></>}
     </dl>
+    {result.schedule && <p>定时安排 {result.schedule.id} · {result.schedule.slot} · {result.schedule.effect === 'verified-read' ? '服务声明只读' : '未声明只读'}</p>}
+    {result.status === 'uncertain' && <p>回执 {result.id} · {result.at}</p>}
+    {result.failure && <p>{result.failure.phase === 'dispatched' ? '已发送' : '发送前'} · {{authorization:'请检查凭据与权限',timeout:'请求超时',service:'服务未返回有效结果',interrupted:'执行已中断'}[result.failure.category]}</p>}
     {result.message && <p className="connector-result-note">{result.message}</p>}
     {!showsContent && !!result.sample?.length && <ul className="connector-samples" aria-label="业务结果样例">{result.sample.map((row,index) => <li key={index}>
       <dl className="connector-facts">{Object.entries(row).map(([name,value]) => <div key={name}><dt>{name}</dt><dd>{value === null ? '空值' : String(value)}</dd></div>)}</dl>
@@ -173,10 +177,10 @@ function RunReceipt({ result, heading, reconciling, reconcile, summarize, summar
 export function WorkspaceConnectors(props: StudioProps) {
   const list = useV2Read(CONNECTORS,isConnectorList,15_000)
   const drafts = useRef(new Map<string,string>())
-  return <Studio key={props.selected ?? 'new'} {...props} list={list} drafts={drafts.current}/>
+  return <Studio key={JSON.stringify([props.selected,props.receiptId])} {...props} list={list} drafts={drafts.current}/>
 }
 
-function Studio({ selected, context, drawer, choose, showDrawer, back, home, list, drafts }: StudioProps & {
+function Studio({ selected, receiptId, context, drawer, choose, showDrawer, back, home, list, drafts }: StudioProps & {
   list: ReturnType<typeof useV2Read<ConnectorList>>; drafts: Map<string,string>
 }) {
   const path = selected ? `${CONNECTORS}/${segment(selected)}` : undefined
@@ -216,7 +220,7 @@ function Studio({ selected, context, drawer, choose, showDrawer, back, home, lis
   openDrawer.current = drawer
   const receiptHeading = useRef<HTMLHeadingElement>(null)
   const focusRun = useRef<string>(undefined)
-  const [focusReceipt,setFocusReceipt] = useState<string>()
+  const [focusReceipt,setFocusReceipt] = useState(receiptId)
   const [checkedReceipt,setCheckedReceipt] = useState<ConnectorReceipt>()
   const nearEnd = useRef(false)
   const current = detail.data?.connector
@@ -259,10 +263,16 @@ function Studio({ selected, context, drawer, choose, showDrawer, back, home, lis
   }, [latest?.id,working,connector?.candidate?.id])
   useLayoutEffect(() => {
     if (!drawer && focusReceipt && receiptHeading.current) {
-      receiptHeading.current.focus()
+      const heading = receiptHeading.current
+      if (focusReceipt === receiptId) {
+        const details = heading.closest('section')?.querySelector('details.connector-manage')
+        if (details instanceof HTMLDetailsElement) details.open = true
+      }
+      heading.focus({preventScroll:true})
+      heading.scrollIntoView({block:'start'})
       setFocusReceipt(undefined)
     }
-  }, [focusReceipt,run?.id,checkedReceipt?.id,drawer])
+  }, [focusReceipt,receiptId,run?.id,checkedReceipt?.id,drawer,connector])
 
   function keepDraft(next: string) {
     if (textbox.current && textbox.current.value !== next) textbox.current.value = next
@@ -482,6 +492,7 @@ function Studio({ selected, context, drawer, choose, showDrawer, back, home, lis
         {!connector && !detail.error && <p className="connector-muted" role="status">正在读取制作对话…</p>}
         {connector && <>
           {list.data && !list.data.available && <p className="connector-callout">DSH 制作会话暂不可用。可查看已有对话和版本。</p>}
+          {receiptId && !receipts.some(row=>row.id===receiptId) && <p role="status" className="connector-callout">这条回执已处理或不在当前待核对列表中，无需确认其他回执。</p>}
           <div className="connector-messages" role="log" aria-label="制作对话">{messages.map(message => <ThreadMessage key={message.id} message={message}
             options={message.role === 'dsh' && readyToSend && answered !== message.id} busy={sender.busy || secretCount > 0}
             choose={(option,origin) => void send(option,{messageId:message.id,origin})}/>)}</div>

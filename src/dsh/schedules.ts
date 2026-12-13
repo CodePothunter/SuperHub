@@ -9,9 +9,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { ConnectorBlocked, ConnectorAuthorizationError } from './connector-recovery.ts'
 import { slotKey } from '../core/clock.ts'
 import {
-  describeWhen, dueSlot, formatLocal, MAX_ATTEMPTS, nextRun, RETRY_WAIT, scheduleGrace, scheduleId, validateSchedule, validConnectorGrant,
+  describeWhen, dueSlot, onceInstant, formatLocal, MAX_ATTEMPTS, nextRun, RETRY_WAIT, scheduleGrace, scheduleId, validateSchedule, validConnectorGrant,
   type ConnectorScheduleGrant, type ConnectorScheduleResult, type Schedule, type ScheduleBy, type ScheduleInput, type ScheduleRun,
 } from '../core/schedules.ts'
 import { orderEnded, workspaceArchived, type V2Delegation } from '../core/workspace-v2.ts'
@@ -101,11 +102,11 @@ export class ScheduleStore {
     this.privateFiles.retain(rows.map(row => row.connectorRef))
     const loaded = rows.map(row => {
       if (row.content !== 'connector' || !row.connectorRef) return row
-      const privateRow = this.privateFiles.get<{title:string; connector:ConnectorScheduleGrant; detail?:string}>(row.id,row.connectorRef)
+      const privateRow = this.privateFiles.get<{title:string; connector:ConnectorScheduleGrant; detail?:string; recovery?:ScheduleRun["recovery"]}>(row.id,row.connectorRef)
       if (!privateRow || !validConnectorGrant(privateRow.connector)) return row
       const {connectorRef: _ref,...saved} = row
       return {...saved,title:privateRow.title,connector:privateRow.connector,
-        ...row.lastRun && privateRow.detail && {lastRun:{...row.lastRun,detail:privateRow.detail}}}
+        ...row.lastRun && {lastRun:{...row.lastRun,detail:privateRow.detail,recovery:privateRow.recovery}}}
     })
     // Initial candidate builds persisted the whole connector grant in the scheduling index.
     if (rows.some(row => row.content === 'connector' && row.connector)) this.save(loaded)
@@ -116,8 +117,8 @@ export class ScheduleStore {
     const publicRows = rows.map(row => {
       if (row.content !== 'connector' || !row.connector) return row
       const { title, connector, text: _text, lastRun, ...publicRow } = row
-      const connectorRef = this.privateFiles.put(row.id, {title,connector,...lastRun?.detail && {detail:lastRun.detail}})
-      return { ...publicRow, title:'定时链接器', connectorRef, ...lastRun && {lastRun:{...lastRun,detail:undefined}} }
+      const connectorRef = this.privateFiles.put(row.id, {title,connector,recovery:lastRun?.recovery,...lastRun?.detail && {detail:lastRun.detail}})
+      return { ...publicRow, title:'定时链接器', connectorRef, ...lastRun && {lastRun:{...lastRun,detail:undefined,recovery:undefined}} }
     })
     const temp = `${this.file}.${randomUUID()}.tmp`
     writeFileSync(temp, `${JSON.stringify({ version: 1, schedules: publicRows }, null, 1)}\n`, { mode: 0o600 })
@@ -193,6 +194,7 @@ export class ScheduleStore {
         ...timed ? { when: input.when, at: input.at } : { when: existing.when, at: existing.at }, text: input.text ?? existing.text, connector: grant ?? existing.connector },
       timed ? { now, timeZone } : { timeZone })
       const { when: _w, at: _a, text: _t, connector: _g, ...rest } = existing
+      if ((timed || grant) && rest.lastRun?.recovery) delete rest.lastRun
       const next: Schedule = { ...rest, ...merged.connector && { by: 'owner' }, title: merged.title, content: merged.content, ...merged.when && { when: merged.when }, ...merged.at && { at: merged.at },
         ...merged.text && { text: merged.text }, ...merged.connector && { connector: merged.connector }, ...(timed || grant) && { since: stamp } }
       this.save(this.schedules.map(s => s.id === existing.id ? next : s))
@@ -213,7 +215,7 @@ export class ScheduleStore {
   setEnabled(id: string, enabled: boolean): Schedule {
     const row = this.find(id)
     if (row.enabled !== enabled) {
-      const next = { ...row, enabled, ...enabled && { since: this.now().toISOString() } }
+      const next = { ...row, ...row.lastRun?.recovery && {lastRun:{...row.lastRun,recovery:undefined,retryAt:undefined}}, enabled, ...enabled && { since: this.now().toISOString() } }
       this.save(this.schedules.map(s => s.id === id ? next : s))
       this.changed(id)
       return structuredClone(next)
@@ -237,7 +239,7 @@ export class ScheduleStore {
 
   /** 已执行（或已错过）满 7 天的一次性安排从清单里移除。 */
   prune(now: Date): void {
-    const rest = this.schedules.filter(s => !(s.at && s.lastRun?.slot === s.at && Date.parse(s.lastRun.at) < now.getTime() - KEEP_FINISHED))
+    const rest = this.schedules.filter(s => !(s.at && !s.lastRun?.recovery && s.lastRun?.slot === s.at && Date.parse(s.lastRun.at) < now.getTime() - KEEP_FINISHED))
     if (rest.length === this.schedules.length) return
     this.save(rest)
   }
@@ -251,7 +253,16 @@ export function scheduleRow(s: Schedule, now: Date, timeZone: string) {
   try { whenLabel = describeWhen(s) } catch { /* 损坏的旧数据原样显示 */ }
   const retry = s.lastRun?.status === 'failed' && s.lastRun.retryAt ? new Date(s.lastRun.retryAt) : undefined
   const { connector, connectorRef: _ref, ...row } = s
-  return { ...row, ...validConnectorGrant(connector) && { connectorTask: { instruction: connector.instruction, outputs: connector.outputs } },
+  const pendingSlots:string[] = []
+  if (s.enabled && s.connector && s.lastRun?.recovery) {
+    let slot:Date|undefined = onceInstant(s.lastRun.recovery.slot,timeZone)
+    while (slot && slot<=now && pendingSlots.length<31) {
+      pendingSlots.push(slotKey(slot,timeZone))
+      slot = s.when ? nextRun(s,slot,timeZone) : undefined
+    }
+  }
+  const issue = connector && s.lastRun?.status==='failed' ? {connectorId:connector.connectorId,runId:s.lastRun.recovery?.runId} : undefined
+  return { ...row, ...validConnectorGrant(connector) && { connectorTask: { instruction: connector.instruction, outputs: connector.outputs, ...issue && {issue}, ...pendingSlots.length && {pendingSlots} } },
     whenLabel, ...next && { next: next.toISOString(), nextLabel: formatLocal(next, timeZone) },
     ...retry && !Number.isNaN(retry.getTime()) && { retryLabel: slotKey(retry, timeZone).slice(11) }, removable: s.by !== 'system' }
 }
@@ -274,6 +285,8 @@ export function scheduleReceipt(row: ScheduleRow, created: boolean, push: boolea
 }
 
 /** 发件箱里定时提醒的去重键。 */
+const blockedNoticeKey = (id:string,runId:string) =>
+  'schedule:' + id + ':blocked-' + createHash('sha256').update(runId).digest('hex')
 export const scheduleNoticeKey = (id: string, slot: string) => `schedule:${id}:${slot}`
 
 /** 静默安排：每周经验整理不再在接口人对话里说话。 */
@@ -296,6 +309,8 @@ export interface ScheduleRunnerOptions {
   timeZone: string
   now?: () => Date
   /** 生成到点要说的话；返回 undefined 表示本时段没有要说的（例如经验整理已做过）。抛错即执行失败。 */
+  reconciliation?: (runId:string) => 'applied'|'not-applied'|undefined
+  legacyBlock?: (schedule:Schedule) => ConnectorBlocked|undefined
   produce: (schedule: Schedule, slot: string, now: Date, signal?: AbortSignal) => Promise<ScheduleOutput | undefined>
   /**
    * 静默安排（每周经验整理）：成功不发提醒；失败照常记录并按时重试，重试用尽也只写宿主诊断，不在接口人对话里说。
@@ -336,14 +351,40 @@ export class ScheduleRunner {
         continue
       }
       if (!due) continue
-      const last = s.lastRun?.slot === due.key ? s.lastRun : undefined
+      if (this.inflight.has(s.id)) continue
+      const since = Date.parse(s.since ?? s.createdAt)
+      let recovery = s.connector && s.lastRun?.recovery
+      // Upgrade old generic failures only when the original operation and connection still match.
+      if (!recovery && s.connector && s.lastRun?.status === 'failed' && s.lastRun.detail?.includes('结果待核对')) {
+        const sameTool = store.list().filter(row=>row.enabled && row.connector?.connection===s.connector?.connection && row.connector?.tool===s.connector?.tool)
+        const prior = sameTool.length===1 ? this.options.legacyBlock?.(s) : undefined
+        const first = prior && dueSlot(s,new Date(prior.at),timeZone)
+        if (prior && first && first.slot.getTime() > since && Date.parse(prior.at)-first.slot.getTime() <= scheduleGrace(s)) {
+          recovery = {slot:first.key,runId:prior.runId}
+          this.fail(s,first.key,blockedNoticeKey(s.id,prior.runId),prior.message,1,now,recovery)
+        }
+      }
+      if (recovery && onceInstant(recovery.slot,timeZone).getTime() <= since) recovery = undefined
+      if (recovery) {
+        const resolution = recovery.runId ? this.options.reconciliation?.(recovery.runId) : 'not-applied'
+        if (!resolution) continue
+        const cursor = onceInstant(recovery.slot,timeZone)
+        if (resolution === 'applied') {
+          store.recordRun(s.id,{slot:recovery.slot,at:now.toISOString(),status:'missed',detail:'已确认外部写入，未重复调用。',recovery:this.advance(s,cursor,now)})
+          continue
+        }
+        if (cursor > now) continue
+        due = {key:recovery.slot,slot:cursor}
+      }
+      const last = s.lastRun?.slot === due.key && (!recovery || s.lastRun.retryAt) ? s.lastRun : undefined
       // 本时段失败过且还会重试：到了 retryAt 再试一次；其他已有结果的时段不再处理。
       const retrying = last?.status === 'failed' && !!last.retryAt
       if (last && !retrying) continue
       if (due.slot.getTime() <= Date.parse(s.since ?? s.createdAt)) continue
-      const key = scheduleNoticeKey(s.id, due.key)
-      if (outbox.has(key)) { store.recordRun(s.id, { slot: due.key, at: now.toISOString(), status: 'delivered' }); continue }
-      const late = now.getTime() - due.slot.getTime() > scheduleGrace(s)
+      const key = scheduleNoticeKey(s.id, due.key) + (recovery ? '-recovered' : '')
+      const remaining = recovery && this.advance(s,due.slot,now)
+      if (outbox.has(key)) { store.recordRun(s.id, { slot: due.key, at: now.toISOString(), status: 'delivered', recovery:remaining }); continue }
+      const late = !recovery && now.getTime() - due.slot.getTime() > scheduleGrace(s)
       if (late && retrying) {
         // 重试的时刻已超出宽限（例如宿主停了一阵）：不再试，把最后一次的失败原因告诉主人。
         this.fail(s, due.key, key, last.detail ?? '未知原因', last.attempts ?? 1, at ?? this.now())
@@ -354,29 +395,44 @@ export class ScheduleRunner {
         continue
       }
       if (retrying && now.getTime() < Date.parse(last.retryAt!)) continue
-      if (this.inflight.has(s.id)) continue
       const controller = new AbortController()
       this.inflight.set(s.id, controller)
-      jobs.push(this.run(s, due, key, now, at, retrying ? (last.attempts ?? 1) + 1 : 1, controller.signal).finally(() => this.inflight.delete(s.id)))
+      jobs.push(this.run(s, due, key, now, at, retrying ? (last.attempts ?? 1) + 1 : 1, controller.signal, !!recovery).finally(() => this.inflight.delete(s.id)))
     }
     await Promise.all(jobs)
   }
 
-  private async run(s: Schedule, due: { slot: Date; key: string }, key: string, started: Date, injected: Date | undefined, attempt: number, signal: AbortSignal): Promise<void> {
+  private advance(s:Schedule, slot:Date, now:Date) {
+    const next = s.when && nextRun(s,slot,this.options.timeZone)
+    return next && next <= now ? {slot:slotKey(next,this.options.timeZone)} : undefined
+  }
+
+  private async run(s: Schedule, due: { slot: Date; key: string }, key: string, started: Date, injected: Date | undefined, attempt: number, signal: AbortSignal, recovering:boolean): Promise<void> {
     const { store } = this.options
     let body: ScheduleOutput | undefined, failure: string | undefined
+    let cause:unknown
     try { body = await this.options.produce(s, due.key, started, signal) } catch (error) {
+      cause = error
       failure = clip(String((error as Error)?.message ?? error).replace(/\s+/g, ' ').trim() || '未知原因', 200)
     }
     const current = store.get(s.id)
     // 执行期间被停用或删掉：不再投递，也不写回。
     if (signal.aborted || !current?.enabled) return
     const at = injected ?? this.now()
+    const remaining = recovering ? this.advance(s,due.slot,at) : undefined
+    if (cause instanceof ConnectorBlocked) {
+      const source = cause.sourceSlot
+      const slot = source && source<=due.key && onceInstant(source,this.options.timeZone).getTime()>Date.parse(s.since ?? s.createdAt)
+        ? source : due.key
+      const recovery = {slot,runId:cause.runId}
+      this.fail(current,due.key,blockedNoticeKey(current.id,cause.runId),cause.message,attempt,at,recovery)
+      return
+    }
     if (failure !== undefined) {
-      const retryAt = at.getTime() + RETRY_WAIT
-      if (attempt < MAX_ATTEMPTS && retryAt - due.slot.getTime() <= scheduleGrace(current)) {
-        store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'failed', detail: failure, attempts: attempt, retryAt: new Date(retryAt).toISOString() })
-      } else this.fail(current, due.key, key, failure, attempt, at)
+      const retryAt = at.getTime() + RETRY_WAIT * (s.connector ? 2 ** (attempt - 1) : 1)
+      if (!(cause instanceof ConnectorAuthorizationError) && attempt < MAX_ATTEMPTS && (recovering || retryAt - due.slot.getTime() <= scheduleGrace(current))) {
+        store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'failed', detail: failure, ...recovering && {recovery:{slot:due.key}}, attempts: attempt, retryAt: new Date(retryAt).toISOString() })
+      } else this.fail(current, due.key, key, failure, attempt, at, remaining)
       return
     }
     if (this.options.silent?.(current)) {
@@ -384,18 +440,19 @@ export class ScheduleRunner {
       return
     }
     if (body !== undefined) this.deliver(current, key, body, at)
-    store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'delivered', ...body === undefined && { detail: '本时段已处理过，没有新的提醒' } })
+    store.recordRun(s.id, { slot: due.key, at: at.toISOString(), status: 'delivered', ...remaining && {recovery:remaining}, ...body === undefined && { detail: '本时段已处理过，没有新的提醒' } })
   }
 
   /** 最后一次失败：在接口人对话里说明原因，本时段不再重试。静默安排只写宿主诊断。 */
-  private fail(s: Schedule, slot: string, key: string, detail: string, attempts: number, at: Date): void {
-    const text = `定时安排「${s.title}」这次没能完成${attempts > 1 ? `（已试 ${attempts} 次）` : ''}：${detail}。`
+  private fail(s: Schedule, slot: string, key: string, detail: string, attempts: number, at: Date, recovery?: ScheduleRun["recovery"]): void {
+    const text = `定时安排「${s.title}」${s.connector ? slot : "这次"}没能完成${attempts > 1 ? `（已试 ${attempts} 次）` : ''}：${detail.replace(/。+$/,'')}。`
     if (this.options.silent?.(s)) this.options.warn?.(text)
-    else this.deliver(s, key, text, at)
-    this.options.store.recordRun(s.id, { slot, at: at.toISOString(), status: 'failed', detail, attempts })
+    else if (!this.options.outbox.has(key)) this.deliver(s, key, text, at,
+      s.connector && {connectorId:s.connector.connectorId,runId:recovery?.runId})
+    this.options.store.recordRun(s.id, { slot, at: at.toISOString(), status: 'failed', detail, attempts, ...recovery && {recovery} })
   }
 
-  private deliver(s: Schedule, key: string, body: ScheduleOutput, at: Date): void {
+  private deliver(s: Schedule, key: string, body: ScheduleOutput, at: Date, connectorIssue?: NonNullable<Notice['schedule']>['connectorIssue']): void {
     let when = ''
     try { when = describeWhen(s) } catch { when = s.when ?? s.at ?? '' }
     const footer = `\n— 来自定时安排「${s.title}」· ${when}`
@@ -409,7 +466,7 @@ export class ScheduleRunner {
     const refs = typeof body !== 'string' && 'profileImports' in body
       ? { ...(body.summary && {summary: clip(body.summary, 8000)}), profileImports: body.profileImports, workspaces: body.workspaces } : undefined
     this.options.outbox.enqueue(key, text + footer, at, undefined,
-      { schedule: { id: s.id, title: s.title, when, content: s.content, ...(openOrders && {openOrders}), ...refs }, maxLength: NOTICE_LIMIT })
+      { schedule: { id: s.id, title: s.title, when, content: s.content, ...connectorIssue && {connectorIssue}, ...(openOrders && {openOrders}), ...refs }, maxLength: NOTICE_LIMIT })
   }
 }
 
