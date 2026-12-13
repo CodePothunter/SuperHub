@@ -31,7 +31,26 @@ export interface WorkforceFile {
   data: string
   sha256: string
 }
+export interface WorkforceContextQuery {
+  query?: string
+  before?: number
+  limit?: number
+}
+export function readContextQuery(body: Record<string, unknown>): WorkforceContextQuery {
+  const {query, before, limit = 8} = body
+  if ((query !== undefined && (typeof query !== 'string' || !query.trim() || query.length > 100 || query.includes('\0')))
+    || (before !== undefined && (typeof before !== 'number' || !Number.isSafeInteger(before) || before < 1))
+    || typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 12) throw new Error('背景查询参数无效')
+  return {limit, ...query !== undefined && {query:query.trim()}, ...before !== undefined && {before}}
+}
+
+export interface WorkforceContextPage {
+  messages: {seq: number; author: string; text: string}[]
+  nextBefore?: number
+}
 export interface WorkforceCommand {
+  /** Offered only to compatible nodes and scoped to this run or continuation. */
+  context?: boolean
   inputs?: WorkforceInput[]
   order?: WorkforceOrder
   executionId: string

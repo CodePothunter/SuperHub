@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -324,4 +324,89 @@ it('计划投递拒绝双向传递文件，取消指令不会携带原件', asyn
   expect(commands[0].kind).toBe('stop')
   expect(commands[0]).not.toHaveProperty('inputs')
   expect(hub.current(auth.deviceId,'other')).not.toHaveProperty('inputs')
+})
+
+it('背景查询按本次领取协商。旧节点和计划仍只收原本的指令，确认前和领取前无权读取', async () => {
+  const {deviceId} = await post('join',invite())
+  const auth = {deviceId,key}
+  const {executionId,deliveryId} = command
+  const read = vi.fn(() => ({messages:[]}))
+  const request = {...auth,executionId,deliveryId}
+  await post('context',request,403)
+  hub.confirm(deviceId)
+  hub.bindContext(executionId,deliveryId,read)
+  hub.enqueue(deviceId,{...command,context:true})
+  await post('context',request,409)
+  expect((await post('poll',auth)).commands).toEqual([command])
+  await post('context',request,409)
+  const plan = {...command,executionId:'plan',deliveryId:'plan-1',order:{id:'order',memberId:'alice',permission:'ask' as const,planKey:'plan'}}
+  hub.bindContext(plan.executionId,plan.deliveryId,read)
+  hub.enqueue(deviceId,{...plan,context:true})
+  expect((await post('poll',{...auth,orders:true,context:true})).commands).toEqual([plan])
+  await post('context',{...auth,executionId:plan.executionId,deliveryId:plan.deliveryId},409)
+  expect(read).not.toHaveBeenCalled()
+})
+
+it('背景查询只接受投递编号和受限分页参数，过滤私有字段、凭据、无效绑定和内部异常', async () => {
+  const auth = await pair()
+  const {executionId,deliveryId} = command
+  const request = {...auth,executionId,deliveryId}
+  const stale = hub.bindContext(executionId,deliveryId,() => ({messages:[]}))
+  const message = {seq:7,author:'主人',text:'记录'}
+  const read = vi.fn(() => ({messages:[{...message,hidden:'隐私'}],nextBefore:7}))
+  const release = hub.bindContext(executionId,deliveryId,read)
+  stale()
+  hub.enqueue(auth.deviceId,{...command,context:true})
+  expect((await post('poll',{...auth,context:true})).commands).toEqual([{...command,context:true}])
+  await post('context',{...request,key:randomBytes(32).toString('base64url')},403)
+  await post('context',{...request,deviceId:'other'},403)
+  await post('context',{...request,executionId:'other'},409)
+  await post('context',{...request,deliveryId:'other'},409)
+  for (const invalid of [{query:''},{query:'  '},{query:42},{query:'x'.repeat(101)},{limit:13},{limit:0},{before:0},
+    {before:Number.MAX_SAFE_INTEGER+1},{before:1.5},{limit:'5'},{orderId:'order'},{scope:'other'},{path:'/private'}]) {
+    await post('context',{...request,...invalid},400)
+  }
+  expect(read).not.toHaveBeenCalled()
+  expect(await post('context',request)).toEqual({messages:[message],nextBefore:7})
+  expect(read).toHaveBeenCalledWith({limit:8})
+  await post('context',{...request,query:'  背景  ',before:8,limit:1})
+  expect(read).toHaveBeenLastCalledWith({query:'背景',before:8,limit:1})
+  const stored = readFileSync(join(home,'workforce-hub','hub.db'))
+  for (const value of ['背景',message.text]) expect(stored.includes(value)).toBe(false)
+  release()
+  await post('context',request,409)
+  hub.bindContext(executionId,deliveryId,() => { throw Error('/private/secret') })
+  expect(JSON.stringify(await post('context',request,409))).not.toContain('/private')
+  hub.revoke(auth.deviceId)
+  await post('context',request,403)
+})
+
+it('背景授权在重启后还需要重新绑定，收到终态立即失效，续推重新领取，停止时关闭', async () => {
+  const auth = await pair()
+  const {executionId,deliveryId} = command
+  const request = {...auth,executionId,deliveryId}
+  const read = vi.fn(() => ({messages:[]}))
+  hub.bindContext(executionId,deliveryId,read)
+  hub.enqueue(auth.deviceId,{...command,context:true})
+  await post('poll',{...auth,context:true})
+  await post('event',{...auth,event:{...reply,eventId:'accepted',kind:'accepted'}})
+  await post('context',request)
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  await post('context',request,409)
+  hub.bindContext(executionId,deliveryId,read)
+  await post('context',request)
+  await post('event',{...auth,event:reply})
+  await post('context',request,409)
+  const next = {...request,deliveryId:'next'}
+  hub.bindContext(executionId,next.deliveryId,read)
+  hub.enqueue(auth.deviceId,{...command,kind:'continue',deliveryId:next.deliveryId,context:true})
+  await post('context',next,409)
+  await post('poll',{...auth,context:true})
+  await post('context',request,409)
+  await post('context',next)
+  hub.enqueue(auth.deviceId,{...command,kind:'stop',deliveryId:'stop',context:true})
+  await post('context',next,409)
+  expect((await post('poll',{...auth,context:true})).commands[0]).not.toHaveProperty('context')
+  expect(read).toHaveBeenCalledTimes(3)
 })

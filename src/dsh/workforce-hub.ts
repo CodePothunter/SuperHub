@@ -6,7 +6,8 @@ import { redactSecrets } from '../core/redact.ts'
 import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
 import { json, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
-import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
+import { readContextQuery } from './workforce-protocol.ts'
+import type { WorkforceCheck, WorkforceCommand, WorkforceContextPage, WorkforceContextQuery, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
 const POLL_PAYLOAD_BYTES = 4 * 1024 * 1024 - 1024
@@ -47,6 +48,8 @@ function readEvent(value: unknown): WorkforceEvent {
   }
 }
 
+type ContextReader = (query: WorkforceContextQuery) => WorkforceContextPage
+
 type Listener = (event: WorkforceEvent) => void
 
 /** 一台中心只配对一个工作节点。设备密钥只保存摘要，投递与事件各自有持久回执。 */
@@ -56,12 +59,21 @@ export class WorkforceHub {
   private readonly file: string
   private readonly waits = new Set<() => void>()
   private readonly listeners = new Map<string, Listener>()
+  private readonly contexts = new Map<string, {deliveryId: string; read: ContextReader}>()
   private lastPoll = -Infinity
   private closed = false
   private supportsOrders = false
   private supportsFiles = false
   private gate?: Pick<WorkforceGate, 'check'>
   private readonly checks = new Set<AbortController>()
+
+  bindContext(executionId: string, deliveryId: string, read: ContextReader) {
+    const binding = {deliveryId, read}
+    this.contexts.set(executionId, binding)
+    return () => {
+      if (this.contexts.get(executionId) === binding) this.contexts.delete(executionId)
+    }
+  }
 
   attachGate(gate: Pick<WorkforceGate, 'check'>) {
     this.gate = gate
@@ -100,6 +112,7 @@ export class WorkforceHub {
           code TEXT NOT NULL, expires INTEGER NOT NULL,
           device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS context_grants (delivery TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS deliveries (
           delivery TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
@@ -173,8 +186,10 @@ export class WorkforceHub {
   revoke(deviceId: string) {
     this.transaction(db => {
       if (!id(deviceId) || !db.prepare('DELETE FROM pairing WHERE device=?').run(deviceId).changes) throw conflict('请刷新后核对设备')
+      db.prepare('DELETE FROM context_grants').run()
       db.prepare('UPDATE deliveries SET pending=0, payload=NULL WHERE device=?').run(deviceId)
     })
+    this.contexts.clear()
     this.lastPoll = -Infinity
     this.supportsOrders = false
     this.supportsFiles = false
@@ -214,6 +229,9 @@ export class WorkforceHub {
       if (first && (first.binding !== binding || kind === 'run')) throw conflict('执行位置或首次投递编号已改变')
       if (this.stopping(deviceId, executionId)
         || db.prepare("SELECT 1 FROM events WHERE execution=? AND disposition='stopped'").get(executionId)) throw conflict('已叫停的工作不能再次投递')
+      if (kind === 'stop' || kind === 'continue') {
+        db.prepare('DELETE FROM context_grants WHERE delivery IN (SELECT delivery FROM deliveries WHERE execution=?)').run(executionId)
+      }
       if (kind === 'stop') {
         db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
         db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
@@ -225,7 +243,7 @@ export class WorkforceHub {
     this.wake()
   }
 
-  private queue(deviceId: string, orders: boolean, files: boolean) {
+  private queue(deviceId: string, orders: boolean, files: boolean, context: boolean) {
     const db = this.db!
     // 同一执行的插话不可越过尚未确认的首次投递。停止已在入队时原子覆盖所有未送达的消息。
     // Sort small metadata, not entire base64 documents, then read at most one response worth of rows.
@@ -248,6 +266,7 @@ export class WorkforceHub {
       if (item.kind !== 'stop' && ((item.order && !orders) || (item.inputs?.length && !files))) continue
       budget -= Buffer.byteLength(payload)
       if (budget < 0) break
+      if (!context || item.order?.planKey || (item.kind !== 'run' && item.kind !== 'continue')) delete item.context
       commands.push(item)
       if (commands.length === 32) break
     }
@@ -257,6 +276,8 @@ export class WorkforceHub {
         ON CONFLICT(delivery) DO UPDATE SET capable=1`)
       for (const command of commands) {
         defer.run(now + 3000, command.deliveryId)
+        // Persist the negotiated delivery only. A restart also needs a newly bound, live reader.
+        if (command.context === true) db.prepare('INSERT OR IGNORE INTO context_grants VALUES (?)').run(command.deliveryId)
         if (files && !command.order?.planKey && (command.kind === 'run' || command.kind === 'continue')) grant.run(command.deliveryId)
       }
     })
@@ -297,10 +318,12 @@ export class WorkforceHub {
       // 1 表示等待送达，2 表示只等待对账。两者都要在结束前处理掉。
       const steer = delivery.kind === 'steer'
       const terminal = (delivery.kind === 'run' || delivery.kind === 'continue') && (kind === 'finished' || kind === 'rejected')
+      if (terminal) db.prepare('DELETE FROM context_grants WHERE delivery=?').run(deliveryId)
       // Once the node acknowledges receipt it owns the bytes. Keep only execution metadata for reattachment.
       db.prepare("UPDATE deliveries SET pending=?,payload=json_remove(payload,'$.inputs') WHERE delivery=? AND pending<>0")
         .run(steer && kind === 'unknown' ? 2 : 0, deliveryId)
       if (kind === 'stopped') {
+        db.prepare('DELETE FROM context_grants WHERE delivery IN (SELECT delivery FROM deliveries WHERE execution=?)').run(executionId)
         db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
         db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
       }
@@ -365,7 +388,7 @@ export class WorkforceHub {
   }
 
   readonly route: Route = async ({path, method, body, via}, res) => {
-    if (!['/workforce/join','/workforce/poll','/workforce/event','/workforce/check'].includes(path)) return false
+    if (!['/workforce/join','/workforce/poll','/workforce/event','/workforce/check','/workforce/context'].includes(path)) return false
     const deny = () => { json(res, 403, {error:'工作节点凭据或邀请码无效'}); return true }
     const closing = () => { json(res, 503, {error:'中心正在关闭'}); return true }
     if (this.closed) return closing()
@@ -381,6 +404,28 @@ export class WorkforceHub {
     const authenticate = () => this.db?.prepare('SELECT confirmed FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))
     let pairing = authenticate()
     if (!pairing) return deny()
+    if (path === '/workforce/context') {
+      if (!pairing.confirmed) return deny()
+      const {executionId, deliveryId} = body
+      if (!id(executionId) || !id(deliveryId)) throw new Error('缺少背景查询的执行或投递编号')
+      if (Object.keys(body).some(key => !['deviceId','key','executionId','deliveryId','query','before','limit'].includes(key))) throw new Error('背景查询参数无效')
+      const query = readContextQuery(body)
+      const binding = this.contexts.get(executionId)
+      const current = this.current(deviceId, executionId)
+      const expired = () => conflict('当前回合无法读取群背景')
+      if (!binding || binding.deliveryId !== deliveryId || current?.deliveryId !== deliveryId ||
+          current.context !== true || current.order?.planKey || this.stopping(deviceId,executionId) ||
+          !this.db!.prepare('SELECT 1 FROM context_grants WHERE delivery=?').get(deliveryId)) throw expired()
+      // Whitelist response fields and never forward reader exceptions, which may contain local paths.
+      let page: WorkforceContextPage
+      try {
+        const {messages, nextBefore} = binding.read(query)
+        page = {messages:messages.slice(0, query.limit).map(({seq, author, text}) => ({seq, author, text:text.slice(0, 1500)})),
+          ...nextBefore !== undefined && {nextBefore}}
+      } catch { throw expired() }
+      json(res, 200, page)
+      return true
+    }
     if (path === '/workforce/check') {
       if (!pairing.confirmed) return deny()
       const input = body.check as WorkforceCheck | undefined
@@ -422,7 +467,7 @@ export class WorkforceHub {
     this.supportsFiles = files
     this.supportsOrders = orders
     this.lastPoll = Date.now()
-    let result = this.queue(deviceId, orders, files)
+    let result = this.queue(deviceId, orders, files, body.context === true)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {
         const resume = () => {
@@ -439,7 +484,7 @@ export class WorkforceHub {
       if (this.closed) return closing()
       pairing = authenticate()
       if (!pairing) return deny()
-      result = this.queue(deviceId, orders, files)
+      result = this.queue(deviceId, orders, files, body.context === true)
     }
     json(res, 200, {confirmed: !!pairing.confirmed, ...files && {files:true}, commands:result.commands})
     return true
@@ -450,6 +495,7 @@ export class WorkforceHub {
     this.cancelChecks()
     this.wake()
     this.listeners.clear()
+    this.contexts.clear()
     this.db?.close()
     this.db = undefined
   }

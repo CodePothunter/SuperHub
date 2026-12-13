@@ -18,6 +18,7 @@ import type { StaffContext, StaffMember } from '../core/workspace-staff.ts'
 import type { MemoryReader, MemoryRef, PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
+import type { WorkforceContextPage, WorkforceContextQuery } from './workforce-protocol.ts'
 import type { GroupRemoteDelivery } from './workspace-group-ledger.ts'
 import type { ModelSelection } from './ports.ts'
 import { teammateSelection, type ModelDefaults } from './staff-models.ts'
@@ -86,6 +87,8 @@ export const groupCallKey = (group: GroupIdentity, callId: string) =>
 
 /** 一场群在运行器眼里的样子。 */
 export interface GroupContext extends GroupIdentity {
+  /** Center-only reader for the active remote call. Never serialize this service into a command. */
+  readContext?: (query: WorkforceContextQuery) => WorkforceContextPage
   canStart?: () => boolean
   workspaceName: string
   title: string

@@ -346,7 +346,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     kind: 'prefix', path: API_PREFIX,
     handler: async (req, res) => {
       // Only these machine endpoints use the node credential. Never expose owner routes here.
-      if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event|check)$/.test(req.url ?? '')) {
+      if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/.test(req.url ?? '')) {
         if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
         await serveApi(req, res, 'dsh', [workforce.route], false)
         return

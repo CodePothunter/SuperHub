@@ -62,7 +62,7 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'|'archiveRemoteFiles'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'|'archiveRemoteFiles'|'trace'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
@@ -1229,6 +1229,7 @@ describe('工单分工的真实成员回合', () => {
     expect(t.engine.replayPlan(t.event)).toBe('dispatched')
     const {call} = remote.last('res')
     expect(call).toMatchObject({callId:claimed,workOrderId:'order',planKey:t.event.key,member:{location}})
+    expect(call.group.readContext).toBeUndefined()
     expect(call.prompt).toContain('核对价格，仅供团队讨论')
     expect(call.prompt).toContain(t.event.note)
     expect(call.prompt + call.identity).not.toMatch(/群聊私事|其他工单资料|私人经验|任务草稿|不进入计划.md/)
@@ -1490,6 +1491,81 @@ describe('工作节点的群聊回合', () => {
   }
 
   const material = (id:string): ChatInputAttachment => ({id,name:id + '.md',kind:'file',bytes:20})
+  it('按需翻阅旧发言，按可见正文查关键词，不前移已读游标，回合结束即失效', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster,remote})
+    await t.engine.start()
+    const old = t.engine.note({speaker:'owner',text:'首批 Edge 采用蓝色',inputAttachments:[material('private-handle')]})
+    const second = t.engine.note({speaker:'liaison',text:'次批 EDGE 只走灰度',quote:{label:'主人原话',text:'私聊不回传'}})
+    const third = t.engine.note({speaker:'owner',text:'前'.repeat(2500)+'最新 edge 版本'})
+    for (let n=0;n<22;n++) t.engine.note({speaker:'owner',text:'无关记录'+n})
+    t.engine.ownerSay('@研究员 查一下原来的颜色')
+    const {call,sink} = remote.last('res')
+    expect(call.prompt).not.toContain('首批 Edge')
+    const read = call.group.readContext!
+    const seen = t.engine.ledger.seen('res')
+    const page = read({query:'edge',limit:2})
+    expect(page.messages.map(row=>row.seq)).toEqual([second.seq,third.seq])
+    expect(page.messages[1]!.text).toContain('最新 edge')
+    expect(page.messages[1]!.text.length).toBeLessThanOrEqual(1500)
+    expect(page.nextBefore).toBe(second.seq)
+    expect(JSON.stringify(page)).not.toContain('私聊')
+    expect(read({query:'Edge',before:page.nextBefore})).toEqual({messages:[{seq:old.seq,author:old.author,text:old.text}]})
+    expect(read({}).messages).toHaveLength(8)
+    expect(t.engine.ledger.seen('res')).toBe(seen)
+    sink.finished(call.callId,{status:'completed',text:'首批采用蓝色。',toolCalls:1})
+    expect(()=>read({})).toThrow()
+  })
+
+  it('背景只读当前对话版本和本单，不回传代写、事件、计划、失效经验和个人记忆', async () => {
+    const remote = new NodeRunner()
+    const prefix = [{seq:1,at:'',workOrderId:'o',speakerId:'owner',kind:'message' as const,author:'我',mentions:[],text:'边界：旧版本'}]
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,orders:true}],remote,
+      handoff:{trace:{id:'current',prefix,nextSeq:seq=>seq}}})
+    await t.engine.start()
+    const message = {kind:'message' as const,author:'我',speakerId:'owner',workOrderId:'o'}
+    const accepted = t.engine.ledger.say({...message,text:'边界：本单',requestId:'private-id'})
+    t.engine.ledger.say({...message,text:'边界：代写',ref:'handoff'})
+    t.engine.ledger.say({...message,text:'边界：事件',kind:'event'})
+    t.engine.ledger.say({...message,text:'边界：进度',kind:'progress'})
+    t.engine.ledger.say({...message,text:'边界：计划',speakerId:'res',planKey:'p',memberCompleted:true,memberCallId:'prior',planUsage:{tools:0}})
+    t.engine.ledger.say({...message,text:'边界：私事',memoryRefs:[{factId:'f-1',revision:1}]})
+    t.engine.ledger.say({...message,text:'边界：经验',speakerId:'res',experienceRefs:[{id:'old',version:1}]})
+    t.engine.note({speaker:'owner',text:'边界：另一工单',workOrderId:'other'})
+    t.engine.note({speaker:'owner',text:'边界：讨论'})
+    t.engine.ownerSay('@研究员 找一下',{workOrderId:'o'})
+    const read = remote.last('res').call.group.readContext!
+    expect(read({query:'边界'})).toEqual({messages:[{seq:accepted.seq,author:'我',text:'边界：本单'}]})
+    t.setRoster([ROSTER[0]!])
+    expect(()=>read({})).toThrow()
+  })
+
+  it('按需读到的远期记忆版本随回合持久化，重启后继续核权，撤权后拒绝读取', async () => {
+    const allowed = new Set(['res'])
+    const fake = fakeMemory(allowed)
+    fake.memory.prepareTurn = async context => ({turnId:context.turnId,reader:context.reader,epoch:1,facts:[],refs:[],text:'',outcome:'not-needed'})
+    const remote = new NodeRunner()
+    const t = setup({roster,remote,memory:fake.memory})
+    await t.engine.start()
+    t.engine.note({speaker:'liaison',text:'可见的旧背景',memoryRefs:fake.refs})
+    for (let i=0;i<25;i++) t.engine.note({speaker:'owner',text:'过渡'+i})
+    t.engine.ownerSay('@研究员 回顾以前的材料')
+    await flush()
+    const {call} = remote.last('res')
+    expect(call.group.sessions.live(call.callId)?.memory).toEqual([])
+    expect(call.group.readContext!({query:'旧背景'}).messages).toHaveLength(1)
+    expect(call.group.sessions.live(call.callId)?.memory).toEqual(fake.refs)
+    t.engine.dispose()
+    expect(()=>call.group.readContext!({})).toThrow()
+    remote.alive.add(call.callId)
+    const resumed = setup({dir:t.dir,roster,remote,memory:fake.memory})
+    await resumed.engine.start()
+    const read = remote.reattached[0]!.group.readContext!
+    expect(read({query:'旧背景'}).messages).toHaveLength(1)
+    allowed.clear()
+    expect(()=>read({})).toThrow()
+  })
+
   it('无附件能力的旧节点明确拒绝新附件，随后纯文字仍可派发', async () => {
     const remote = new NodeRunner()
     const t = setup({roster,remote})
@@ -1586,6 +1662,7 @@ describe('工作节点的群聊回合', () => {
     expect(call.group.canStart?.()).toBe(true)
     generation++
     expect(call.group.canStart?.()).toBe(false)
+    expect(()=>call.group.readContext!({})).toThrow()
     t.engine.dispose()
     remote.alive.add(call.callId)
     const resumed = setup({dir:t.dir, roster:ROSTER, remote, handoff})

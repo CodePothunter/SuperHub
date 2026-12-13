@@ -5,10 +5,11 @@ import type { WorkforceCommand, WorkforceEvent, WorkforceInput } from './workfor
 import { groupCallKey, MemberInputError, type GroupIdentity, type MemberCall, type MemberCallSink,
   type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
-type Broker = Pick<WorkforceHub, 'enqueue' | 'subscribe' | 'ack' | 'current' | 'stopping' | 'status'>
+type Broker = Pick<WorkforceHub, 'enqueue' | 'subscribe' | 'ack' | 'current' | 'stopping' | 'status' | 'bindContext'>
 interface Binding {
   call: MemberReattach
   closeGate?: () => void
+  closeContext?: () => void
   callId: string
   memberId: string
   deviceId: string
@@ -57,6 +58,38 @@ export class WorkforceRunner implements MemberRunner {
     return inputs
   }
 
+  private sameOrder(binding: Binding) {
+    const expected = binding.command.order
+    if (!expected) return !binding.call.workOrderId
+    try {
+      const current = this.gate?.snapshot(binding.call)
+      return !!current && current.id === expected.id && current.memberId === expected.memberId &&
+        current.generation === expected.generation && current.revision === expected.revision &&
+        current.permission === expected.permission && current.planKey === expected.planKey
+    } catch { return false }
+  }
+
+  /** Unlike a prompt, history is authorized again on each lookup, including after reattachment. */
+  private bindContext(binding: Binding) {
+    const {call, command} = binding
+    const {group, member} = call
+    const read = group.readContext
+    if (!command.context || !read || binding.stopping || call.planKey || command.order?.planKey) return
+    const {executionId, deliveryId} = command
+    const unbind = this.hub.bindContext(executionId, deliveryId, query => {
+      if (this.bindings.get(executionId) !== binding || binding.command !== command || !binding.closeContext ||
+          binding.stopping || binding.controller.signal.aborted || groupCallKey(group, call.callId) !== executionId ||
+          member.id !== binding.memberId || member.location?.deviceId !== binding.deviceId ||
+          member.location.directory !== command.directory || group.canStart?.() === false || !this.sameOrder(binding))
+        throw new MemberInputError('工作节点背景读取授权已变化')
+      return read(query)
+    })
+    binding.closeContext = () => {
+      binding.closeContext = undefined
+      unbind()
+    }
+  }
+
   private bind(call: MemberReattach, sink: MemberCallSink, command: WorkforceCommand, deviceId: string) {
     const { executionId } = command
     this.release(executionId)
@@ -67,6 +100,8 @@ export class WorkforceRunner implements MemberRunner {
     }
     if (command.order && !binding.stopping) binding.closeGate = this.gate?.bind(call, binding.command, sink)
     this.bindings.set(executionId, binding)
+    // Legacy recovery without a recorded delivery can settle, but cannot grant history access.
+    if (call.deliveryId === command.deliveryId) this.bindContext(binding)
     binding.unsubscribe = this.hub.subscribe(deviceId, executionId, event => {
       // Replayed terminal events can synchronously start the next delivery. Keep the
       // binding until the engine has restored its scheduler and persisted that decision.
@@ -95,6 +130,7 @@ export class WorkforceRunner implements MemberRunner {
     const binding = this.bindings.get(id)
     binding?.controller.abort()
     binding?.unsubscribe()
+    binding?.closeContext?.()
     binding?.closeGate?.()
     this.bindings.delete(id)
     if (!this.bindings.size) {
@@ -135,6 +171,7 @@ export class WorkforceRunner implements MemberRunner {
       case 'finished':
       case 'stopped':
         // Stop/rejection before native admission must not mark the prompt as read.
+        binding.closeContext?.()
         const admission = binding.admission
         sink.finished(callId, {
           status: kind === 'stopped' ? 'cancelled' : kind === 'rejected' ? 'failed' : event.status ?? 'completed',
@@ -178,6 +215,7 @@ export class WorkforceRunner implements MemberRunner {
         throw new MemberInputError('节点离线或版本不支持工单')
     }
     const command: WorkforceCommand = {
+      ...group.readContext && !call.planKey && {context:true},
       ...inputs && {inputs}, executionId, deliveryId, kind: 'run', directory: location.directory, sessionKey: executionId,
       ...call.workOrderId && {order:this.gate!.snapshot(call)},
       identity: call.identity, text: call.prompt, ...member.model && { model: member.model },
@@ -205,7 +243,9 @@ export class WorkforceRunner implements MemberRunner {
   async continue(callId: string, text: string, group: GroupIdentity, deliveryId?: string): Promise<void> {
     const binding = this.bindings.get(groupCallKey(group, callId))
     if (!binding || binding.stopping || binding.command.order?.planKey || !deliveryId) throw new Error('工作节点回合无法续推')
+    binding.closeContext?.()
     const command: WorkforceCommand = { ...binding.command, kind: 'continue', text, deliveryId }
+    if (!binding.call.group.readContext) delete command.context
     if (command.order) {
       binding.closeGate?.()
       binding.closeGate = this.gate!.bind({...binding.call, deliveryId}, command, binding.sink)
@@ -213,6 +253,7 @@ export class WorkforceRunner implements MemberRunner {
     try { this.hub.enqueue(binding.deviceId, command) }
     catch (error) { binding.closeGate?.(); throw error }
     binding.command = command
+    this.bindContext(binding)
     binding.admission = Promise.withResolvers<void>()
     return binding.admission.promise
   }
@@ -230,18 +271,10 @@ export class WorkforceRunner implements MemberRunner {
     if (this.bindings.get(executionId) !== binding || binding.stopping || binding.call.group.canStart?.() === false)
       throw new MemberInputError('工作节点回合已结束或正在停止')
     // An order may have been withdrawn or narrowed while the storage stream was open.
-    if (inputs && binding.command.order) {
-      const expected = binding.command.order
-      let current: WorkforceCommand['order']
-      try { current = this.gate?.snapshot(binding.call) }
-      catch { throw new MemberInputError('工单权限已变化，请重新核对材料') }
-      if (!current || current.id !== expected.id || current.memberId !== expected.memberId || current.generation !== expected.generation ||
-          current.revision !== expected.revision || current.permission !== expected.permission) {
-        throw new MemberInputError('工单权限已变化，请重新核对材料')
-      }
-    }
+    if (inputs && !this.sameOrder(binding)) throw new MemberInputError('工单权限已变化，请重新核对材料')
     try {
-      this.hub.enqueue(binding.deviceId, { ...binding.command, ...inputs && {inputs}, kind: 'steer', text: words.text, deliveryId: executionId + ':' + words.id })
+      const {context: _context, ...command} = binding.command
+      this.hub.enqueue(binding.deviceId, { ...command, ...inputs && {inputs}, kind: 'steer', text: words.text, deliveryId: executionId + ':' + words.id })
       for (const input of inputs ?? []) binding.sentInputs.add(input.id)
     } catch {
       throw new MemberInputError('工作节点无法接收补充要求')
@@ -262,10 +295,12 @@ export class WorkforceRunner implements MemberRunner {
     if (!binding) return
     binding.controller.abort()
     binding.stopping = true
+    binding.closeContext?.()
     binding.closeGate?.()
     binding.closeGate = undefined
     try {
-      this.hub.enqueue(binding.deviceId, { ...binding.command, kind: 'stop', deliveryId: executionId + ':stop', text: '' })
+      const {context: _context, ...command} = binding.command
+      this.hub.enqueue(binding.deviceId, { ...command, kind: 'stop', deliveryId: executionId + ':stop', text: '' })
     } catch {
       // A revoked device can no longer acknowledge a stop. Never infer success.
       binding.sink.remoteState?.(callId, 'stopping')
