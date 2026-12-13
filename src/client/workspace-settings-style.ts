@@ -127,6 +127,7 @@ export const SETTINGS_STYLE = `
 .wv2 .v2-settings-status[data-tone=ok] { background:var(--connector-mint-back); color:var(--connector-mint); }
 .wv2 .v2-settings-status[data-tone=warn] { background:var(--connector-amber-back); color:var(--v-amber); }
 .wv2 .v2-device { display:grid; grid-template-columns:minmax(0,1fr); gap:11px; min-width:0; font-size:14px; }
+.wv2 .v2-device>.v2-device { border-top:1px solid var(--v-line); padding-top:12px; overflow-wrap:anywhere; }
 .wv2 .v2-device>.v2-link { justify-self:start; }
 .wv2 .v2-node-facts { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 14px;
   margin:0; padding:10px 12px; background:var(--v-tint); border-radius:9px; font-size:13px; }

@@ -639,7 +639,7 @@ function SettingsKeys() {
 function WorkforceCard() {
   const [open,setOpen] = useState(false)
   return <div className="v2-settings-card">
-    <CardHeading icon="link" title="工作节点" description="连接你自己的另一台电脑，让专属幕僚在那里的项目目录工作。"/>
+    <CardHeading icon="link" title="工作节点" description="连接你自己的电脑，在各工作区为幕僚选择设备和项目目录。"/>
     <details className="v2-settings-rule" onToggle={e=>setOpen(e.currentTarget.open)}>
       <summary>管理工作节点</summary>
       {open && <WorkforceCenter/>}

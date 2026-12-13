@@ -1,4 +1,4 @@
-/** Two isolated packaged DSH hosts behind a loopback TLS proxy. No live model or external service. */
+/** Isolated packaged DSH hosts behind a loopback TLS proxy. No live model or external service. */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -211,8 +211,62 @@ try {
   assert.deepEqual(contextResponses,[200])
   assert.equal(answer.text,'背景核对 '+expectedLot)
   console.log('PASS 通过原生工具查到窗口外的历史编号，未返回其他群同名记录')
-  await manage({action:'revoke',deviceId})
-  await until(async () => !(await local()).node,'撤销凭据')
+  const peer = await acceptanceHost({probe:'workforce-probe.mjs',
+    extraEnv:{WORKFORCE_FIXTURE_NODE:'2',NODE_EXTRA_CA_CERTS:cert}})
+  try {
+    writeFileSync(peer.settingsFile,'{}')
+    await peer.start()
+    const invitation = await manage({action:'invite',url})
+    await peer.api(path,{action:'join',invite:invitation.invite,name:'第二台工作电脑'})
+    const pending = await until(async () => (await manage()).pending,'第二台设备申请')
+    assert.notEqual(pending.deviceId,deviceId)
+    await manage({action:'confirm',deviceId:pending.deviceId})
+    await until(async () => {
+      const rows = (await manage()).managed
+      return rows?.length === 2 && rows.every(row => row.device.online)
+    },'两台设备同时在线')
+    const global = (await api('/v2/staff')).members.find(row => !row.homeWorkspaceId && (!row.executor || row.executor === 'dsh'))
+    assert.ok(global)
+    const locations = []
+    for (const [index,id,base] of [[1,deviceId,node.work],[2,pending.deviceId,peer.work]]) {
+      const name = '分区'+index
+      const {workspace} = await api('/v2/workspaces',{name,goal:'核对独立位置'})
+      const prefix = '/v2/workspaces/'+workspace.id
+      const staff = prefix+'/staff'
+      const location = {deviceId:id,directory:join(base,'project-'+index)}
+      mkdirSync(location.directory)
+      await api(staff,{action:'join',staffId:global.id,duty:'核对设备'})
+      await api(staff,{action:'edit',staffScope:'workspace',staffId:global.id,location})
+      locations.push({name,prefix,staff,location})
+    }
+    const route = async index => {
+      const {prefix,staff,location} = locations[index-1]
+      const view = await api(staff)
+      assert.deepEqual(view.members.find(row => row.id === global.id).location,location)
+      assert.ok(!JSON.stringify(view).includes(locations[2-index].location.directory))
+      const {session} = await api(prefix+'/sessions',{title:'跨区点名'})
+      const thread = prefix+'/sessions/'+session.id
+      await api(thread+'/messages',{text:'@'+global.name+' WF-ROUTE 请报告所在节点'})
+      const answer = await until(async () => (await api(thread)).messages.find(row =>
+        row.author === global.name && row.text.startsWith('节点回报 ')), '按成员关系派发给节点 '+index)
+      assert.equal(answer.text,'节点回报 '+index)
+    }
+    await Promise.all([route(1),route(2)])
+    const management = await manage()
+    for (const {name,location} of locations) {
+      const entry = management.managed.find(row => row.device.deviceId === location.deviceId)
+      assert.ok(entry.assignments.some(row => row.workspace === name && row.member === global.name))
+      assert.ok(!JSON.stringify(management).includes(location.directory))
+      assert.ok(!JSON.stringify(await api('/v2/staff')).includes(location.directory))
+    }
+    await manage({action:'revoke',deviceId})
+    await until(async () => !(await local()).node,'撤销首台凭据')
+    assert.equal((await manage()).device.deviceId,pending.deviceId)
+    await route(2)
+    await manage({action:'revoke',deviceId:pending.deviceId})
+    await until(async () => !(await peer.api(path)).node,'撤销第二台凭据')
+    console.log('PASS 三宿主并发点名、全局幕僚按工作区选址、独立撤销后继续派工')
+  } finally { await peer.dispose() }
   console.log('PASS 双宿主 HTTPS 配对、点名、节点读文件与命令、插话、文字回群、中心重启对账、停止和撤销')
 } finally {
   server.closeAllConnections()

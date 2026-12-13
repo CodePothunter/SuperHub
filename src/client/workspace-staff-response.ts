@@ -1,6 +1,7 @@
+import {isDeviceList, isWorkforceDevice} from './workforce-devices.ts'
 import {assessments} from '../core/workspace-experience-observation.ts'
 import { isSpeakerPortrait } from '../core/workspace-avatars.ts'
-import { isStaffMemberExecutor, type StaffImpact, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, type StaffImpact, type StaffView } from '../core/workspace-staff.ts'
 import type { ExperienceMemory } from '../core/workspace-experience.ts'
 import type { Scoped } from './superhub-api.ts'
 
@@ -58,10 +59,7 @@ const experience = (v:unknown): v is ExperienceMemory => row(v) && experienceFie
 
 const sharedExperience = (v:unknown): v is ExperienceMemory => experience(v) && v.audience === 'shared' && v.staffId === undefined
 
-/** No capability advertisement means this node only accepts discussion. */
-export function canTakeOrder(member: Pick<StaffMemberView,'location'|'online'|'orders'>) {
-  return !member.location || member.online === true && member.orders === true
-}
+export { acceptsStaffOrder as canTakeOrder } from '../core/workspace-staff.ts'
 
 export function staffPath(workspaceId?:string, sharedOnly = false) {
   const path = workspaceId ? '/v2/workspaces/' + encodeURIComponent(workspaceId) + '/staff' : '/v2/staff'
@@ -72,11 +70,10 @@ export function isStaffView(v:unknown,resource:string): v is StaffView {
   const workspaceId = typeof v.workspaceId === 'string' ? v.workspaceId : undefined
   const sharedOnly = resource === staffPath(workspaceId,true)
   return (sharedOnly || resource === staffPath(workspaceId))
-    && (v.device === undefined || row(v.device) && fields(v.device,'deviceId','name') && typeof v.device.online === 'boolean'
-      && (v.device.orders === undefined || typeof v.device.orders === 'boolean')
-      && (v.device.files === undefined || typeof v.device.files === 'boolean'))
+    && (v.device === undefined || isWorkforceDevice(v.device)) && (v.devices === undefined || isDeviceList(v.devices))
     && items(v.members,x=>row(x) && fields(x,'id','name','brief') && optional(x.homeWorkspaceId)
       && (x.location === undefined || fields(x.location,'deviceId','directory'))
+      && (x.coding === undefined || typeof x.coding === 'boolean')
       && (x.orders === undefined || typeof x.orders === 'boolean')
       && (x.files === undefined || typeof x.files === 'boolean')
       && optional(x.deviceName) && (x.online === undefined || typeof x.online === 'boolean')

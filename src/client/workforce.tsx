@@ -1,4 +1,5 @@
 import { useContext, useEffect, useRef, useState } from 'react'
+import { deviceLabel, isDeviceList, isWorkforceDevice } from './workforce-devices.ts'
 import { WORKFORCE_FILE_NOTE } from './workforce-files.ts'
 import type { WorkforceStatus } from '../dsh/workforce-protocol.ts'
 import { scopedResource, V2Client } from './workspace-v2-api.ts'
@@ -17,21 +18,25 @@ export function isNodeStatus(v: unknown): v is NonNullable<WorkforceStatus['node
     && (v.centerHost === undefined || typeof v.centerHost === 'string' && /^[a-z0-9.:[\]_-]+$/i.test(v.centerHost))
 }
 
-export function isWorkforceStatus(v: unknown): v is WorkforceStatus {
-  if (!object(v)) return false
-  const {device,pending,node,details,invitation,invite,assignments} = v
-  if ([device,pending,node,invitation ?? invite].filter(item => item !== undefined).length > 1) return false
-  return (device === undefined || object(device) && named(device) && typeof device.online === 'boolean'
-    && (device.orders === undefined || typeof device.orders === 'boolean')
-    && (device.files === undefined || typeof device.files === 'boolean'))
-    && (pending === undefined || named(pending)) && (node === undefined || isNodeStatus(node))
-    && (invite === undefined || typeof invite === 'string' && !!invite)
-    && (invitation === undefined || object(invitation) && typeof invitation.id === 'string' && !!invitation.id && timestamp(invitation.expiresAt))
+function validManagement({device,details,assignments}: Record<string,unknown>) {
+  return (device === undefined || isWorkforceDevice(device))
     && (assignments === undefined || device !== undefined && Array.isArray(assignments) && assignments.every(row =>
       object(row) && typeof row.workspace === 'string' && !!row.workspace && typeof row.member === 'string' && !!row.member))
     && (details === undefined || device !== undefined && object(details) && count(details.pending) && count(details.stopping)
       && typeof details.context === 'boolean' && (details.pairedAt === undefined || timestamp(details.pairedAt))
       && (details.lastSeenAt === undefined || timestamp(details.lastSeenAt)))
+}
+
+export function isWorkforceStatus(v: unknown): v is WorkforceStatus {
+  if (!object(v) || !validManagement(v)) return false
+  const {device,devices,managed,pending,node,invitation,invite} = v
+  if (node !== undefined) return isNodeStatus(node) && [device,devices,managed,pending,invitation,invite].every(item=>item === undefined)
+  if (devices !== undefined && !isDeviceList(devices)) return false
+  if (managed !== undefined && (!Array.isArray(managed) || !managed.every(row=>object(row) && validManagement(row))
+    || !isDeviceList(managed.map(row=>row.device)))) return false
+  if (pending !== undefined) return named(pending) && invitation === undefined && invite === undefined
+  return (invite === undefined || typeof invite === 'string' && !!invite)
+    && (invitation === undefined || object(invitation) && typeof invitation.id === 'string' && !!invitation.id && timestamp(invitation.expiresAt))
 }
 
 type Command = {action:'invite';url:string} | {action:'join';invite:string;name:string}
@@ -140,7 +145,7 @@ export function PairedDevice({device,details,assignments,busy,send}: Controls & 
       {details.pairedAt !== undefined && <><dt>确认接入</dt><dd>{dateText(details.pairedAt)}</dd></>}
       <dt>最近联系</dt><dd>{details.lastSeenAt === undefined ? '等待节点连接' : dateText(details.lastSeenAt)}</dd>
       <dt>待确认</dt><dd>{details.pending} 次投递 · {details.stopping} 次停止</dd>
-      {online && <><dt>可用功能</dt><dd>{['群聊',device.orders && '工单',device.files && '附件',details.context && '背景查询'].filter(Boolean).join(' · ')}</dd></>}
+      {online && <><dt>可用功能</dt><dd>{['群聊',device.orders && '工单',device.files && '附件',details.context && '背景查询',device.coding && 'Codex / Claude Code 协议'].filter(Boolean).join(' · ')}</dd></>}
     </dl>}
     {!online && <p>请在节点电脑检查网络和 DSH 是否运行。重连后会自动核对进度，请勿重复派工。</p>}
     {!!details?.stopping && <p>尚未确认停止。需要立即叫停时，请在节点电脑上选择“停止本机任务”。</p>}
@@ -158,7 +163,7 @@ export function PairedDevice({device,details,assignments,busy,send}: Controls & 
       <ul className="v2-node-members">
         {assignments.map(({workspace,member},index)=><li key={index}><strong>{member}</strong> · {workspace}</li>)}
       </ul>
-    </details> : <small>{assignments && '尚未分配幕僚。'}在工作区的专属幕僚执行设置里选择这台设备和项目目录。</small>}
+    </details> : <small>{assignments && '尚未分配幕僚。'}在工作区的幕僚详情里选择这台设备和项目目录。</small>}
     {remove ? <div className="v2-settings-field" role="group" aria-label="移除工作节点">
       <p>移除「{name}」将立即撤销连接凭据，未回传的结果可能丢失。离线任务仍可能在运行，请先在节点上核对。</p>
       <div className="v2-actions">
@@ -167,6 +172,21 @@ export function PairedDevice({device,details,assignments,busy,send}: Controls & 
       </div>
     </div> : <button className="v2-link" type="button" disabled={busy} onClick={()=>setRemove(true)}>移除设备并撤销凭据</button>}
   </>
+}
+
+export function DeviceList({status,busy,send}:Controls & {status:WorkforceStatus}) {
+  const rows = status.managed ?? (status.devices ?? (status.device ? [status.device] : [])).map(device=>({
+    device, details:device.deviceId === status.device?.deviceId ? status.details : undefined,
+    assignments:device.deviceId === status.device?.deviceId ? status.assignments : undefined,
+  }))
+  const devices = rows.map(row=>row.device)
+  return <>{rows.map(({device,details,assignments})=>{
+    const label = deviceLabel(device,devices)
+    return <section className="v2-device" key={device.deviceId} aria-label={label}>
+      {label !== device.name && <small>{label}</small>}
+      <PairedDevice device={device} details={details} assignments={assignments} busy={busy} send={send}/>
+    </section>
+  })}</>
 }
 
 /** Only mounted while the owner has opened the device controls. */
@@ -182,7 +202,7 @@ function Center({scope}: {scope:string}) {
   const generation = useRef(0)
   const {busy, error, send, pending, clearError} = useCommand(result => {
     generation.current++
-    setStatus(result)
+    setStatus(previous => reconcileInvitation(previous,result,Date.now()))
     setReadError('')
   },scope)
   useEffect(() => {
@@ -226,8 +246,8 @@ function Center({scope}: {scope:string}) {
         clearError(); generation.current++; setReload(n=>n+1)
       }}>刷新状态</button>
     </div>
-    {status?.device ? <PairedDevice key={status.device.deviceId} device={status.device} details={status.details}
-      assignments={status.assignments} send={send} busy={busy || !!readError}/> : awaiting ? <>
+    {status && <DeviceList status={status} send={send} busy={busy || !!readError}/>}
+    {awaiting ? <>
       <p role="status"><strong>{awaiting.name}</strong> · 等待确认</p>
       <p>请核对设备名称。确认后，这台设备可以接收任务、群聊上下文和获准使用的附件。</p>
       <div className="v2-actions">
@@ -236,7 +256,10 @@ function Center({scope}: {scope:string}) {
         <button type="button" className="v2-link" disabled={busy || !!readError}
           onClick={() => void send({action:'reject',deviceId:awaiting.deviceId})}>拒绝接入</button>
       </div>
-    </> : status ? <Invitation status={readError ? {...status,invite:undefined} : status} busy={busy || !!readError} send={send}/>
+    </> : status ? <section className="v2-device" aria-label="邀请工作节点">
+      {status.device && <strong>接入另一台设备</strong>}
+      <Invitation status={readError ? {...status,invite:undefined} : status} busy={busy || !!readError} send={send}/>
+    </section>
       : !readError && <p role="status">正在读取工作节点…</p>}
     {(error || readError) && <p role="alert">{error || readError}</p>}
   </div>

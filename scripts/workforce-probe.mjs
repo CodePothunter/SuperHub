@@ -31,6 +31,10 @@ export function apply(ctx) {
   const requested = new Set()
   ctx.on('llm/stream', request => (async function* () {
     const text = JSON.stringify(request.messages)
+    if (process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-ROUTE')) {
+      yield* respond('节点回报 '+process.env.WORKFORCE_FIXTURE_NODE)
+      return
+    }
     if (!process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-SEED')) {
       yield* respond('已记下。')
       return
