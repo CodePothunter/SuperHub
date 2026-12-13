@@ -219,7 +219,7 @@ async function verifyStaff() {
   assert.ok(deliveries.some(row=>row.workspaceId===source && row.executorId==='liaison' &&
     row.entries.some(entry=>entry.id===common.id && entry.version===common.version)))
   assert.ok(!deliveries.some(row=>row.workspaceId===target && row.entries.some(entry=>entry.id===common.id)))
-  const ask = '核对本轮获准的访谈方法和独立经验'
+  const ask = '核对本轮获准的访谈方法和独立经验：访谈结束后如何处理原始录音和复述约定？'
   async function assign(id) {
     const {order} = await api(workspace(id)+'/orders',{staffId,title:ask,promise:'核对当前可用记录'})
     assert.equal(order.staffId,staffId)
