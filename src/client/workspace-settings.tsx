@@ -3,6 +3,7 @@ import {defaultReminders,digestChoices,validReminders,type ReminderPolicy} from 
 import { api, ApiError, type SettingsView } from './api.ts'
 import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, MODEL_TIER_LABEL, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
+import { WorkforceCenter } from './workforce.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { ConnectorDrawer, ConnectorKeyPanel } from './workspace-connector-keys.tsx'
@@ -252,6 +253,7 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
           {page && <TeamForm key={draftRevision.team}
             settings={page} save={save} state={draftState('team')}/>}
           <StaffCard staff={admin?.staff} open={openStaff}/>
+          {admin && section === 'team' && <WorkforceCard/>}
         </div>
       </div>
       <div hidden={section !== 'memory'}>
@@ -632,4 +634,15 @@ function SettingsKeys() {
   const authority = useV2Write(isConnectorMutation)
   return <ConnectorKeyPanel transfer={transfer} startAdd={false} authorityBusy={authority.busy} authorityError={authority.error}
     unbind={async (id,keyId) => !!await authority.post(`${CONNECTORS}/${segment(id)}/unbind`,{keyId})}/>
+}
+
+function WorkforceCard() {
+  const [open,setOpen] = useState(false)
+  return <div className="v2-settings-card">
+    <CardHeading icon="link" title="工作节点" description="连接你自己的另一台电脑，让专属幕僚在那里的项目目录工作。"/>
+    <details className="v2-settings-rule" onToggle={e=>setOpen(e.currentTarget.open)}>
+      <summary>管理工作节点</summary>
+      {open && <WorkforceCenter/>}
+    </details>
+  </div>
 }

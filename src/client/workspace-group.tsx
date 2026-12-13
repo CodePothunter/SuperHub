@@ -24,8 +24,9 @@ export const ALL_LABEL = '所有人'
 export const MEMBER_KIND_LABEL: Record<GroupMemberState['kind'], string | undefined> = { dsh: undefined, codex: 'Codex', 'claude-code': 'Claude Code' }
 export const MEMBER_STATUS_LABEL: Record<GroupMemberState['status'], string> = {
   idle: '空闲', queued: '排队中', speaking: '正在回答', working: '在干活', approval: '等你批准', missed: '很久没有动静',
+  unknown: '不确定是否做完', stopping: '尚未确认停止',
 }
-const STATUS_ORDER: Record<GroupMemberState['status'], number> = { approval: 0, speaking: 1, working: 1, missed: 1, queued: 2, idle: 3 }
+const STATUS_ORDER: Record<GroupMemberState['status'], number> = { approval: 0, unknown: 0, stopping: 0, speaking: 1, working: 1, missed: 1, queued: 2, idle: 3 }
 
 /** Where the owner's words went for one member they called. */
 export const DELIVERY_LABEL: Record<GroupDeliveryState['outcome'], (name: string) => string> = {
@@ -43,9 +44,10 @@ export function GroupDeliveries({ deliveries, members }: { deliveries?: readonly
 }
 
 /** Small marks next to a member's name: the admin, and the coding tool behind a member. */
-export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind'> }) {
+export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online'> }) {
   const kind = MEMBER_KIND_LABEL[member.kind]
   return <>{member.admin && <span className="v2-member-badge" data-badge="admin">管理员</span>}
+    {member.location && <span className="v2-member-badge" data-badge="device">{member.deviceName ?? '工作节点'}{!member.online && ' · 离线'}</span>}
     {kind && <span className="v2-member-badge" data-badge={member.kind}>{kind}</span>}</>
 }
 
@@ -230,7 +232,7 @@ const clip = (text: string, max: number) => text.length > max ? text.slice(0, ma
 
 /** Its running call's latest tool (and on what) and latest words, as the host reports them. */
 function MemberActivity({ member }: { member: GroupMemberState }) {
-  if (member.status === 'queued' || member.status === 'idle' || !member.tool && !member.progress) return null
+  if (member.status === 'unknown' || member.status === 'stopping' || member.status === 'queued' || member.status === 'idle' || !member.tool && !member.progress) return null
   return <>{member.tool && <small className="v2-busy-tool" data-tool={member.tool.name}>正在用 {member.tool.name}{member.tool.detail && <>：<code>{clip(member.tool.detail, 120)}</code></>}</small>}
     {member.progress && <small className="v2-busy-progress">{clip(member.progress.text, 120)}</small>}</>
 }
@@ -263,12 +265,12 @@ export function GroupStatus({ path, group, portraits, now, stop, refresh }: {
       <summary aria-label={'正在忙的成员：' + busy.map(member => member.name + MEMBER_STATUS_LABEL[member.status]).join('，')}>
         <span className="v2-capsule">{busy.map(member => <span key={member.id} className="v2-capsule-member" data-status={member.status}>
           <ChatAvatar portrait={portraits?.[member.speakerId]} className="v2-avatar-mini"/>{member.name}<small>{MEMBER_STATUS_LABEL[member.status]}</small></span>)}</span>
-        <small className="v2-capsule-hint">你的话会立即送到 · 展开可停止</small></summary>
+        <small className="v2-capsule-hint">{busy.some(member=>member.location) ? '展开查看进度或停止' : '你的话会立即送到 · 展开可停止'}</small></summary>
       <ul className="v2-busy-list" aria-label="正在忙的成员">{busy.map(member => <li key={member.id} data-status={member.status}>
         <ChatAvatar portrait={portraits?.[member.speakerId]} className="v2-avatar-mini"/>
         <div><strong>{member.name}</strong><span className="v2-busy-state">{MEMBER_STATUS_LABEL[member.status]}</span><small>{doing(member, now)}</small>
           <MemberActivity member={member}/></div>
-        <button type="button" className="v2-button" aria-label={'停止' + member.name} disabled={stop.busy} onClick={() => void halt(member.id)}>停止</button>
+        <button type="button" className="v2-button" aria-label={'停止' + member.name} disabled={stop.busy || member.status === 'stopping'} onClick={() => void halt(member.id)}>停止</button>
       </li>)}</ul>
       <div className="v2-actions"><button type="button" className="v2-button" disabled={stop.busy} onClick={() => void halt()}>全部停止</button></div>
       <Issue text={stop.error}/>
