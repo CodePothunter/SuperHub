@@ -78,6 +78,31 @@ try {
   assert.equal(native.defaultPortrait.shape,'sprout')
   assert.deepEqual(native.portrait,native.defaultPortrait)
   console.log('PASS 八位内置幕僚轮廓各异，网页和接口人新建幕僚均选用职责头像')
+  const choice = (await host.api('/models')).models.find(row=>row.efforts?.length && row.ref !== native.model)
+  assert.ok(choice,'隔离宿主需提供至少一个可调节思考深度的模型')
+  const effort = choice.efforts[0].id
+  const openExecution = async page => {
+    await button(page,dialogueStaff).click()
+    await button(page,'编辑全局执行设置').click()
+    const dialog = page.getByRole('dialog',{name:'编辑执行设置'})
+    await dialog.getByText(/参与的所有工作区/).waitFor()
+    assert.ok(await button(dialog,'保存全局执行设置').isDisabled())
+    return {dialog,model:dialog.getByLabel('基础模型（Base Model）',{exact:true}),depth:dialog.getByLabel('思考深度',{exact:true})}
+  }
+  const saveExecution = async (page,dialog) => {
+    assert.ok(await dialog.locator('.v2-dialog-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await button(dialog,'保存全局执行设置').click()
+    await page.getByText('已保存全局执行设置，下次调用时使用。',{exact:true}).waitFor()
+  }
+  const edit = await openExecution(desktop)
+  await edit.dialog.getByRole('combobox',{name:/^由谁执行/}).selectOption('dsh')
+  await edit.model.selectOption(choice.ref)
+  await edit.depth.selectOption(effort)
+  await saveExecution(desktop,edit.dialog)
+  const readNative = async () => (await api('/v2/staff')).members.find(row=>row.id===native.id)
+  const pinned = await readNative()
+  assert.deepEqual([pinned.model,pinned.reasoningEffort,pinned.brief],[choice.ref,effort,native.brief])
+  await desktop.locator('.v2-staff .v2-quiet').filter({hasText:choice.ref}).first().waitFor()
   const staffId = member.id
   const roleUrl = base => base + '/#v2?' + new URLSearchParams({scope,view:'settings',panel:'staff',item:staffId})
   await desktop.goto(roleUrl(host.base))
@@ -108,6 +133,20 @@ try {
     await desktop.getByLabel('本区职责',{exact:true}).fill('核对本区访谈提纲')
     await button(desktop,'确认邀请').click()
     await until(async () => (await api(staff(id))).members.some(row=>row.id===staffId),'本区参与')
+  }
+  for (const [id,executor] of [[source,'codex'],[target,'dsh']]) {
+    await desktop.goto(cardUrl(host.base,id,staffId))
+    await button(desktop,'编辑全局执行设置').click()
+    const dialog = desktop.getByRole('dialog',{name:'编辑执行设置'})
+    const selector = dialog.getByRole('combobox',{name:/^由谁执行/})
+    assert.equal(await selector.inputValue(),id === source ? 'dsh' : 'codex')
+    assert.equal(await selector.locator('option[value=remote]').count(),0)
+    await selector.selectOption(executor)
+    if (executor === 'codex') assert.equal(await dialog.getByLabel('思考深度',{exact:true}).count(),0)
+    await saveExecution(desktop,dialog)
+    const card = (await api('/v2/staff')).members.find(row=>row.id===staffId)
+    assert.equal(card.executor ?? 'dsh',executor)
+    assert.deepEqual(card.memberships.map(row=>row.duty),['核对本区访谈提纲','核对本区访谈提纲'])
   }
   await desktop.goto(cardUrl(host.base,source,staffId))
   await button(desktop,'添加经验').click()
@@ -219,6 +258,18 @@ try {
   await button(mobile,'我的幕僚').click()
   for (const [role,shape,color] of builtInPortraits) await checkRosterPortrait(mobile,role,shape,color)
   await checkRosterPortrait(mobile,dialogueStaff,'sprout')
+  const reopened = await openExecution(mobile)
+  // Wait for catalog groups, not just the temporary saved option rendered during loading.
+  await reopened.model.locator('optgroup option').first().waitFor({state:'attached'})
+  assert.equal(await reopened.model.inputValue(),choice.ref)
+  assert.equal(await reopened.depth.inputValue(),effort)
+  await reopened.model.selectOption('')
+  assert.ok(await reopened.depth.isDisabled())
+  await saveExecution(mobile,reopened.dialog)
+  const cleared = await readNative()
+  assert.deepEqual([cleared.model,cleared.reasoningEffort,cleared.brief],[undefined,undefined,native.brief])
+  await button(mobile,'返回名册').click()
+  console.log('PASS 桌面设置全局模型和思考深度，手机重开回读并清除，保留职责')
   await button(mobile,name).waitFor()
   const inList=button(mobile,name).locator('.v2-chat-avatar')
   assert.equal(await inList.getAttribute('data-color'),chosen.color)

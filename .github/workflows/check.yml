@@ -42,14 +42,17 @@ jobs:
           echo "CHIEF_ACCEPTANCE_PACKAGE=$RUNNER_TEMP/$pkg" >> "$GITHUB_ENV"
       - name: Packaged plugin on DSH Web
         run: node scripts/packaged-check.mjs pr
-      - name: Prepare Chromium for release verification
-        if: github.event_name == 'workflow_dispatch'
+      - name: Prepare Chromium for staff and release verification
+        if: github.event_name != 'push'
         run: |
           npm install --prefix "$RUNNER_TEMP/ui" --no-fund --no-audit playwright@1.62.1
           echo "CHIEF_PLAYWRIGHT_PATH=$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
           export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/browsers"
           echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Verify desktop and mobile staff settings on the packaged plugin
+        if: github.event_name != 'push'
+        run: node scripts/workspace-staff-acceptance.mjs
       - name: Release verification on the same package
         if: github.event_name == 'workflow_dispatch'
         run: |
