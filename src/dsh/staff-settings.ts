@@ -110,10 +110,14 @@ export async function updateStaffSettings({staff,brain,canonicalModel,refresh,wo
   const before = target()
   if (before.replay) return readBack(before)
   const saved = before.card ?? before.member
-  if (patch.location !== undefined && !before.member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
+  const localBinding = patch.location !== undefined && !before.member.homeWorkspaceId
+  if (patch.location !== undefined && !workspaceId) return workspaceError(400,'请在工作区指定工作节点')
+  if (localBinding && Object.entries(patch).some(([key,value]) => key !== 'location' && value !== undefined)) {
+    return workspaceError(400,'本区设备与全局角色卡请分开保存')
+  }
   if (expectedRun !== undefined) {
     const configured = {executor:saved.executor ?? 'dsh',model:saved.model ?? '',reasoningEffort:saved.reasoningEffort ?? '',
-      ...before.member.location && {location:before.member.location}}
+      ...(localBinding || before.member.homeWorkspaceId) && before.member.location && {location:before.member.location}}
     if (workspaceFingerprint(expectedRun) !== workspaceFingerprint(configured)) {
       return workspaceError(409,'执行设置已变化，请重新打开后再修改')
     }
@@ -132,6 +136,6 @@ export async function updateStaffSettings({staff,brain,canonicalModel,refresh,wo
   if (staff) staff.saveSettings(workspaceId,staffId,mutation,changes,write)
   else if (write) write()
   else return workspaceError(404,'此处没有这位幕僚')
-  refresh?.(after.member.homeWorkspaceId)
+  refresh?.(localBinding ? workspaceId : after.member.homeWorkspaceId)
   return readBack(target())
 }

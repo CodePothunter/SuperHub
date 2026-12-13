@@ -638,6 +638,15 @@ describe('groupRoster 与 members.json', () => {
     ])
   })
 
+  it('全局角色卡决定工作节点的执行器，旧 SSH 和未知执行器不降级', () => {
+    const local = {location:{deviceId:'second',directory:'/node'},coding:true,online:true,orders:true}
+    const roster = groupRoster({workspaceId:'w1',staff:[{...staff('eng','工程师'),...local},{...staff('ssh','旧版'),...local},
+      {...staff('unknown','未知'),...local}],native:[{id:'eng',executor:'claude-code'},{id:'ssh',executor:'remote'},
+        {id:'unknown',executor:'future' as 'dsh'}], defaults:{liaisonPinned:false}})
+    expect(roster).toHaveLength(2)
+    expect(roster[1]).toMatchObject({...local,kind:'claude-code'})
+  })
+
   it('不超过 12 人', () => {
     const many = Array.from({ length: 20 }, (_, i) => staff('s' + i, '幕僚' + i))
     expect(groupRoster({ workspaceId: 'w1', staff: many, native: [], defaults: { liaisonPinned: false } })).toHaveLength(GROUP_LIMITS.maxMembers)
@@ -1489,6 +1498,53 @@ describe('工作节点的群聊回合', () => {
       return 'pending' as const
     }
   }
+
+  it.each(['codex','claude-code'] as const)('节点 %s 接单，重启并修改名册后仍接回原执行器和项目', async kind => {
+    const remote = new NodeRunner()
+    const coding = {...remoteMember,kind,coding:true,orders:true}
+    const t = setup({roster:[ROSTER[0]!,coding],remote})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 核实',{workOrderId:'order'})
+    const {call} = remote.last('res')
+    expect(call.member).toMatchObject({kind,location})
+    expect(call.group.workDir).toBe(location.directory)
+    expect(t.codex.calls).toHaveLength(0)
+    expect(t.dsh.calls).toHaveLength(0)
+    t.engine.dispose()
+    remote.alive.add(call.callId)
+    const resumed = setup({dir:t.dir,roster:[ROSTER[0]!,{...remoteMember,location:{deviceId:'node-b',directory:'/new'}}],remote})
+    await resumed.engine.start()
+    expect(remote.reattached[0]?.member).toMatchObject({kind,location})
+    expect(resumed.engine.view().members.find(row=>row.memberId==='res')).toMatchObject({kind,location})
+    expect(remote.calls).toHaveLength(1)
+  })
+
+  it('节点拒绝的插话遇到执行器变更时记为未送达，不转交新执行器', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,kind:'codex',coding:true}],remote})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 核实')
+    const {call,sink} = remote.last('res')
+    const line = t.engine.ownerSay('@研究员 再查一次')
+    await flush()
+    t.setRoster(roster)
+    t.engine.refreshMembers()
+    sink.recoveredSteer?.('res',remote.words[0]!.id,'rejected')
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{outcome:'failed',detail:expect.stringContaining('执行器已变')}])
+    sink.finished(call.callId,{status:'completed',text:'完成',toolCalls:1})
+    expect(remote.calls).toHaveLength(1)
+    expect(t.dsh.calls).toHaveLength(0)
+  })
+
+  it('旧节点未启用编程执行器，禁止转交中心或换用 DSH', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,kind:'codex'}],remote})
+    await t.engine.start()
+    const line = t.engine.ownerSay('@研究员 核实')
+    await flush()
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{outcome:'failed',detail:expect.stringContaining('编程执行器')}])
+    expect([...t.codex.calls,...t.dsh.calls,...remote.calls]).toHaveLength(0)
+  })
 
   const material = (id:string): ChatInputAttachment => ({id,name:id + '.md',kind:'file',bytes:20})
   it.each([true,false])('设备离线时普通点名反馈未派发，名册已刷新=%s', async refreshed => {

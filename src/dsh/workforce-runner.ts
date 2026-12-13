@@ -35,12 +35,17 @@ export class WorkforceRunner implements MemberRunner {
   constructor(private readonly hub: Broker, private readonly gate?: Pick<WorkforceGate, 'snapshot' | 'bind'>,
     private readonly attachments?: Pick<ChatAttachments,'workforceInputs'>) {}
 
+  private device(deviceId: string, status = this.hub.status()) {
+    return status.devices ? status.devices.find(row => row.deviceId === deviceId)
+      : status.device?.deviceId === deviceId ? status.device : undefined
+  }
+
   private async exportInputs(call: MemberReattach, deviceId: string, materials: MemberInputs, signal: AbortSignal): Promise<WorkforceInput[]> {
     const {group,workOrderId} = call
     const check = () => {
-      const device = this.hub.status().device
+      const device = this.device(deviceId)
       if (signal.aborted || group.canStart?.() === false) throw new MemberInputError('当前回合已结束或材料授权已变化')
-      if (!device?.files || device.deviceId !== deviceId) throw new MemberInputError('工作节点暂不支持群附件，请更新节点插件')
+      if (!device?.files) throw new MemberInputError('工作节点暂不支持群附件，请更新节点插件')
       if (workOrderId && (!this.gate || !device.orders)) throw new MemberInputError('工作节点不支持工单')
     }
     check()
@@ -118,9 +123,9 @@ export class WorkforceRunner implements MemberRunner {
   }
 
   private checkConnection() {
-    const device = this.hub.status().device
+    const status = this.hub.status()
     for (const binding of this.bindings.values()) {
-      if (binding.stopping || binding.offline || (device?.deviceId === binding.deviceId && device.online)) continue
+      if (binding.stopping || binding.offline || this.device(binding.deviceId, status)?.online) continue
       binding.offline = true
       binding.sink.remoteState?.(binding.callId, 'unknown')
     }
@@ -190,8 +195,8 @@ export class WorkforceRunner implements MemberRunner {
   async run(call: MemberCall, sink: MemberCallSink): Promise<void> {
     const { member, group, callId, deliveryId } = call
     const location = member.location
-    if (!location || member.kind !== 'dsh' || member.admin || !deliveryId || group.canStart?.() === false)
-      throw new MemberInputError('工作节点需要有效的专属 DSH 幕僚回合')
+    if (!location || member.admin || !deliveryId || group.canStart?.() === false)
+      throw new MemberInputError('工作节点需要有效的幕僚回合')
     if (call.performanceFile || (call.planKey && !call.workOrderId))
       throw new MemberInputError('节点无法接收这项计划任务')
     const executionId = groupCallKey(group, callId)
@@ -210,15 +215,21 @@ export class WorkforceRunner implements MemberRunner {
       }
     }
     // 准备材料期间设备可能离线或被替换。只拦截首次派发，已认领回合仍由原节点回执结算。
-    const device = this.hub.status().device
-    if (device?.deviceId !== location.deviceId) throw new MemberInputError('工作节点已移除或更换，未派发本次任务')
+    const device = this.device(location.deviceId)
+    if (!device) throw new MemberInputError('工作节点已移除或更换，未派发本次任务')
     if (!device.online) throw new MemberInputError('工作节点离线，未派发本次任务，请在重连后重新点名')
+    if (member.kind !== 'dsh' && (!device.coding || (member.kind !== 'codex' && member.kind !== 'claude-code')))
+      throw new MemberInputError('工作节点不支持这项编程执行器，请更新节点插件')
     if (call.workOrderId && (!this.gate || !device.orders)) throw new MemberInputError('节点版本不支持工单')
     const command: WorkforceCommand = {
-      ...group.readContext && !call.planKey && {context:true},
+      ...member.kind !== 'dsh' && {executor:member.kind},
+      ...member.kind === 'dsh' && {
+        ...group.readContext && !call.planKey && {context:true},
+        ...member.model && {model:member.model},
+      },
       ...inputs && {inputs}, executionId, deliveryId, kind: 'run', directory: location.directory, sessionKey: executionId,
       ...call.workOrderId && {order:this.gate!.snapshot(call)},
-      identity: call.identity, text: call.prompt, ...member.model && { model: member.model },
+      identity: call.identity, text: call.prompt,
     }
     const binding = this.bind(call, sink, command, location.deviceId)
     try { this.hub.enqueue(location.deviceId, command) }
@@ -231,7 +242,7 @@ export class WorkforceRunner implements MemberRunner {
     const location = call.member.location
     if (!location) return false
     const command = this.hub.current(location.deviceId, groupCallKey(call.group, call.callId))
-    if (!command || command.directory !== location.directory || (call.deliveryId && call.deliveryId !== command.deliveryId)) return false
+    if (!command || (command.executor ?? 'dsh') !== call.member.kind || command.directory !== location.directory || (call.deliveryId && call.deliveryId !== command.deliveryId)) return false
     if (command.order?.id !== call.workOrderId || command.order?.planKey !== call.planKey ||
         (command.order && (!this.gate || command.order.memberId !== call.member.id))) return false
     const binding = this.bind(call, sink, command, location.deviceId)

@@ -3,7 +3,7 @@
  * （群目录下的 `members.json`，重启后续用）。任务 design §1–§2。
  *
  * - 名册 = 接口人（管理员，id `liaison`）+ 本工作区的幕僚（幕僚 id）。执行方式按幕僚卡：`codex` / `claude-code`
- *   是编程工具成员，`dsh` 或没有原生卡的专属幕僚是 DSH 模型成员；远程幕僚不进群（只能经工作电脑工单）。
+ *   是编程工具成员，`dsh` 或没有原生卡的专属幕僚是 DSH 模型成员；旧 SSH 幕僚不进群（只能经工作电脑工单）。
  * - 运行器只做「把引擎拼好的话交给成员的会话、把会话里发生的事按 callId 报回来」，调度规则全在调度器里。
  * - `members.json` 记两样：每位成员在本群用的原生会话（DSH 会话 id / Codex thread / Claude Code 会话，及其工作目录），
  *   和正在跑的回合投递了哪条请求（重启后据此判断那一回合还在不在跑）。临时文件 + 改名原子替换，单写。
@@ -14,7 +14,7 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import { nameProblem } from '../core/mentions.ts'
 import type { Staff } from '../core/model.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
-import type { StaffContext, StaffMember } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, type StaffContext, type StaffMember } from '../core/workspace-staff.ts'
 import type { MemoryReader, MemoryRef, PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
@@ -243,14 +243,16 @@ export function groupRoster(input: {
     const name = member.name.trim()
     if (nameProblem(name) || taken.has(name.toLowerCase())) continue
     const card = memberRunCard(member, input.native.find(row => row.id === member.id))
-    if (card.executor === 'remote') continue
+    if (card.executor === 'remote' || member.location && !isStaffMemberExecutor(card.executor)) continue
     const kind: GroupMemberKind = card.executor === 'codex' ? 'codex' : card.executor === 'claude-code' ? 'claude-code' : 'dsh'
     let context: StaffContext | undefined
     try { context = input.context?.(member.id) } catch { context = undefined }
     const model = kind === 'dsh' ? teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison : undefined
     const duty = context?.duty ?? membership.duty
+    const compatible = kind === 'dsh' || member.coding === true
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
-      ...member.location && {location:member.location, online:member.online ?? false, orders:member.orders === true, ...member.files && {files:true}, ...member.deviceName && {deviceName:member.deviceName}},
+      ...member.location && {location:member.location, online:member.online ?? false, orders:compatible && member.orders === true,
+        ...member.coding && {coding:true}, ...compatible && member.files && {files:true}, ...member.deviceName && {deviceName:member.deviceName}},
       ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())
   }

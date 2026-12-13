@@ -181,13 +181,13 @@ function fixture(options: { device?: () => WorkforceDevice | undefined; remote?:
 
 describe('工作节点专属幕僚', () => {
   const location = {deviceId:'laptop', directory:'D:\\Orders\\backend'}
-  it('仅保存已确认节点的专属 DSH 设置，重启和撤销后仍在名册，保留异平台路径，可显式切回本机', async () => {
+  it('仅保存已确认节点的专属幕僚设置，重启和撤销后仍在名册，保留异平台路径，可显式切回本机', async () => {
     let device: WorkforceDevice | undefined = {deviceId:'laptop',name:'开发电脑',online:false}
     const f = fixture({device:() => device})
     const ws = await f.workspace()
     const edit = (body:Record<string,unknown>) => f.call<StaffView>('/'+ws.id+'/staff',{requestId:f.id(),action:'edit',...body})
     const create = {action:'create',name:'后端',brief:'检查服务',location}
-    expect((await edit({...create,executor:'codex'})).status).toBe(400)
+    expect((await edit({...create,executor:'remote'})).status).toBe(400)
     expect((await edit({...create,location:{...location,directory:' '}})).status).toBe(400)
     expect((await edit({...create,location:{...location,deviceId:'other'}})).status).toBe(409)
     expect((await edit({staffId:'researcher',staffScope:'global',location})).status).toBe(400)
@@ -198,9 +198,9 @@ describe('工作节点专属幕僚', () => {
     expect(member).toMatchObject({location,online:false,deviceName:'开发电脑'})
     const staffId = member.id
     const spaces = new Map([[ws.id,'工作区甲']])
-    expect(f.staff().deviceAssignments('laptop', spaces)).toEqual([{workspace:'工作区甲', member:'后端'}])
-    expect(f.staff().deviceAssignments('other', spaces)).toEqual([])
-    expect(f.staff().deviceAssignments('laptop', new Map())).toEqual([])
+    expect(f.staff().deviceAssignments(spaces).get('laptop')).toEqual([{workspace:'工作区甲', member:'后端'}])
+    expect(f.staff().deviceAssignments(spaces).get('other')).toBeUndefined()
+    expect(f.staff().deviceAssignments(new Map()).get('laptop')).toBeUndefined()
     f.restart()
     const roster = () => f.host().roster(ws.id).find(m => m.id === staffId)
     expect(roster()).toMatchObject({kind:'dsh',location,online:false})
@@ -218,7 +218,7 @@ describe('工作节点专属幕僚', () => {
     expect((await edit({staffId,executor:'codex',location:null})).status).toBe(200)
     expect(roster()?.location).toBeUndefined()
     expect(roster()?.kind).toBe('codex')
-    expect(f.staff().deviceAssignments('laptop', spaces)).toEqual([])
+    expect(f.staff().deviceAssignments(spaces).get('laptop')).toBeUndefined()
   })
 
   it('显式工单只派给支持工单的在线节点，审批卡留在原工单，普通消息仍不自动归单', async () => {

@@ -3,7 +3,7 @@ import { WorkforceRunner } from '../src/dsh/workforce-runner.ts'
 import { GroupMemberSessions, type MemberCall, type MemberCallSink } from '../src/dsh/workspace-group-members.ts'
 import type { WorkforceCommand, WorkforceEvent, WorkforceContextQuery, WorkforceContextPage } from '../src/dsh/workforce-protocol.ts'
 
-function setup(orders = false, attachments?: ConstructorParameters<typeof WorkforceRunner>[2], files = !!attachments) {
+function setup(orders = false, attachments?: ConstructorParameters<typeof WorkforceRunner>[2], files = !!attachments, multi = false) {
   const close = vi.fn()
   const gate = {
     bind:vi.fn(() => close),
@@ -19,7 +19,8 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
     return () => { if (contexts.get(key) === read) contexts.delete(key) }
   })
   const ack = vi.fn()
-  const device = {deviceId:'pc',name:'工作电脑',online:true,orders,files}
+  const device = {deviceId:'pc',name:'工作电脑',online:true,orders,files,coding:false}
+  const first = {...device,deviceId:'other',coding:true}
   const runner = new WorkforceRunner({
     bindContext,
     enqueue: (deviceId, command) => {
@@ -32,7 +33,7 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
       listeners.set(id, listener)
       return () => { listeners.delete(id) }
     },
-    status: () => ({device}), ack,
+    status: () => multi ? {device:first,devices:[first,device]} : {device}, ack,
   }, orders ? gate : undefined, attachments)
   const call: MemberCall = {
     callId:'c1', deliveryId:'a', member:{kind:'dsh', id:'m', name:'后端', location:{deviceId:'pc',directory:'D:\\src'}},
@@ -47,6 +48,47 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
 }
 
 describe('中心工作节点代理', () => {
+  it.each(['codex','claude-code'] as const)('按指定设备确认 %s 能力，换卡后原回合不换执行器', async kind => {
+    const {runner,call,sink,send,device,commands,contexts} = setup(true,undefined,false,true)
+    call.member.kind = kind
+    call.member.model = {provider:'test',model:'only-dsh'}
+    call.group.readContext = () => ({messages:[]})
+    await expect(runner.run(call,sink)).rejects.toThrow('编程执行器')
+    expect(commands).toHaveLength(0)
+    device.coding = true
+    const started = runner.run(call,sink)
+    expect(commands[0]).toMatchObject({executor:kind,kind:'run'})
+    expect(commands[0]).not.toHaveProperty('model')
+    expect(commands[0]).not.toHaveProperty('context')
+    expect(contexts.size).toBe(0)
+    send(commands[0]!,'accepted')
+    await started
+    runner.dispose()
+    expect(await runner.reattach({...call,member:{...call.member,kind:'dsh'}},sink)).toBe(false)
+    expect(await runner.reattach(call,sink)).toBe(true)
+    await runner.steer(call.callId,{id:'steer-2',text:'再核对'},call.group)
+    const continued = runner.continue(call.callId,'继续',call.group,'next')
+    send(commands[2]!,'accepted')
+    await continued
+    runner.cancel(call.callId,call.group)
+    expect(commands.map(row => row.kind)).toEqual(['run','steer','continue','stop'])
+    expect(commands.every(row=>row.executor===kind)).toBe(true)
+    runner.dispose()
+  })
+
+  it('一个节点在线不覆盖另一个设备的离线状态', async () => {
+    vi.useFakeTimers()
+    const {runner,call,sink,send,device,commands} = setup(false,undefined,false,true)
+    try {
+      const started = runner.run(call,sink)
+      send(commands[0]!,'accepted')
+      await started
+      device.online = false
+      vi.advanceTimersByTime(2000)
+      expect(sink.remoteState).toHaveBeenCalledWith(call.callId,'unknown')
+    } finally { runner.dispose(); vi.useRealTimers() }
+  })
+
   it('已接回合断线只标一次未知，恢复心跳不重派，等原回合回执再恢复', async () => {
     vi.useFakeTimers()
     const {runner,device,commands,call,sink,send} = setup()

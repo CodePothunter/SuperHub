@@ -81,6 +81,8 @@ export class BrainRepo implements Brain {
 
   /** 附加在宪法后面的动态上下文（花名册概况），供研判使用。 */
   extraContext?: () => string
+  /** Host check shared by every writer of a native role card. */
+  assertStaffExecutor?: (staffId: string, executor: string) => void
   /** 本地宿主生成的额外交付证据。 */
   hostOutputs?: (ticketId: string) => string[]
 
@@ -157,11 +159,13 @@ export class BrainRepo implements Brain {
   saveStaff(card: Omit<Staff, 'defaultPortrait'>, portraitShape?: StaffAvatarShape): void {
     if (!/^[a-z][a-z0-9-]{1,30}$/.test(card.id)) throw new Error('幕僚的代号只能用小写字母、数字和短横线，例如 analyst')
     const one = (v: string) => v.replace(/[\r\n]+/g, ' ').trim()
+    const executor = one(card.executor) || 'dsh'
+    this.assertStaffExecutor?.(card.id,executor)
     const roster = this.staff()
     const existing = roster.find(staff => staff.id === card.id)
     const defaultPortrait = existing ? existing.defaultPortrait
       : recommendStaffPortrait(card, roster.map(staff => defaultStaffPortrait(staff.id, staff.defaultPortrait)), portraitShape)
-    const meta = [`name: ${one(card.name) || card.id}`, `executor: ${one(card.executor) || 'dsh'}`, `verifier: ${one(card.verifier) || 'reviewer'}`, ...card.model ? [`model: ${one(card.model)}`] : [], ...card.model && card.reasoningEffort ? [`reasoning-effort: ${one(card.reasoningEffort)}`] : []]
+    const meta = [`name: ${one(card.name) || card.id}`, `executor: ${executor}`, `verifier: ${one(card.verifier) || 'reviewer'}`, ...card.model ? [`model: ${one(card.model)}`] : [], ...card.model && card.reasoningEffort ? [`reasoning-effort: ${one(card.reasoningEffort)}`] : []]
     if (defaultPortrait) meta.push(`portrait-shape: ${defaultPortrait.shape}`, `portrait-color: ${defaultPortrait.color}`)
     mkdirSync(join(this.root, 'staff'), { recursive: true })
     writeFileSync(join(this.root, 'staff', `${card.id}.md`), `---\n${meta.join('\n')}\n---\n${card.brief.trim()}\n`)

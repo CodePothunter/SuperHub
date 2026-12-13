@@ -43,8 +43,16 @@ const SOCKET_PATH_LIMIT = 100
 
 /** Who runs the gated commands: a coding tool through its PreToolUse hook, or a DSH group member asking in-process. */
 export type GateTool = CodingTool | 'dsh'
+export function isGateReader(tool: GateTool, name: string) {
+  return (tool === 'claude-code' ? ['Read','Glob','Grep'] : ['read_file','list_dir','grep_files']).includes(name)
+}
 export const gateToolLabel = (tool: GateTool) => tool === 'codex' ? 'Codex' : tool === 'claude-code' ? 'Claude Code' : 'DSH'
 export interface GateTurn {
+  /** On a paired node only the center can authorize the current order. */
+  nodeOrder?: {
+    readOnly: boolean
+    decide(request: Omit<GateRequest,'token'>, signal: AbortSignal): Promise<GateAnswer>
+  }
   /** A node owns its project directory. Its grant is scoped to one delivery. */
   workforce?: {deviceId: string; deviceName?: string; live(): boolean}
   workspaceId: string
@@ -254,10 +262,13 @@ export class CodingGate {
   open(turn: GateTurn, write: (line: GateLine) => void, observer?: GateObserver): GateLease {
     if (this.disposed) throw new Error('SuperHub 命令把关服务已停止。')
     if (turn.tool !== 'dsh' && (!isAbsolute(this.options.hookScript) || !existsSync(this.options.hookScript))) throw new Error('SuperHub 命令把关钩子缺失，未启动编程工具。')
+    if (turn.nodeOrder && (!turn.orderId || turn.tool === 'dsh' || turn.workforce || !this.server))
+      throw Error('工作节点编程工具未接入中心工单把关。')
     const token = randomBytes(24).toString('base64url')
     const entry: OpenTurn = {restricted:false, turn, record: write, controller: new AbortController(), asked: [], asks: 0, ...(observer && {observer})}
     let projectWrite: string | undefined
     const restricted = (opening = false) => {
+      if (turn.nodeOrder) return turn.nodeOrder.readOnly
       if (!turn.orderId) return false
       try {
         const order = this.options.order(turn.workspaceId, turn.orderId)
@@ -309,6 +320,17 @@ export class CodingGate {
     entry.asks++
     // Remote commands never report raw tool records to pair here, so don't retain their payloads in this cache.
     if (!turn.workforce && entry.asked.push({text: spaced(text), body: bodyOf(text)}) > ASKED_LIMIT) entry.asked.shift()
+    if (turn.nodeOrder) {
+      // Bind this one hook to the exact delivery. Never forward the private socket token or fall back to a local order.
+      const active = AbortSignal.any([signal, entry.controller.signal])
+      const denied = {decision:'deny' as const, reason:'工作节点无法确认本次工单授权。'}
+      if (active.aborted) return denied
+      const {tool_name, tool_input, cwd, tool_use_id, session_id} = request
+      try {
+        const answer = await turn.nodeOrder.decide({tool_name, tool_input, cwd, tool_use_id, session_id}, active)
+        return active.aborted || this.turns.get(token) !== entry ? denied : answer
+      } catch { return denied }
+    }
     // The record keeps a capped copy; whoever decides sees the whole (redacted) command, so nothing hides past a cut.
     // Approval cards need the entire redacted payload. Keep only the name and digest in durable history.
     const command = external || turn.workforce ? toolName + ' ' + createHash('sha256').update(text).digest('hex') : commandText(text)
@@ -353,8 +375,7 @@ export class CodingGate {
           if (entry.restricted) {
             tier = current === 'report-only' ? current : 'read-only'
             const note = tier === 'report-only' ? REPORT_SCOPE : READ_ONLY_SCOPE
-            const reader = turn.tool === 'claude-code' ? ['Read','Glob','Grep'] : ['read_file','list_dir','grep_files']
-            if (!reader.includes(toolName)) return finish('rejected', 'policy', note, note)
+            if (!isGateReader(turn.tool, toolName)) return finish('rejected', 'policy', note, note)
           } else if (!matches(latest)) return finish('rejected','policy','审批期间工单或权限已变化','工单或权限已变化，请按当前权限重新提交。')
         } catch { return finish('gate-unavailable','gate','工单不可用','工单不可用，工具未执行。') }
       }

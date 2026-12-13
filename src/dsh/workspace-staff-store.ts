@@ -16,7 +16,8 @@ import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { mutationKey } from './workspace-v2-store.ts'
 
 type Body = Record<string, unknown>
-type RosterEntry = Pick<Staff, 'id' | 'name' | 'brief' | 'defaultPortrait'>
+type RosterEntry = Pick<Staff, 'id' | 'name' | 'brief' | 'defaultPortrait'> & Partial<Pick<Staff, 'executor'>>
+type DeviceSource = () => WorkforceDevice | readonly WorkforceDevice[] | undefined
 interface StaffState {
   documentDrafts?: Record<string,{key:string; authority:string; workspaceId:string; staffId:string; text?:string; boundary?:string; evidence:ExperienceEvidence[]; activeId?:string}>
   studies?: Record<string,ObservationWindow>
@@ -65,21 +66,53 @@ function runSettings(body: Body) {
   const executor = !given('executor') ? undefined : body.executor === 'dsh' || body.executor === null || body.executor === '' ? null : body.executor as 'codex' | 'claude-code'
   return {executor, model, effort, location:body.location, given: ['executor','model','reasoningEffort','location'].some(given)}
 }
-function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSettings>, device: () => WorkforceDevice | undefined) {
+function devicesOf(source: DeviceSource): readonly WorkforceDevice[] {
+  const result = source()
+  return !result ? [] : 'deviceId' in result ? [result] : result
+}
+
+function checkExecutor(executor: string | undefined, device: WorkforceDevice | undefined) {
+  if (!executor || executor === 'dsh') return
+  if (!isStaffMemberExecutor(executor)) return workspaceError(400,'此执行器不能指定工作节点')
+  if (device?.online && !device.coding) return workspaceError(400,'请更新工作节点后再选择 Codex 或 Claude Code')
+}
+
+function checkNativeExecutor(member: StaffMember | undefined, executor: string) {
+  if (!isStaffMemberExecutor(executor) && member?.memberships.some(row => row.location)) {
+    return workspaceError(409,'请先在各工作区清除工作节点，再切换到此执行器')
+  }
+}
+
+function setLocation(target: Pick<StaffMember,'location'>, value: unknown, executor: string | undefined, source: DeviceSource) {
+  if (value === null) { delete target.location; return }
+  const input = object(value)
+  const deviceId = field(input?.deviceId,'设备',200)
+  const directory = field(input?.directory,'节点项目目录',4096)
+  if (directory.includes('\0')) return workspaceError(400,'请填写有效的节点项目目录')
+  // Never interpret a node's project path on the hub.
+  const device = devicesOf(source).find(row => row.deviceId === deviceId)
+  if (!device) return workspaceError(409,'工作节点尚未确认或已移除')
+  checkExecutor(executor,device)
+  target.location = {deviceId,directory}
+}
+
+/** A global card has no default remote location. Never expose another workspace's binding. */
+function inScope(member: StaffMember, workspaceId?: string): StaffMember {
+  const {location, memberships, ...rest} = member
+  const local = workspaceId ? memberships.filter(row => row.workspaceId === workspaceId) : memberships
+  const selected = workspaceId && (member.homeWorkspaceId ? location : local[0]?.location)
+  return {...rest,...selected && {location:selected}, memberships:local.map(({workspaceId,duty}) => ({workspaceId,duty}))}
+}
+
+function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSettings>, device: DeviceSource) {
   if (settings.executor === null) delete member.executor
   else if (settings.executor) member.executor = settings.executor
-  if (settings.location === null) delete member.location
-  else if (settings.location !== undefined) {
-    const input = object(settings.location)
-    if (!member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
-    const deviceId = field(input?.deviceId,'设备',200)
-    const directory = field(input?.directory,'节点项目目录',4096)
-    if (directory.includes('\0')) return workspaceError(400,'请填写有效的节点项目目录')
-    // Never interpret the node's path on the hub, including across operating systems.
-    if (device()?.deviceId !== deviceId) return workspaceError(409,'工作节点尚未确认或已移除')
-    member.location = {deviceId,directory}
+  if (settings.location !== undefined) {
+    if (!member.homeWorkspaceId) return workspaceError(400,'请在工作区指定工作节点')
+    setLocation(member,settings.location,member.executor,device)
+  } else if (settings.executor && member.location) {
+    checkExecutor(member.executor,devicesOf(device).find(row => row.deviceId === member.location?.deviceId))
   }
-  if (member.location && member.executor && member.executor !== 'dsh') return workspaceError(400,'工作节点仅支持 DSH 执行器')
   if (settings.model === null) { delete member.model; delete member.reasoningEffort }
   else if (settings.model) {
     if (settings.model !== member.model) delete member.reasoningEffort
@@ -278,7 +311,7 @@ export class WorkspaceStaffStore {
   constructor(root: string, readonly scope: string, private readonly roster: () => readonly RosterEntry[],
     private readonly workspace: (id: string) => unknown, private readonly now: () => Date = () => new Date(),
     private readonly archived: (id: string) => boolean = () => false,
-    private readonly device: () => WorkforceDevice | undefined = () => undefined) {
+    private readonly device: DeviceSource = () => undefined) {
     this.file = join(root,'ops','superhub-staff',workspaceFingerprint(scope) + '.json')
   }
 
@@ -461,21 +494,32 @@ export class WorkspaceStaffStore {
       ...(replacementPending && {replacementPending})} as T
   }
 
-  /** Device settings need only names, never the project path, model or memory records. */
-  deviceAssignments(deviceId: string, spaces: ReadonlyMap<string, string>) {
-    return activeMembers(this.read()).flatMap(member => {
-      if (member.location?.deviceId !== deviceId) return []
-      return member.memberships.flatMap(({workspaceId}) => {
-        const workspace = spaces.get(workspaceId)
-        return workspace === undefined ? [] : [{workspace, member: member.name}]
-      })
-    })
+  /** Legacy card writes and tool calls must consult current bindings after asynchronous catalog checks. */
+  assertNativeExecutor(staffId: string, executor: string) {
+    if (!isStaffMemberExecutor(executor)) checkNativeExecutor(this.read().members.find(member => member.id === staffId),executor)
   }
 
-  private connectivity(member: StaffMember, device: WorkforceDevice | undefined) {
+  /** Device settings need only names, never the project path, model or memory records. */
+  deviceAssignments(spaces: ReadonlyMap<string, string>) {
+    const result = new Map<string, {workspace:string; member:string}[]>()
+    for (const member of activeMembers(this.read())) {
+      for (const {workspaceId,location} of member.memberships) {
+        const deviceId = (member.homeWorkspaceId ? member.location : location)?.deviceId
+        const workspace = spaces.get(workspaceId)
+        if (!deviceId || workspace === undefined) continue
+        const assignments = result.get(deviceId) ?? []
+        assignments.push({workspace, member: member.name})
+        result.set(deviceId,assignments)
+      }
+    }
+    return result
+  }
+
+  private connectivity(member: StaffMember, devices: readonly WorkforceDevice[]) {
     if (!member.location) return {}
-    return device?.deviceId === member.location.deviceId
-      ? {online:device.online,deviceName:device.name,orders:device.orders === true,files:device.files === true}
+    const device = devices.find(row => row.deviceId === member.location?.deviceId)
+    return device
+      ? {online:device.online,deviceName:device.name,orders:device.orders === true,files:device.files === true,coding:device.coding === true}
       : {online:false,orders:false,files:false}
   }
 
@@ -503,11 +547,12 @@ export class WorkspaceStaffStore {
         shares:shares.filter(s=>s.staffId===undefined && s.workspaceId===workspaceId), sharedExperiences, sharedReceived}
     }
     const retiredMemories = scoped.filter(m=>byMember(m) && m.status==='retired' && m.text).map(project)
-    const device = workspaceId ? this.device() : undefined
-    return {scope:this.scope,workspaceId, ...device && {device},
-      members:local.map(m => ({...m,...memberPortraits(m),
-        ...this.connectivity(m,device),
-        memberships:m.memberships.filter(p => !workspaceId || p.workspaceId === workspaceId)})),
+    const devices = workspaceId ? devicesOf(this.device) : []
+    return {scope:this.scope,workspaceId, ...devices.length === 1 && {device:devices[0]}, ...devices.length > 1 && {devices:[...devices]},
+      members:local.map(member => {
+        const scoped = inScope(member,workspaceId)
+        return {...scoped,...memberPortraits(member),...this.connectivity(scoped,devices)}
+      }),
       available:workspaceId ? active.filter(m => !m.homeWorkspaceId && !local.includes(m)).map(({id,name})=>({id,name})) : [],
       memories:scoped.filter((m): m is ExperienceMemory & StaffMemory => byMember(m) && m.status!=='retired').map(project),
       shares:shares.filter(s=>!workspaceId || s.workspaceId===workspaceId)
@@ -533,7 +578,7 @@ export class WorkspaceStaffStore {
     const member = memberIn(db,staffId,workspaceId)
     const prior = db.receipts[mutation.key]
     if (prior && prior !== mutation.hash) return workspaceError(409,'此请求已用于另一项幕僚操作')
-    return {member, authority, replay: !!prior, native: !!db.native['role-' + staffId]}
+    return {member:inScope(member,workspaceId), authority, replay: !!prior, native: !!db.native['role-' + staffId]}
   }
 
   /** The receipt belongs to the original request, not to a catalog result derived from mutable defaults. */
@@ -544,7 +589,13 @@ export class WorkspaceStaffStore {
     if (member.homeWorkspaceId && member.homeWorkspaceId !== workspaceId) return workspaceError(403,'专属幕僚需要已确认的工作区')
     if (workspaceId && this.archived(workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
     if (!!baseline !== !!saveNative || db.receipts[mutation.key]) return workspaceError(409,'幕僚资料已变化，请重新核对')
-    if (saveNative && baseline) {
+    if (workspaceId && !member.homeWorkspaceId && patch.location !== undefined) {
+      const membership = member.memberships.find(row => row.workspaceId === workspaceId)!
+      const executor = this.roster().find(row => row.id === staffId)?.executor ?? member.executor
+      setLocation(membership,patch.location,executor,this.device)
+      advance(db,staffId,workspaceId)
+    } else if (saveNative && baseline) {
+      if (typeof patch.executor === 'string') checkNativeExecutor(member,patch.executor)
       // Only the native card owns run settings. Keep existing workspace aliases unless explicitly edited.
       saveNative()
       if (patch.name !== undefined) member.name = baseline.name
@@ -1168,10 +1219,14 @@ export class WorkspaceStaffStore {
     this.workspace(workspaceId)
     const db = this.read()
     if (forOrder) {
-      const member = memberIn(db,staffId,workspaceId)
+      const member = inScope(memberIn(db,staffId,workspaceId),workspaceId)
       if (member.location) {
         if (forOrder !== 'group-order') return workspaceError(409,'工作节点幕僚只支持工作区群聊工单')
-        const state = this.connectivity(member,this.device())
+        const state = this.connectivity(member,devicesOf(this.device))
+        const executor = this.roster().find(row => row.id === staffId)?.executor ?? member.executor
+        if (state.online && executor && executor !== 'dsh' && (!isStaffMemberExecutor(executor) || !state.coding)) {
+          return workspaceError(409,'工作节点不支持这位幕僚的执行器，请检查本区设备设置')
+        }
         if (!acceptsStaffOrder({location:member.location,...state})) {
           return workspaceError(409,state.online ? '此节点仅支持无工单群聊，请更新节点插件' : '工作节点离线，暂时无法接单')
         }

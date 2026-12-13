@@ -337,7 +337,7 @@ function writeState(path: string, state: GroupSchedulerState) {
 
 const RUNNING: readonly GroupCallStatus[] = ['speaking', 'working', 'approval', 'missed', 'unknown', 'stopping']
 const asMember = (row: GroupRosterMember): GroupMember => ({ id: row.id, name: row.name, ...row.admin && { admin: true },
-  ...row.location && {location: row.location, online: row.online, orders: row.orders, files: row.files} })
+  ...row.location && {location: row.location, kind: row.kind, coding:row.coding, online: row.online, orders: row.orders, files: row.files} })
 
 export class GroupEngine {
   readonly ledger: GroupLedger
@@ -412,7 +412,7 @@ export class GroupEngine {
         this.setDelivery(line.seq, memberId, outcome === 'steered' ? 'steered' : 'queued', ['pending'])
         if (outcome === 'steered') { this.ledger.markSeen(memberId, line.seq); return [] }
         const call = s.calls.find(row => row.memberId === memberId && row.location)
-        return s.steerFailed({type: 'steer', callId: call?.id ?? '', location: call?.location, memberId, seq: line.seq, workOrderId: line.workOrderId, reason: 'owner', note: '主人补充了材料'})
+        return s.steerFailed({type: 'steer', callId: call?.id ?? '', location: call?.location, remoteExecutor:call?.remoteExecutor, memberId, seq: line.seq, workOrderId: line.workOrderId, reason: 'owner', note: '主人补充了材料'})
       }),
       stepped: (callId, text) => {
         const said = activityText(text, 200)
@@ -902,9 +902,10 @@ export class GroupEngine {
       const said = doing?.progress ?? (running && now.since !== undefined ? lines.findLast(line => line.kind === 'progress' && line.speakerId === row.id && Date.parse(line.at) >= now.since!) : undefined)
       const progress = said && ('seq' in said ? { text: activityText(said.text, 200), at: Date.parse(said.at) } : said)
       const duty = row.duty?.trim() ? activityText(row.duty, 300) : undefined
-      const location = running ? scheduler.calls.find(call => call.id === now.callId)?.location : row.location
+      const current = running ? scheduler.calls.find(call => call.id === now.callId) : undefined
+      const location = running ? current?.location : row.location
       const known = location && location.deviceId === row.location?.deviceId
-      return { ...now, ...location && { location, online: known && row.online, orders: known && row.orders, files: known && row.files, deviceName: known ? row.deviceName : undefined }, name: row.name, admin: row.admin === true, kind: row.kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
+      return { ...now, ...location && { location, online: known && row.online, orders: known && row.orders, files: known && row.files, deviceName: known ? row.deviceName : undefined }, name: row.name, admin: row.admin === true, kind: current?.location ? current.remoteExecutor ?? 'dsh' : row.kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
         ...progress && progress.text && { progress } }
     })
     return {
@@ -1075,8 +1076,8 @@ export class GroupEngine {
   }
 
   /** Location is fixed at dispatch. A settings change applies only to the next call. */
-  private atExecution(member: GroupRosterMember, call: Pick<GroupCall, 'location' | 'planKey'>): GroupRosterMember {
-    if (call.location) return {...member, ...call.planKey && {memories:undefined,files:false}, kind: 'dsh', location: call.location,
+  private atExecution(member: GroupRosterMember, call: Pick<GroupCall, 'location' | 'planKey' | 'remoteExecutor'>): GroupRosterMember {
+    if (call.location) return {...member, ...call.planKey && {memories:undefined,files:false}, kind: call.remoteExecutor ?? 'dsh', location: call.location,
       deviceName: member.location?.deviceId === call.location.deviceId ? member.deviceName : undefined}
     return {...member, location: undefined, ...call.planKey && {memories: undefined}}
   }
@@ -1462,11 +1463,12 @@ export class GroupEngine {
   }
 
   private inputsFor(memberId: string, workOrderId: string | undefined, triggerSeq: number, lines: readonly GroupLine[],
-    allow?: (line:GroupLine)=>boolean, remote = false): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
+    allow?: (line:GroupLine)=>boolean, remote?: GroupMemberKind): {materials: MemberInputs; note: string; memoryRefs: MemoryRef[]} {
     if (!this.ledger.hasInputs) return {materials: {}, note: '', memoryRefs: []}
     const sequences = new Set<number>()
     let primary: ChatInputAttachment[] | undefined
-    const receiver = this.roster.find(row => row.id === memberId) ?? {id: memberId, kind: this.kinds.get(memberId) ?? 'dsh'}
+    // A later card edit must not grant a remote executor new access to memory-scoped inputs.
+    const receiver = remote ? {id:memberId,kind:remote} : this.roster.find(row => row.id === memberId) ?? {id: memberId, kind: this.kinds.get(memberId) ?? 'dsh'}
     const hidden = new Set<number>()
     const include = (seq: number | undefined, trigger = false) => {
       while (seq !== undefined && !sequences.has(seq) && !hidden.has(seq)) {
@@ -1528,7 +1530,7 @@ export class GroupEngine {
     }
     if (!runner?.steer) { this.steering.set(key, Promise.resolve(fallback())); return }
     const entry = this.roster.find(row => row.id === effect.memberId)
-    const participant = entry && this.atExecution(entry, {location: effect.location})
+    const participant = entry && this.atExecution(entry, effect)
     const receiver = participant ?? {id: effect.memberId, kind: this.kinds.get(effect.memberId) ?? 'dsh'}
     let lines = this.ledger.unseen(effect.memberId).filter(line => !line.planKey && line.seq <= effect.seq && (effect.location ? line.workOrderId === effect.workOrderId : !line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
       && this.memoryVisible(line, receiver, effect.workOrderId))
@@ -1563,7 +1565,7 @@ export class GroupEngine {
     let sent: Promise<MemberSteer>
     // The active node session already has its original inputs. A supplement sends only new materials.
     const refs = this.inputsFor(effect.memberId, effect.workOrderId, effect.seq, effect.location ? [] : lines,
-      effect.location ? line => line.seq === effect.seq && !line.planKey : undefined, !!effect.location)
+      effect.location ? line => line.seq === effect.seq && !line.planKey : undefined, effect.location && receiver.kind)
     const steerRefs = mergeMemoryRefs(refs.memoryRefs, ...lines.map(line => line.memoryRefs))
     // 插进来的群行用过个人记忆：这一回合之后的发言同样盖章。
     if (steerRefs.length) {
@@ -1681,14 +1683,15 @@ export class GroupEngine {
     let fresh: GroupRosterMember | undefined
     try { fresh = this.options.roster().find(row => row.id === effect.memberId) } catch (error) { this.options.logger?.warn('群名册读不出：%s', String(error)) }
     if (fresh && (effect.location || fresh.location)) {
-      const changed = effect.location?.deviceId !== fresh.location?.deviceId || effect.location?.directory !== fresh.location?.directory
+      const changed = effect.location?.deviceId !== fresh.location?.deviceId || effect.location?.directory !== fresh.location?.directory ||
+        (effect.remoteExecutor ?? 'dsh') !== fresh.kind
       if (!changed && fresh.online === false) {
         this.fail(effect.callId, '工作节点离线，本次没有派发。', !!effect.planKey)
         return
       }
-      const unavailable = (effect.workOrderId || effect.planKey) && !acceptsStaffOrder(fresh)
-      if (changed || unavailable || this.scheduler?.planReceipt(effect.callId)?.performance || fresh.kind !== 'dsh' || fresh.admin) {
-        this.fail(effect.callId, changed ? '幕僚所在设备已更改，请重新叫它。' : '工作节点暂时无法承接这项工作。', !!effect.planKey)
+      const unavailable = effect.remoteExecutor && !fresh.coding || (effect.workOrderId || effect.planKey) && !acceptsStaffOrder(fresh)
+      if (changed || unavailable || this.scheduler?.planReceipt(effect.callId)?.performance || fresh.admin) {
+        this.fail(effect.callId, changed ? '幕僚所在设备或执行器已更改，请重新叫它。' : '工作节点暂时无法承接这项工作。', !!effect.planKey)
         return
       }
     }
@@ -1882,7 +1885,7 @@ export class GroupEngine {
         ? (line: GroupLine) => !effect.planKey && !line.planKey && line.traceId === called?.traceId && this.replayAllowed(line, experience, authorizedOnly)
         : planInput
       const history = effect.location && !member.files ? [] : [...lines, ...results]
-      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, history, materialAllowed, !!effect.location)
+      const {materials, note, memoryRefs: materialRefs} = this.inputsFor(member.id, effect.workOrderId, effect.triggerSeq, history, materialAllowed, effect.location && member.kind)
       const owner = effect.location && this.remoteOwner(called, effect.workOrderId, visible)
       let originalNote = owner ? '\n\n〔本次任务的主人原话〕\n' + owner.text : ''
       if (redrafted && called && effect.workOrderId && !effect.planKey && !materials.inputAttachments?.length) {

@@ -16,7 +16,7 @@ import {planFinding} from './workspace-plan-finding.ts'
 import {progressOnly} from './workspace-revision.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
 import { acceptsStaffOrder } from '../core/workspace-staff.ts'
-import type { WorkforceLocation } from './workforce-protocol.ts'
+import type { WorkforceCommand, WorkforceLocation } from './workforce-protocol.ts'
 import type { GroupLine, GroupLineInput, GroupRemoteDelivery, GroupSay } from './workspace-group-ledger.ts'
 
 /** 时限与上限，数值与 DS-Bot 一致。 */
@@ -99,6 +99,8 @@ export interface GroupMember extends Mentionable {
   /** 管理员（接口人）：没 `@` 的主人消息先给它，它说的全员词才叫全员。 */
   admin?: boolean
   location?: WorkforceLocation
+  kind?: 'dsh' | WorkforceCommand['executor']
+  coding?: boolean
   online?: boolean
   orders?: boolean
   files?: boolean
@@ -110,12 +112,14 @@ export type GroupCallReason = 'owner' | 'mention' | 'all' | 'wake' | 'unpark'
 
 /** 只在远程回合开始时确定位置。续推更换投递号，插话使用各自的群行号。 */
 interface RemoteDispatch {
+  /** Older snapshots only carried DSH runs. Never infer the original executor from an edited roster. */
+  remoteExecutor?: WorkforceCommand['executor']
   location?: WorkforceLocation
   deliveryId?: string
 }
 
 const dispatchOf = (call: GroupCall): RemoteDispatch =>
-  call.location ? { location: { ...call.location }, deliveryId: call.deliveryId } : {}
+  call.location ? { location: { ...call.location }, ...call.remoteExecutor && {remoteExecutor:call.remoteExecutor}, deliveryId: call.deliveryId } : {}
 
 export interface GroupCall extends RemoteDispatch {
   id: string
@@ -420,9 +424,11 @@ export class GroupScheduler {
     const effects: GroupEffect[] = []
     if ((this.state.stoppedThrough?.[effect.memberId] ?? 0) >= effect.seq) return []
     if (effect.location) {
-      const target = this.member(effect.memberId)?.location
-      if (target?.deviceId !== effect.location.deviceId || target.directory !== effect.location.directory) {
-        this.event('failed', `${this.nameOf(effect.memberId)} 的工作位置已变，补充要求没有送达。`, effects)
+      const member = this.member(effect.memberId)
+      const target = member?.location
+      if (target?.deviceId !== effect.location.deviceId || target.directory !== effect.location.directory ||
+          (member?.kind ?? 'dsh') !== (effect.remoteExecutor ?? 'dsh')) {
+        this.event('failed', `${this.nameOf(effect.memberId)} 的工作位置或执行器已变，补充要求没有送达。`, effects, undefined, effect)
         return effects
       }
     }
@@ -873,6 +879,7 @@ export class GroupScheduler {
     } else if (unclaimed) {
       delete call.deliveryId
       delete call.location
+      delete call.remoteExecutor
       call.status = 'queued'
     }
   }
@@ -1284,8 +1291,10 @@ export class GroupScheduler {
       for (const call of this.state.calls) {
         if (call.memberId !== member.id || call.status !== 'queued') continue
         const order = call.workOrderId !== undefined || call.planKey
-        if (member.location && (member.online === false || order && !acceptsStaffOrder(member))) {
-          const reason = member.online === false ? '所在的设备离线' : '所在的工作节点暂不支持工单'
+        const unsupported = member.kind && member.kind !== 'dsh' && !member.coding
+        if (member.location && (member.online === false || unsupported || order && !acceptsStaffOrder(member))) {
+          const reason = member.online === false ? '所在的设备离线'
+            : unsupported ? '所在的工作节点暂不支持编程执行器' : '所在的工作节点暂不支持工单'
           if (call.planKey) this.refusePlan(call.id)
           this.event('failed', `${member.name} ${reason}，这次没有派发。`, effects, call)
           this.endCall(call, false, effects)
@@ -1296,6 +1305,7 @@ export class GroupScheduler {
       const now = this.now()
       if (member.location) {
         next.location = { ...member.location }
+        if (member.kind && member.kind !== 'dsh') next.remoteExecutor = member.kind
         next.deliveryId = crypto.randomUUID()
         const row = next.planKey && this.state.planBudget?.receipts.find(r => r.key === next.planKey)
         if (row) row.remote = true
@@ -1315,7 +1325,8 @@ export class GroupScheduler {
     }
   }
 
-  private event(event: GroupEventReason, text: string, effects: GroupEffect[], call?: GroupCall): number {
+  private event(event: GroupEventReason, text: string, effects: GroupEffect[], call?: GroupCall,
+    supplement?: {memberId: string; seq: number}): number {
     const line = this.say.say({ kind: 'event', speakerId: HOST_ID, author: HOST_NAME, text, event,
       ...call?.workOrderId !== undefined && { workOrderId: call.workOrderId },
       ...call?.engagement && (event === 'failed' || event === 'interrupted') && {
@@ -1324,6 +1335,7 @@ export class GroupScheduler {
     })
     effects.push({
       type: 'event', event, seq: line.seq, text,
+      ...supplement && { memberId: supplement.memberId, undeliveredSeq: supplement.seq },
       ...event === 'failed' && call?.status === 'queued' && call.by === OWNER_ID && { undeliveredSeq: call.triggerSeq },
       ...call && { memberId: call.memberId }, ...call?.workOrderId !== undefined && { workOrderId: call.workOrderId },
     })
