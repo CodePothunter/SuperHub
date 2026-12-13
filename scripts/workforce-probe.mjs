@@ -19,11 +19,40 @@ async function checkMaterials(ctx, messages) {
   return '节点材料核对 ' + results.join(' ') + ' [核对结果](result.md)'
 }
 
+function* respond(output) {
+  yield {type:'block-start',index:0,blockType:'text'}
+  yield {type:'text-delta',index:0,text:output}
+  yield {type:'block-end',index:0,block:{type:'text',text:output}}
+  yield {type:'finish',reason:{kind:'stop'}}
+}
+
 export function apply(ctx) {
   let count = 0
   const requested = new Set()
   ctx.on('llm/stream', request => (async function* () {
     const text = JSON.stringify(request.messages)
+    if (!process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-SEED')) {
+      yield* respond('已记下。')
+      return
+    }
+    if (process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-CONTEXT')) {
+      const id = 'lookup-history'
+      const result = request.messages.find(message => message.role === 'tool' && message.toolCallId === id)
+      if (result) {
+        // Read only the native tool response. No code or expected value appears in the tool arguments.
+        const matches = JSON.stringify(result.content).match(/LOT-[0-9a-f]{8}-[0-9a-f]{8}/g) ?? []
+        yield* respond('背景核对 '+(matches.join(' ') || '无结果'))
+      } else if (/LOT-[0-9a-f]{8}-[0-9a-f]{8}/.test(text)) {
+        yield* respond('背景核对 编号已在初始提示中')
+      } else {
+        const block = {type:'tool-call', id, name:'chief_workforce_context', arguments:JSON.stringify({query:'远山批次',limit:8})}
+        yield {type:'block-start',index:0,blockType:'tool-call'}
+        yield {type:'tool-call-delta',index:0,id,name:block.name,argumentsDelta:block.arguments}
+        yield {type:'block-end',index:0,block}
+        yield {type:'finish',reason:{kind:'tool-calls'}}
+      }
+      return
+    }
     const order = /WF-(allow|deny|withdraw)/.exec(text)?.[1]
     if (order && process.env.WORKFORCE_FIXTURE_NODE && !requested.has(order)) {
       requested.add(order)
@@ -49,9 +78,6 @@ export function apply(ctx) {
     const output = process.env.WORKFORCE_FIXTURE_NODE && text.includes('WF-FILES')
       ? await checkMaterials(ctx, request.messages)
       : order ? '节点工单回话 '+order : count > 3 ? '重连后的唯一回话 [离线交付](offline.txt)' : ['file-token','command-token','steer-token'].map(x => text.includes(x) ? 'yes' : 'no').join('-')
-    yield {type:'block-start',index:0,blockType:'text'}
-    yield {type:'text-delta',index:0,text:output}
-    yield {type:'block-end',index:0,block:{type:'text',text:output}}
-    yield {type:'finish',reason:{kind:'stop'}}
+    yield* respond(output)
   })())
 }

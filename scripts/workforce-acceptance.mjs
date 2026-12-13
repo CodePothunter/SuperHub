@@ -14,9 +14,11 @@ execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1'
   '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert], {stdio:'pipe'})
 const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{WORKFORCE_FIXTURE_NODE:'1',NODE_EXTRA_CA_CERTS:cert}})
 let offline = false
+const contextResponses = []
 const server = createServer({cert:readFileSync(cert), key:readFileSync(key)}, (req,res) => {
   if (offline) { res.writeHead(503); res.end(); return }
   const upstream = request(center.base + req.url, {method:req.method, headers:req.headers}, response => {
+    if (req.url === '/chief/api/workforce/context') contextResponses.push(response.statusCode)
     res.writeHead(response.statusCode, response.headers)
     response.pipe(res)
   })
@@ -161,6 +163,21 @@ try {
     assert.equal((await pending()).length,0)
     console.log('PASS 节点工单审批 '+action)
   }
+  assert.deepEqual(contextResponses, [], '普通派活不应自动请求更多背景')
+  // A fresh node turn sees only the recent discussion. Put two identically named
+  // records in different groups and query the one outside the normal window.
+  const historyGroup = root+'/sessions/'+(await api(root+'/sessions',{title:'历史核对'})).session.id
+  const lot = () => 'LOT-'+randomUUID().slice(0,8)+'-'+randomUUID().slice(0,8)
+  const expectedLot = lot()
+  await api(group+'/messages',{text:'WF-SEED 远山批次 '+lot()})
+  await api(historyGroup+'/messages',{text:'WF-SEED 远山批次 '+expectedLot})
+  for (let n = 1; n <= 14; n++) await api(historyGroup+'/messages',{text:'WF-SEED 核对进度 '+n})
+  await api(historyGroup+'/messages',{text:'@后端工程师 WF-CONTEXT 查一下之前提过的远山批次编号'})
+  const answer = await until(async () => (await api(historyGroup)).messages.find(item =>
+    item.author === '后端工程师' && item.text.startsWith('背景核对 ')), '工作节点主动查阅群背景')
+  assert.deepEqual(contextResponses,[200])
+  assert.equal(answer.text,'背景核对 '+expectedLot)
+  console.log('PASS 通过原生工具查到窗口外的历史编号，未返回其他群同名记录')
   await manage({action:'revoke',deviceId})
   await until(async () => !(await local()).node,'撤销凭据')
   console.log('PASS 双宿主 HTTPS 配对、点名、节点读文件与命令、插话、文字回群、中心重启对账、停止和撤销')
