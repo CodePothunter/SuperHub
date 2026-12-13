@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Agent, Tools, HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
+import { cliHost } from './coding-cli-fake.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceInput } from '../src/dsh/workforce-protocol.ts'
 
@@ -11,6 +13,7 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
 })
 const invitation = (url = 'https://example.test') => Buffer.from(JSON.stringify({url, code: 'single-use'})).toString('base64url')
 
@@ -78,7 +81,7 @@ function fixture(promptDelay?: Promise<void>) {
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false,
+  const transport = {polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false, coding:false,
     context: async () => Response.json({messages:[]}),
     check: async () => Response.json({decision: 'allow', reason: '已核验'})}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -96,6 +99,7 @@ function fixture(promptDelay?: Promise<void>) {
       transport.orders = body.orders
       transport.requestedContext = body.context
       transport.requestedFiles = body.files
+      transport.coding = body.coding
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
@@ -113,11 +117,11 @@ function fixture(promptDelay?: Promise<void>) {
     events.push(body.event)
     return Response.json({ok: true})
   })
-  let node = new WorkforceNode(ctx, home)
+  let node = new WorkforceNode(ctx, home, {pluginRoot:home})
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
   return {context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
-    async restart() { await node.dispose(); node = new WorkforceNode(ctx, home); node.start() },
+    async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, {pluginRoot:home}); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
       expect(events.some(e => e.kind === kind && e.deliveryId === deliveryId)).toBe(true), {timeout: 3500}),
   }
@@ -614,4 +618,198 @@ it('旧中心和计划回合不开放背景工具', async () => {
   expect(f.visible()).toBe(false)
   await expect(f.context({})).rejects.toThrow('无法读取')
   expect(f.contexts).toHaveLength(0)
+})
+
+function codingFixture() {
+  const f = fixture()
+  mkdirSync(join(f.home,'lib'))
+  writeFileSync(join(f.home,'lib','coding-gate-hook.js'),'')
+  for (const name of ['codex','claude']) writeFileSync(join(f.home,name),'',{mode:0o700})
+  vi.stubEnv('PATH',f.home)
+  return f
+}
+
+function hook(env: NodeJS.ProcessEnv): Promise<{decision:string}> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(env.SUPERHUB_GATE_SOCKET!, () => socket.write(JSON.stringify({
+      token:env.SUPERHUB_GATE_TOKEN, tool_name:'Bash', tool_input:{command:'pwd'}, private:'ignore',
+    }) + '\n'))
+    let body = ''
+    socket.on('data', chunk => { body += chunk })
+    socket.on('error', reject)
+    socket.on('end', () => resolve(JSON.parse(body)))
+  })
+}
+
+it.each(['codex','claude-code'] as const)('runs %s under the node account, checks the exact order at the center and reports steers', async executor => {
+  const f = codingFixture()
+  const order = {id:'order', memberId:'engineer', permission:'ask' as const}
+  const reply = Promise.withResolvers<string>()
+  const h = cliHost(async (spec, _prompt, {say,take,nextSteer}) => {
+    if (executor === 'claude-code') say({type:'system',subtype:'init',session_id:'claude-1'})
+    try { reply.resolve((await hook(spec.env!)).decision) } catch (error) { reply.reject(error) }
+    await nextSteer()
+    if (executor === 'codex') {
+      say({type:'item.completed',item:{id:'m',type:'agent_message',text:'核查完毕'}})
+      say({type:'turn.completed'})
+    } else {
+      take()
+      say({type:'result',subtype:'success',num_turns:1,session_id:'claude-1',result:'核查完毕'})
+    }
+    return 0
+  })
+  f.services.set('subprocess',h.subprocess)
+  f.transport.check = async () => Response.json({decision:f.checks.at(-1)?.request ? 'deny' : 'allow',reason:'中心核验'})
+  await f.node.join(invitation(),'设备')
+  const start = {...f.command('run','start'),executor,order}
+  f.send(start,start)
+  await f.seen('start','accepted')
+  expect(f.transport.coding).toBe(true)
+  expect(await reply.promise).toBe('deny')
+  expect(f.checks.at(-1)).toMatchObject({executionId:'exec',deliveryId:'start'})
+  expect(f.checks.at(-1)?.request).toEqual({tool_name:'Bash',tool_input:{command:'pwd'}})
+  expect(h.calls[0]?.spec.env?.SUPERHUB_GATE_REQUIRE_ORDER).toBe('1')
+  expect(h.calls[0]?.spec.cwd).toBe(f.home)
+  expect(h.calls[0]?.spec.argv[0]).toBe(join(f.home,executor === 'codex' ? 'codex':'claude'))
+  expect(h.calls[0]?.prompt).toContain('工程师')
+  f.send(f.command('steer','wrong'),{...f.command('steer','more'),executor,order})
+  await f.seen('wrong','rejected')
+  await f.seen('more','accepted')
+  await f.seen('start','finished')
+  expect(h.calls).toHaveLength(1)
+  expect(f.prompts).toHaveLength(0)
+  expect(f.events.at(-1)).toMatchObject({status:'completed',text:'核查完毕'})
+})
+
+it('never falls back to DSH for unknown executors or unavailable node tools', async () => {
+  const f = fixture()
+  await f.node.join(invitation(),'设备')
+  f.send({...f.command('run','invalid'),executor:'other'} as unknown as WorkforceCommand,
+    {...f.command('run','missing','other'),executor:'codex'})
+  await f.seen('invalid','rejected')
+  await f.seen('missing','rejected')
+  expect(f.prompts).toHaveLength(0)
+})
+
+it('does not restart a CLI process for an active delivery recovered after a crash', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec,_prompt,{interrupted}) => { await interrupted; return 0 })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const cmd = {...f.command('run','start'),executor:'codex' as const}
+  f.send(cmd)
+  await f.seen('start','accepted')
+  await f.restart()
+  f.send(cmd)
+  await f.seen('start','unknown')
+  expect(h.calls).toHaveLength(1)
+  expect(f.prompts).toHaveLength(0)
+})
+
+it.each([true,false])('stages CLI files outside the project and rechecks authorization after storage (allow=%s)', async allow => {
+  const f = codingFixture()
+  f.transport.files = true
+  const dir = mkdtempSync(join(tmpdir(),'node-cli-assets-'))
+  cleanups.push(async () => rmSync(dir,{recursive:true,force:true}))
+  const path = join(dir,'original')
+  const input = attachment('report','immutable')
+  f.services.set('attachments',{
+    async saveFileStream({data}: {data:AsyncIterable<Uint8Array>}) {
+      for await (const chunk of data) writeFileSync(path,chunk,{mode:0o400})
+      return {name:input.name,bytes:input.bytes,attachmentId:input.sha256}
+    },
+    fileHostPath: () => path,
+  })
+  const h = cliHost((_spec, _prompt, {say}) => {
+    say({type:'item.completed',item:{id:'m',type:'agent_message',text:'读完 '+path}})
+    say({type:'turn.completed'})
+    return 0
+  })
+  f.services.set('subprocess',h.subprocess)
+  f.transport.check = async () => Response.json({decision:allow || f.checks.length === 1 ? 'allow' : 'deny',reason:'工单已变化'})
+  await f.node.join(invitation(),'设备')
+  const order = {id:'order',memberId:'engineer',permission:'read-only' as const}
+  f.send({...f.command('run','run'),executor:'codex',inputs:[input],order})
+  await f.seen('run',allow ? 'finished' : 'rejected')
+  expect(f.checks).toHaveLength(2)
+  expect(h.calls).toHaveLength(allow ? 1 : 0)
+  expect(readFileSync(path,'utf8')).toBe('immutable')
+  if (allow) {
+    expect(h.calls[0]?.thread?.sandbox).toBe('read-only')
+    expect(JSON.stringify(h.calls[0]?.inputs)).toContain(path)
+    expect(f.events.at(-1)?.text).toContain('节点只读附件')
+  }
+  expect(JSON.stringify(f.events)).not.toContain(path)
+})
+
+it('stops only the selected coding delivery and ignores its duplicate', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec,_prompt,{interrupted}) => { await interrupted; return 0 })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const cmd = {...f.command('run','start'),executor:'codex' as const}
+  f.send(cmd)
+  await f.seen('start','accepted')
+  f.send({...cmd,kind:'stop',deliveryId:'stop'},cmd)
+  await f.seen('stop','stopped')
+  expect(h.calls).toHaveLength(1)
+  expect(f.node.status()?.active).toBe(0)
+  expect(f.events.some(e => e.kind === 'finished')).toBe(false)
+})
+
+it.each([true,false])('keeps the Claude steer receipt on process failure (replay=%s)', async replay => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec, _prompt, {say,take,nextSteer}) => {
+    say({type:'system',subtype:'init',session_id:'claude-1'})
+    await nextSteer()
+    if (replay) take()
+    return 1
+  })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const executor = 'claude-code' as const
+  f.send({...f.command('run','start'),executor})
+  await f.seen('start','accepted')
+  f.send({...f.command('steer','more'),executor,text:'追加要求'})
+  await f.seen('start','finished')
+  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual([replay ? 'accepted' : 'unknown'])
+  expect(f.events.at(-1)?.status).toBe('failed')
+})
+
+it.each([true,false])('distinguishes Codex steer refusal from a lost RPC response (lost=%s)', async lost => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec, _prompt, {nextSteer,interrupted}) => {
+    await (lost ? nextSteer() : interrupted)
+    return 1
+  }, {loseSteerReply:lost,refuseSteer:!lost})
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const executor = 'codex' as const
+  f.send({...f.command('run','start'),executor})
+  await f.seen('start','accepted')
+  f.send({...f.command('steer','more'),executor,text:'追加要求'})
+  await f.seen('more',lost ? 'unknown' : 'rejected')
+  if (lost) await f.seen('start','finished')
+  expect(f.events.filter(event => event.deliveryId === 'more')).toHaveLength(1)
+})
+
+it('does not resubmit a resumed Codex turn when turn/start has no acknowledgment', async () => {
+  const f = codingFixture()
+  const h = cliHost((_spec,_prompt,{say}) => {
+    say({type:'turn.completed'})
+    return 0
+  })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const executor = 'codex' as const
+  f.send({...f.command('run','first'),executor})
+  await f.seen('first','finished')
+  const broken = cliHost(() => 1,{loseStartReply:true})
+  f.services.set('subprocess',broken.subprocess)
+  const next = {...f.command('continue','next'),executor}
+  f.send(next,next)
+  await f.seen('next','unknown')
+  expect(broken.calls).toHaveLength(1)
+  expect(broken.calls[0]?.resume).toBe('thread-1')
+  expect(f.events.filter(event => event.deliveryId === 'next').map(event => event.kind)).toEqual(['unknown'])
 })

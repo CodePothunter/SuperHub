@@ -17,7 +17,7 @@ const tool = (command: string) => ({tool_name:'bash', tool_input:{command}, cwd:
 const high = tool('rm private-example.txt')
 const normal = tool('git status')
 
-function setup(permission: GateOrder['permission'] = 'ask', review?: Reviewer, planKey?: string) {
+function setup(permission: GateOrder['permission'] = 'ask', review?: Reviewer, planKey?: string, executor?: WorkforceCommand['executor']) {
   const home = mkdtempSync(join(tmpdir(),'workforce-gate-'))
   const directory = 'D:\\project'
   const order: GateOrder = {
@@ -27,7 +27,7 @@ function setup(permission: GateOrder['permission'] = 'ask', review?: Reviewer, p
   const state = {paused:false, live:true, traceId:'original'}
   const approvals = commandApprovals({logger:{warn:vi.fn()}} as unknown as HostContext, () => undefined)
   const gate = new CodingGate({
-    scope:'brain', socketDir:home, hookScript:'', approvals, review,
+    scope:'brain', socketDir:home, hookScript:import.meta.filename, approvals, review,
     executionRefusal: turn => turn.traceId === state.traceId ? undefined : '对话已切换',
     order(workspaceId,orderId) {
       if (state.paused || workspaceId !== 'w' || orderId !== 'order') throw Error('工单已暂停')
@@ -38,13 +38,13 @@ function setup(permission: GateOrder['permission'] = 'ask', review?: Reviewer, p
   const sink: MemberCallSink = {approval:vi.fn(), finished:vi.fn(), stepped:vi.fn(), touched:vi.fn(), tool:vi.fn()}
   const call: MemberReattach = {
     callId:'call', deliveryId:'d1', workOrderId:'order', identity:'工程师', planKey,
-    member:{id:'member', kind:'dsh', name:'工程师', location:{deviceId:'node',directory}, deviceName:'工作电脑'},
+    member:{id:'member', kind:executor ?? 'dsh', name:'工程师', location:{deviceId:'node',directory}, deviceName:'工作电脑'},
     group:{scope:'brain', workspaceId:'w', groupId:'group', traceId:state.traceId, workDir:directory, workspaceName:'项目', title:'群',
       sessions:new GroupMemberSessions(home), commandsPath:join(home,'commands.jsonl'), canStart:() => state.live},
   }
   const executionId = groupCallKey(call.group,call.callId)
   const command: WorkforceCommand = {kind:'run', executionId, deliveryId:'d1', directory, sessionKey:executionId,
-    identity:call.identity, text:'检查项目', order:remote.snapshot(call)}
+    executor, identity:call.identity, text:'检查项目', order:remote.snapshot(call)}
   const close = remote.bind(call,command,sink)
   cleanups.push(() => { gate.dispose(); approvals.dispose() })
   const check = (request?: GateRequest, extra:Partial<WorkforceCheck> = {}, deviceId = 'node', signal = new AbortController().signal) =>
@@ -155,4 +155,23 @@ it('MCP 请求逐条询问主人，审批结束后也不能让晚到的结果越
   t.remote.bind({...t.call,deliveryId:'next'},{...t.command,kind:'continue',deliveryId:'next'},t.sink)
   expect((await second).decision).toBe('deny')
   expect(readFileSync(t.call.group.commandsPath,'utf8')).not.toMatch(/mock-channel|mock-message/)
+})
+
+it.each(['codex','claude-code'] as const)('跨机 %s 工单按实际执行器审批，旧绑定与异机请求不得通行', async executor => {
+  const t = setup('ask', undefined, undefined, executor)
+  const request = executor === 'codex' ? {tool_name:'exec_command',tool_input:{cmd:'rm private-example.txt'}} : {...high,tool_name:'Bash'}
+  expect((await t.check(request,{},'another')).decision).toBe('deny')
+  expect((await t.check({...request,tool_input:{}})).decision).toBe('deny')
+  expect(() => t.remote.bind(t.call,{...t.command,executor:undefined},t.sink)).toThrow()
+  const waiting = t.check(request)
+  const [card] = t.gate.pending()
+  expect(card).toMatchObject({tool:executor,deviceId:'node',memberId:'member'})
+  t.order.revision = 2
+  expect(t.gate.answer(card!.id,true,{workspaceId:'w'})).toBe(false)
+  expect((await waiting).decision).toBe('deny')
+  const plan = setup('full-access', undefined, 'step', executor)
+  const read = {tool_name:executor === 'codex' ? 'read_file' : 'Read',tool_input:{path:'file'}}
+  expect((await plan.check(read)).decision).toBe('allow')
+  expect((await plan.check(request)).decision).toBe('deny')
+  expect((await plan.check({tool_name:'Write',tool_input:{path:'file'}})).decision).toBe('deny')
 })

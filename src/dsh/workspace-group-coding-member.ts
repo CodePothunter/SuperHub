@@ -10,9 +10,9 @@
  *   Claude Code 追加一条 stream-json 用户消息，回合在它被读到之前不收尾）。
  * - 进程不跨宿主重启存活：重启后这一回合按中断处理（`reattach` 为 false），thread 仍在 members.json 里，下次续接。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { ChatAttachments } from './chat-attachments.ts'
-import type { CodingGate, GateLease } from './coding-gate.ts'
+import type { CodingGate, GateAnswer, GateLease, GateTurn } from './coding-gate.ts'
 import type { Logger, Subprocess } from './ports.ts'
 import { appendCommandLog, type CommandLine } from './workspace-command-log.ts'
 import { DOCUMENT_MEDIA_GUIDE } from './workspace-document-prompt.ts'
@@ -30,13 +30,18 @@ export interface CodingMemberRunnerOptions {
   executable: () => string | undefined
   /** 宿主配置的模型（Codex）；缺省由工具自己的配置决定。 */
   model?: string
+  /** Only the paired node routes order checks back to the center. */
+  nodeOrder?: (call: MemberCall) => NonNullable<GateTurn['nodeOrder']> & {check(signal:AbortSignal):Promise<GateAnswer>}
   gate?: Pick<CodingGate, 'open'>
   /** Codex 确认钩子信任的等待时间（测试用）。 */
   trustWaitMs?: number
   logger?: Logger
 }
 
+export class CodingDeliveryUnknown extends Error {}
+
 interface Run {
+  submission?: 'sent' | 'refused'
   key: string
   call: MemberCall
   sink: MemberCallSink
@@ -82,6 +87,8 @@ export class CodingMemberRunner implements MemberRunner {
     try {
       const steer = run.steer
       const files = await this.inputs(words, run.controller.signal)
+      if (files?.length && run.call.workOrderId && this.options.nodeOrder &&
+          (await this.options.nodeOrder(run.call).check(run.controller.signal)).decision !== 'allow') return 'rejected'
       if (!run.active || run.steer !== steer || run.cancelled) return 'rejected'
       const {group, member, workOrderId} = run.call
       const native = group.sessions.member(member.id)?.session
@@ -140,6 +147,7 @@ export class CodingMemberRunner implements MemberRunner {
     let accepted = false
     const accept = () => { if (!accepted) { accepted = true; delivered.resolve() } }
     run.push += 1
+    run.submission = undefined
     run.active = true
     run.pending = undefined
     run.steer = undefined
@@ -150,6 +158,10 @@ export class CodingMemberRunner implements MemberRunner {
       run.steer = undefined
       if (!accepted) {
         this.runs.delete(run.key)
+        if (run.submission === 'sent' && !run.cancelled) {
+          delivered.reject(new CodingDeliveryUnknown())
+          return
+        }
         delivered.reject(new Error(outcome.status === 'completed' ? `${label(this.options.tool)} 没有接下这句话。` : outcome.detail ?? `${label(this.options.tool)} 没有接下这句话。`))
         return
       }
@@ -190,6 +202,7 @@ export class CodingMemberRunner implements MemberRunner {
       let lease: GateLease | undefined
       try {
         lease = this.options.gate?.open({ workspaceId: call.group.workspaceId, sessionId: call.group.groupId, traceId: call.group.traceId, ...call.workOrderId && { orderId: call.workOrderId },
+          ...call.workOrderId && this.options.nodeOrder && {nodeOrder:this.options.nodeOrder(call)},
           turnId, tool, cwd: call.group.workDir, member: { id: call.member.id, name: call.member.name }, title: call.group.title },
         line => this.log(call, line), { approval: waiting => { if (run.active) sink.approval(call.callId, waiting) } })
       } catch (error) {
@@ -199,6 +212,8 @@ export class CodingMemberRunner implements MemberRunner {
       try {
         const signal = AbortSignal.any([run.controller.signal, AbortSignal.timeout(MEMBER_TURN_LIMIT_MS)])
         const inputs = await this.inputs(materials, signal)
+        if (inputs?.length && call.workOrderId && this.options.nodeOrder &&
+            (await this.options.nodeOrder(call).check(signal)).decision !== 'allow') throw Error('工单已变化，附件未交付。')
         if (call.planKey && call.group.canStart?.()===false) throw new Error('分工或权限已变化。')
         const history = resume ? known?.experience : undefined
         const seen = resume ? known?.experienceSeen : undefined
@@ -232,15 +247,20 @@ export class CodingMemberRunner implements MemberRunner {
             name: [call.group.workspaceName, call.group.title, call.member.name].filter(Boolean).join(' · ') },
           ...lease && { env: lease.env },
           ...lease && tool === 'codex' && { gate: lease, ...this.options.trustWaitMs !== undefined && { trustWaitMs: this.options.trustWaitMs } },
+          ...this.options.nodeOrder && {
+            onInputRefused: () => { run.submission = 'refused' },
+            onSteerAccepted: (id:string) => sink.recoveredSteer?.(call.member.id, id, 'steered'),
+          },
           onSteerable: steer => {
             run.steer = (id, words, files) => { current(); return steer(id, words, files) }
-            if (!selection) accept()
+            if (!selection && !(this.options.nodeOrder && tool === 'claude-code')) accept()
           },
           beforeInput: () => {
             if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
             current()
             submitting = true
             if (currentSession && selection) rememberBinding(currentSession)
+            if (this.options.nodeOrder) run.submission = 'sent'
           },
           onSession: session => {
             currentSession = session
@@ -300,7 +320,7 @@ export class CodingMemberRunner implements MemberRunner {
           recap ? ownerReplayOnly ? call.ownerRecapInputs ?? {} : call.recapInputs ?? call : first ? call : undefined)
       } catch (error) {
         // Only a continuation that never reached the model starts over, as a new session with the recent lines.
-        if (!resumable || invalid || !(error instanceof CodingTurnError) || error.result.started || run.controller.signal.aborted) throw error
+        if (!resumable || run.submission || invalid || !(error instanceof CodingTurnError) || error.result.started || run.controller.signal.aborted) throw error
         this.options.logger?.warn('群成员 %s 的 %s 会话续接失败，改开新会话：%s', call.member.name, label(tool), processSummary(error.result.process))
         run.pending = undefined
         const history = [call.recap?.(ownerReplayOnly) ?? text, ...(run.extraInputs ?? []).map(words => words.text)].join('\n\n')
@@ -322,6 +342,11 @@ export class CodingMemberRunner implements MemberRunner {
   }
 
   private log(call: MemberCall, line: Parameters<typeof appendCommandLog>[1]) {
+    // The center records the tool and digest for node orders. Never persist raw CLI payloads in a second log.
+    if (this.options.nodeOrder) {
+      if (line.kind !== 'gate') return
+      line = {...line, command:line.tool + ' ' + createHash('sha256').update(line.command).digest('hex')}
+    }
     try { appendCommandLog(call.group.commandsPath, line) } catch (error) { this.options.logger?.warn('群命令记录写入失败：%s', String(error)) }
   }
 }

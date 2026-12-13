@@ -21,7 +21,7 @@ import { orderPlanContext } from './workspace-plan.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
-import { acceptsStaffOrder, type WorkforceLocation } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, isStaffMemberExecutor, type WorkforceLocation } from '../core/workspace-staff.ts'
 import { GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember } from './workspace-group-members.ts'
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
@@ -404,7 +404,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       store.assertActiveTrace({workspaceId: row.workspaceId, id: row.sessionId}, row.traceId ?? INITIAL_WORKSPACE_TRACE)
       // Use the running turn's binding. A later staff edit only moves future calls.
       if (row.deviceId !== undefined) {
-        if (!row.deviceId || !row.workOrderId || !row.memberId || row.tool !== 'dsh') return false
+        if (!row.deviceId || !row.workOrderId || !row.memberId || !isStaffMemberExecutor(row.tool)) return false
         const order = store.delegation(row.workspaceId,row.workOrderId)
         if (order.sessionId !== row.sessionId || order.paused || orderEnded(order)) return false
       }
@@ -3372,11 +3372,11 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         }
         const member = staff.view(local).members.find(row => row.id === staffId)
         if (!member) return workspaceError(404,'此处没有这位幕僚')
-        if (location !== undefined && !member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
-        if (local && !member.homeWorkspaceId && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
+        if (location !== undefined && (!local || staffScope === 'global')) return workspaceError(400,'请在工作区指定工作节点')
+        if (local && !member.homeWorkspaceId && location === undefined && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
           return workspaceError(403,'请确认修改全局执行设置，本区分工请单独保存')
         }
-        if (staffScope !== undefined && staffScope !== (member.homeWorkspaceId ? 'workspace' : 'global')) {
+        if (staffScope !== undefined && staffScope !== (member.homeWorkspaceId || location !== undefined ? 'workspace' : 'global')) {
           return workspaceError(409,'幕僚所属范围已变化，请重新打开')
         }
         await updateStaffSettings({staff,brain:staffBrain,canonicalModel,workspaceId:local,staffId,requestId,expectedRun:operation.expectedRun,

@@ -61,7 +61,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const log = (message: string) => ctx.logger.info('%s', message)
   const warn = (message: string) => ctx.logger.warn('%s', message)
 
-  const node = new WorkforceNode(ctx, chiefHome)
+  const node = new WorkforceNode(ctx, chiefHome, {pluginRoot, codex:config.codex})
   const workforce = new WorkforceHub(chiefHome, warn)
   let joining = false
 
@@ -301,8 +301,11 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
         const status = workforce.management()
         // A damaged roster must not prevent the owner from revoking access.
         if (runtime && status.device) {
-          try { status.assignments = runtime.deviceAssignments(status.device.deviceId) }
-          catch { warn('工作节点关联的幕僚名单暂时无法读取') }
+          try {
+            const assignments = runtime.deviceAssignments()
+            for (const entry of status.managed ?? []) entry.assignments = assignments.get(entry.device.deviceId) ?? []
+            status.assignments = assignments.get(status.device.deviceId) ?? []
+          } catch { warn('工作节点关联的幕僚名单暂时无法读取') }
         }
         json(res, 200, {...status, invite: invitation})
       }
@@ -373,7 +376,8 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       catch { json(res, 400, { error: '无效的请求路径' }); return }
       const admission = connection?.admit?.(req)
       const owner = !!admission && 'peer' in admission && admission.peer.principal.kind === 'owner' && admission.peer.interactions === 'answer'
-      if (!owner && (path === `${API_PREFIX}/settings/approvals` || /^\/chief\/api\/(?:tickets\/T-\d+\/execution-plan$|(?:superhub|v2)(?:\/|$))/.test(path))) {
+      const staffWrite = req.method === 'POST' && /^\/chief\/api\/+staff(?:\/|$)/.test(path)
+      if (!owner && (staffWrite || path === `${API_PREFIX}/settings/approvals` || /^\/chief\/api\/(?:tickets\/T-\d+\/execution-plan$|(?:superhub|v2)(?:\/|$))/.test(path))) {
         json(res, 403, { error: '此操作需要 DSH 主人权限' }); return
       }
       await serveApi(req, res, 'dsh', routes(), owner)

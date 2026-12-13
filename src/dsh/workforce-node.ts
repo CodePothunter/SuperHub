@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as wait } from 'node:timers/promises'
 import { restrictedTools } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS } from '../core/workspace-v2.ts'
 import { commandApprovals } from './approvals.ts'
+import type { CodexApprovalConfig } from './codex-approvals.ts'
 import { CodingGate, type GateAnswer } from './coding-gate.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
@@ -13,6 +15,8 @@ import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
 import type { WorkforceContextQuery, WorkforceContextPage, WorkforceInput, WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
+import { executable, type CodingTool } from './workspace-v2-coding.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
 import { GroupMemberSessions, MemberInputError, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
@@ -68,12 +72,15 @@ export class WorkforceNode {
   private readonly retries = new Map<AbortController, number>()
   private controller?: AbortController
   private runner?: DshMemberRunner
+  private coding?: Record<CodingTool, CodingMemberRunner>
+  private startGate?: () => Promise<void>
   private cleanup?: () => void
   private sending = false
   private readonly starting = new Map<string, Promise<void>>()
   private readonly calls = new Map<Active, MemberCall>()
 
-  constructor(private readonly ctx: HostContext, private readonly home: string) {
+  constructor(private readonly ctx: HostContext, private readonly home: string,
+    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig}) {
     this.materials = new WorkforceNodeInputs(ctx)
     this.file = join(home, 'workforce-node.json')
     if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
@@ -124,7 +131,7 @@ export class WorkforceNode {
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
       headers: {'content-type': 'application/json', 'x-chief-request': '1'},
-      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true}}),
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true, coding: true}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
@@ -213,10 +220,32 @@ export class WorkforceNode {
 
   private async open(s: NodeState) {
     const scope = 'node-' + s.deviceId
-    const approvals = commandApprovals(this.ctx, () => undefined)
-    // Only in-process DSH gate leases. Never start the coding-tool socket.
-    const gate = new CodingGate({scope, socketDir: this.home, hookScript: '', approvals,
+    // Let the center's configured approval window decide the timeout.
+    const approvals = commandApprovals(this.ctx, () => undefined, {timeoutMinutes:24 * 60})
+    // DSH checks stay in-process. Only a coding delivery needs the private local hook socket.
+    const bundled = fileURLToPath(new URL('./coding-gate-hook.js', import.meta.url))
+    const hookScript = existsSync(bundled) ? bundled : this.options ? join(this.options.pluginRoot, 'lib', 'coding-gate-hook.js') : ''
+    const gate = new CodingGate({scope, socketDir: join(this.home,'run'), hookScript, approvals,
       order() { throw Error('节点工单必须在中心核权') }, logger: this.ctx.logger})
+    let starting: Promise<void> | undefined
+    this.startGate = () => starting ??= gate.start()
+    const coding = (tool: CodingTool) => new CodingMemberRunner({
+      tool, gate, logger:this.ctx.logger, subprocess: () => this.ctx.get('subprocess'), inputAttachments:this.materials,
+      executable: () => executable(tool === 'codex' ? this.options?.codex?.executable || 'codex' : 'claude'),
+      ...tool === 'codex' && this.options?.codex?.model && {model:this.options.codex.model},
+      nodeOrder: call => {
+        const row = s.active.find(item => this.calls.get(item) === call)
+        const order = row?.command.order
+        if (!row || !order || row.command.executor !== tool || order.id !== call.workOrderId || order.memberId !== call.member.id)
+          throw Error('工作节点编程工单已变化')
+        return {
+          readOnly: !!order.planKey || restrictedTools(order.permission),
+          check: signal => this.authorize(s, row, signal),
+          decide: (request, signal) => this.authorize(s, row, signal, request),
+        }
+      },
+    })
+    const runners = this.coding = {codex:coding('codex'), 'claude-code':coding('claude-code')}
     const runner = this.runner = new DshMemberRunner(this.ctx, {
       scope, gate, durableDeliveries: true, logger: this.ctx.logger, hostRecords: [this.home],
       nodeInputs: (session, refs, signal) => this.materials.parts(session, refs, signal),
@@ -242,7 +271,13 @@ export class WorkforceNode {
       if (row && this.calls.has(row) && !row.stopping && row.command.context === true && !row.command.order?.planKey) return row.command
     }, ({executionId, deliveryId}, query, signal) => this.post<WorkforceContextPage>(s, 'context',
       AbortSignal.any([signal,connection]), {context:{...query,executionId,deliveryId}}))
-    this.cleanup = () => { unregister(); runner.dispose(); gate.dispose(); approvals.dispose() }
+    this.cleanup = () => {
+      unregister()
+      runner.dispose()
+      for (const coding of Object.values(runners)) coding.dispose()
+      gate.dispose()
+      approvals.dispose()
+    }
     for (const row of [...s.active]) {
       if (this.runner !== runner) return
       await this.launch(s, row, true)
@@ -314,6 +349,9 @@ export class WorkforceNode {
       }
       return this.stopOne(s, row, deliveryId)
     }
+    if (cmd.executor !== undefined && cmd.executor !== 'codex' && cmd.executor !== 'claude-code')
+      return this.emit(s, cmd, 'rejected', {text:'工作节点不支持指定执行器'})
+    if (row && cmd.executor !== row.command.executor) return this.emit(s, cmd, 'rejected')
     if (s.stopped.includes(executionId)) return this.emit(s, cmd, kind === 'steer' ? 'rejected' : 'stopped')
     let inputs: WorkforceInput[] = []
     if (raw !== undefined) {
@@ -332,7 +370,7 @@ export class WorkforceNode {
       try {
         if (inputs.length && row.command.order && (await this.authorize(s, row)).decision !== 'allow')
           return this.settleSteer(s, row, deliveryId, 'rejected')
-        const result = await this.runner!.steer(call.callId, {id: deliveryId, text: cmd.text, ...this.prepare(row, inputs)}, call.group)
+        const result = await this.runnerFor(row)!.steer(call.callId, {id: deliveryId, text: cmd.text, ...this.prepare(row, inputs)}, call.group)
         if (result !== 'pending') this.settleSteer(s, row, deliveryId, result)
       } catch (error) {
         if (error instanceof MemberInputError) return this.settleSteer(s, row, deliveryId, 'rejected')
@@ -353,6 +391,11 @@ export class WorkforceNode {
     this.emit(s, {executionId: row.command.executionId, deliveryId}, outcome === 'steered' ? 'accepted' : outcome)
   }
 
+  private runnerFor(row: Active) {
+    const executor = row.command.executor
+    return executor === undefined ? this.runner : this.coding?.[executor]
+  }
+
   private async launch(s: NodeState, row: Active, recovering: boolean, inputs: WorkforceInput[] = []) {
     const {command: cmd} = row
     const {executionId, deliveryId, sessionKey, identity, text, model} = cmd
@@ -361,9 +404,9 @@ export class WorkforceNode {
     const dir = join(this.home, 'workforce-sessions', dialogueKey(scope, sessionKey, workDir))
     const sessions = new GroupMemberSessions(dir)
     const call: MemberCall = {
-      callId: deliveryId, identity: cmd.context === true && !cmd.order?.planKey ? identity + '\n' + CONTEXT_HINT : identity, prompt: text,
+      callId: deliveryId, identity: !cmd.executor && cmd.context === true && !cmd.order?.planKey ? identity + '\n' + CONTEXT_HINT : identity, prompt: text,
       workOrderId: cmd.order?.id, planKey: cmd.order?.planKey, performanceFile: cmd.order?.performanceFile,
-      member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: 'dsh', model},
+      member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: cmd.executor ?? 'dsh', model},
       group: {scope, workspaceId: scope, groupId: sessionKey, workspaceName: '工作节点', title: '群聊', workDir,
         sessions, commandsPath: join(dir, 'commands.jsonl'),
         canStart: () => this.calls.has(row) && !row.stopping},
@@ -377,7 +420,8 @@ export class WorkforceNode {
       if (!this.calls.delete(row)) return
       const waiting = sessions.live(deliveryId)?.inputSteers ?? []
       for (const id of row.steers ?? []) {
-        this.settleSteer(s, row, id, waiting.some(item => item.id === id) ? 'unknown' : 'rejected')
+        // CLI acknowledgements are recorded as soon as observed. A crash can lose a reply after accepting input.
+        this.settleSteer(s, row, id, cmd.executor || waiting.some(item => item.id === id) ? 'unknown' : 'rejected')
       }
       s.active = s.active.filter(item => item !== row)
       if (row.stopping) this.emit(s, {executionId, deliveryId: row.stopping}, 'stopped')
@@ -407,6 +451,7 @@ export class WorkforceNode {
           delete delivery.files
           delivery.deliveryIssues = ['交付内容含节点附件存储路径，请改用原文件名。']
         }
+        if (cmd.executor && cmd.order?.planKey) planUsage = {tools:toolCalls}
         finish('finished', {status, text, toolCalls, planUsage, ...delivery})
       },
     }
@@ -414,7 +459,7 @@ export class WorkforceNode {
       try {
         if (recovering) {
           // Reconcile the exact request against the native journal, never prompt again.
-          const attached = await this.runner!.reattach(call, sink)
+          const attached = await this.runnerFor(row)!.reattach(call, sink)
           const waiting = sessions.live(deliveryId)?.inputSteers ?? []
           for (const id of row.steers ?? []) {
             if (!attached) this.settleSteer(s, row, id, 'unknown')
@@ -430,15 +475,21 @@ export class WorkforceNode {
             const answer = await this.authorize(s, row)
             if (answer.decision !== 'allow') return finish('rejected', {text: answer.reason})
           }
+          if (cmd.executor) {
+            if (cmd.order?.performanceFile) return finish('rejected', {text:'工作节点不支持性能测试'})
+            await this.startGate!()
+            if (row.stopping || this.state !== s || !this.calls.has(row)) return finish('rejected')
+          }
           Object.assign(call, this.prepare(row, inputs))
-          await this.runner!.run(call, sink)
+          await this.runnerFor(row)!.run(call, sink)
         }
         if (this.calls.has(row) && !row.stopping) this.emit(s, cmd, 'accepted')
       } catch (error) {
-        if (recovering || error instanceof NativeDeliveryUnknown) {
+        if (recovering || error instanceof NativeDeliveryUnknown || error instanceof CodingDeliveryUnknown) {
           for (const id of row.steers ?? []) this.settleSteer(s, row, id, 'unknown')
           this.emit(s, cmd, 'unknown')
-        } else finish('rejected', {text: error instanceof MemberInputError ? '节点未能投递本次附件' : '节点未能启动 DSH 回合'})
+        } else finish('rejected', {text: error instanceof MemberInputError ? '节点未能投递本次附件' :
+          cmd.executor ? '节点未能启动 ' + (cmd.executor === 'codex' ? 'Codex' : 'Claude Code') + '，请检查节点本机安装、登录和命令把关配置' : '节点未能启动 DSH 回合'})
       }
     }
     const task = submit()
@@ -450,7 +501,7 @@ export class WorkforceNode {
 
   private cancel(row: Active) {
     const call = this.calls.get(row)
-    if (call) this.runner?.cancel(call.callId, call.group)
+    if (call) this.runnerFor(row)?.cancel(call.callId, call.group)
   }
 
   private async stopOne(s: NodeState, row: Active, stopId: string) {
@@ -484,6 +535,8 @@ export class WorkforceNode {
     this.cleanup?.()
     this.cleanup = undefined
     this.runner = undefined
+    this.startGate = undefined
+    this.coding = undefined
     this.calls.clear()
     this.starting.clear()
   }

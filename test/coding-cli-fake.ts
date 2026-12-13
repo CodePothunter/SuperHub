@@ -50,6 +50,9 @@ export interface FakeOptions {
   trust?: boolean
   /** Codex: answer every turn/steer as if the turn had just ended. */
   refuseSteer?: boolean
+  /** Simulate a process losing the RPC reply after receiving a steer. */
+  loseSteerReply?: boolean
+  loseStartReply?: boolean
   /** Claude Code: echo the prompt when taken (default true). */
   replay?: boolean
   model?: string
@@ -165,6 +168,7 @@ export function cliHost(perform: FakeScript, options: FakeOptions = {}) {
             call.inputs.push(params.input as unknown[])
             call.prompt = text((params.input as unknown[]).map(part => part))
             turnOpen = true
+            if (options.loseStartReply) { script = runScript(); continue }
             reply({turn: {id: io.turnId, status: 'inProgress', items: [], error: null}})
             write({method: 'turn/started', params: {threadId: io.threadId, turn: {id: io.turnId, status: 'inProgress'}}})
             script = runScript()
@@ -173,6 +177,7 @@ export function cliHost(perform: FakeScript, options: FakeOptions = {}) {
             else if (params.expectedTurnId !== io.turnId) refuse('expected active turn id `' + String(params.expectedTurnId) + '` but found `' + io.turnId + '`')
             else {
               call.inputs.push(params.input as unknown[])
+              if (options.loseSteerReply) { steered(text(params.input)); continue }
               reply({turnId: io.turnId})
               const words = text(params.input)
               write({method: 'item/completed', params: {threadId: io.threadId, turnId: io.turnId, item: {type: 'userMessage', id: 'u-' + call.steers.length, clientId: params.clientUserMessageId ?? null, content: params.input}}})

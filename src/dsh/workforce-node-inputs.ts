@@ -31,6 +31,38 @@ export class WorkforceNodeInputs {
     return materials
   }
 
+  private async immutable({input, directory, protect}: Pending, signal: AbortSignal) {
+    const store = this.ctx.get('attachments')
+    const {name} = input
+    const mediaType = input.mediaType as NativeImageType
+    const bytes = Buffer.from(input.data, 'base64')
+    if (!store) throw Error('附件存储不可用')
+    const path = input.kind === 'image'
+      ? store.imageHostPath(await store.saveImage({name, data: bytes, mediaType}))
+      : store.fileHostPath(await store.saveFileStream({name, data: stream(bytes), signal}))
+    if (!path || !isAbsolute(path)) throw Error('附件没有只读副本')
+    const stat = lstatSync(path)
+    const fromProject = relative(realpathSync(directory), realpathSync(path))
+    if (!stat.isFile() || stat.mode & 0o222 || !(fromProject.startsWith('..' + sep) || isAbsolute(fromProject)))
+      throw Error('附件未隔离')
+    protect(path)
+    return path
+  }
+
+  async cliInputs(refs: readonly ChatInputAttachment[], signal: AbortSignal) {
+    const files = []
+    for (const ref of refs) {
+      signal.throwIfAborted()
+      const pending = this.pending.get(ref)
+      if (!pending) throw Error('材料与本次投递不符')
+      this.pending.delete(ref)
+      const path = await this.immutable(pending, signal)
+      signal.throwIfAborted()
+      files.push({...ref, path})
+    }
+    return files
+  }
+
   async parts(sessionId: string, refs: ChatInputAttachment[], signal: AbortSignal): Promise<NativePromptPart[]> {
     const parts: NativePromptPart[] = []
     const history = []
@@ -40,23 +72,14 @@ export class WorkforceNodeInputs {
       const pending = this.pending.get(ref)
       if (!pending) throw Error('材料与本次投递不符')
       this.pending.delete(ref)
-      const {input, directory, protect} = pending
+      const {input, protect} = pending
       const bytes = Buffer.from(input.data, 'base64')
       const name = input.name
       const mediaType = input.mediaType as NativeImageType // validateInputs checks the image MIME allowlist.
       if (input.readOnly) {
         // As for local CLI readers, use only immutable objects supplied by DSH.
         // Never turn historical materials into a new native owner attachment.
-        if (!store) throw Error('附件存储不可用')
-        const path = input.kind === 'image'
-          ? store.imageHostPath(await store.saveImage({name, data: bytes, mediaType}))
-          : store.fileHostPath(await store.saveFileStream({name, data: stream(bytes), signal}))
-        if (!path || !isAbsolute(path)) throw Error('历史附件没有只读副本')
-        const stat = lstatSync(path)
-        const fromProject = relative(realpathSync(directory), realpathSync(path))
-        if (!stat.isFile() || stat.mode & 0o222 || !(fromProject.startsWith('..' + sep) || isAbsolute(fromProject)))
-          throw Error('历史附件未隔离')
-        protect(path)
+        const path = await this.immutable(pending, signal)
         history.push({id: input.id, name, path})
       } else {
         const uploads = this.ctx.get('fileUploads')

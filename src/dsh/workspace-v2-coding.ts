@@ -126,8 +126,12 @@ export interface CodingTurnOptions {
   beforeInput?: () => void
   /** The first input was accepted by turn/start or taken by Claude (not merely written to its stdin). */
   onInputAccepted?: (sessionId: string) => void
+  /** Explicit refusal differs from losing the connection after sending turn/start. */
+  onInputRefused?: () => void
   /** The running turn accepts owner words through this function until it ends. */
   onSteerable?: (steer: CodingSteer) => void
+  /** Durable node receipts must outlive a failed process. An unanswered submission stays pending. */
+  onSteerAccepted?: (id: string) => void
   launch?: CodingLaunch
   env?: Record<string, string>
   /**
@@ -443,7 +447,10 @@ async function codexProtocol({output, input, prompt, cwd, signal, stop, options,
     }
     signal.throwIfAborted()
     options.beforeInput?.()
-    const begun = await request('turn/start', {threadId, input: codexInput(prompt, options.inputAttachments)})
+    const begun = await request('turn/start', {threadId, input: codexInput(prompt, options.inputAttachments)}).catch(error => {
+      if (error instanceof RpcError) options.onInputRefused?.()
+      throw error
+    })
     const turn = record(begun.turn)
     if (typeof turn?.id !== 'string' || !turn.id) throw new Error('编程工具返回的消息格式无法识别。')
     turnId = turn.id
@@ -452,14 +459,18 @@ async function codexProtocol({output, input, prompt, cwd, signal, stop, options,
     options.onInputAccepted?.(threadId)
     for (const [name, params] of early.splice(0)) notify(name, params)
     options.onSteerable?.(async (id, text, files) => {
-      if (!turnOpen || !threadId || !turnId) return 'rejected'
+      if (!turnOpen || !threadId || !turnId || closed || input.writableEnded || input.destroyed) return 'rejected'
       try {
         // Only turn/steer joins the running turn; a turn/start here would also be merged but without a precondition.
         const steered = await request('turn/steer', {threadId, expectedTurnId: turnId, clientUserMessageId: id, input: codexInput(text, files)})
-        if (steered.turnId !== turnId) return 'rejected'
+        if (steered.turnId !== turnId) return options.onSteerAccepted ? 'pending' : 'rejected'
         state.interjections.push({id, delivered: true})
+        options.onSteerAccepted?.(id)
         return 'steered'
-      } catch { return 'rejected' }
+      } catch (error) {
+        // Only an explicit RPC refusal proves a submitted steer was not taken. EOF leaves its outcome unknown.
+        return error instanceof RpcError || !options.onSteerAccepted ? 'rejected' : 'pending'
+      }
     })
     await turnEnded.promise
   }
@@ -534,7 +545,10 @@ async function claudeProtocol({output, input, prompt, options, state, signal}: P
           entry.taken = true
           if (entry === written[0] && entry.text === text) accepted()
           const steered = entry.id ? state.interjections.find(row => row.id === entry.id) : undefined
-          if (steered) steered.delivered = true
+          if (steered) {
+            steered.delivered = true
+            if (entry.text === text) options.onSteerAccepted?.(steered.id)
+          }
         }
         continue
       }

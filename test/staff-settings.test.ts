@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { StaffView } from '../src/core/workspace-staff.ts'
+import type { StaffView, WorkforceDevice } from '../src/core/workspace-staff.ts'
 import { BrainRepo } from '../src/dsh/brain.ts'
-import { serveApi } from '../src/dsh/http.ts'
+import { runtimeRoutes, serveApi } from '../src/dsh/http.ts'
 import { canonicalSelection } from '../src/dsh/models.ts'
 import { updateStaffSettings, type CanonicalModel } from '../src/dsh/staff-settings.ts'
 import { groupRoster } from '../src/dsh/workspace-group-members.ts'
@@ -23,7 +23,7 @@ const catalog = {
 } as unknown as Parameters<typeof canonicalSelection>[0]
 const canonicalModel: CanonicalModel = (wanted,saved) => canonicalSelection(catalog,wanted,saved)
 
-function fixture() {
+function fixture(devices: WorkforceDevice[] = []) {
   const root = mkdtempSync(join(tmpdir(),'chief-settings-'))
   const scope = 'test-brain'
   const brain = new BrainRepo(root)
@@ -34,16 +34,17 @@ function fixture() {
   const {workspace} = store.createWorkspace(mutationKey(['create'],{requestId:randomUUID()}),{name:'甲区'})
   const workspaceId = workspace.id
   let archived = false
-  const open = () => new WorkspaceStaffStore(root,scope,() => brain.staff(),id => store.workspace(id),undefined,() => archived)
+  const open = () => new WorkspaceStaffStore(root,scope,() => brain.staff(),id => store.workspace(id),undefined,() => archived,() => devices)
   const staff = open()
+  brain.assertStaffExecutor = (id,executor) => staff.assertNativeExecutor(id,executor)
   const membership = {action:'join',staffId:'editor',duty:'检查数据',requestId:randomUUID()}
   staff.apply(workspaceId,membership)
   const defaults = {liaisonPinned:true,liaison:{provider:'demo',model:'two'}}
   const route = workspaceV2Routes({staff,staffBrain:brain,canonicalModel,modelDefaults:() => defaults,store,
     source:{read:async () => ({messages:[]}),send:async () => {},attachment:async () => undefined}})
   cleanup.push(() => { route.dispose(); store.dispose(); rmSync(root,{recursive:true,force:true}) })
-  const call = async (local: boolean, body?: Record<string,unknown>) => {
-    const url = '/chief/api/v2' + (local ? '/workspaces/' + workspaceId : '') + '/staff?scope=' + scope
+  const call = async (local: boolean, body?: Record<string,unknown>, space = workspaceId) => {
+    const url = '/chief/api/v2' + (local ? '/workspaces/' + space : '') + '/staff?scope=' + scope
     const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify({requestId:randomUUID(),...body}))] : []),
       {method:body ? 'POST' : 'GET',url,headers:{'x-chief-request':'1'}}) as unknown as IncomingMessage
     let status = 0, data!: StaffView
@@ -170,4 +171,134 @@ it('校验后复核所属区、成员代次和调用来源；原生切换执行�
     f.archive(); return canonicalModel(wanted,saved)
   }})).rejects.toThrow('归档')
   expect(f.brain.staff()[0]?.executor).toBe('codex')
+})
+
+it('全局原生幕僚按工作区分别选址，编辑、重启、撤销和重新加入互不串区',async () => {
+  const laptop = {deviceId:'laptop',name:'电脑甲',online:true,orders:true,coding:true}
+  const office = {deviceId:'office',name:'电脑乙',online:false}
+  const devices = [laptop,office]
+  const f = fixture(devices)
+  const second = f.store.createWorkspace(mutationKey(['create'],{requestId:randomUUID()}),{name:'乙区'}).workspace.id
+  f.staff.apply(second,{...f.join,requestId:randomUUID()})
+  const original = f.brain.staff()
+  const editor = {action:'edit',staffId:'editor',staffScope:'workspace'}
+  const expectedRun = {executor:'dsh',model:'',reasoningEffort:''}
+  const a = {deviceId:'laptop',directory:'/private/a'}
+  const b = {deviceId:'office',directory:'/private/b'}
+  const change = {...editor,expectedRun,location:a,requestId:randomUUID()}
+  expect((await f.call(false,change)).status).toBe(400)
+  expect((await f.call(true,{...change,executor:'codex'})).status).toBe(400)
+  expect((await f.call(true,{...change,staffScope:'global'})).status).toBe(400)
+  const initial = await f.call(true,change)
+  expect(initial.status).toBe(200)
+  expect(initial.data.devices).toEqual(devices)
+  expect(initial.data.members[0]).toMatchObject({location:a,online:true,coding:true,orders:true})
+  expect((await f.call(true,change)).status).toBe(200)
+  expect((await f.call(true,{...editor,expectedRun,location:null})).status).toBe(409)
+  expect((await f.call(true,{...editor,expectedRun,location:b},second)).status).toBe(200)
+  expect(f.save).not.toHaveBeenCalled()
+  expect(f.brain.staff()).toEqual(original)
+  const staff = f.open()
+  expect(JSON.stringify(staff.view(f.workspaceId))).not.toContain(b.directory)
+  expect(JSON.stringify(staff.view(second))).not.toContain(a.directory)
+  expect(JSON.stringify(staff.view())).not.toContain('/private/')
+  expect(staff.view(second).members[0]).toMatchObject({location:b,online:false,deviceName:office.name})
+  const spaces = new Map([[f.workspaceId,'甲区'],[second,'乙区']])
+  expect(staff.deviceAssignments(spaces).get(laptop.deviceId)).toEqual([{workspace:'甲区',member:'编辑'}])
+  expect(staff.deviceAssignments(spaces).get(office.deviceId)).toEqual([{workspace:'乙区',member:'编辑'}])
+  expect(() => staff.context(f.workspaceId,'editor',true)).toThrow('工作区群聊工单')
+  expect(staff.context(f.workspaceId,'editor','group-order')).toMatchObject({staffId:'editor'})
+  expect(() => staff.context(second,'editor','group-order')).toThrow('离线')
+  devices.shift()
+  expect(staff.view(f.workspaceId).members[0]).toMatchObject({location:a,online:false})
+  expect((await f.call(true,{...editor,expectedRun:{...expectedRun,location:a},location:null})).status).toBe(200)
+  expect(staff.view(f.workspaceId).members[0]?.location).toBeUndefined()
+  expect(staff.view(second).members[0]?.location).toEqual(b)
+  staff.apply(second,{action:'leave',staffId:'editor',requestId:randomUUID()})
+  staff.apply(second,{...f.join,requestId:randomUUID()})
+  expect(staff.view(second).members[0]?.location).toBeUndefined()
+})
+
+it('工作区专属及全局 CLI 必须选中支持该协议的节点，旧节点不可借用另一台能力',async () => {
+  const old = {deviceId:'old',name:'旧版',online:true,orders:true}
+  const current = {deviceId:'new',name:'新版',online:true,orders:true,coding:true}
+  const f = fixture([old,current])
+  const location = {deviceId:'new',directory:'/work'}
+  const legacy = {...location,deviceId:'old'}
+  const create = {action:'create',name:'开发',brief:'核对版本',executor:'claude-code',location}
+  expect((await f.call(true,{...create,location:legacy})).status).toBe(400)
+  const created = await f.call(true,create)
+  expect(created.status).toBe(200)
+  expect(created.data.members.find(row => row.name === '开发')).toMatchObject({location,coding:true,executor:'claude-code'})
+  const editor = {action:'edit',staffId:'editor'}
+  expect((await f.call(true,{...editor,staffScope:'global',executor:'codex'})).status).toBe(200)
+  expect((await f.call(true,{...editor,staffScope:'workspace',location:legacy})).status).toBe(400)
+  expect((await f.call(true,{...editor,staffScope:'workspace',location})).status).toBe(200)
+  const global = {...editor,staffScope:'global',expectedRun:{executor:'codex',model:'',reasoningEffort:''}}
+  expect((await f.call(true,{...global,executor:'remote'})).status).toBe(409)
+  expect((await f.call(true,{...global,executor:'claude-code'})).status).toBe(200)
+  expect(f.staff.view(f.workspaceId).members[0]?.location).toEqual(location)
+  current.coding = false
+  expect(() => f.staff.context(f.workspaceId,'editor','group-order')).toThrow('执行器')
+})
+
+it('网页创建的全局幕僚只在本区成员关系保存设备，调整职责时保留位置',async () => {
+  const f = fixture([{deviceId:'node',name:'工作电脑',online:true,coding:true}])
+  const location = {deviceId:'node',directory:'/private/local-project'}
+  const create = {action:'create',name:'核对员',brief:'核对版本',executor:'codex'}
+  expect((await f.call(false,{...create,location})).status).toBe(400)
+  const created = await f.call(false,create)
+  const staffId = created.data.members.find(row => row.name === create.name)!.id
+  const join = {action:'join',staffId,duty:'本区核对'}
+  expect((await f.call(true,join)).status).toBe(200)
+  const edit = {action:'edit',staffScope:'workspace',staffId,location}
+  expect((await f.call(true,edit)).status).toBe(200)
+  const changed = await f.call(true,{...join,duty:'换职责'})
+  const local = changed.data.members.find(row => row.id === staffId)
+  expect(local).toMatchObject({location,executor:'codex',memberships:[{workspaceId:f.workspaceId,duty:'换职责'}]})
+  expect(JSON.stringify((await f.call(false)).data)).not.toContain(location.directory)
+  f.archive()
+  expect((await f.call(true,{...edit,location:null})).status).toBe(409)
+  expect(f.open().view(f.workspaceId).members.find(row => row.id === staffId)?.location).toEqual(location)
+})
+
+it('旧幕僚接口只允许主人写入，保留手机访问，所有原生卡写入都核对当前工作区的设备绑定',async () => {
+  const f = fixture([{deviceId:'node',name:'工作电脑',online:true}])
+  const original = f.brain.staff()[0]!
+  const route = runtimeRoutes({brain:f.brain} as Parameters<typeof runtimeRoutes>[0])
+  const post = async (path:string,via:'public'|'dsh',owner?:boolean) => {
+    const body = {...original,executor:'remote'}
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]),
+      {method:'POST',url:'/chief/api'+path,headers:{'x-chief-request':'1'}}) as unknown as IncomingMessage
+    let status = 0
+    const res = {writeHead(code:number) {status=code},end() {}} as unknown as ServerResponse
+    await serveApi(req,res,via,[route],owner)
+    return status
+  }
+  expect(await post('/staff','dsh',false)).toBe(403)
+  expect(await post('//%73taff/editor/assign','dsh',false)).toBe(403)
+  expect(f.save).not.toHaveBeenCalled()
+  const edit = {action:'edit',staffId:'editor',staffScope:'workspace'}
+  expect((await f.call(true,{...edit,location:{deviceId:'node',directory:'/work'}})).status).toBe(200)
+  expect(await post('/staff','dsh',true)).toBe(409)
+  expect(await post('/staff','public')).toBe(409)
+  expect(f.brain.staff()[0]).toEqual(original)
+  expect((await f.call(true,{...edit,location:null})).status).toBe(200)
+  expect(await post('/staff','public')).toBe(200)
+  expect(f.brain.staff()[0]?.executor).toBe('remote')
+})
+
+it('旧版留下的 SSH 与工作节点冲突允许仅清除本区位置',async () => {
+  const f = fixture([{deviceId:'node',name:'工作电脑',online:true}])
+  const location = {deviceId:'node',directory:'/work'}
+  const edit = {action:'edit',staffId:'editor',staffScope:'workspace'}
+  expect((await f.call(true,{...edit,location})).status).toBe(200)
+  const old = new BrainRepo(f.brain.root)
+  vi.spyOn(old,'commit').mockImplementation(()=>{})
+  old.saveStaff({...old.staff()[0]!,executor:'remote'})
+  expect((await f.call(true,{...edit,location})).status).toBe(400)
+  const expectedRun = {executor:'remote',model:'',reasoningEffort:'',location}
+  expect((await f.call(true,{...edit,expectedRun,location:null})).status).toBe(200)
+  expect(f.open().view(f.workspaceId).members[0]?.location).toBeUndefined()
+  expect(f.brain.staff()[0]?.executor).toBe('remote')
 })

@@ -155,6 +155,9 @@ export function runtimeRoutes(deps: StateDeps & { requestRoomExecution?: Request
 
   return async (call, res) => {
     const { method, path, seg, url, body, owner } = call
+    if (method === 'POST' && seg[0] === 'staff' && !owner) {
+      return json(res, 403, { error: '需要主人身份才能修改幕僚或指派任务' }), true
+    }
     if (deps.superhub && await deps.superhub.route(call, res)) return true
     if (path === '/models' && method === 'GET') {
       // 模型目录只给主人：设置页和幕僚卡的下拉框用它
