@@ -18,6 +18,7 @@ import type { StaffContext, StaffMember } from '../core/workspace-staff.ts'
 import type { MemoryReader, MemoryRef, PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
+import type { GroupRemoteDelivery } from './workspace-group-ledger.ts'
 import type { ModelSelection } from './ports.ts'
 import { teammateSelection, type ModelDefaults } from './staff-models.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
@@ -142,7 +143,7 @@ export interface MemberWords extends MemberInputs { id: string; text: string
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
 
-export interface MemberFinish { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
+export interface MemberFinish extends GroupRemoteDelivery { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {
@@ -246,7 +247,7 @@ export function groupRoster(input: {
     const model = kind === 'dsh' ? teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison : undefined
     const duty = context?.duty ?? membership.duty
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
-      ...member.location && {location:member.location, online:member.online ?? false, orders:member.orders === true, ...member.deviceName && {deviceName:member.deviceName}},
+      ...member.location && {location:member.location, online:member.online ?? false, orders:member.orders === true, ...member.files && {files:true}, ...member.deviceName && {deviceName:member.deviceName}},
       ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())
   }

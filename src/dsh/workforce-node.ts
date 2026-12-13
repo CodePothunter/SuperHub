@@ -8,12 +8,18 @@ import { commandApprovals } from './approvals.ts'
 import { CodingGate, type GateAnswer } from './coding-gate.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
-import type { WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import { collectWorkforceFiles } from './workforce-delivery.ts'
+import { validateInputs } from './workforce-files.ts'
+import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
+import type { WorkforceInput, WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
-import { GroupMemberSessions, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
+import { GroupMemberSessions, MemberInputError, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 
+type Payload = Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage' | 'files' | 'deliveryIssues'>
 interface Active {
+  files?: boolean
+  protectedPaths?: string[]
   command: Command
   stopping?: string
   steers?: string[]
@@ -43,10 +49,16 @@ function decode(invite: string) {
 
 class Refused extends Error {}
 
+/** Keep speech within the original HTTP envelope and collect only links in the transmitted text. */
+function wireText(value: string) {
+  return Buffer.byteLength(JSON.stringify(value)) > 250_000 ? value.slice(0, 40_000) + '\n（回话过长，已截短）' : value
+}
+
 /** One private file atomically couples receipt, stop tombstone, and unacknowledged replies.
  * The native session and command log stay on this machine. No brain or listening socket. */
 export class WorkforceNode {
   private readonly file: string
+  private readonly materials: WorkforceNodeInputs
   private state?: NodeState
   private connected = false
   private controller?: AbortController
@@ -57,6 +69,7 @@ export class WorkforceNode {
   private readonly calls = new Map<Active, MemberCall>()
 
   constructor(private readonly ctx: HostContext, private readonly home: string) {
+    this.materials = new WorkforceNodeInputs(ctx)
     this.file = join(home, 'workforce-node.json')
     if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
   }
@@ -79,7 +92,7 @@ export class WorkforceNode {
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
       headers: {'content-type': 'application/json', 'x-chief-request': '1'},
-      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event, check, ...action === 'poll' && {orders: true}}),
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event, check, ...action === 'poll' && {orders: true, files: true}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
@@ -137,14 +150,14 @@ export class WorkforceNode {
         if (!this.runner) await this.open(s)
         if (signal.aborted) return
         this.flush(s)
-        const {confirmed, commands} = await this.post<{confirmed: boolean; commands: Command[]}>(s, 'poll', signal)
+        const {confirmed, commands, files} = await this.post<{confirmed: boolean; commands: Command[]; files?: boolean}>(s, 'poll', signal)
         if (signal.aborted) return
         this.connected = true
         if (s.confirmed !== confirmed) { s.confirmed = confirmed; this.save() }
         if (confirmed === true) {
           // A stop wins even if it overtook the original delivery in the same response.
           for (const cmd of commands.sort((a, b) => Number(b.kind === 'stop') - Number(a.kind === 'stop'))) {
-            void this.receive(s, cmd).catch(() => this.ctx.logger.warn('工作节点未能记录投递，请检查节点存储'))
+            void this.receive(s, cmd, files === true).catch(() => this.ctx.logger.warn('工作节点未能记录投递，请检查节点存储'))
           }
         }
         if (!confirmed || commands.length) await wait(confirmed ? 150 : 1500, undefined, {signal})
@@ -165,6 +178,7 @@ export class WorkforceNode {
       order() { throw Error('节点工单必须在中心核权') }, logger: this.ctx.logger})
     const runner = this.runner = new DshMemberRunner(this.ctx, {
       scope, gate, durableDeliveries: true, logger: this.ctx.logger, hostRecords: [this.home],
+      nodeInputs: (session, refs, signal) => this.materials.parts(session, refs, signal),
       openOrder: call => {
         const row = s.active.find(item => item.command.deliveryId === call.callId)
         const order = row?.command.order
@@ -212,17 +226,27 @@ export class WorkforceNode {
   }
 
   private emit(s: NodeState, {executionId, deliveryId}: Pick<Command, 'executionId' | 'deliveryId'>, kind: Event['kind'],
-    extra: Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage'> = {}) {
+    extra: Payload = {}) {
     if (s !== this.state || !this.controller) return
     const event = {eventId: randomUUID(), executionId, deliveryId, kind, ...extra}
-    // Keep an unusually long reply from blocking all later receipts at the HTTP body limit.
-    if (event.text && Buffer.byteLength(JSON.stringify(event)) > 250_000) event.text = event.text.slice(0, 40_000) + '\n（回话过长，已截短）'
+    if (event.text) event.text = wireText(event.text)
     s.outbox.push(event)
     this.save()
     this.flush(s)
   }
 
-  private async receive(s: NodeState, cmd: Command) {
+  private prepare(row: Active, inputs: WorkforceInput[]) {
+    return this.materials.prepare(inputs, expandHome(row.command.directory), path => {
+      if (!this.calls.has(row) || row.stopping) throw Error('工作节点回合已经结束')
+      row.protectedPaths ??= []
+      if (!row.protectedPaths.includes(path)) {
+        row.protectedPaths.push(path)
+        this.save()
+      }
+    })
+  }
+
+  private async receive(s: NodeState, {inputs: raw, ...cmd}: Command, files: boolean) {
     const {executionId, deliveryId, kind} = cmd
     const row = s.active.find(r => r.command.executionId === executionId)
     if (s.received.includes(deliveryId)) return
@@ -236,6 +260,13 @@ export class WorkforceNode {
       return this.stopOne(s, row, deliveryId)
     }
     if (s.stopped.includes(executionId)) return this.emit(s, cmd, kind === 'steer' ? 'rejected' : 'stopped')
+    let inputs: WorkforceInput[] = []
+    if (raw !== undefined) {
+      if (!files || cmd.order?.planKey || row?.command.order?.planKey || kind === 'continue')
+        return this.emit(s, cmd, 'rejected', {text: '本次投递不支持附件'})
+      try { inputs = validateInputs(raw) }
+      catch { return this.emit(s, cmd, 'rejected', {text: '工作节点附件校验失败'}) }
+    }
     if (kind === 'steer' && row) {
       row.steers ??= []
       row.steers.push(deliveryId)
@@ -244,18 +275,21 @@ export class WorkforceNode {
       const call = this.calls.get(row)
       if (!call || row.stopping) return this.settleSteer(s, row, deliveryId, 'rejected')
       try {
-        const result = await this.runner!.steer(call.callId, {id: deliveryId, text: cmd.text}, call.group)
+        if (inputs.length && row.command.order && (await this.authorize(s, row)).decision !== 'allow')
+          return this.settleSteer(s, row, deliveryId, 'rejected')
+        const result = await this.runner!.steer(call.callId, {id: deliveryId, text: cmd.text, ...this.prepare(row, inputs)}, call.group)
         if (result !== 'pending') this.settleSteer(s, row, deliveryId, result)
-      } catch {
+      } catch (error) {
+        if (error instanceof MemberInputError) return this.settleSteer(s, row, deliveryId, 'rejected')
         if (row.steers?.includes(deliveryId)) this.emit(s, cmd, 'unknown')
       }
       return
     }
     if (row || (kind !== 'run' && kind !== 'continue')) return this.emit(s, cmd, 'rejected')
-    const active = {command: cmd}
+    const active = {command: cmd, files: files && !cmd.order?.planKey}
     s.active.push(active)
     this.save()
-    await this.launch(s, active, false)
+    await this.launch(s, active, false, inputs)
   }
 
   private settleSteer(s: NodeState, row: Active, deliveryId: string, outcome: 'steered' | 'rejected' | 'unknown') {
@@ -264,7 +298,7 @@ export class WorkforceNode {
     this.emit(s, {executionId: row.command.executionId, deliveryId}, outcome === 'steered' ? 'accepted' : outcome)
   }
 
-  private async launch(s: NodeState, row: Active, recovering: boolean) {
+  private async launch(s: NodeState, row: Active, recovering: boolean, inputs: WorkforceInput[] = []) {
     const {command: cmd} = row
     const {executionId, deliveryId, sessionKey, identity, text, model} = cmd
     const scope = 'node-' + s.deviceId
@@ -280,7 +314,11 @@ export class WorkforceNode {
         canStart: () => this.calls.has(row) && !row.stopping},
     }
     this.calls.set(row, call)
-    const finish = (kind: 'finished' | 'rejected', extra?: Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage'>) => {
+    const publicText = (value: string) => {
+      for (const path of row.protectedPaths ?? []) value = value.replaceAll(path, '〔节点只读附件〕')
+      return value
+    }
+    const finish = (kind: 'finished' | 'rejected', extra?: Payload) => {
       if (!this.calls.delete(row)) return
       const waiting = sessions.live(deliveryId)?.inputSteers ?? []
       for (const id of row.steers ?? []) {
@@ -294,7 +332,7 @@ export class WorkforceNode {
     let last = 0
     const sink: MemberCallSink = {
       recoveredSteer: (_, id, outcome) => this.settleSteer(s, row, id, outcome),
-      stepped: (_, text) => this.emit(s, cmd, 'stepped', {text}),
+      stepped: (_, text) => this.emit(s, cmd, 'stepped', {text: publicText(text)}),
       tool: () => this.emit(s, cmd, 'tool'),
       touched: () => {
         if (Date.now() - last < 10_000) return
@@ -302,7 +340,20 @@ export class WorkforceNode {
         this.emit(s, cmd, 'touched')
       },
       approval() {},
-      finished: (_, {status, text, toolCalls, planUsage}) => finish('finished', {status, text, toolCalls, planUsage}),
+      finished: (_, {status, text, toolCalls, planUsage}) => {
+        text = wireText(publicText(text))
+        // Capabilities belong to this delivery. A later poll cannot opt an old command into file transfer.
+        const delivery = row.files && !row.stopping && status === 'completed' && !cmd.order?.planKey
+          ? collectWorkforceFiles(text, workDir) : {}
+        if (row.protectedPaths?.length && delivery.files?.some(file => {
+          const body = Buffer.from(file.data, 'base64').toString()
+          return publicText(body) !== body
+        })) {
+          delete delivery.files
+          delivery.deliveryIssues = ['交付内容含节点附件存储路径，请改用原文件名。']
+        }
+        finish('finished', {status, text, toolCalls, planUsage, ...delivery})
+      },
     }
     const submit = async () => {
       try {
@@ -324,6 +375,7 @@ export class WorkforceNode {
             const answer = await this.authorize(s, row)
             if (answer.decision !== 'allow') return finish('rejected', {text: answer.reason})
           }
+          Object.assign(call, this.prepare(row, inputs))
           await this.runner!.run(call, sink)
         }
         if (this.calls.has(row) && !row.stopping) this.emit(s, cmd, 'accepted')
@@ -331,7 +383,7 @@ export class WorkforceNode {
         if (recovering || error instanceof NativeDeliveryUnknown) {
           for (const id of row.steers ?? []) this.settleSteer(s, row, id, 'unknown')
           this.emit(s, cmd, 'unknown')
-        } else finish('rejected', {text: '节点未能启动 DSH 回合'})
+        } else finish('rejected', {text: error instanceof MemberInputError ? '节点未能投递本次附件' : '节点未能启动 DSH 回合'})
       }
     }
     const task = submit()

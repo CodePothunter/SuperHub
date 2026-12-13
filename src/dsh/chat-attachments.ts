@@ -4,6 +4,8 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'n
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join, resolve } from 'node:path'
 import { isChatInputAttachment, type ChatAttachmentTarget, type ChatInputAttachment } from '../core/chat-attachments.ts'
+import type { WorkforceInput } from './workforce-protocol.ts'
+import { MAX_WORKFORCE_BYTES, MAX_WORKFORCE_FILE_BYTES, MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { CHAT_INPUT_FOLDER } from './brain-private.ts'
 import { readAttachmentDocument, type ChatDocumentArgs, type ChatDocumentRead } from './chat-attachment-document.ts'
 import { json, type Route } from './http.ts'
@@ -305,6 +307,63 @@ export class ChatAttachments {
       parts.push({type: 'file', receiptId: uploaded.receiptId})
     }
     return parts
+  }
+
+  /** Export only the exact group/order grants selected by the engine. Never send a host path or native receipt. */
+  async workforceInputs(scope: string, target: ChatAttachmentTarget, direct: readonly ChatInputAttachment[],
+    history: readonly ChatInputAttachment[], signal: AbortSignal): Promise<WorkforceInput[]> {
+    if (scope !== this.options.scope || !target.workspaceId || !target.sessionId) return missing()
+    signal.throwIfAborted()
+    await this.options.validateTarget(target,'read')
+    const inputs = new Map<string,boolean>()
+    for (const ref of direct) inputs.set(ref.id,false)
+    for (const ref of history) if (!inputs.has(ref.id)) inputs.set(ref.id,true)
+    if (inputs.size > MAX_WORKFORCE_FILES) return fail(413,'工作节点每次最多接收 12 份材料')
+    const rows = [...inputs.keys()].map(id => {
+      const row = this.row(id)
+      if (!row.targets.some(saved => sameTarget(saved,target))) return missing()
+      return row
+    })
+    this.assertReferenceScope(target.workspaceId,rows.map(row => row.attachment))
+    this.admitted(rows.filter(row => !inputs.get(row.attachment.id)).map(row => row.attachment))
+    // Image storage may return normalized bytes. Both the original and the transmitted content are bounded.
+    let total = 0
+    for (const {attachment,object} of rows) {
+      const ref = 'image' in object ? object.image : object.file
+      if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0 || ('image' in object) !== (attachment.kind === 'image')) {
+        return fail(503,'工作节点材料记录损坏')
+      }
+      const size = Math.max(ref.bytes,attachment.bytes)
+      total += size
+      if (size > MAX_WORKFORCE_FILE_BYTES || total > MAX_WORKFORCE_BYTES) {
+        return fail(413,'工作节点每份材料最多 512 KiB，合计最多 2 MiB')
+      }
+    }
+    const store = this.store()
+    const result: WorkforceInput[] = []
+    for (const {object,attachment} of rows) {
+      signal.throwIfAborted()
+      const {id,name,kind,mediaType} = attachment
+      const ref = 'image' in object ? object.image : object.file
+      const source = 'image' in object ? oneChunk((await store.readImage(object.image,signal)).data)
+        : store.readFileStream(object.file,signal)
+      const bytes = Buffer.alloc(ref.bytes)
+      let offset = 0
+      for await (const chunk of source) {
+        signal.throwIfAborted()
+        if (offset + chunk.length > bytes.length) return fail(503,'工作节点材料大小校验失败')
+        bytes.set(chunk,offset)
+        offset += chunk.length
+      }
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      if (offset !== bytes.length || ref.attachmentId.replace(/^sha256:/,'') !== sha256) return fail(503,'工作节点材料完整性校验失败')
+      result.push({id,name,kind,bytes:bytes.length,...mediaType && {mediaType},sha256,data:bytes.toString('base64'),
+        ...inputs.get(id) && {readOnly:true}})
+    }
+    await this.options.validateTarget(target,'read')
+    signal.throwIfAborted()
+    for (const id of inputs.keys()) if (!this.row(id).targets.some(saved => sameTarget(saved,target))) return missing()
+    return validateInputs(result)
   }
 
   async cliInputs(refs: readonly ChatInputAttachment[], signal: AbortSignal): Promise<(ChatInputAttachment & {path: string})[]> {

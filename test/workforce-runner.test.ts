@@ -3,7 +3,7 @@ import { WorkforceRunner } from '../src/dsh/workforce-runner.ts'
 import { GroupMemberSessions, type MemberCall, type MemberCallSink } from '../src/dsh/workspace-group-members.ts'
 import type { WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
 
-function setup(orders = false) {
+function setup(orders = false, attachments?: ConstructorParameters<typeof WorkforceRunner>[2], files = !!attachments) {
   const close = vi.fn()
   const gate = {
     bind:vi.fn(() => close),
@@ -23,8 +23,8 @@ function setup(orders = false) {
       listeners.set(id, listener)
       return () => { listeners.delete(id) }
     },
-    status: () => ({device:{deviceId:'pc',name:'工作电脑',online:true,orders}}), ack,
-  }, orders ? gate : undefined)
+    status: () => ({device:{deviceId:'pc',name:'工作电脑',online:true,orders,files}}), ack,
+  }, orders ? gate : undefined, attachments)
   const call: MemberCall = {
     callId:'c1', deliveryId:'a', member:{kind:'dsh', id:'m', name:'后端', location:{deviceId:'pc',directory:'D:\\src'}},
     group:{scope:'brain',workspaceId:'w',groupId:'g',workspaceName:'测试', title:'群', workDir:'/center', commandsPath:'/private',
@@ -34,7 +34,7 @@ function setup(orders = false) {
     recoveredSteer:vi.fn(), remoteState:vi.fn()} satisfies MemberCallSink
   const send = ({executionId,deliveryId}:WorkforceCommand, kind:WorkforceEvent['kind'],text?:string,planUsage?:WorkforceEvent['planUsage']) =>
     listeners.get(executionId)?.({executionId,deliveryId,kind,text,planUsage,eventId:crypto.randomUUID()})
-  return {commands, runner, call, sink, send, ack, close, gate}
+  return {commands, runner, call, sink, send, ack, close, gate, listeners}
 }
 
 describe('中心工作节点代理', () => {
@@ -136,4 +136,89 @@ it('续推重新绑定审批，叫停即关闭命令把关',async () => {
   expect(close).toHaveBeenCalledTimes(2)
   send(commands[2]!,'stopped')
   runner.dispose()
+})
+
+describe('工作节点材料的投递范围', () => {
+  const file = {id:'a',name:'原件.txt',kind:'file' as const,bytes:1}
+  const input = {...file,data:'YQ==',sha256:'ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb'}
+  it('只随首次投递和本次补充发送材料，续推不重复，只有最终回执带回交付', async () => {
+    const workforceInputs = vi.fn(async () => [input])
+    const {runner,commands,call,sink,send,listeners} = setup(true,{workforceInputs})
+    const first = runner.run({...call,workOrderId:'order',inputAttachments:[file]},sink)
+    const more = runner.steer(call.callId,{id:'steer-1',text:'补充',readAttachments:[file]},call.group)
+    expect(await more).toBe('pending')
+    expect(workforceInputs).toHaveBeenCalledWith('brain',{workspaceId:'w',sessionId:'g',workOrderId:'order'},[file],[],expect.any(AbortSignal))
+    expect(commands[0]?.inputs).toEqual([input])
+    expect(commands[1]?.inputs).toBeUndefined()
+    send(commands[0]!,'accepted')
+    await first
+    const second = {...input,id:'b'}
+    workforceInputs.mockResolvedValueOnce([second])
+    await runner.steer(call.callId,{id:'steer-2',text:'要求',inputAttachments:[{...file,id:'b'}]},call.group)
+    expect(commands[2]?.inputs).toEqual([second])
+    const resumed = runner.continue(call.callId,'继续',call.group,'next')
+    expect(commands[3]?.inputs).toBeUndefined()
+    send(commands[3]!,'accepted')
+    await resumed
+    const output = {name:'交付.txt',path:'out/report.txt',data:input.data,sha256:input.sha256}
+    const {executionId,deliveryId} = commands[3]!
+    listeners.get(executionId)!({eventId:'done',executionId,deliveryId,kind:'finished',text:'已完成',files:[output],deliveryIssues:['另有材料过大']})
+    expect(sink.finished).toHaveBeenCalledWith(call.callId,expect.objectContaining({remoteFiles:[output],deliveryIssues:['另有材料过大']}))
+    runner.dispose()
+  })
+
+  it('工单权限变更后不向旧回合传输新增材料', async () => {
+    const {runner,call,sink,gate,commands,send} = setup(true,{workforceInputs:async () => [input]})
+    const started = runner.run({...call,workOrderId:'order'},sink)
+    send(commands[0]!,'accepted')
+    await started
+    gate.snapshot.mockImplementationOnce(() => ({id:'order',memberId:'m',permission:'ask',planKey:undefined,revision:2}))
+    await expect(runner.steer(call.callId,{id:'steer-1',text:'新增材料',inputAttachments:[file]},call.group)).rejects.toThrow('工单权限')
+    gate.snapshot.mockImplementationOnce(() => {throw new Error('工单已撤销')})
+    await expect(runner.steer(call.callId,{id:'steer-2',text:'撤销后',inputAttachments:[file]},call.group)).rejects.toThrow('工单权限')
+    expect(commands).toHaveLength(1)
+    runner.dispose()
+  })
+
+  it('旧节点和计划拒绝附件，准备材料时叫停不向节点投递',async () => {
+    const {promise,resolve} = Promise.withResolvers<(typeof input)[]>()
+    const workforceInputs = vi.fn(() => promise)
+    const old = setup(true,{workforceInputs},false)
+    await expect(old.runner.run({...old.call,inputAttachments:[file]},old.sink)).rejects.toThrow('暂不支持')
+    expect(old.commands).toHaveLength(0)
+    const {runner,call,sink,commands} = setup(true,{workforceInputs})
+    await expect(runner.run({...call,workOrderId:'order',planKey:'step',inputAttachments:[file]},sink)).rejects.toThrow('不支持附件')
+    expect(workforceInputs).not.toHaveBeenCalled()
+    const sent = runner.run({...call,inputAttachments:[file]},sink)
+    runner.cancel(call.callId,call.group)
+    resolve([input])
+    await expect(sent).rejects.toThrow()
+    expect(commands).toHaveLength(0)
+    expect(sink.finished).toHaveBeenCalledWith(call.callId,expect.objectContaining({status:'cancelled'}))
+    runner.dispose()
+  })
+
+  it('材料读取完成前撤权，或补充期间叫停，都不得泄露字节或宿主路径',async () => {
+    let allowed = true
+    const workforceInputs = vi.fn(async () => [input])
+    const {runner,call,sink,commands,send} = setup(true,{workforceInputs})
+    call.group.canStart = () => allowed
+    const sent = runner.run({...call,inputAttachments:[file]},sink)
+    allowed = false
+    await expect(sent).rejects.toThrow('授权')
+    allowed = true
+    workforceInputs.mockRejectedValueOnce(Error('/host/private-error'))
+    await expect(runner.run({...call,inputAttachments:[file]},sink)).rejects.toThrow('未能读取')
+    expect(commands).toHaveLength(0)
+    const started = runner.run({...call,inputAttachments:[file]},sink)
+    await vi.waitFor(() => expect(commands).toHaveLength(1))
+    send(commands[0]!,'accepted')
+    await started
+    const steered = runner.steer(call.callId,{id:'steer-1',text:'新材料',inputAttachments:[file]},call.group)
+    runner.cancel(call.callId,call.group)
+    await expect(steered).rejects.toThrow()
+    expect(commands.map(row => row.kind)).toEqual(['run','stop'])
+    expect(commands[1]?.inputs).toBeUndefined()
+    runner.dispose()
+  })
 })

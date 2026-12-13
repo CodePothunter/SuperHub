@@ -18,6 +18,7 @@ import { directoryKey } from './project-directory.ts'
 import type { Logger } from './ports.ts'
 import { GroupEngine, GROUP_SCHEDULER_FILE, type GroupEngineOptions } from './workspace-group-engine.ts'
 import { pendingProposals } from './workspace-plan-budget.ts'
+import { archiveWorkforceFiles } from './workforce-delivery.ts'
 import { keepGroupFile, readGroupFile } from './workspace-group-files.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
 import { snapshotDocumentMedia } from './workspace-document-media.ts'
@@ -217,6 +218,7 @@ export class WorkspaceGroupHost {
       ...traceId !== INITIAL_WORKSPACE_TRACE && {idPrefix: dialogueKey(groupId, traceId).slice(0, 12) + '-'},
       canStart,
       recoveryRefusal: orderId => this.options.store.deletedReason(workspaceId, groupId, orderId),
+      archiveRemoteFiles: (files, source) => archiveWorkforceFiles(this.paths(stored).dir, files, source),
       archiveFiles: (files, workDir, source, inputImages) => {
         const deliveryIssues: string[] = []
         const attachments = files.flatMap(file => {

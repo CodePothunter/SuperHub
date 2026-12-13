@@ -1,7 +1,7 @@
 import type { SpeakerPortrait } from './workspace-avatars.ts'
 import type { ExperienceMemory } from './workspace-experience.ts'
 export interface WorkforceLocation { deviceId: string; directory: string }
-export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean }
+export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean; files?: boolean }
 /** Owner-facing projections. Execution receives only StaffContext. */
 export interface StaffMember {
   id: string
@@ -16,6 +16,7 @@ export interface StaffMember {
   location?: WorkforceLocation
   /** Runtime projection only. A missing capability means a first-generation chat-only node. */
   orders?: boolean
+  files?: boolean
   /** provider/model for a DSH member, checked against the DSH catalog. */
   model?: string
   reasoningEffort?: string

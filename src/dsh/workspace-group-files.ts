@@ -13,10 +13,15 @@ const formats: Record<string, V2Attachment['format']> = {'.md': 'markdown', '.tx
 
 /** Read within the working copy authorized for this member, without following a replaced final entry. */
 export function readGroupFile(base: string, file: GroupAttachment): DocumentContent | undefined {
-  const format = formats[extname(file.path).toLowerCase()]
-  if (!file.path.startsWith(base + sep) || !format) return
+  if (!file.path.startsWith(base + sep) || !formats[extname(file.path).toLowerCase()]) return
   const bytes = readVerifiedFile(file.path, GROUP_FILE_LIMIT)
-  if (!bytes) return
+  return bytes && groupFileContent(file.path, bytes)
+}
+
+/** Decode local and node snapshots identically, without resolving node paths on the center. */
+export function groupFileContent(path: string, bytes: Buffer): DocumentContent | undefined {
+  const format = formats[extname(path).toLowerCase()]
+  if (!format || bytes.length > GROUP_FILE_LIMIT) return
   const content = bytes.toString('utf8')
   if (content.includes('\0') || !bytes.equals(Buffer.from(content))) return
   return {format, content}

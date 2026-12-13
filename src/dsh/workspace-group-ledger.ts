@@ -95,7 +95,12 @@ export function memberCompletionEvidenceId(sessionId: string, line: GroupLine, f
 }
 
 /** 调度器只依赖这一个写入口。 */
-export interface GroupSay { say(line: GroupLineInput): GroupLine }
+/** Transport-only material. The engine stores verified versions, never inline bytes in the ledger. */
+export interface GroupRemoteDelivery {
+  remoteFiles?: import('./workforce-protocol.ts').WorkforceFile[]
+  deliveryIssues?: string[]
+}
+export interface GroupSay { say(line: GroupLineInput, delivery?: GroupRemoteDelivery): GroupLine }
 
 /** 文件本身不能是符号链接或别的东西（只看最后一级，上级目录是否经链接不影响）。 */
 function ownedFile(path: string) {

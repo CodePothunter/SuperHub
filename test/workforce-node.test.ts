@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { HostContext, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
+import type { HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
-import type { WorkforceCheck, WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
+import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceInput } from '../src/dsh/workforce-protocol.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -15,7 +16,8 @@ const invitation = (url = 'https://example.test') => Buffer.from(JSON.stringify(
 
 function fixture(promptDelay?: Promise<void>) {
   const home = mkdtempSync(join(tmpdir(), 'workforce-node-'))
-  const prompts: {mode: string; sessionId: string; requestId: string}[] = []
+  const services = new Map<string, unknown>()
+  const prompts: {mode: string; sessionId: string; requestId: string; content: NativePromptPart[]}[] = []
   const events: WorkforceEvent[] = []
   const journal: SessionEventLike[] = []
   const keys = new Set<string>()
@@ -37,7 +39,7 @@ function fixture(promptDelay?: Promise<void>) {
   const tool = (name: string, args: object) => before({agent, name, arguments: args, callId: 'tool-id',
     signal: new AbortController().signal}, async () => ({kind: 'allow'}))
   const ctx = {
-    get: (name: string) => name === 'sandboxPolicy' ? {resolve: () => ({mode: 'workspace-write'})} : undefined,
+    get: (name: string) => name === 'sandboxPolicy' ? {resolve: () => ({mode: 'workspace-write'})} : services.get(name),
     logger: {warn: vi.fn()},
     on: (name: string, handler: unknown) => {
       if (name === 'session/event') listener = handler as typeof listener
@@ -64,7 +66,7 @@ function fixture(promptDelay?: Promise<void>) {
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {offline: false, revoked: false, confirmed: true, orders: false,
+  const transport = {offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false,
     check: async () => Response.json({decision: 'allow', reason: '已核验'})}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
@@ -73,10 +75,11 @@ function fixture(promptDelay?: Promise<void>) {
     if (transport.revoked) return Response.json({}, {status: 403})
     if (url.endsWith('/poll')) {
       transport.orders = body.orders
+      transport.requestedFiles = body.files
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
-      return Response.json({confirmed: transport.confirmed, commands: pending.splice(0)})
+      return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, commands: pending.splice(0)})
     }
     if (url.endsWith('/check')) {
       checks.push(body.check)
@@ -88,7 +91,7 @@ function fixture(promptDelay?: Promise<void>) {
   })
   let node = new WorkforceNode(ctx, home)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
-  return {home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes,
+  return {home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
@@ -304,4 +307,112 @@ it('permits only the designated performance test once and forwards native plan c
   f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
   await f.seen('run', 'finished')
   expect(f.events.at(-1)?.planUsage).toEqual({calls: 1, tools: 1, actions: 1})
+})
+
+function attachment(id: string, content: string, kind: 'image' | 'file' = 'file'): WorkforceInput {
+  return {id, name: id + (kind === 'image' ? '.png' : '.txt'), kind, bytes: Buffer.byteLength(content),
+    data: Buffer.from(content).toString('base64'), sha256: createHash('sha256').update(content).digest('hex'),
+    mediaType: kind === 'image' ? 'image/png' : 'text/plain'}
+}
+
+it('uploads each current file and image to the native session once, including an in-flight steer', async () => {
+  const f = fixture()
+  f.transport.files = true
+  const received: {sessionId: string; name: string; mediaType?: string; content: string}[] = []
+  const stage = async ({sessionId, name, mediaType, data}: {sessionId:string; name:string; mediaType?:string; data:AsyncIterable<Uint8Array>}) => {
+    const chunks = []
+    for await (const chunk of data) chunks.push(chunk)
+    received.push({sessionId, name, mediaType, content: Buffer.concat(chunks).toString()})
+    return {receiptId:'upload-'+received.length, ...mediaType ? {image:{}} : {file:{}}}
+  }
+  f.services.set('fileUploads', {uploadImageStream:stage, uploadStream:stage})
+  await f.node.join(invitation(), '设备')
+  const inputs = [attachment('first','file-content'), attachment('second','pixel-value','image')]
+  const run = {...f.command('run','run'), inputs}
+  f.send(run,run)
+  await f.seen('run','accepted')
+  expect(f.transport.requestedFiles).toBe(true)
+  const steer = {...f.command('steer','add'), inputs:[attachment('third','more')]}
+  f.send(steer,steer)
+  await f.seen('add','accepted')
+  expect(received.map(r => r.content)).toEqual(['file-content','pixel-value','more'])
+  expect(received[1]?.mediaType).toBe('image/png')
+  expect(received.every(r => r.sessionId === f.prompts[0]?.sessionId)).toBe(true)
+  expect(f.prompts.map(p => p.content.flatMap(part => part.type === 'file' ? part.receiptId : [])))
+    .toEqual([['upload-1','upload-2'],['upload-3']])
+  expect(JSON.stringify(f.prompts)).not.toContain('chief_read_attachment')
+  const snapshot = readFileSync(join(f.home,'workforce-node.json'),'utf8')
+  expect(snapshot).not.toContain(inputs[0]!.data)
+  await f.restart()
+  f.send(run)
+  await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+  expect(received).toHaveLength(3)
+})
+
+it('rejects malformed, oversized and unstaged inputs before prompting and reports a refused steer', async () => {
+  const f = fixture()
+  f.transport.files = true
+  await f.node.join(invitation(), '设备')
+  const input = attachment('sample','sample bytes')
+  f.send({...f.command('run','invalid'), inputs:[{...input,sha256:'bad'}]},
+    {...f.command('run','large'), inputs:[attachment('large','x'.repeat(512*1024+1))]},
+    {...f.command('run','missing'), inputs:[input]})
+  for (const id of ['invalid','large','missing']) await f.seen(id,'rejected')
+  expect(f.prompts).toHaveLength(0)
+  f.send(f.command('run','valid'))
+  await f.seen('valid','accepted')
+  f.send({...f.command('steer','add'), inputs:[input]})
+  await f.seen('add','rejected')
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('keeps read-only historical material outside the project and the current owner file list', async () => {
+  const f = fixture()
+  f.transport.files = true
+  const dir = mkdtempSync(join(tmpdir(),'node-dsh-assets-'))
+  cleanups.push(async () => rmSync(dir,{recursive:true,force:true}))
+  const path = join(dir,'original')
+  const input = {...attachment('archive','historical'),readOnly:true}
+  f.services.set('attachments',{
+    async saveFileStream({data}: {data:AsyncIterable<Uint8Array>}) {
+      for await (const chunk of data) writeFileSync(path,chunk,{mode:0o400})
+      return {name:input.name,bytes:input.bytes,attachmentId:input.sha256}
+    },
+    fileHostPath: () => path,
+  })
+  await f.node.join(invitation(), '设备')
+  f.send({...f.command('run','run'),inputs:[input]})
+  await f.seen('run','accepted')
+  expect(f.prompts[0]?.content.some(part => part.type === 'file')).toBe(false)
+  expect(JSON.stringify(f.prompts[0]?.content)).toContain(path)
+  f.emit('assistant/message',{message:{content:'材料 '+path}})
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await f.seen('run','finished')
+  expect(JSON.stringify(f.events)).not.toContain(path)
+})
+
+it.each([true,false])('freezes files=%s on dispatch, survives reboot and persists the first complete output', async files => {
+  const f = fixture()
+  f.transport.files = files
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run','run'))
+  await f.seen('run','accepted')
+  f.transport.files = !files
+  await f.restart()
+  f.send()
+  await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+  f.transport.offline = true
+  const path = join(f.home,'result.md')
+  writeFileSync(path,'first version')
+  f.emit('assistant/message',{message:{content:'[结果](result.md)'}})
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  writeFileSync(path,'changed')
+  f.transport.offline = false
+  await f.restart()
+  await f.seen('run','finished')
+  const event = f.events.at(-1)!
+  expect(event.text).toBe('[结果](result.md)')
+  if (files) expect(Buffer.from(event.files![0]!.data,'base64').toString()).toBe('first version')
+  else expect(event.files).toBeUndefined()
+  expect(JSON.stringify(f.events)).not.toContain(f.home)
 })

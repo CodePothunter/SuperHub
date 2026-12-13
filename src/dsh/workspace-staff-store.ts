@@ -464,8 +464,8 @@ export class WorkspaceStaffStore {
   private connectivity(member: StaffMember, device: WorkforceDevice | undefined) {
     if (!member.location) return {}
     return device?.deviceId === member.location.deviceId
-      ? {online:device.online,deviceName:device.name,orders:device.orders === true}
-      : {online:false,orders:false}
+      ? {online:device.online,deviceName:device.name,orders:device.orders === true,files:device.files === true}
+      : {online:false,orders:false,files:false}
   }
 
   private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:LocatedStaffMember[]} {
