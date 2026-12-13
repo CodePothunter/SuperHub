@@ -1388,3 +1388,18 @@ describe('工单分工的真实成员回合', () => {
     expect(t.dsh.calls).toHaveLength(0)
   })
 })
+
+it('重拟时独立交付本单主人原件，不交付私事和其他工单的材料',async()=>{
+  const fake = fakeMemory(new Set(['liaison']))
+  const MARK = "私人背景不可见"
+  const t = setup({memory:fake.memory,memoryInOrders:()=>true})
+  await t.engine.start()
+  const file = {id:'document',name:'方案.md',kind:'file' as const,bytes:30}
+  t.engine.liaisonSay('@工程师 '+MARK,{workOrderId:'d1',ref:'start-1',onBehalfOfOwner:true,
+    quote:{label:'主人原话',text:'整理文档'},inputAttachments:[file],memoryRefs:fake.refs})
+  await flush()
+  const call = t.codex.last('eng').call
+  expect(call.inputAttachments).toEqual([file])
+  expect(call.prompt).not.toContain(MARK)
+  expect(call.prompt).toContain('方案.md')
+})

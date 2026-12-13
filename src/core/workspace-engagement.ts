@@ -99,6 +99,7 @@ export interface EngagementDecision {
   checkpoint?: string
   reviewAt?: string
   waitForMember?: string
+  blockReason?: 'missing-capability'|'deferred-by-owner'
   reporting?: EngagementReporting
   final?: boolean
   reason?: string

@@ -56,6 +56,8 @@ export interface GroupLine {
   attachments?: GroupAttachment[]
   deliveryIssues?: string[]
   inputAttachments?: ChatInputAttachment[]
+  /** Host granted the original owner files separately from the private handoff. */
+  ownerFiles?: true
   /** 事件行的原因代码（`missed`、`paused`、`stopped`……）。 */
   event?: string
   /** 随这行一起给出的原话（接口人交办时附的主人原话），界面折叠显示，成员提示里照录。 */
@@ -142,6 +144,7 @@ function validLine(value: unknown): value is GroupLine {
     && Array.isArray(line.mentions) && line.mentions.every(id => typeof id === 'string')
     && optionalSeq(line.replyTo) && optionalString(line.workOrderId) && optionalString(line.batchId) && optionalString(line.event) && validEngagement(line.engagement)
     && (line.replySource === undefined || line.speakerId === 'owner' && isMessageReply(line.replySource))
+    && (line.ownerFiles === undefined || line.ownerFiles === true)
     && optionalString(line.traceId)
     && optionalString(line.memberCallId)
     && (line.planRisk === undefined || line.planKey !== undefined && typeof line.text==='string' && confirmedRisk(line.text,line.planRisk))
@@ -253,6 +256,7 @@ export class GroupLedger implements GroupSay {
       ...input.batchId !== undefined && { batchId: input.batchId },
       ...input.attachments !== undefined && input.attachments.length > 0 && { attachments: input.attachments.map(item => ({ ...item })) },
       ...input.deliveryIssues?.length && {deliveryIssues: input.deliveryIssues.slice()},
+      ...input.ownerFiles && {ownerFiles:true as const},
       ...input.inputAttachments?.length && { inputAttachments: input.inputAttachments.map(item => ({ ...item })) },
       ...input.event !== undefined && { event: input.event },
       ...input.quote !== undefined && { quote: { label: input.quote.label, text: input.quote.text } },

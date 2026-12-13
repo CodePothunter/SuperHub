@@ -5340,3 +5340,20 @@ describe.each([false, true])('工单计划的实际派工（SQLite %s）', sqlit
     else expect(t.reports()).toHaveLength(0)
   })
 })
+
+it('主人明确暂缓时关闭待回应并暂停工单，不派发下一轮',async()=>{
+  const f = fixture({turnLimit:12,coordinate:async({turn,source})=>turn==='owner'
+    ? {kind:'wait',blockReason:'deferred-by-owner',reason:'主人暂缓'}
+    : {kind:'ask',text:source.text,sourceSeq:source.seq}})
+  const ws = await f.workspace(), session = await f.group(ws)
+  const {delegation} = f.route().assign(f.id(),'整理笔记',undefined,ws.id,session.id,
+    {title:'整理笔记',promise:'保存笔记'},undefined,'full-access')
+  await vi.waitFor(()=>expect(f.dsh.count('liaison')).toBe(1))
+  f.dsh.answer('liaison','要采用这条建议吗？',false)
+  await vi.waitFor(()=>expect(f.store().ownerActions(session.id)).toHaveLength(1))
+  const action = f.store().ownerActions(session.id)[0]!
+  await f.call('/owner-actions/'+action.id+'/reply',{requestId:f.id(),text:'先暂缓'},true)
+  await vi.waitFor(()=>expect(f.store().delegation(ws.id,delegation.id)).toMatchObject({paused:true,status:'waiting'}))
+  expect(f.store().ownerActions(session.id)).toHaveLength(0)
+  expect(f.dsh.count('liaison')).toBe(1)
+})

@@ -55,3 +55,12 @@ describe('workspace engagement decisions', () => {
     expect(JSON.parse(request.messages[0]!.content[0]!.text).source).toEqual(source)
   })
 })
+
+it('缺少能力可以停止自动复核，只有主人原话可触发暂缓',()=>{
+  const order = {id:'order',title:'整理资料',promise:'保存经验',original:'整理资料'}
+  const wait = (blockReason:string)=>JSON.stringify({kind:'wait',blockReason,reason:'保留成果'})
+  expect(parseEngagement(wait('missing-capability'),{...input,order})).toMatchObject({kind:'wait',blockReason:'missing-capability'})
+  expect(parseEngagement(wait('deferred-by-owner'),{...input,order})).toBeUndefined()
+  expect(parseEngagement(wait('deferred-by-owner'),{...input,order,turn:'owner',source:{...source,speakerId:'owner',text:'暂缓'}}))
+    .toMatchObject({kind:'wait',blockReason:'deferred-by-owner'})
+})

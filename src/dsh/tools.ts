@@ -197,7 +197,8 @@ export interface ScheduleAccess {
  * words that call acts on (only for the liaison's call that an owner line started or that hands over an owner reply).
  */
 export interface GroupTurn {
-  workspaceId?: string; groupId?: string; owner?: { requestId: string; text: string; previousText?: string; previousRequestId?: string }
+  documentHandoff?: {requestId:string; text:string; fileIds:string[]; traceId:string; messageId:string}
+  workspaceId?: string; groupId?: string; owner?: { requestId: string; text: string; fileIds?:string[]; previousText?: string; previousRequestId?: string }
   /** 这一回合是群接口人的（chief_memory 只给接口人）。 */
   liaison?: boolean
   callId?: string
@@ -1897,6 +1898,63 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         return { schedule: row, created, ...row.next && { next: row.next }, message: scheduleReceipt(row, created, push, timeZone, self) }
       },
     }, privateLiaison),
+    ...(deps.staffStore && inputAttachments ? [register({
+      name:'chief_document_experience',
+      description:'仅群接口人处理主人本轮要求为成员沉淀的附件知识，未点名时按分工建议目标并由主人确认。先用 chief_read_attachment 核对原件，propose 提交 file_id、staff_name、原文 quote、提炼 text 和适用 boundary。仅保存未验证候选。向主人展示完整候选和原样确认指令。inspect 核对状态，confirm 或 discard 仅在主人另发对应完整指令时调用。暂缓不执行，不再追问。生效后在幕僚卡更正或停用。不要派成员自行写记忆。',
+      parameters:{type:'object',additionalProperties:false,required:['action'],properties:{
+        action:{type:'string',enum:['propose','inspect','confirm','discard']}, candidate_id:{type:'string'},
+        file_id:{type:'string'},staff_name:{type:'string'},quote:{type:'string',maxLength:3000},
+        text:{type:'string',maxLength:3000},boundary:{type:'string',maxLength:450},
+        sheet:{type:'string'},page:{type:'integer',minimum:1},offset:{type:'integer',minimum:0},
+      }},
+      output:workspaceOutput,
+      execute:async (args,execution)=>{
+        const agent = (execution as ToolExecution & {agent?:Agent}).agent
+        const group = groupTurnOf(execution)
+        const source = group?.owner && group.memory?.source.messageId
+          ? {...group.owner,messageId:group.memory.source.messageId,traceId:group.memory.source.revision}
+          : args.action==='propose' ? group?.documentHandoff : undefined
+        if (!agent || !group?.liaison || !group.workspaceId || !group.groupId || !source) {
+          throw new Error('仅群接口人可以依据当前主人发言处理本区成员经验。')
+        }
+        const {workspaceId,groupId:sessionId,workOrderId:orderId} = group
+        const check = () => {
+          const current = groupTurnOf(execution)
+          execution.signal.throwIfAborted()
+          if (!current?.liaison || current.callId !== group.callId || (current.owner?.requestId ?? current.documentHandoff?.requestId) !== source.requestId ||
+            current.memory?.source.revision !== group.memory?.source.revision) throw new Error('主人来源已变化，请在当前分支重新核对。')
+          const order = orderId ? deps.workspaceStore.delegation(workspaceId,orderId) : undefined
+          if (order && (order.paused || order.sessionId !== sessionId || order.status==='closed' || order.status==='done')) throw new Error('工单已暂停或结束，未写入。')
+          return order?.generation
+        }
+        const scope = {workspaceId,sessionId,orderId,traceId:source.traceId,generation:check()}
+        const owner = source
+        const store = deps.staffStore!
+        if (args.action==='propose') {
+          const name = str(args.staff_name), fileId = str(args.file_id), quote = str(args.quote)
+          const members = store.view(workspaceId).members.filter(m=>m.name===name)
+          if (!name || members.length!==1) throw new Error('请核对本区唯一目标成员，确认前必须展示姓名。')
+          if (!fileId || !quote || !owner.fileIds?.includes(fileId)) throw new Error('缺少主人本轮授权原件或原文，请在当前会话附上材料。')
+          inputAttachments.resolve({workspaceId,sessionId,workOrderId:orderId},[fileId])
+          const location = {id:fileId,sheet:str(args.sheet),page:typeof args.page==='number'?args.page:undefined,
+            offset:typeof args.offset==='number'?args.offset:undefined}
+          const page = await inputAttachments.readDocument(agent.id,location,execution.signal)
+          if (!page.text?.includes(quote)) throw new Error('原件指定位置没有这段原文。')
+          if (check() !== scope.generation) throw new Error('工单版本已变化，未保存。')
+          const limited = deps.memoryUsed?.(agent.id) || memoryToolTouched(execution) || connectorContact(execution)
+          return store.documentExperience(scope,owner,{action:'propose',staffId:members[0]!.id,fileId,quote,
+            version:createHash('sha256').update(JSON.stringify([location,page.text])).digest('hex'),
+            text:limited ? quote : str(args.text) ?? quote,boundary:limited ? '仅限所引原文的上下文。' : str(args.boundary) ?? ''})
+        }
+        if (args.action!=='inspect' && args.action!=='confirm' && args.action!=='discard') throw new Error('未知候选操作')
+        const result = store.documentExperience(scope,owner,{action:args.action,id:str(args.candidate_id) ?? ''})
+        if (args.action==='confirm') deps.groups?.refresh(workspaceId)
+        return result
+      },
+    },{when:({agent})=> {
+      const turn = deps.groupTurn?.(agent.id)
+      return !!(turn?.liaison && turn.workspaceId && (turn.owner || turn.documentHandoff))
+    }})] : []),
     register({
       name: 'chief_staff',
       description: [

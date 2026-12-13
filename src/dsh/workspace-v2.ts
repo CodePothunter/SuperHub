@@ -1950,10 +1950,10 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       if (answered) {
         decision.resolved = [answered.id]
         // Nothing to wait for on the owner's side once answered: the liaison takes the reply.
-        if (decision.kind === 'wait') decision = {kind: 'none', resolved: [answered.id]}
+        if (decision.kind === 'wait' && !decision.blockReason) decision = {kind: 'none', resolved: [answered.id]}
       }
       const answer = eligible.find(row => row.id === decision.resolved?.[0])
-      if (job.turn === 'owner' && !answer) decision = {kind: 'none'}
+      if (job.turn === 'owner' && !answer && decision.blockReason!=='deferred-by-owner') decision = {kind: 'none'}
       if (answer?.orderId && decision.kind === 'none' && !store.delegation(session.workspaceId, answer.orderId).remainingTurns) {
         decision = {kind: 'ask', text: '已收到这项答复，本单的执行额度已用完。是否先查看已有成果，或安排新的交办？', resolved: [answer.id]}
       }
@@ -2025,6 +2025,17 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       return
     }
     const order = routed.orderId && store.delegation(session.workspaceId, routed.orderId)
+    if (order && decision.kind==='wait' && decision.blockReason &&
+      (decision.blockReason==='missing-capability' || job.turn==='owner' && line.speakerId===OWNER_ID && line.requestId)) {
+      const deferred = decision.blockReason==='deferred-by-owner'
+      const text = deferred ? '已按你的要求暂缓。需要继续时请在工单中恢复。'
+        : '已保留现有成果并暂停派工。' + decision.reason + '。具备条件后可在工单中恢复。'
+      engine.note({speaker:'liaison',workOrderId:order.id,ref:job.id+'-blocked',text,
+        memoryRefs:decision.memoryRefs,experienceRefs:decision.experienceRefs})
+      const body = {action:'pause',requestId:'block-'+workspaceFingerprint([job.id,order.generation])}
+      orderAction(mutationKey(['engagement',order.id],body),session.workspaceId,order.id,body)
+      return
+    }
     const report = decision.kind === 'deliver' ? decision.text : decision.report
     const final = decision.kind === 'deliver' && decision.final !== false
     const checkpoint = final ? 'final' : decision.checkpoint
