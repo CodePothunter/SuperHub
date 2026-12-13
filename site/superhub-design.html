@@ -214,6 +214,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
   <nav class="design-nav" aria-label="设计图解导航">
     <a class="demo-back" href="index.html#after-demo">← 返回在线演示</a>
     <a class="demo-back" href="#work-order">工单流程 ↓</a>
+    <a class="demo-back" href="#decisions">分工与决策 ↓</a>
     <a class="demo-back" href="#delivery-review">改稿与补交 ↓</a>
     <a class="demo-back" href="#connector-security">跳到链接器的密钥流向 ↓</a>
   </nav>
@@ -498,6 +499,35 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--line); 
     </div>
   </figure>
 </section>
+<section id="decisions" aria-labelledby="decisions-title">
+  <h2 id="decisions-title"><span class="no">图 3C</span>团队往前走，哪些决定留给你？</h2>
+  <figure aria-labelledby="decisions-title">
+    <div class="delivery-flow">
+      <div class="delivery-input"><small>预览分工与预算 · 开源项目选型</small><b>三路调研 → 两人独立核查 → 一份汇总</b></div>
+      <div class="delivery-outcomes">
+        <div><h3>5 回合 · 还差一步</h3><p>每步按一回合试算。改成串行仍少一次汇总，需要调整范围或追加预算。</p></div>
+        <div><h3>6 回合 · 等你确认</h3><p>确认后再检查余额、成员和授权。两名核查人各自读同一批原始文本，看不到对方的判断。</p></div>
+      </div>
+      <div class="delivery-handoff">
+        <div><h3>派工前 · 这次改谁的模型？</h3><p>改全局成员会影响使用他的所有工作区。只想调整本区，可以选择专属成员。各区职责单独保留。</p></div>
+        <span aria-hidden="true">→</span>
+        <div><h3>交付前 · 谁确认了报价？</h3><p>即使甲乙都报 300 元，乙的确认也不能证明甲的价格。按供应商、时期、核实状态和运费要求分别核对。</p></div>
+      </div>
+      <div class="delivery-handoff">
+        <div><h3>写入存疑 · 从哪天补跑？</h3><p>打开回执，先到目标服务核实。已写入就跳过该时段，未写入就从该时段补跑。无法确定时保持暂停。</p></div>
+        <span aria-hidden="true">→</span>
+        <div><h3>留下经验 · 谁能采用？</h3><p>指定成员从附件学习时，群接口人先提出候选。你在原分支另发完整确认指令后才生效。效果还要看后续交付。</p></div>
+      </div>
+    </div>
+    <figcaption>手动预览不调用模型。让 DSH 提议分工会用一个回合。一个回合可能包含多次请求和工具执行，不能据此保证费用上限。</figcaption>
+    <div class="connector-flow-links">
+      <a class="demo-back" href="index.html#quick-demo">← 试试五个选择场景</a>
+      <a class="demo-back" href="https://github.com/CodePothunter/SuperHub/blob/main/docs/workspace-plan.md">分工与预算指南 ↗</a>
+      <a class="demo-back" href="https://github.com/CodePothunter/SuperHub/blob/main/docs/workspace-quote.md">报价核对范围 ↗</a>
+    </div>
+  </figure>
+</section>
+
 
 <!-- 图 4 -->
 <section>

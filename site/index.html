@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SuperHub · 从一句交办，到一份交付</title>
-<meta name="description" content="让 AI 分头忙，让你专心做主。在 SuperHub 一句话交办，按项目组织 AI 协作，按自己的节奏接回汇报。">
+<meta name="description" content="在 SuperHub 里组织 AI 团队，预览分工与预算，独立核查成果。亲手试试报价补交、定时任务恢复和文档经验确认。">
 <link rel="icon" href="assets/hub-small.svg" type="image/svg+xml">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -11,8 +11,25 @@
 <header class="nav bound"><a class="brand" href="#"><img src="assets/hub-small.svg" alt="">SuperHub</a><nav class="navlinks" aria-label="站点导航"><a href="#after-demo">设计理念</a><a href="#story-sequence">工作演示</a><a href="#workspaces">工作区</a><a href="#delivery-demo">交付验收</a><a href="#library-demo">资料库</a><a class="connector-demo-nav" href="#connector-demo">链接器</a><a href="#portability">导入导出</a><a href="#faq">常见问题</a></nav><a class="button primary" href="#start">开始使用 ↗</a></header>
 <main>
 <section class="hero bound">
- <div class="hero-copy"><div class="eyebrow">让 AI 分头忙，让你专心做主。</div><h1>从一句交办，<br>到一份<em>交付。</em></h1><p>把事情交出去，继续你眼前的主线。<br>过程留在工作区，汇报集中回来，何时接回由你决定。</p><div class="cta"><a class="button primary" href="#start">了解如何开始 <span>↗</span></a><a class="button" href="#story-sequence">滚动看一次完整协作 <span>↓</span></a><a class="delivery-jump" href="#delivery-demo">试试改稿与补交 ↓</a></div><div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div></div>
- <div class="hero-art"><img src="assets/hub-fold.webp" alt="SuperHub 的 H 标志：左侧对话气泡，通过薄荷色箭头连接右侧成果页"><div class="handoff"><span><b>01</b> 提出交办</span><i>→</i><span><b>02</b> 团队接手</span><i>→</i><span><b>03</b> 带回成果</span></div></div>
+ <div class="hero-copy">
+  <div class="eyebrow">SuperHub 0.8.32　/　个人 AI 工作空间</div>
+  <h1>从一句交办，<br>到一份<em>交付。</em></h1>
+  <p>让 AI 分头查资料、交叉核对，再把结论带回来。<br>你可以先看分工，也可以等到需要拍板时再接手。</p>
+  <div class="cta"><a class="button primary" href="#story-sequence">看一次完整协作 <span>↓</span></a><a class="button" href="#delivery-demo">动手改一份报告</a></div>
+  <div class="techline"><span>基于 DeepSeek Harness</span><i></i><span>可接入 Codex / Claude Code</span><i></i><span>MIT 开源</span></div>
+ </div>
+ <section id="quick-demo" aria-label="五个互动示例">
+  <div class="quick-top"><b><img src="assets/hub-small.svg" alt="">轮到你决定</b><span>虚构示例 · 本地模拟</span></div>
+  <div class="quick-tabs" role="group" aria-label="切换示例"></div>
+  <div class="quick-paper">
+   <h2>三路调研，五个回合够吗？</h2>
+   <p class="quick-context">技术、产品、生态各查一次，另请两人独立核查，最后汇总。</p>
+   <div class="quick-flow" aria-label="分工"></div>
+   <div class="quick-actions" role="group" aria-label="模拟选择"></div>
+   <p class="quick-result" role="status">每步按一回合试算，至少需要六回合。</p>
+   <a href="superhub-design.html#decisions">查看流程与限制 ↗</a>
+  </div>
+ </section>
 </section>
 <section class="story-sequence bound" id="story-sequence" aria-label="SuperHub 动态工作演示"><div class="story-sticky" tabindex="0" aria-label="动态演示。向下滚动或按右方向键前进，向上滚动或按左方向键回看，Escape 跳过。"><div class="story-intro"><div><h2>你专心做一件事，其他工作各自推进。</h2><p>把临时的排查交出去，继续访谈，再从汇报接回决定。</p></div><a class="skip-story" id="skip-story" href="#after-demo">跳过演示 ↓</a></div><div class="story-shell" id="story-scene"><noscript><p class="story-noscript">启用 JavaScript 可播放演示。</p></noscript></div><div class="story-caption"><img class="caption-icon" id="story-caption-icon" src="assets/hub-small.svg" alt=""><div aria-live="polite"><b id="story-title"></b><p id="story-copy"></p></div><span class="story-count" id="story-count"></span></div><div class="story-progress" aria-hidden="true"><span id="story-fill"></span></div><div class="story-hint"><span>滚轮推进 · ← → 逐条切换 · 向上回看 · Esc 跳过</span><span>通用样例演示</span></div></div></section>
 <section class="section bound attention-section" id="after-demo" tabindex="-1">
@@ -22,6 +39,18 @@
   <div class="parallel-row human-row"><div class="lane-label"><img src="assets/plane.svg" alt="">你的注意力</div><div class="lane-steps"><div class="mainline-node"><small>专心做</small><b>整理访谈提纲</b></div><div class="mainline-node"><small>仍在专心做</small><b>写完眼前一句</b></div><div class="return-node"><small>主动接回</small><b>读结论，定方向</b></div><div class="mainline-node"><small>接着做</small><b>回到访谈提纲</b></div></div></div>
   <div class="parallel-row work-row"><div class="lane-label"><img src="assets/prototype.svg" alt="">产品研发</div><div class="lane-steps"><div><small>过程留在本区</small><b>核对材料</b></div><div class="report-node"><small><span class="inline-unread">1</span> 留在统一入口</small><b>汇报已回</b></div><div><small>通过接口人交接</small><b>收到补充方向</b></div><div><small>收到新方向</small><b>继续只读核对</b></div></div></div>
   <p class="proof-point">红点出现时，访谈还在继续。<strong>何时打开汇报，由你决定。</strong></p>
+ </div>
+ <div class="notice-example" id="notice-demo">
+  <div><div class="kicker">SUPERHUB 0.8.32</div><h3>读过提醒，工单还在。</h3><p>试着标为已读，再打开工单。读过消息后，你仍然可以核对报告、决定是否收单。</p></div>
+  <article aria-label="模拟接口人提醒">
+   <strong>接口人</strong> <small>产品研发 · 虚构示例</small>
+   <p>接入复测简报已交付，请核对第 2 版。</p>
+   <div class="notice-controls">
+    <a href="#delivery-demo"><img src="assets/report.svg" alt="">打开工单</a>
+    <button type="button" id="notice-mark" hidden>标为已读</button>
+    <span role="status" id="notice-state"></span>
+   </div>
+  </article>
  </div>
  <div class="attention-principles">
   <article><span class="principle-verb">交出去</span><h3>给挂念一个落点。</h3><p>一句话说清目标与边界，回执指向对应的工作区对话或工单。离开执行对话，也能从回执接着看。</p><div class="feature-origin">一句话交办 · 工作区回执</div></article>
@@ -91,7 +120,7 @@
   </article>
  </div>
  <div class="delivery-foot">
-  <p>按 0.8.26 行为编排。演示仅在浏览器内运行，不调用模型，不更改工单。</p>
+  <p>按 0.8.32 行为编排。演示仅在浏览器内运行，不调用模型，不更改工单。</p>
   <a href="superhub-design.html#delivery-review">看 DSH 与 SuperHub 如何分工 ↗</a>
  </div>
  <details class="delivery-limit">
@@ -276,9 +305,9 @@
 </section>
 <section class="section bound team-section" id="team">
  <div class="team-copy"><div class="kicker">YOUR TEAM, YOUR WAY</div><h2>你的团队，<br>由你来组。</h2><p>从已有幕僚中邀请成员，也可以为项目创建专属角色。需要怎样的帮手，就给他相应的职责。</p>
-  <div class="team-feature"><h3>用熟悉的成员，接新的工作。</h3><p>从全局名册邀请，在工作区说明这次需要他负责什么。</p></div>
+  <div class="team-feature"><h3>用熟悉的成员，接新的工作。</h3><p>在网页、接口人私聊或群聊里调整执行设置。全局成员的设置影响所有使用他的项目，职责按工作区分别保留。</p></div>
   <div class="team-feature"><h3>给新问题，加一种视角。</h3><p>创建专属幕僚，自定名字、头像、职责与执行方式。验收顾问用 DSH 模型，落地页工程师交给 Codex，都可以是你的选择。</p></div>
-  <div class="team-feature"><h3>个人成长，也有记录。</h3><p>在幕僚卡核对个人经验的依据、维护方式和历史版本。</p></div>
+  <div class="team-feature"><h3>个人成长，也有记录。</h3><p>从附件提炼的指定成员经验，先核对原句和适用范围，再另发确认指令。生效后可在幕僚卡更正或停用。</p></div>
  </div>
  <div class="team-window" aria-label="产品研发工作区的幕僚配置示意，成员可邀请或自定义">
   <div class="team-window-head"><div><img src="assets/prototype.svg" alt=""><b>产品研发 <span>/ 幕僚</span></b></div><small>示例配置</small></div>
@@ -350,6 +379,7 @@
   <button class="button primary" id="liaison-demo-send" type="button">发送示例消息</button>
  </div>
 </dialog>
+<script src="quick-preview.js"></script>
 <script src="story.js"></script>
 <script src="workspace-preview.js"></script>
 <script src="document-preview.js"></script>

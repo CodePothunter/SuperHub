@@ -108,8 +108,23 @@
   render(true)
   compare.focus({preventScroll:true})
  })
+ const mark = document.getElementById('notice-mark')
+ const readState = document.getElementById('notice-state')
+ mark.hidden = false
+ mark.addEventListener('click', () => {
+  mark.hidden = true
+  readState.textContent = '✓ 已读'
+  document.querySelector('#notice-demo a').focus({preventScroll:true})
+ })
+ document.querySelector('#notice-demo a').addEventListener('click', () => {
+  current = ready
+  showTrace(false)
+  render()
+ })
  get('reset').disabled = false
  get('reset').addEventListener('click', () => {
+  mark.hidden = false
+  readState.textContent = ''
   current = ready
   showTrace(false)
   render()

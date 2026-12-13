@@ -30,7 +30,47 @@ async function exercise(width,height) {
   const view = page.locator('#delivery-demo')
   const button = name => view.getByRole('button',{name,exact:true})
   const text = id => page.locator('#delivery-'+id).innerText()
-  await page.goto(base+'#delivery-demo')
+  await page.goto(base+'#quick-demo')
+  const brand = await page.locator('.nav .brand').boundingBox()
+  const nav = await page.locator('.navlinks').boundingBox()
+  if (nav) assert.ok(nav.x >= brand.x + brand.width + 8, 'Crowded navigation at '+width)
+  const quick = page.locator('#quick-demo')
+  const result = quick.getByRole('status')
+  const choices = quick.locator('.quick-actions button')
+  for (const [name,first,second] of [
+    ['分工','还差 1 回合','刚好够'],
+    ['报价','仍缺甲','含运费总价仍未知'],
+    ['幕僚','研发和访谈','只有访谈'],
+    ['回执','从周二开始','从周一开始'],
+    ['经验','候选未生效','效果仍待验证'],
+  ]) {
+    const tab = quick.getByRole('button',{name,exact:true})
+    await tab.press('Enter')
+    assert.equal(await tab.getAttribute('aria-pressed'),'true')
+    assert.equal(await quick.locator('[aria-pressed=true]').count(),1)
+    for (const [index,expected] of [first,second].entries()) {
+      const choice = choices.nth(index)
+      if (index) await choice.click()
+      else await choice.press('Space')
+      assert.equal(await choice.getAttribute('aria-pressed'),'true')
+      assert.equal(await quick.locator('[aria-pressed=true]').count(),2)
+      assert.ok((await result.innerText()).includes(expected))
+      await checkWidth()
+    }
+  }
+  await quick.getByRole('link').click()
+  await page.waitForURL('**/superhub-design.html#decisions')
+  await checkWidth()
+  await page.locator('#decisions a[href$="#quick-demo"]').click()
+  await page.waitForURL('**/index.html#quick-demo')
+  await page.goto(base+'#notice-demo')
+  const notice = page.locator('#notice-demo')
+  const mark = notice.getByRole('button',{name:'标为已读'})
+  await mark.press('Enter')
+  assert.ok(await mark.isHidden())
+  assert.equal(await notice.getByRole('status').innerText(),'✓ 已读')
+  await notice.getByRole('link',{name:'打开工单'}).click()
+  await page.waitForURL('**/#delivery-demo')
   assert.equal(await view.locator('[aria-pressed=true]').count(),1)
   assert.match(await text('headline'),/8\.00%/)
   assert.match(await text('next'),/建议/)
@@ -60,6 +100,7 @@ async function exercise(width,height) {
   await button('查看核对过程').click()
   assert.match(await text('trace'),/4 秒/)
   await page.locator('#delivery-reset').click()
+  assert.ok(await mark.isVisible())
   assert.match(await text('headline'),/8\.00%/)
   assert.ok(await page.locator('#delivery-trace').isHidden())
   await view.locator('a[href$="#delivery-review"]').click()
@@ -81,5 +122,5 @@ async function exercise(width,height) {
 }
 
 try {
-  for (const [width,height] of [[1440,920],[1100,850],[768,940],[390,844],[320,680]]) await exercise(width,height)
+  for (const [width,height] of [[1440,920],[1100,850],[960,900],[768,940],[741,900],[390,844],[320,680]]) await exercise(width,height)
 } finally { await browser.close() }

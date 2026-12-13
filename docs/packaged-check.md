@@ -102,7 +102,7 @@ node scripts/packaged-check.mjs memory
 node scripts/packaged-check.mjs connectors
 ```
 
-交付演示单独用 `node scripts/site-delivery-ui.mjs` 检查，复用上面的 Playwright 和 Chromium 配置。默认读取本地 `site/`，以五种视口验证场景切换、补交、原句回退、图解跳转和报告阅读。加 `--capture` 会更新 README 的 `screenshots/superhub/delivery.png`。GitHub Pages 发布后用 `--published` 复查线上演示。这些页面检查不计入安装包验收。
+首屏互动与交付演示单独用 `node scripts/site-delivery-ui.mjs` 检查，复用上面的 Playwright 和 Chromium 配置。默认读取本地 `site/`，以七种视口验证五个决策场景的十种选择、交付场景切换、补交、原句回退、图解跳转和报告阅读。加 `--capture` 会更新 README 的 `screenshots/superhub/delivery.png`。GitHub Pages 发布后用 `--published` 复查线上演示。这些页面检查不计入安装包验收。
 
 | 套件 | 检查 |
 | --- | --- |

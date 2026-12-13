@@ -21,11 +21,30 @@
 
 SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH Web）里的个人 AI 工作空间。你在「今天」说清任务和边界，接口人把它交给项目里的成员。等汇报回来，先读结论和待确认项，再决定要看原件、继续改稿，还是收单。
 
-[看一次完整协作](https://codepothunter.github.io/SuperHub/#story-sequence) · [动手补交一份报告](https://codepothunter.github.io/SuperHub/#delivery-demo) · [看 DSH 和 SuperHub 如何分工](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review)
+[试试五个决定](https://codepothunter.github.io/SuperHub/#quick-demo) · [看一次完整协作](https://codepothunter.github.io/SuperHub/#story-sequence) · [动手补交一份报告](https://codepothunter.github.io/SuperHub/#delivery-demo) · [看 DSH 和 SuperHub 如何分工](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review)
 
 ![SuperHub 的今天首页，显示接口人、已有资料和三个项目工作区](screenshots/superhub/today.png)
 
 *本文演示图全部使用通用虚构的项目、对话和文件。*
+
+## 0.8.32 有什么新变化
+
+在接口人对话里，蓝色按钮打开工单、讨论或资料，描边按钮用来标记已读。看到「✓ 已读」时，仍可回到原单处理问题。[试试标读与打开工单](https://codepothunter.github.io/SuperHub/#notice-demo) · [阅读状态和待办的区别](docs/attention.md#读过提醒还要做什么)
+
+<p align="center">
+  <img src="screenshots/superhub/notice-action.png" alt="桌面端待回答提醒，打开讨论和标为已读分列两侧" width="250">
+  <img src="screenshots/superhub/notice-status.png" alt="手机深色模式，已读后仍可打开讨论" width="244">
+</p>
+
+从 0.8.28 到 0.8.31，团队协作多了五个可以由你决定的环节。[在浏览器里试一遍](https://codepothunter.github.io/SuperHub/#quick-demo)，无需安装。
+
+| 遇到的问题 | 可以怎么做 |
+| --- | --- |
+| 三路调研，五个回合够吗？ | [先试算分工和双审](docs/workspace-plan.md)，确认后再派工。 |
+| 甲乙报了同一个价，哪份能用？ | [核对供应商、时期和确认状态](docs/workspace-quote.md)，再看运费是否包含在内。 |
+| 改一位幕僚的模型，会影响其他项目吗？ | [检查成员范围](#使用工作区)。全局成员跨项目共用执行设置，专属成员只影响本区。 |
+| 定时操作超时，如何避免重复？ | [核对原回执](docs/connectors.md#从哪一个时段恢复)，确定从哪个时段补跑。 |
+| 想让研究员记住采购手册里的规则？ | [先核对候选](#经验怎样积累和使用)，再单独确认成员和适用条件。 |
 
 ## 快速开始
 
@@ -33,10 +52,10 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ### 1. 安装 SuperHub
 
-从发布页下载 [SuperHub-0.8.31.tgz](https://github.com/CodePothunter/SuperHub/releases/download/v0.8.31/SuperHub-0.8.31.tgz)。在运行 DSH 的机器上，将示例中的路径换成实际包路径。[发布说明与校验值](https://github.com/CodePothunter/SuperHub/releases/tag/v0.8.31)
+在[最新发布页](https://github.com/CodePothunter/SuperHub/releases/latest)下载插件包并核对校验值。在运行 DSH 的机器上，将下方示例替换为实际下载的包名和路径。
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.31.tgz
+dsh plugin --profile web add /absolute/path/to/SuperHub-0.8.32.tgz
 dsh web
 ```
 
@@ -210,7 +229,9 @@ DSH 可以建议改写，SuperHub 会对照本轮材料、当前约定和上一�
 
 在经验详情中，重复纠正率和错误套用率都按收到当前版本检查要求的不同工单计数。同一张工单重试或重放只计一次。只有能核实采用依据的情况才计入采纳，单凭交付者自述或主人收单无法证明做法有效。没有直接证据时保留未知，样本量和分母一并显示。
 
-**记什么、采不采纳，由整理模型判断。** 交付后的提炼用后台的「提取与摘要」模型，每周整理用「整合」模型，都可以在设置里单独选，不设时沿用接口人的模型（见[后台模型](docs/models.md)）。每次交付后，它判断有没有以后的任务用得上、又不能直接从材料里重读的做法或事实。它认为依据够了就直接采纳，不够就不记。不会留下要你逐条点「采纳」的清单。命令的原样输出、计数和版本号这类随时能查原件的内容，不记成经验。每次采纳、更正或停用都附有模型写的理由。
+**指定成员从附件学习。** 在工作区群聊里附上已授权的采购手册，说「请帮研究员记下手册里的询价规则，只用于本项目询价」。群接口人核对原件后，先展示未验证候选。核对成员、引文、提炼内容和适用范围，在原会话当前分支另发完整确认指令。也可按提示撤回候选，或先暂缓。生效后可到幕僚卡更正或停用。实际执行情况可通过[本地观察](docs/experience-observation.md)核对。
+
+**交付后的自动整理由模型判断。** 交付后的提炼用后台的「提取与摘要」模型，每周整理用「整合」模型，都可以在设置里单独选，不设时沿用接口人的模型（见[后台模型](docs/models.md)）。每次交付后，它判断有没有以后的任务用得上、又不能直接从材料里重读的做法或事实。它认为依据够了就直接采纳，不够就不记。不会留下要你逐条点「采纳」的清单。命令的原样输出、计数和版本号这类随时能查原件的内容，不记成经验。每次采纳、更正或停用都附有模型写的理由。
 
 **每周经验整理（Dream）对照原始记录复核。** 默认每周日 20:00 静默执行，不在接口人对话里发消息；运行状态可在「设置 → 定时安排」查看。整理会重读每条经验依据的群消息、回报、附件和你的原话，判断它是否成立、是否还用得上、说法是否准确。它会把重复的条目合成一条（包括共同经验与某位成员专属经验之间的重复），把一次性或已过时的条目改写或停用；同一条件下的依据相互矛盾时，暂停相关经验。
 
@@ -324,13 +345,15 @@ superhub memory-migrate --brain <第二大脑> --finish            # 切到只�
 
 ## 体验在线演示
 
+[首屏互动](https://codepothunter.github.io/SuperHub/#quick-demo)可切换分工、报价、幕僚、回执和经验。每次选择都从同一份材料开始，可以直接比较两个结果。[查看流程与限制](https://codepothunter.github.io/SuperHub/superhub-design.html#decisions)
+
 用滚轮或左右方向键推进协作场景。也可以在工作区预览点击「一句话交办」，发送示例消息，从回执打开普通对话。切换「产品研发」「客户访谈」「研究周报」可查看各项目的工单、材料、共同经验与幕僚成长记录。点示例报告进入阅读页，点「返回」继续原场景。[打开 SuperHub 演示](https://codepothunter.github.io/SuperHub/)
 
 [交付演示](https://codepothunter.github.io/SuperHub/#delivery-demo)可以切换完整交付、只有历史数据、漏了适用条件、措辞复核超时四种情况。点击「模拟补交本期数据」，看看第 1 版何时被第 2 版接替。演示使用虚构材料，在浏览器本地运行，不连接你的 DSH。
 
 [机制图解](https://codepothunter.github.io/SuperHub/superhub-design.html) · [协调工单流程](https://codepothunter.github.io/SuperHub/superhub-design.html#work-order) · [交付与补交](https://codepothunter.github.io/SuperHub/superhub-design.html#delivery-review) · [链接器的密钥与业务数据流向](https://codepothunter.github.io/SuperHub/superhub-design.html#connector-security)
 
-从源码预览时，在仓库根目录运行 `python3 -m http.server 8080 --bind 127.0.0.1 --directory site`，再打开 [本地演示](http://127.0.0.1:8080/)。
+从源码预览时，在仓库根目录运行 `python3 -m http.server 3000 --bind 127.0.0.1 --directory site`，再打开 [本地演示](http://127.0.0.1:3000/)。
 
 ## 数据存放
 
