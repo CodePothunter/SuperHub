@@ -151,6 +151,9 @@ function RunReceipt({ result, heading, reconciling, reconcile, summarize, summar
       {result.credentialLabel && <><dt>账号</dt><dd>{result.credentialLabel}</dd></>}
       {result.count !== undefined && <><dt>结果</dt><dd>{result.count ? `${result.count} 项` : '0 项（没有符合条件的数据）'}</dd></>}
     </dl>
+    {result.schedule && <p>定时安排 {result.schedule.id} · {result.schedule.slot} · {result.schedule.effect === 'verified-read' ? '服务声明只读' : '未声明只读'}</p>}
+    {result.status === 'uncertain' && <p>回执 {result.id} · {result.at}</p>}
+    {result.failure && <p>{result.failure.phase === 'dispatched' ? '已发送' : '发送前'} · {{authorization:'请检查凭据与权限',timeout:'请求超时',service:'服务未返回有效结果',interrupted:'执行已中断'}[result.failure.category]}</p>}
     {result.message && <p className="connector-result-note">{result.message}</p>}
     {!showsContent && !!result.sample?.length && <ul className="connector-samples" aria-label="业务结果样例">{result.sample.map((row,index) => <li key={index}>
       <dl className="connector-facts">{Object.entries(row).map(([name,value]) => <div key={name}><dt>{name}</dt><dd>{value === null ? '空值' : String(value)}</dd></div>)}</dl>

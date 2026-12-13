@@ -1,3 +1,4 @@
+import { connectorFailure, ConnectorAuthorizationError } from './connector-recovery.ts'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
@@ -194,7 +195,8 @@ export async function createManagedConnectorMcp(ctx: HostContext): Promise<Manag
       for await (const servers of entry.manager.watch(signal)) {
         const status = servers.find(server => server.name === connection && server.configured)?.status.state
         if (status === 'connected') return
-        if (!status || status === 'failed' || status === 'waiting-credentials') break
+        if (status === 'waiting-credentials' || entry.relay?.needsCredentials()) throw new ConnectorAuthorizationError('请核对 MCP 凭据和权限。')
+        if (!status || status === 'failed') break
       }
       caller.throwIfAborted()
       throw new ConnectorExecutionError(failed)
@@ -271,8 +273,10 @@ export async function createManagedConnectorMcp(ctx: HostContext): Promise<Manag
         if (!input.includeContent) return { data: null }
         // The private relay redacts the credential used for this exact request before rc.5 receives this result.
         return { data: { content: reply.content, structuredContent: reply.structuredContent }, sensitive: [] }
-      } catch {
+      } catch (error) {
         signal.throwIfAborted()
+        if (permit.denied() || connectorFailure(error) === 'authorization') throw new ConnectorAuthorizationError('请核对 MCP 凭据和权限。')
+        if (connectorFailure(error) === 'timeout') throw new DOMException('MCP 请求超时','TimeoutError')
         throw new ConnectorExecutionError('MCP 业务调用未取得成功结果，请核对服务状态和操作范围。')
       } finally { permit.release() }
     },

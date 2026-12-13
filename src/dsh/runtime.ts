@@ -1527,6 +1527,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const legacyRoutes = runtimeRoutes({ ...deps, approvals, chat, liaisonSeen, readNotices, custom, exporter, superhub, inputAttachments, llm: () => ctx.get('llm') })
     const workspaceRoutes = superhubWorkspaceRoutes({ scope: brainScope, engine, brain, trace, superhub, goals, saa, rooms, commands: () => approvals.list() })
     const scheduleRunner = new ScheduleRunner({ store: schedules, outbox, timeZone, silent: silentSchedule, warn: message => ctx.logger.warn('%s', message),
+      reconciliation: id => studioStore?.reconciliation(id),
+      legacyBlock: s => s.connector && s.lastRun && studioStore?.legacyBlock(s.connector.connectorId,s.connector.connection,s.connector.tool,s.lastRun.at),
       produce: scheduleProducer({ timeZone, workspaces: workspaceStore, learning, llm: () => ctx.get('llm'), model: backgroundModel('extract'),
         calendarWeek: day => calendarRoutes.week(day), runConnector:scheduledConnectors?.runConnector }) })
     releases.push(() => scheduleRunner.dispose())

@@ -17,6 +17,7 @@ export const SCHEDULE_STYLE = `
 function lastRun(row: Row): { text: string; tone?: 'failed' | 'missed' } {
   const run = row.lastRun
   if (!run) return { text: '还没有触发过' }
+  if (run.recovery?.runId) return {text:run.detail ?? '请在链接器中核对原回执',tone:'failed'}
   const time = run.at ? readableTime(run.at) : run.slot.replace('T', ' ')
   if (run.status === 'failed' && row.retryLabel) return { text: `失败，第 ${run.attempts ?? 1} 次，将在 ${row.retryLabel} 重试：${run.detail ?? '原因未知'}`, tone: 'failed' }
   if (run.status === 'failed') return { text: `失败（${time}${run.attempts && run.attempts > 1 ? `，已试 ${run.attempts} 次` : ''}）：${run.detail ?? '原因未知'}`, tone: 'failed' }
@@ -60,8 +61,9 @@ export function ScheduleSettings({ active = true, openTime }: { active?:boolean;
               {row.connectorTask && <>
                 <dt>执行要求</dt><dd>{row.connectorTask.instruction}</dd>
                 <dt>结果去向</dt><dd>{['接口人对话', ...row.connectorTask.outputs.map(o => connectorOutputLabel[o])].join('、')}</dd>
+                {row.connectorTask.pendingSlots && <><dt>待补时段</dt><dd>{row.connectorTask.pendingSlots.map(slot=>slot.replace('T',' ')).join('、')}{row.connectorTask.pendingSlots.length===31 && '（仅列前 31 次）'}</dd></>}
               </>}
-              <dt>下一次</dt><dd>{row.enabled ? row.nextLabel ?? '近期没有' : '停用中'}</dd>
+              <dt>下一次</dt><dd>{row.enabled ? row.lastRun?.recovery?.runId ? '等待核对回执' : row.nextLabel ?? '近期没有' : '停用中'}</dd>
               <dt>上一次</dt><dd className={last.tone}>{last.text}</dd>
               <dt>建立者</dt><dd>{BY_LABEL[row.by]}</dd>
             </dl>

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -838,4 +838,43 @@ it('retains a tombstone observed on the same read that established the wait',asy
   d.restart()
   await d.run(6,{...d.arrived,revision:5})
   expect(d.follow).not.toHaveBeenCalled()
+})
+
+it('未声明只读的历史回执重启后仍需人工核对，确认未写入后按原时段只分发一次',async()=>{
+  const f = await fixture()
+  f.hint(undefined)
+  f.invoke.mockImplementationOnce(async call=>{call.beforeDispatch(); throw new Error('private provider detail')})
+  await expect(f.run()).rejects.toMatchObject({sourceSlot:slot})
+  const pending = f.store.view(f.pin.connectorId).pendingWrites![0]!
+  expect(pending).toMatchObject({schedule:{id:f.current.id,slot,effect:'unknown',fingerprint:f.pin.toolFingerprint},
+    failure:{phase:'dispatched',category:'service'}})
+  expect(JSON.stringify(pending)).not.toContain('private provider detail')
+  f.store.close()
+  const dir = join(f.root,'ops',CONNECTOR_STUDIO_FOLDER)
+  const path = join(dir,readdirSync(dir).find(name=>name.endsWith('.json'))!)
+  const ledger = JSON.parse(readFileSync(path,'utf8'))
+  delete ledger.runs[0].receipt.schedule
+  delete ledger.runs[0].receipt.failure
+  writeFileSync(path,JSON.stringify(ledger))
+  const restored = new ConnectorStudioStore(f.root,{managedMcp:f.managed})
+  cleanups.push(()=>restored.close())
+  expect(restored.legacyBlock(f.pin.connectorId,f.pin.connection,f.pin.tool,pending.at)?.runId).toBe(pending.id)
+  expect(restored.legacyBlock(f.pin.connectorId,f.pin.connection,'other',pending.at)).toBeUndefined()
+  f.deps.store = restored
+  await expect(f.create().runConnector(f.current,slot,signal)).rejects.toMatchObject({runId:pending.id})
+  expect(f.invoke).toHaveBeenCalledOnce()
+  restored.reconcileWrite(f.pin.connectorId,'owner-check',pending.id,'not-applied')
+  expect(restored.reconciliation(pending.id)).toBe('not-applied')
+  const result = await f.create().runConnector(f.current,slot,signal)
+  expect(await f.create().runConnector(f.current,slot,signal)).toEqual(result)
+  for (const destination of [f.assign,f.submit,f.send]) expect(destination).toHaveBeenCalledOnce()
+})
+
+it('声明只读的服务拒绝授权时记录脱敏分类与调用阶段',async()=>{
+  const f = await fixture()
+  f.invoke.mockImplementationOnce(async call=>{call.beforeDispatch(); throw Object.assign(new Error('secret'),{status:403})})
+  await expect(f.run()).rejects.toThrow('凭据')
+  const receipt = f.store.view(f.pin.connectorId).lastRun
+  expect(receipt).toMatchObject({schedule:{effect:'verified-read'},failure:{phase:'dispatched',category:'authorization'},status:'failed'})
+  expect(JSON.stringify(receipt)).not.toContain('secret')
 })

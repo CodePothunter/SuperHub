@@ -1,3 +1,4 @@
+import { ConnectorBlocked, ConnectorAuthorizationError } from './connector-recovery.ts'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { readdirSync, unlinkSync } from 'node:fs'
@@ -212,7 +213,7 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
     const verify = (): Tool => {
       activeJob(schedule,grant,signal)
       const tool = store.scheduledTool(grant.connectorId,grant.tool)
-      if (tool.connection !== grant.connection || tool.toolFingerprint !== grant.toolFingerprint) return failure(changed)
+      if (tool.connection !== grant.connection || tool.toolFingerprint !== grant.toolFingerprint) throw new ConnectorAuthorizationError(changed)
       return tool
     }
     const token = workspaceFingerprint([scope,schedule.id,slot,grant])
@@ -289,9 +290,12 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
           }
           // Uncommitted reads can be repeated after interruption. All destination writes use a durable slot key.
           const read = await store.callMcp(grant.connectorId,'schedule-read-' + randomUUID(),grant.tool,args,signal,
-            {connection:grant.connection,tool:grant.tool,arguments:args},grant.toolFingerprint)
+            {connection:grant.connection,tool:grant.tool,arguments:args},grant.toolFingerprint,{id:schedule.id,slot})
+          const {receipt} = read
+          if (receipt.status === 'uncertain') throw new ConnectorBlocked(receipt.id,receipt.at,receipt.operation,slot)
+          if (receipt.failure?.category === 'authorization') throw new ConnectorAuthorizationError('请核对服务凭据及权限后重新授权。回执 ' + receipt.id)
           verify()
-          if (read.receipt.status !== 'succeeded' || !('result' in read) || !read.result) return failure('链接器读取未成功，请查看连接状态和本次读取回执。')
+          if (read.receipt.status !== 'succeeded' || !('result' in read) || !read.result) return failure('链接器读取未成功，请查看连接状态和本次读取回执。' + receipt.id)
           const text = connectorResultText(read.result)
           if (state.pages.reduce((sum,page) => sum + page.text.length, text.length) > MAX_INPUT) return failure('定时查询结果过大，请缩小查询范围。')
           await sensitive(text)
@@ -406,10 +410,13 @@ export function createScheduledConnectors(deps: ScheduledDeps) {
       save()
       return state.result
     } catch (error) {
+      if (error instanceof ConnectorBlocked) throw error
       const count = state.result.profileImports.length + state.result.workspaces.length
       const issue = signal.aborted ? '本次定时读取或分发已中断。' :
         error instanceof Error && error.message ? error.message : '读取或分发尚未完成。'
-      throw new Error((count ? '已经落下 ' + count + ' 项，余项未完成。' : '') + issue)
+      const message = (count ? '已经落下 ' + count + ' 项，余项未完成。' : '') + issue
+      if (error instanceof ConnectorAuthorizationError) throw new ConnectorAuthorizationError(message)
+      throw new Error(message)
     }
   }
   return {bindConnector,runConnector}

@@ -42,7 +42,9 @@ export type ScheduleBy = 'owner' | 'liaison' | 'system'
  * 一个时段的结果。失败时 `attempts` 是已试次数；还会重试时带 `retryAt`（下一次尝试的时间点），这期间不投递失败说明，
  * 最后一次失败（第 3 次，或下一次会超出宽限）才在接口人对话里说明原因。
  */
-export interface ScheduleRun { slot: string; at: string; status: 'delivered' | 'failed' | 'missed'; detail?: string; attempts?: number; retryAt?: string }
+export interface ScheduleRun {
+  recovery?: {slot:string; runId?:string}
+  slot: string; at: string; status: 'delivered' | 'failed' | 'missed'; detail?: string; attempts?: number; retryAt?: string }
 
 export interface Schedule {
   /** 小写字母数字短横线。 */
