@@ -58,6 +58,7 @@ export function experiencePrompt(selection: ExperienceSelection, entries = selec
 /** 名册里的一位成员：调度用的 id / 名字 / 管理员，加上运行与身份所需的资料。 */
 export interface GroupRosterMember extends GroupMember {
   kind: GroupMemberKind
+  deviceName?: string
   /** 职责（幕僚卡或专属幕僚的 brief）。 */
   brief?: string
   /** 在本工作区的分工。 */
@@ -105,6 +106,7 @@ export interface MemberInputs {
 export const memberInputs = (input: MemberInputs): ChatInputAttachment[] => [...input.inputAttachments ?? [], ...input.readAttachments ?? []]
 
 export interface MemberCall extends MemberInputs {
+  deliveryId?: string
   planKey?: string
   performanceFile?: string
   callId: string
@@ -144,6 +146,8 @@ export interface MemberFinish { planUsage?: import('./workspace-group-ledger.ts'
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {
+  afterPersist?(fn: () => void): void
+  remoteState?(callId: string, state: "unknown" | "stopping" | "online"): void
   /** An in-flight native steer reconciled against the inbox and session events after a restart. */
   recoveredSteer?(memberId: string, id: string, outcome: 'steered' | 'rejected'): void
   /** 干活中途说的话（之后还调了工具，或还有下一句）。 */
@@ -175,7 +179,7 @@ export interface MemberRunner {
    */
   run(call: MemberCall, sink: MemberCallSink): Promise<void>
   /** 同一会话再推一次（调度器的续推）；送达后兑现。 */
-  continue(callId: string, text: string, group: GroupIdentity): Promise<void>
+  continue(callId: string, text: string, group: GroupIdentity, deliveryId?: string): Promise<void>
   /** 停掉在跑的回合；之后迟到的上报由调度器忽略。 */
   cancel(callId: string, group: GroupIdentity): void
   /** 宿主重启后：这一回合是否还在跑；在跑就接着把事件报给 `sink`（已结束的会马上报 `finished`）。 */
@@ -211,12 +215,12 @@ export function memberRunCard(member: Pick<StaffMember, 'executor' | 'model' | '
 
 /**
  * 本工作区群聊的名册：接口人当管理员排第一，其后是本区幕僚（按幕僚资料里的顺序）。名字叫不到（含 `@`、是全员词……）
- * 或与前面的人同名（不分大小写）的跳过，远程幕僚跳过，总数不超过 12。
+ * 或与前面的人同名（不分大小写）的跳过，跳过旧 SSH 执行器，离线工作节点仍保留，总数不超过 12。
  */
 export function groupRoster(input: {
   workspaceId: string
   /** 幕僚资料里本工作区的成员（`WorkspaceStaffStore.view(workspaceId).members`）。 */
-  staff: readonly StaffMember[]
+  staff: readonly import('../core/workspace-staff.ts').LocatedStaffMember[]
   /** 原生幕僚卡（`brain.staff()`）：执行方式与模型。 */
   native: readonly Pick<Staff, 'id' | 'executor' | 'model' | 'reasoningEffort'>[]
   defaults: ModelDefaults
@@ -242,6 +246,7 @@ export function groupRoster(input: {
     const model = kind === 'dsh' ? teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison : undefined
     const duty = context?.duty ?? membership.duty
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
+      ...member.location && {location:member.location, online:member.online ?? false, ...member.deviceName && {deviceName:member.deviceName}},
       ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())
   }

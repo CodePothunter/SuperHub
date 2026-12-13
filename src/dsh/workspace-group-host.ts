@@ -39,7 +39,7 @@ export interface GroupHostOptions {
   store: WorkspaceV2Store
   /** The group's roster: the liaison as admin and the workspace's staff (`groupRoster`), read fresh each time. */
   roster: (workspaceId: string) => GroupRosterMember[]
-  runners: Partial<Record<GroupMemberKind, MemberRunner>>
+  runners: Partial<Record<GroupMemberKind | 'remote', MemberRunner>>
   experience?: GroupEngineOptions['experience']
   /** 个人记忆：DSH 成员回合前准备、群账本行盖记忆来源（Codex/CC 不接入）。 */
   /** `sourceRefs`（④）：带记忆的文件登记按主人原话来源回查私事版本。 */
@@ -77,7 +77,7 @@ export class WorkspaceGroupHost {
   private readonly sequences = new Map<string, number>()
   private handlers: GroupHostHandlers = {}
   private readonly locked: GroupDirectoryLocks
-  private readonly runners: Partial<Record<GroupMemberKind, MemberRunner>>
+  private readonly runners: Partial<Record<GroupMemberKind | 'remote', MemberRunner>>
   private disposed = false
 
   /** ④：全脑共用的“带记忆的文件”登记（只有接了个人记忆时才有）。 */
@@ -86,7 +86,7 @@ export class WorkspaceGroupHost {
     const memory = options.memory
     this.memoryFiles = memory ? memoryFileMarks(join(options.root, 'ops', 'superhub-memory', 'files.json'), ids => memory.sourceRefs?.(ids) ?? []) : undefined
     this.locked = new GroupDirectoryLocks(options.locks ?? directoryLocks, group => 'dir:' + directoryKey(group.workDir), options.logger)
-    this.runners = Object.fromEntries(Object.entries(options.runners).map(([kind, runner]) => [kind, runner && this.locked.wrap(runner)]))
+    this.runners = Object.fromEntries(Object.entries(options.runners).map(([kind, runner]) => [kind, kind === 'remote' ? runner : runner && this.locked.wrap(runner)]))
   }
 
   get scope() { return this.options.scope }

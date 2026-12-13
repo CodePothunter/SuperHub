@@ -921,6 +921,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             const native = cards.find(card => card.id === member.id)
             const run = runView(native ?? member, defaults, !member.homeWorkspaceId)
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
+              ...member.location && {location:member.location,deviceName:member.deviceName,online:member.online,groupChatOnly:true},
               scope: member.homeWorkspaceId ? 'workspace' : 'global', ...run, ...native && {modelSource:'全局角色卡 · '+run.modelSource}}
           })}
         }

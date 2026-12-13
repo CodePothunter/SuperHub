@@ -84,6 +84,8 @@ import { llmMaterialTags, materialTitle, WorkspaceMaterials } from './workspace-
 import { readDocumentMedia } from './workspace-document-media.ts'
 import { createV2DialogueSource } from './workspace-v2-dialogue.ts'
 import { executable } from './workspace-v2-coding.ts'
+import type { WorkforceHub } from './workforce-hub.ts'
+import { WorkforceRunner } from './workforce-runner.ts'
 import { DshMemberRunner } from './workspace-group-dsh-member.ts'
 import { CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { groupRoster, LIAISON_MEMBER_ID, memberRunCard } from './workspace-group-members.ts'
@@ -121,6 +123,7 @@ const ROOM_EXECUTION_TOOLS = new Set(['bash', 'write', 'edit', 'apply_patch', 'r
 export const UI_STAFF = 'ui-smith'
 
 export interface RuntimeOptions {
+  workforce?: WorkforceHub
   connectorIsolation?: boolean
   root: string
   settings: SettingsStore
@@ -185,7 +188,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     // Every new workspace conversation is a group on the group engine; older sessions keep their old path until migrated.
     const workspaceStore = new WorkspaceV2Store(root, brainScope, undefined, { internal: [chiefHome], rosterGroups: true })
     const staffStore = new WorkspaceStaffStore(root,brainScope,() => brain.staff(),id=>workspaceStore.workspace(id),undefined,
-      id=>workspaceArchived(workspaceStore.workspace(id)))
+      id=>workspaceArchived(workspaceStore.workspace(id)), () => opts.workforce?.status().device)
     const learningProblem = (error: unknown) => ctx.logger.warn('经验处理待重试：%s', String(error))
     const liaisonModel = () => {
       try { return liaisonSelection(settings.get(), ctx.get('agentDefaultModel')?.currentSelection()) } catch { return undefined }
@@ -479,7 +482,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       // An archived workspace takes nothing new, attachments included (409 like every other write there).
       workspaceStore.writable(target.workspaceId)
       if (group.closed) fail('群聊已关闭，请重新打开后发送附件')
-      const orderId = workspaceStore.target(group, target.workOrderId)
+      const orderId = workspaceStore.target(group, target.workOrderId, groupHost.loaded(group.id)?.hasRemote ?? staffStore.view(group.workspaceId).members.some(m => !!m.location))
       if (orderId) {
         const order = workspaceStore.delegation(target.workspaceId, orderId)
         if (order.paused || orderEnded(order)) fail('工单已暂停或结束，恢复后可继续发送附件')
@@ -1392,7 +1395,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
           kind: result.recovered ? 'recovery' : 'delivery', summary,
           evidence}).catch(learningProblem)
       }, staff:{
-      context:(workspace,id)=>staffStore.context(workspace,id), current:context=>staffStore.assertCurrent(context),
+      context:(workspace,id)=>staffStore.context(workspace,id,true), current:context=>staffStore.assertCurrent(context),
       used:(context,order)=>staffStore.markUsed(context,order),
       model(id) {
         const native = brain.staff().find(s=>s.id===id)
@@ -1429,9 +1432,11 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       if (!id) return '私聊'
       try { return workspaceStore.workspace(id).name } catch { return '另一个工作区' }
     })
+    const workforceRunner = opts.workforce && new WorkforceRunner(opts.workforce)
+    if (workforceRunner) releases.push(() => workforceRunner.dispose())
     const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
       memory: personalMemory, memoryInOrders, memoryZones,
-      runners: { dsh: dshMembers, codex: codexMembers, 'claude-code': claudeMembers },
+      runners: { remote: workforceRunner, dsh: dshMembers, codex: codexMembers, 'claude-code': claudeMembers },
       roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: brain.staff(), defaults: modelDefaults(),
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())

@@ -157,7 +157,10 @@ export interface GroupDeliveryState { memberId: string; outcome: GroupDeliveryOu
 /** A member of a roster group and what it is doing now. */
 export interface GroupMemberState {
   id: string; speakerId: string; name: string; admin: boolean; kind: 'dsh' | 'codex' | 'claude-code'
-  status: 'idle' | 'queued' | 'speaking' | 'working' | 'approval' | 'missed'
+  location?: import('../core/workspace-staff.ts').WorkforceLocation
+  deviceName?: string
+  online?: boolean
+  status: 'idle' | 'queued' | 'speaking' | 'working' | 'approval' | 'missed' | 'unknown' | 'stopping'
   since?: string; queued: number; note?: string; workOrderId?: string
   /** Its duty in this workspace (shortened). */
   duty?: string
@@ -572,9 +575,9 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       ...(view.sharedExperiences && {sharedExperiences: view.sharedExperiences.map(measured)})}
   }
 
-  function activeMember(workspaceId:string,staffId:unknown) {
+  function activeMember(workspaceId:string,staffId:unknown,forOrder = true) {
     if (typeof staffId !== 'string' || !staffId || !staff) return workspaceError(400,'请选择本区可接单的幕僚')
-    const {name,token} = staff.context(workspaceId,staffId)
+    const {name,token} = staff.context(workspaceId,staffId,forOrder)
     return {id:staffId,name,token}
   }
 
@@ -687,13 +690,14 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const view = engine.view()
     const iso = (at: number) => new Date(at).toISOString()
     const members: GroupMemberState[] = view.members.map(row => ({id: row.memberId, speakerId: groupSpeaker(session, row.memberId), name: row.name, admin: row.admin, kind: row.kind,
+      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false},
       status: row.status, queued: row.queued, ...row.since !== undefined && {since: iso(row.since)}, ...row.note && {note: row.note},
       ...row.workOrderId && {workOrderId: row.workOrderId}, ...row.duty && {duty: row.duty},
       ...row.tool && {tool: {name: row.tool.name, ...row.tool.detail && {detail: row.tool.detail}, at: iso(row.tool.at)}},
       ...row.progress && {progress: {text: row.progress.text, at: iso(row.progress.at)}}}))
     const paused: GroupPauseState | undefined = view.paused && {reason: view.paused.reason, since: iso(view.paused.since), parked: view.paused.parked,
       ...view.paused.seq !== undefined && {messageId: lineId(view.paused.seq)}}
-    return {members, ...paused && {paused}, approvals: view.approvals.filter(currentApproval)}
+    return {members, ...engine.hasRemote && {hasRemote:true}, ...paused && {paused}, approvals: view.approvals.filter(currentApproval)}
   }
   /** Owner words in a group: one line (once per request), steered into the members already working on them. */
   function grantGroupFiles(session: V2Session, workOrderId: string | undefined, refs?: ChatInputAttachment[]) {
@@ -793,10 +797,10 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       if (store.session(workspaceId, sessionId).closed) return workspaceError(409, '这场会话已关闭')
       store.writable(workspaceId)
       store.assertActiveTrace(session, traceId)
-      groups?.workDir(session)
       engine.refreshMembers()
       const member = engine.members().find(row => row.id === (record.staffId ?? LIAISON_MEMBER_ID))
       if (!member) return workspaceError(409, '接话的幕僚已不在这个工作区')
+      if (!member.location) groups?.workDir(session)
       grantGroupFiles(session, undefined, record.inputAttachments)
       const prompt = record.handoff ?? '请用本工作区可用的资料回答主人转来的问题。需要主人补充时，说明缺少哪项。'
       // The scheduler writes its dispatch receipt with the queued call. A retry after the ledger write reuses the line.
@@ -843,7 +847,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
   async function liaisonDialogue(input: LiaisonDialogueRequest) {
     current()
     if (input.inputAttachments?.length) inputAttachments?.assertReferenceScope?.(input.workspaceId,input.inputAttachments)
-    if (input.staffId) activeMember(input.workspaceId, input.staffId)
+    if (input.staffId) activeMember(input.workspaceId, input.staffId, false)
     const record = store.beginLiaisonDialogue({...input,liaisonTraceId:liaisonTrace?.()})
     if (record.progress.state === 'pending' || record.progress.state === 'failed') await dispatchLiaisonDialogue(record)
     return liaisonDialogueStatus(input.actionRequestId ?? input.original.requestId) ?? workspaceError(409, '这项请求已交给工单，请打开原工单')
@@ -869,12 +873,13 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
    * (its `StaffContext` token), and a call on an order uses one turn of the order's budget (refused when it is used up,
    * or the order is finished, cancelled or paused).
    */
-  function admitCall(session: V2Session, call: {planKey?:string; member: {id: string; name: string; token?: string}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
+  function admitCall(session: V2Session, call: {planKey?:string; member: {id: string; name: string; token?: string; location?: unknown}; workOrderId?: string; requestId?:string; callId:string}): string | undefined {
     if (disposed) return '工作区运行环境已切换'
     const deleted = store.deletedReason(session.workspaceId, session.id, call.workOrderId)
     if (deleted) return deleted
     // An archived workspace takes no new work, also from calls that belong to no order.
     if (archived(session.workspaceId)) return WORKSPACE_ARCHIVED
+    if (call.member.location && (call.workOrderId || call.planKey)) return '工作节点幕僚只能在无工单群聊中接话'
     if (call.member.id !== LIAISON_MEMBER_ID && staff) {
       let context
       try { context = staff.context(session.workspaceId, call.member.id) } catch { return call.member.name + ' 已不在本工作区' }
@@ -1768,7 +1773,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           ...(order && {order: {id: order.id, title: order.title, promise: order.promise, agreement:agreementView(store.agreement(order)), original: original || order.promise, reporting: order.reporting,
             generation: order.generation, remainingTurns: order.remainingTurns}}),
           pending, activeMembers, ...(order && {deliveredCheckpoints: store.engagementCheckpoints(order.id, order.generation, job.traceId)}),
-          members: engine.members().map(({id,name}) => ({id,name})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
+          members: engine.members().filter(member => !order || !member.location).map(({id,name,location,online,deviceName}) =>
+            ({id,name,...location && {location,online,deviceName}})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
         decision=await verify('coordinate',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>coordinate!(input,signal))
       } catch (error) {
         if (disposed || !store.engagementActive(job.id)) return
@@ -1805,7 +1811,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         }
       }
       const modelAsk = decision.kind === 'ask' ? decision : undefined
-      const selected = new Set(engine.members().map(member => member.id))
+      const selected = new Set(engine.members().filter(member => !order || !member.location).map(member => member.id))
       let busy = engine.workInFlight().filter(member => member.workOrderId === job.orderId)
       delete decision.nativeReview
       delete decision.publication
@@ -2590,6 +2596,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       return {outcome: past.outcome, ...(past.resolved && {resolved: past.resolved.kind})}
     }
     if (store.receipt(mutation) || session.closed || !completionCandidate(text)) return
+    // Roster group messages already resolved their order, including a deliberate no-order discussion.
+    if (roster(session) && requested === undefined) return
     let orderId: string | undefined
     try { orderId = store.target(session, requested) } catch { return }
     if (!orderId) return
@@ -3346,13 +3354,14 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           || (result.traceId ?? INITIAL_WORKSPACE_TRACE)!==operation.traceId || store.deletedReason(local,result.sessionId,result.orderId)
           || store.traceState(store.session(local,result.sessionId)).active!==operation.traceId) return workspaceError(409,'交付已变化，请重新核对')
       }
-      if (operation.action === 'edit' && (operation.executor !== undefined || operation.model !== undefined || operation.reasoningEffort !== undefined)) {
-        const {staffId,requestId,name,brief,executor,model,reasoningEffort,staffScope} = operation
+      if (operation.action === 'edit' && (operation.location !== undefined || operation.executor !== undefined || operation.model !== undefined || operation.reasoningEffort !== undefined)) {
+        const {staffId,requestId,name,brief,executor,model,reasoningEffort,location,staffScope} = operation
         if (sharedOnly || operation.audience !== undefined || operation.verifier !== undefined || typeof staffId !== 'string') {
           return workspaceError(400,'请选择要修改执行设置的幕僚')
         }
         const member = staff.view(local).members.find(row => row.id === staffId)
         if (!member) return workspaceError(404,'此处没有这位幕僚')
+        if (location !== undefined && !member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
         if (local && !member.homeWorkspaceId && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
           return workspaceError(403,'请确认修改全局执行设置，本区分工请单独保存')
         }
@@ -3360,7 +3369,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           return workspaceError(409,'幕僚所属范围已变化，请重新打开')
         }
         await updateStaffSettings({staff,brain:staffBrain,canonicalModel,workspaceId:local,staffId,requestId,expectedRun:operation.expectedRun,
-          patch:{name,brief,executor,model,reasoningEffort},refresh:id => groups?.refresh(id),assertCurrent:current})
+          patch:{name,brief,executor,model,reasoningEffort,location},refresh:id => groups?.refresh(id),assertCurrent:current})
         return ok({...staffReferences(staff.view(local)),timeZone})
       }
       const applied = staff.apply(local,operation,sharedOnly)
@@ -3587,7 +3596,6 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
             }
           }
           if (roster(session)) {
-            const orderId = replayOldQuote ? undefined : store.target(session, body.workOrderId)
             const {inputAttachments: ids, ...original} = body
             let refs: ChatInputAttachment[] = []
             if (ids !== undefined && !(Array.isArray(ids) && ids.length === 0)) {
@@ -3598,7 +3606,11 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
             const request = ids === undefined ? mutation : mutationKey(seg, {...original, ...refs.length && {text, inputAttachments: refs.map(({id, name}) => [id, name])}})
             if (replayOldQuote) return ok(replayQuotedMessage(bound,request))
             const prior = reference && store.command(request)
-            const accepted = reference && store.receipt(request)
+            const accepted = store.receipt(request)
+            // A retry keeps the original scope even if a device was added or removed after acceptance.
+            const distributed = groups?.loaded(session.id)?.hasRemote ?? groups?.roster(workspaceId).some(member => !!member.location)
+            const orderId = accepted?.kind === 'group-say' && accepted.targetOrder !== undefined
+              ? accepted.targetOrder ?? undefined : store.target(session, body.workOrderId, distributed)
             const reply = reference && (prior?.replySource ?? (accepted?.kind === 'group-say' ? accepted.replySource : undefined) ??
               await groupReplyForSend(bound,reference,text,orderId))
             const command = await ownerCommand(bound, request, text, orderId, refs, reply)
@@ -3696,6 +3708,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         if (seg.length === 5 && roster(session)) {
           const observedAt = Date.now()
           const {transcript, engine} = await groupTranscript(session, paging, trace)
+          if (transcript.traceId === transcript.activeTraceId && engine.hasRemote) engine.refreshMembers()
           const portraits = store.speakerPortraits(workspaceId, childId, [...new Set([...[...transcript.messages, ...transcript.pinned ?? []].flatMap(m => m.speakerId ? [m.speakerId] : []),
             ...engine.members().map(member => groupSpeaker(session, member.id))])], staff)
           const group = transcript.traceId === transcript.activeTraceId ? groupView(session, engine) : undefined
@@ -3757,7 +3770,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     if (!refs?.length) return {refs: refs ? [] : undefined, handoff: false, brief: false}
     const space = workspaceId ? store.list().find(row => row.id === workspaceId) : undefined
     let members: ReturnType<NonNullable<typeof groups>['roster']> = []
-    try { members = space && store.rosterGroups && groups ? groups.roster(space.id) : [] } catch { members = [] }
+    try { members = space && store.rosterGroups && groups ? groups.roster(space.id).filter(member => !member.location) : [] } catch { members = [] }
     if (!space || !members.length) return {refs: [] as MemoryRef[], handoff: true, brief: true, note: {receiver: '执行这张工单的成员', refs: [...refs]}}
     const readable = (member: (typeof members)[number]) => memoryReadable(refs, groupMemoryReader(member, space.id))
     const staffMembers = members.filter(member => member.id !== LIAISON_MEMBER_ID)

@@ -10,7 +10,7 @@ type Run = Pick<Staff, 'model' | 'reasoningEffort'> & {executor?: string}
 type Selection = {model?: string; effort?: string}
 export type StaffBrain = Pick<BrainRepo, 'staff' | 'saveStaff'>
 export type CanonicalModel = (wanted: Selection, saved: Selection) => Promise<Required<Selection>>
-type Patch = Partial<Record<'name' | 'brief' | 'verifier' | 'executor' | 'model' | 'reasoningEffort', unknown>>
+type Patch = Partial<Record<'name' | 'brief' | 'verifier' | 'location' | 'executor' | 'model' | 'reasoningEffort', unknown>>
 
 /** A dormant DSH override is still editable after switching back, but not used by CLI executors. */
 export function staffRunView(run: Run, defaults: ModelDefaults) {
@@ -110,8 +110,10 @@ export async function updateStaffSettings({staff,brain,canonicalModel,refresh,wo
   const before = target()
   if (before.replay) return readBack(before)
   const saved = before.card ?? before.member
+  if (patch.location !== undefined && !before.member.homeWorkspaceId) return workspaceError(400,'只有工作区专属幕僚可以指定工作节点')
   if (expectedRun !== undefined) {
-    const configured = {executor:saved.executor ?? 'dsh',model:saved.model ?? '',reasoningEffort:saved.reasoningEffort ?? ''}
+    const configured = {executor:saved.executor ?? 'dsh',model:saved.model ?? '',reasoningEffort:saved.reasoningEffort ?? '',
+      ...before.member.location && {location:before.member.location}}
     if (workspaceFingerprint(expectedRun) !== workspaceFingerprint(configured)) {
       return workspaceError(409,'执行设置已变化，请重新打开后再修改')
     }

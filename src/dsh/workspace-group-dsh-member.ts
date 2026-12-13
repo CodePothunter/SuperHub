@@ -127,7 +127,12 @@ interface Tracker {
   steers: { request: string; resolve: (outcome: MemberSteer) => void }[]
 }
 
+/** The native request may still be in transit. A remote caller must never retry with a new ID. */
+export class NativeDeliveryUnknown extends Error {}
+
 export interface DshMemberRunnerOptions {
+  /** On a work node, callId and words.id identify individual durable deliveries. */
+  durableDeliveries?: boolean
   scope: string
   inputAttachments?: Pick<ChatAttachments, 'promptParts' | 'allowRead'>
   /** SuperHub 命令把关（与编程会话同一个）；缺省时高危命令一律拒绝。 */
@@ -351,8 +356,10 @@ export class DshMemberRunner implements MemberRunner {
       catch (error) { this.options.logger?.warn('群成员 %s 的记忆回执没记下：%s', call.member.name, String(error)) }
     }
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
+    let answered = false
     try {
       const result = await this.ctx.sessionController.prompt({requestId, sessionId: tracker.sessionId, mode, content}, signal)
+      answered = true
       const refused = failure(result)
       if (refused) {
         if (refs?.length && obj(obj(result).error).code === 'session/attachment-invalid') throw new MemberInputError(chatAttachmentError(result))
@@ -362,6 +369,7 @@ export class DshMemberRunner implements MemberRunner {
       const accepted = agent?.session?.snapshotEvents().some(event => claims(event, requestId))
         || [...agent?.inbox?.nextTurn ?? [], ...agent?.inbox?.nextStep ?? []].some(item => item.source?.rpcId === requestId)
       if (!accepted) {
+        if (!answered && this.options.durableDeliveries) throw new NativeDeliveryUnknown()
         if (error instanceof MemberInputError || refs?.length && obj(error).code === 'session/attachment-invalid') throw new MemberInputError(chatAttachmentError(error))
         throw new Error(`${tracker.call.member.name} 的会话没有接下这句话：${chatAttachmentError(error)}`)
       }
@@ -373,7 +381,7 @@ export class DshMemberRunner implements MemberRunner {
     const refs = memberInputs(materials)
     tracker.push += 1
     delete tracker.experienceRecorded
-    tracker.request = `chief-grp-${call.callId}-${tracker.push}-${randomUUID().slice(0, 8)}`
+    tracker.request = this.options.durableDeliveries ? 'chief-node-' + dialogueKey(call.callId) : `chief-grp-${call.callId}-${tracker.push}-${randomUUID().slice(0, 8)}`
     tracker.lease = this.lease(tracker)
     this.prepare(agent ?? this.ctx.agents.get(tracker.sessionId) as Agent | undefined, tracker)
     this.bySession.set(tracker.sessionId, tracker)
@@ -384,7 +392,7 @@ export class DshMemberRunner implements MemberRunner {
       await this.submit(tracker, tracker.request, 'queue', text, materials)
       if (refs?.length) this.options.inputAttachments!.allowRead(tracker.sessionId, refs)
     } catch (error) {
-      this.forget(tracker)
+      if (!(error instanceof NativeDeliveryUnknown)) this.forget(tracker)
       throw error
     }
   }
@@ -398,13 +406,15 @@ export class DshMemberRunner implements MemberRunner {
     if (!tracker || tracker.call.planKey || tracker.cancelled || !tracker.taken) return 'rejected'
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
     if (agent?.status !== 'running') return 'rejected'
-    const request = `chief-grp-steer-${callId}-${words.id}-${randomUUID().slice(0, 8)}`.slice(0, 120)
+    const request = this.options.durableDeliveries ? 'chief-steer-' + dialogueKey(callId, words.id) : `chief-grp-steer-${callId}-${words.id}-${randomUUID().slice(0, 8)}`.slice(0, 120)
     const claimed = Promise.withResolvers<MemberSteer>()
     const refs = memberInputs(words)
-    const stored = refs.length ? {request, id: words.id, refs} : undefined
+    const stored = refs.length || this.options.durableDeliveries ? {request, id: words.id, refs} : undefined
     if (stored) tracker.call.group.sessions.inputSteer(callId, request, stored)
     let grantError: MemberInputError | undefined
     const entry = { request, resolve: (outcome: MemberSteer) => {
+      // Commit the node receipt before removing the durable native request binding.
+      if (this.options.durableDeliveries && outcome !== 'pending') tracker.sink.recoveredSteer?.(tracker.call.member.id, words.id, outcome)
       if (stored) {
         try { this.settleInputSteer(tracker, stored, outcome) }
         catch (error) { grantError = new MemberInputError(chatAttachmentError(error)) }
@@ -416,6 +426,7 @@ export class DshMemberRunner implements MemberRunner {
     try {
       await this.submit(tracker, request, 'steer', words.text, words, words.memoryRefs)
     } catch (error) {
+      if (error instanceof NativeDeliveryUnknown) throw error
       drop()
       if (stored) tracker.call.group.sessions.inputSteer(callId, request)
       if (error instanceof MemberInputError) throw error
@@ -438,13 +449,14 @@ export class DshMemberRunner implements MemberRunner {
     if (!tracker) return
     tracker.cancelled = true
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
+    let withdrawn = false
     if (!tracker.taken) {
       // Not taken yet: drop it from the inbox so it does not open a turn later.
-      for (const item of [...agent?.inbox?.nextTurn ?? [], ...agent?.inbox?.nextStep ?? []]) if (item.source?.rpcId === tracker.request) agent?.inbox?.remove(item.id)
+      for (const item of [...agent?.inbox?.nextTurn ?? [], ...agent?.inbox?.nextStep ?? []]) if (item.source?.rpcId === tracker.request) withdrawn = !!agent?.inbox?.remove(item.id)
     }
     try { this.ctx.sessionController.cancel?.({ sessionId: tracker.sessionId }) }
     catch { agent?.cancel?.({ kind: 'hook', reason: '主人叫停了这位成员' }, { keepInbox: true }) }
-    if (!tracker.taken) this.finish(tracker, 'cancelled')
+    if (!tracker.taken && (!this.options.durableDeliveries || withdrawn)) this.finish(tracker, 'cancelled')
   }
 
   async reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean> {
@@ -497,13 +509,16 @@ export class DshMemberRunner implements MemberRunner {
       const end = following.findIndex(event => event.type === 'turn/end' && (tracker.claimed === undefined || obj(event.data).turn === tracker.claimed))
       // A turn the host aborted while nobody listened (DSH stops running turns when it shuts down) was cut off by the
       // restart, not failed by the member: not resumed, so the scheduler marks it interrupted.
-      alive = end >= 0 ? !!call.planKey || obj(obj(following[end]?.data).reason).kind !== 'aborted' : agent.status === 'running'
+      const stopped = this.options.durableDeliveries && call.group.canStart?.() === false
+      alive = end >= 0 ? stopped || !!call.planKey || obj(obj(following[end]?.data).reason).kind !== 'aborted' : agent.status === 'running'
       if (following.slice(0,end >= 0 ? end : undefined).some(event => modelResponded(event,tracker.claimed))) this.recordExperience(tracker)
     }
     for (const steer of live.inputSteers ?? []) {
       const settle = (outcome: MemberSteer) => {
+        if (outcome === 'pending') return
+        if (this.options.durableDeliveries) sink.recoveredSteer?.(call.member.id, steer.id, outcome)
         this.settleInputSteer(tracker, steer, outcome)
-        sink.recoveredSteer?.(call.member.id, steer.id, outcome === 'steered' ? 'steered' : 'rejected')
+        if (!this.options.durableDeliveries) sink.recoveredSteer?.(call.member.id, steer.id, outcome)
       }
       const queued = inbox.find(item => item.source?.rpcId === steer.request)
       if (events.some(event => claims(event, steer.request))) settle('steered')
@@ -709,6 +724,7 @@ export class DshMemberRunner implements MemberRunner {
     if (!tracker.taken && claims(event, tracker.request)) {
       tracker.taken = true
       tracker.claimed = tracker.lastTurnStart
+      if (this.options.durableDeliveries && tracker.cancelled) this.cancelNative(tracker.sessionId)
       tracker.sink.touched(callId)
       return
     }
@@ -829,7 +845,7 @@ export class DshMemberRunner implements MemberRunner {
     if (status === 'failed') this.flush(tracker)
     const text = status === 'completed' ? tracker.pending ?? '' : ''
     tracker.pending = undefined
-    this.forget(tracker,!!call.planKey)
+    this.forget(tracker,!!call.planKey || !!this.options.durableDeliveries)
     this.ended.set(tracker.key, tracker)
     if (this.ended.size > 64) this.ended.delete(this.ended.keys().next().value!)
     let execution, planUsage

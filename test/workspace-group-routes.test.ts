@@ -13,7 +13,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WORKSPACE_ARCHIVED, workspaceArchived, type V2Attachment, type V2Delegation, type V2DialogueSource, type V2PendingApproval, type V2Session, type V2Workspace, type WorkOrderOutput, type WorkspaceOutput } from '../src/core/workspace-v2.ts'
 import { workspaceFingerprint } from '../src/dsh/superhub-goals.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
-import type { StaffView } from '../src/core/workspace-staff.ts'
+import { orderPlanContext } from '../src/dsh/workspace-plan.ts'
+import type { WorkforceDevice, StaffView } from '../src/core/workspace-staff.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { serveApi } from '../src/dsh/http.ts'
 import type { AgreementProposal, AgreementReader } from '../src/dsh/workspace-agreement-model.ts'
@@ -98,7 +99,7 @@ const NATIVE = [
 
 type PlanNative = NonNullable<Parameters<typeof workspaceV2Routes>[0]['planNative']>
 
-function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0]['reportChecks']; wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
+function fixture(options: { device?: () => WorkforceDevice | undefined; remote?: FakeRunner; reportChecks?:Parameters<typeof workspaceV2Routes>[0]['reportChecks']; wording?:WordingReviewer; agreementReader?: AgreementReader; sqlite?: boolean; now?: () => Date; turnLimit?: number; review?: AcceptanceVerdict[] | 'fail'; judge?: CommandIntent; root?: string; inputAttachments?: Pick<ChatAttachments, 'resolve' | 'grant'> & Partial<Pick<ChatAttachments, 'deliveryImage'>>; coordinate?: EngagementCoordinator; llm?: Pick<Llm, 'stream'>; liaisonTrace?: () => string;
   planNative?: PlanNative; memory?: Parameters<typeof workspaceV2Routes>[0]['memory'] } = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'chief-group-routes-'))
   const scope = options.sqlite ? workspaceScope(root) : fixtureScope
@@ -125,12 +126,12 @@ function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0
   let learning: ExperienceLearning | undefined
   const mount = () => {
     store = new WorkspaceV2Store(root, scope, options.turnLimit ?? 10, { rosterGroups: true })
-    staff = new WorkspaceStaffStore(root, scope, () => NATIVE, id => store.workspace(id))
+    staff = new WorkspaceStaffStore(root, scope, () => NATIVE, id => store.workspace(id), undefined, undefined, options.device)
     host = new WorkspaceGroupHost({ root, scope, store, approvals,
       ...options.inputAttachments?.deliveryImage && {inputAttachments:{deliveryImage:options.inputAttachments.deliveryImage}},
       roster: workspaceId => groupRoster({ workspaceId, staff: staff.view(workspaceId).members, native: NATIVE, defaults: { liaisonPinned: false },
         context: id => staff.context(workspaceId, id), liaisonName: '接口人' }),
-      runners: { dsh, codex }, experience: staff })
+      runners: { dsh, codex, ...options.remote && {remote:options.remote} }, experience: staff })
     learning = options.llm && createExperienceLearning({root, scope, staff, writable: id => store.writable(id),
       llm: () => options.llm, model: () => ({provider: 'fixture', model: 'fixture'}),
       verifyOriginal: (evidence, audience) => route.verifyLearningOriginal(evidence, audience)})
@@ -177,6 +178,70 @@ function fixture(options: { reportChecks?:Parameters<typeof workspaceV2Routes>[0
   return { root, call, id, workspace, group, say, view, order, dsh, codex, reminders, pending, answered, review, source, restart,
     store: () => store, staff: () => staff, host: () => host, route: () => route }
 }
+
+describe('工作节点专属幕僚', () => {
+  const location = {deviceId:'laptop', directory:'D:\\Orders\\backend'}
+  it('仅保存已确认节点的专属 DSH 设置，重启和撤销后仍在名册，保留异平台路径，可显式切回本机', async () => {
+    let device: WorkforceDevice | undefined = {deviceId:'laptop',name:'开发电脑',online:false}
+    const f = fixture({device:() => device})
+    const ws = await f.workspace()
+    const edit = (body:Record<string,unknown>) => f.call<StaffView>('/'+ws.id+'/staff',{requestId:f.id(),action:'edit',...body})
+    const create = {action:'create',name:'后端',brief:'检查服务',location}
+    expect((await edit({...create,executor:'codex'})).status).toBe(400)
+    expect((await edit({...create,location:{...location,directory:' '}})).status).toBe(400)
+    expect((await edit({...create,location:{...location,deviceId:'other'}})).status).toBe(409)
+    expect((await edit({staffId:'researcher',staffScope:'global',location})).status).toBe(400)
+    expect((await f.call('/staff',{...create,requestId:f.id()},true)).status).toBe(400)
+    const created = await edit(create)
+    expect(created.data.device).toEqual(device)
+    const member = created.data.members.find(m => m.name === '后端')!
+    expect(member).toMatchObject({location,online:false,deviceName:'开发电脑'})
+    const staffId = member.id
+    f.restart()
+    const roster = () => f.host().roster(ws.id).find(m => m.id === staffId)
+    expect(roster()).toMatchObject({kind:'dsh',location,online:false})
+    const group = await f.group(ws)
+    const online = async () => (await f.view(group)).data.group.members.find(row => row.id === staffId)?.online
+    expect(await online()).toBe(false)
+    device.online = true
+    expect(await online()).toBe(true)
+    const expectedRun = {executor:'dsh',model:'',reasoningEffort:'',location}
+    expect((await edit({staffId,executor:'claude-code'})).status).toBe(400)
+    expect((await edit({staffId,expectedRun,location:{...location,directory:'/new'}})).status).toBe(200)
+    expect((await edit({staffId,expectedRun,location:null})).status).toBe(409)
+    device = undefined
+    expect(roster()).toMatchObject({location:{directory:'/new'},online:false})
+    expect((await edit({staffId,executor:'codex',location:null})).status).toBe(200)
+    expect(roster()?.location).toBeUndefined()
+    expect(roster()?.kind).toBe('codex')
+  })
+
+  it('群里唯一一张工单不会自动接走普通对话，工单与计划均排除节点幕僚', async () => {
+    const remote = new FakeRunner()
+    const f = fixture({remote, judge:'complete', device:() => ({deviceId:'laptop', name:'开发电脑', online:true})})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const added = await f.call<StaffView>('/'+ws.id+'/staff',{requestId:f.id(),action:'create',name:'后端',brief:'查订单',location})
+    const staffId = added.data.members.find(m => m.name === '后端')!.id
+    const task = {title:'核对',promise:'价格表'}
+    expect(() => f.route().assign('refused','核对',undefined,ws.id,session.id,task,staffId)).toThrow('无工单')
+    const {delegation} = f.route().assign('accepted','核对',undefined,ws.id,session.id,task,'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    expect(orderPlanContext(delegation,session,f.store().view(ws.id),f.host()).members.map(m => m.id)).not.toContain(staffId)
+    const current = f.store().session(ws.id,session.id)
+    expect(f.store().target(current,undefined)).toBe(delegation.id)
+    expect(f.store().target(current,delegation.id,true)).toBe(delegation.id)
+    const state = (await f.view(session)).data.group
+    expect(state).toMatchObject({hasRemote:true})
+    expect(state.members.find(m => m.id === staffId)).toMatchObject({location,online:true,deviceName:'开发电脑'})
+    // 完成词不得使接口人的收单判断把普通对话重新挂到工单上。
+    const question = await f.say(session,'@后端 订单列表怎么显示已完成了？')
+    expect(question.status).toBe(200)
+    expect(question.data.command).toBeUndefined()
+    await vi.waitFor(() => expect(remote.count(staffId)).toBe(1))
+    expect(remote.last(staffId).call.workOrderId).toBeUndefined()
+    expect(f.dsh.count(staffId)).toBe(0)
+  })
+})
 
 describe('群成员的成长记录', () => {
   const model = (lesson: string, texts: string[], groupLesson?: string) => ({async *stream(request) {

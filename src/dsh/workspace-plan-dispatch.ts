@@ -381,7 +381,7 @@ export class WorkspacePlanDispatch {
     const {run,engine,session}=op
     const key=step.key!
     const index=run.steps.filter(s=>s.kind==='review').findIndex(s=>s.id===step.id)
-    const member=this.host.groups.roster(session.workspaceId).find(m=>m.id===step.member)
+    const member=this.host.groups.roster(session.workspaceId).find(m=>m.id===step.member && !m.location)
     const current=()=>this.allowed(session,engine,run.order,key,step.member!)
     const ctx=this.view(session,this.order(session,run.order))
     if (!member || independentReader(ctx,run.steps,step)?.id!==member.id) {

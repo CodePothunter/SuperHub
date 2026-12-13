@@ -62,16 +62,16 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'>; dir?: string; roster?: GroupRosterMember[]; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
   const effects: GroupEffect[] = []
   let roster = options.roster ?? ROSTER
   const engineOptions: GroupEngineOptions = {
-    ...options.handoff, scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: () => join(dir, 'project'),
+    ...options.handoff, scope: 'brain', workspaceId: 'w1', groupId: 'g1', dir: join(dir, 'group'), workDir: options.workDir ?? (() => join(dir, 'project')),
     info: () => ({ workspaceName: '方舟评测', goal: '评测方舟模型服务', title: '端点排查' }),
-    roster: () => roster, runners: { dsh, codex }, onEffects: rows => effects.push(...rows), experience: options.experience, memory: options.memory,
+    roster: () => roster, runners: { dsh, codex, remote: options.remote }, onEffects: rows => effects.push(...rows), experience: options.experience, memory: options.memory,
     ...options.memoryInOrders && { memoryInOrders: options.memoryInOrders },
     ...options.memoryFiles && { memoryFiles: options.memoryFiles },
     approvals: { pending: filter => [{ id: 'a1', workspaceId: filter.workspaceId!, sessionId: filter.sessionId!, workOrderId: null, turnId: 'c3.1', tool: 'codex', memberId: 'eng',
@@ -1402,4 +1402,105 @@ it('重拟时独立交付本单主人原件，不交付私事和其他工单的�
   expect(call.inputAttachments).toEqual([file])
   expect(call.prompt).not.toContain(MARK)
   expect(call.prompt).toContain('方案.md')
+})
+
+describe('工作节点的群聊回合', () => {
+  const location = {deviceId:'node-a', directory:'D:\\orders'}
+  const remoteMember = {...ROSTER[2]!, location, online: true, deviceName:'工作电脑'}
+  const roster = [ROSTER[0]!, remoteMember]
+  class NodeRunner extends FakeRunner {
+    words: {id:string; text:string}[] = []
+    async steer(_id:string, words:{id:string; text:string}) {
+      this.words.push(words)
+      return 'pending' as const
+    }
+  }
+
+  it('有工单时接口人的可调度名单不含工作节点', async () => {
+    const remote = new NodeRunner()
+    const t = setup({roster, remote})
+    await t.engine.start()
+    t.engine.ownerSay('看看这张工单', {workOrderId:'order'})
+    expect(t.dsh.last('liaison').call.prompt).not.toContain('工作电脑')
+    expect(remote.calls).toHaveLength(0)
+  })
+
+  it('接口人看到设备，接力带回窗口之外的原话，不把相对链接挂成中心附件', async () => {
+    const remote = new NodeRunner()
+    const dir = temp()
+    mkdirSync(join(dir,'project'))
+    writeFileSync(join(dir,'project','result.md'), '中心同名文件')
+    const t = setup({dir, roster, remote})
+    await t.engine.start()
+    const original = '看看订单列表为什么慢，只看不改'
+    t.engine.ownerSay(original)
+    const lead = t.dsh.last('liaison')
+    expect(lead.call.prompt).toContain('设备：工作电脑，项目：D:\\orders，在线')
+    for (let i = 0; i < 27; ++i) t.engine.note({speaker:'liaison', text:'补充背景' + i})
+    t.engine.note({speaker:'owner', text:'另一件事'})
+    lead.sink.finished(lead.call.callId, {text:'@研究员 看订单列表。', status:'completed', toolCalls:0})
+    const {call,sink} = remote.last('res')
+    expect(call.prompt).toContain('〔本次任务的主人原话〕\n' + original)
+    expect(call.identity).toContain(location.directory)
+    expect(call.identity).not.toContain(join(dir,'project'))
+    expect(call.deliveryId).toBeTruthy()
+    expect(call.group.workDir).toBe(location.directory)
+    sink.finished(call.callId, {text:'[报告](result.md)', toolCalls:1, status:'completed'})
+    const reply = t.engine.ledger.all().find(row => row.speakerId === 'res')
+    expect(reply?.text).toBe('[报告](result.md)')
+    expect(reply?.attachments).toBeUndefined()
+    expect(t.engine.sessions.live(call.callId)).toBeUndefined()
+  })
+
+  it('重启和切回本机后，正在运行的远程回合继续在原设备补充、续推并等待叫停回执', async () => {
+    const remote = new NodeRunner()
+    const workDir = () => { throw new Error('中心目录不可用') }
+    const t = setup({roster, remote, workDir})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 查一下')
+    const {call, sink} = remote.last('res')
+    sink.finished(call.callId, {text:'收到，我去排查一下。', status:'completed', toolCalls:0})
+    const continuation = t.effects.find(row => row.type === 'continue')
+    expect(continuation?.deliveryId).toBeTruthy()
+    expect(continuation?.deliveryId).not.toBe(call.deliveryId)
+    t.engine.dispose()
+    remote.alive.add(call.callId)
+    const resumed = setup({dir:t.dir, roster: ROSTER, remote, workDir})
+    await resumed.engine.start()
+    expect(remote.reattached[0]).toMatchObject({member:{location},deliveryId:continuation?.deliveryId})
+    expect(resumed.engine.hasRemote).toBe(true)
+    const words = resumed.engine.ownerSay('@研究员 不要带回原始订单')
+    await flush()
+    expect(remote.words[0]).toMatchObject({id:'steer-' + words.seq, text:expect.stringContaining('不要带回原始订单')})
+    const reporter = remote.last('res').sink
+    reporter.recoveredSteer?.('res',remote.words[0]!.id,'steered')
+    expect(resumed.engine.deliveryOf(words.seq)?.[0]?.outcome).toBe('steered')
+    reporter.remoteState?.(call.callId,'unknown')
+    expect(resumed.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('unknown')
+    resumed.engine.stop('res')
+    expect(remote.cancelled).toEqual([call.callId])
+    expect(resumed.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('stopping')
+    reporter.finished(call.callId,{text:'',toolCalls:0,status:'cancelled'})
+    expect(resumed.engine.hasRemote).toBe(false)
+    expect(resumed.dsh.calls).toEqual([])
+  })
+
+  it('准备中收到的补充分开投递，叫停先到则不再开始', async () => {
+    const remote = new NodeRunner()
+    const fake = fakeMemory(new Set(['res']))
+    const t = setup({roster, remote, memory:fake.memory})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 先查一次')
+    t.engine.stop('res')
+    await flush()
+    expect(remote.calls).toHaveLength(0)
+    expect(t.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('idle')
+    t.engine.ownerSay('@研究员 再查')
+    t.engine.ownerSay('@研究员 只查北区')
+    await flush()
+    expect(remote.calls[0]?.prompt).toContain('青岚谱')
+    expect(remote.calls[0]?.prompt).not.toContain('只查北区')
+    expect(remote.words).toHaveLength(1)
+    expect(remote.words[0]?.text).toContain('只查北区')
+  })
 })

@@ -19,6 +19,8 @@ import manifest from '../package.json' with { type: 'json' }
 import { API_PREFIX, json, serveApi, type ApiCall, type Route } from './dsh/http.ts'
 import { revokeSessions, sendMobileFile, startMobileServer, type MobileServer } from './dsh/mobile-server.ts'
 import type { HostContext } from './dsh/ports.ts'
+import { WorkforceHub } from './dsh/workforce-hub.ts'
+import { WorkforceNode } from './dsh/workforce-node.ts'
 import { createRuntime, type Runtime } from './dsh/runtime.ts'
 import { installConnectorIsolation } from './dsh/connector-studio-native.ts'
 import { canonicalSelection } from './dsh/models.ts'
@@ -59,8 +61,12 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const log = (message: string) => ctx.logger.info('%s', message)
   const warn = (message: string) => ctx.logger.warn('%s', message)
 
+  const node = new WorkforceNode(ctx, chiefHome)
+  const workforce = new WorkforceHub(chiefHome, warn)
+  let joining = false
+
   // 旧版本把第二大脑写在 profile 的配置里：第一次启动时搬进 config.json
-  if (!settings.get().brain && config.brain) {
+  if (!node.status() && !settings.get().brain && config.brain) {
     const dir = resolve(expandHome(config.brain))
     if (classify(dir) === 'brain') settings.update({ brain: dir, ...config.timeZone ? { timeZone: config.timeZone } : {}, ...config.concurrency ? { concurrency: config.concurrency } : {} })
   }
@@ -89,9 +95,9 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   }
   const start = async () => {
     const root = settings.get().brain
-    if (!root || disposed || runtime) return
+    if (!root || disposed || runtime || node.status()) return
     try {
-      runtime = await createRuntime(ctx, { root, settings, chiefHome, pluginRoot, dev, ...profile?.patchPath ? { patchPath: profile.patchPath } : {}, liaisonSession: liaisonFor(root), control, codex: config.codex, approvalTimeoutMinutes: config.approvalTimeoutMinutes, connectorIsolation:connectorIsolation.available })
+      runtime = await createRuntime(ctx, { root, workforce, settings, chiefHome, pluginRoot, dev, ...profile?.patchPath ? { patchPath: profile.patchPath } : {}, liaisonSession: liaisonFor(root), control, codex: config.codex, approvalTimeoutMinutes: config.approvalTimeoutMinutes, connectorIsolation:connectorIsolation.available })
       problem = undefined
     } catch (error) {
       problem = (error as Error).message
@@ -108,7 +114,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const mobileApi = (req: IncomingMessage, res: ServerResponse) => serveApi(req, res, 'public', routes())
   const syncMobile = () => serial(async () => {
     const m = settings.get().mobile
-    const want = m.enabled && !disposed
+    const want = m.enabled && !disposed && !node.status()
     if (mobile && (!want || mobileAt !== `${m.host}:${m.port}`)) { await mobile.close(); mobile = undefined }
     if (!want) mobileProblem = undefined
     if (want && !mobile) {
@@ -216,6 +222,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   // ───────────── 接口 ─────────────
   /** 选定（或更换）第二大脑：建好目录，写进配置，等运行时起来。 */
   const chooseBrain = async (input: string) => {
+    if (joining || node.status()) throw new Error('请先断开工作节点，再选择第二大脑')
     const dir = resolveBrainDir(input)
     const result = scaffoldBrain(dir)
     settings.update({ brain: dir })
@@ -236,7 +243,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const build = typeof __BUILD__ === 'string' ? __BUILD__ : 'dev'
       if (runtime) return json(res, 200, { scope: runtime.scope, configure, build, version: manifest.version }), true
       if (!configure) return json(res, 200, { needsDesktopSetup: true }), true
-      return json(res, 200, { setup: { suggested: SUGGESTED_BRAIN, git: hasGit(), ...problem ? { problem } : {} } }), true
+      return json(res, 200, { setup: { node: node.status(), suggested: SUGGESTED_BRAIN, git: hasGit(), ...problem ? { problem } : {} } }), true
     }
     if (path === '/v2/settings') {
       if (!owner) return json(res, 403, { error:'请用主人的连接查看设置。' }), true
@@ -261,6 +268,31 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
         if (rejection) return json(res, 403, { error:rejection }), true
       }
       if (requestedScope !== null && stale()) return changedScope(), true
+    }
+    if (path === '/settings/workforce') {
+      const { action, deviceId, invite, name, url } = body
+      let invitation: string | undefined
+      if (method === 'POST') {
+        if (action === 'join') {
+          if (joining || runtime || settings.get().brain || node.status()) throw new Error('中心与工作节点不能同时运行')
+          if (typeof invite !== 'string' || typeof name !== 'string') throw new Error('请填写设备名和邀请码')
+          joining = true
+          try { await node.join(invite, name) } finally { joining = false }
+          await syncMobile()
+        } else if (node.status()) {
+          if (action === 'stop') await node.stop()
+          else if (action === 'disconnect') await node.disconnect()
+          else throw new Error('工作节点只能停止任务或断开连接')
+        } else {
+          if (!runtime) throw new Error('请先启动中心')
+          if (action === 'invite' && typeof url === 'string') invitation = workforce.invite(url)
+          else if (action === 'confirm' && typeof deviceId === 'string') workforce.confirm(deviceId)
+          else if (action === 'revoke' && typeof deviceId === 'string') workforce.revoke(deviceId)
+          else throw new Error('无效的工作节点操作')
+        }
+      }
+      json(res, 200, node.status() ? { node: node.status() } : { ...workforce.status(), invite: invitation })
+      return true
     }
     if (method === 'GET' && path === '/state') {
       // 状态里不带设置：手机端口也能拿 /state，设置只经 /settings（手机端口拿不到）。
@@ -313,6 +345,12 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const unregister = ctx.webServer.register({
     kind: 'prefix', path: API_PREFIX,
     handler: async (req, res) => {
+      // Only these machine endpoints use the node credential. Never expose owner routes here.
+      if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event)$/.test(req.url ?? '')) {
+        if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
+        await serveApi(req, res, 'dsh', [workforce.route], false)
+        return
+      }
       const connection = ctx.get('connection')
       const rejection = connection ? connection.requestRejection(req) : 503
       if (rejection) { json(res, rejection, { error: rejection === 401 ? '未登录' : '拒绝访问' }); return }
@@ -354,13 +392,16 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (mobile) { await mobile.close(); mobile = undefined }
       await stop()
     })
+    workforce.dispose()
+    await node.dispose()
     await connectorIsolation.dispose()
   })
 
+  if (node.status()) node.start()
   await serial(start)
   await syncMobile()
   confirmDeploy(chiefHome)
-  if (!settings.get().brain) log('SuperHub 已加载。请从左侧栏打开「SuperHub」，选择第二大脑目录。')
+  if (!node.status() && !settings.get().brain) log('SuperHub 已加载。请从左侧栏打开「SuperHub」，选择第二大脑目录。')
 }
 
 /**
