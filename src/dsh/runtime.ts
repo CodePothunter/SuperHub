@@ -152,6 +152,7 @@ export interface Runtime {
   state(owner?: boolean, commands?: boolean): WarroomState & { custom: Custom; dev: boolean }
   /** 按需查看工具限制与只读模型请求诊断；只含工具名，不含对话或凭据。 */
   liaisonToolStatus(): LiaisonToolStatus
+  deviceAssignments(deviceId: string): {workspace: string; member: string}[]
   settingsStaff(): { id: string; name: string; executor: string; brief: string }[]
   settingsLiaisonModel(): string | undefined
   dispose(): Promise<void>
@@ -1700,6 +1701,8 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       state: (owner = true, commands = owner) => ({ ...warroomState(owner ? { ...deps, ...commands ? { commands: () => approvals.list() } : {} } : { ...deps, brainScope: undefined }), custom: custom.get(), dev,
         ...owner ? { superhubScope: brainScope } : {} }),
       liaisonToolStatus: () => toolVisibility.status(guarded, requestAudit),
+      deviceAssignments: deviceId => staffStore.deviceAssignments(deviceId, new Map(workspaceStore.list()
+        .filter(space => !workspaceArchived(space)).map(space => [space.id, space.name]))),
       settingsStaff: () => brain.staff().map(({id, name, executor, brief}) => ({id, name, executor, brief})),
       settingsLiaisonModel: () => {
         const model = modelDefaults().liaison

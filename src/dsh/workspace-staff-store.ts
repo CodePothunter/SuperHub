@@ -461,6 +461,17 @@ export class WorkspaceStaffStore {
       ...(replacementPending && {replacementPending})} as T
   }
 
+  /** Device settings need only names, never the project path, model or memory records. */
+  deviceAssignments(deviceId: string, spaces: ReadonlyMap<string, string>) {
+    return activeMembers(this.read()).flatMap(member => {
+      if (member.location?.deviceId !== deviceId) return []
+      return member.memberships.flatMap(({workspaceId}) => {
+        const workspace = spaces.get(workspaceId)
+        return workspace === undefined ? [] : [{workspace, member: member.name}]
+      })
+    })
+  }
+
   private connectivity(member: StaffMember, device: WorkforceDevice | undefined) {
     if (!member.location) return {}
     return device?.deviceId === member.location.deviceId

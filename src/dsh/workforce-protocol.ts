@@ -77,6 +77,14 @@ export interface WorkforceEvent {
 export interface WorkforceStatus {
   device?: WorkforceDevice
   pending?: {deviceId: string; name: string}
-  node?: {name: string; connected: boolean; confirmed: boolean; active: number}
+  /** Owner-only management details. Timestamps are Unix milliseconds. */
+  assignments?: {workspace: string; member: string}[]
+  details?: {lastSeenAt?: number; pairedAt?: number; pending: number; stopping: number; context: boolean}
+  /** The public invitation id identifies the version to cancel. It cannot be used to join. */
+  invitation?: {id: string; expiresAt: number}
+  node?: {
+    name: string; connected: boolean; confirmed: boolean; active: number
+    lastSeenAt?: number; pendingEvents?: number; retryAt?: number; centerHost?: string
+  }
   invite?: string
 }

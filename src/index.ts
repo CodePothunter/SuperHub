@@ -270,7 +270,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       if (requestedScope !== null && stale()) return changedScope(), true
     }
     if (path === '/settings/workforce') {
-      const { action, deviceId, invite, name, url } = body
+      const { action, deviceId, invite, invitationId, name, url } = body
       let invitation: string | undefined
       if (method === 'POST') {
         if (action === 'join') {
@@ -282,16 +282,30 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
         } else if (node.status()) {
           if (action === 'stop') await node.stop()
           else if (action === 'disconnect') await node.disconnect()
-          else throw new Error('工作节点只能停止任务或断开连接')
+          else if (action === 'retry') node.retry()
+          else throw new Error('工作节点只能重试连接、停止任务或断开连接')
         } else {
           if (!runtime) throw new Error('请先启动中心')
           if (action === 'invite' && typeof url === 'string') invitation = workforce.invite(url)
+          else if (action === 'cancelInvite' && typeof invitationId === 'string') workforce.cancelInvite(invitationId)
+          else if (action === 'rename' && typeof deviceId === 'string' && typeof name === 'string') workforce.rename(deviceId, name)
           else if (action === 'confirm' && typeof deviceId === 'string') workforce.confirm(deviceId)
+          else if (action === 'reject' && typeof deviceId === 'string') workforce.reject(deviceId)
           else if (action === 'revoke' && typeof deviceId === 'string') workforce.revoke(deviceId)
           else throw new Error('无效的工作节点操作')
         }
       }
-      json(res, 200, node.status() ? { node: node.status() } : { ...workforce.status(), invite: invitation })
+      const local = node.status()
+      if (local) json(res, 200, {node: local})
+      else {
+        const status = workforce.management()
+        // A damaged roster must not prevent the owner from revoking access.
+        if (runtime && status.device) {
+          try { status.assignments = runtime.deviceAssignments(status.device.deviceId) }
+          catch { warn('工作节点关联的幕僚名单暂时无法读取') }
+        }
+        json(res, 200, {...status, invite: invitation})
+      }
       return true
     }
     if (method === 'GET' && path === '/state') {
