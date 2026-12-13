@@ -1,7 +1,7 @@
 import type { SpeakerPortrait } from './workspace-avatars.ts'
 import type { ExperienceMemory } from './workspace-experience.ts'
 export interface WorkforceLocation { deviceId: string; directory: string }
-export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean; files?: boolean }
+export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean; files?: boolean; coding?: boolean }
 /** Owner-facing projections. Execution receives only StaffContext. */
 export interface StaffMember {
   id: string
@@ -10,13 +10,14 @@ export interface StaffMember {
   portrait?: SpeakerPortrait
   defaultPortrait?: SpeakerPortrait
   homeWorkspaceId?: string
-  memberships: { workspaceId: string; duty: string }[]
+  memberships: { workspaceId: string; duty: string; location?: WorkforceLocation }[]
   /** How a member without a global role card runs in group chats. Absent: DSH with the liaison's model. */
   executor?: StaffMemberExecutor
   location?: WorkforceLocation
   /** Runtime projection only. A missing capability means a first-generation chat-only node. */
   orders?: boolean
   files?: boolean
+  coding?: boolean
   /** provider/model for a DSH member, checked against the DSH catalog. */
   model?: string
   reasoningEffort?: string
@@ -49,8 +50,9 @@ export interface LocatedStaffMember extends StaffMember {
   online?: boolean
   deviceName?: string
 }
-export function acceptsStaffOrder(member: Pick<LocatedStaffMember, 'location' | 'online' | 'orders'>) {
-  return !member.location || member.online === true && member.orders === true
+export function acceptsStaffOrder(member: Pick<LocatedStaffMember, 'location' | 'online' | 'orders' | 'coding'> & {executor?: string}) {
+  return !member.location || member.online === true && member.orders === true &&
+    (!member.executor || member.executor === 'dsh' || isStaffMemberExecutor(member.executor) && member.coding === true)
 }
 /** The legacy remote executor belongs only to native role cards. */
 export interface StaffMemberView extends Omit<LocatedStaffMember,'executor'> {
@@ -65,6 +67,7 @@ export interface StaffMemberView extends Omit<LocatedStaffMember,'executor'> {
 }
 export interface StaffView {
   device?: WorkforceDevice
+  devices?: WorkforceDevice[]
   timeZone?: string
   scope: string
   workspaceId?: string

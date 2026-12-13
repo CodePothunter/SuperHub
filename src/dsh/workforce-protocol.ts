@@ -49,6 +49,8 @@ export interface WorkforceContextPage {
   nextBefore?: number
 }
 export interface WorkforceCommand {
+  /** Only nodes advertising the coding protocol may consume these runs. */
+  executor?: 'codex' | 'claude-code'
   /** Offered only to compatible nodes and scoped to this run or continuation. */
   context?: boolean
   inputs?: WorkforceInput[]
@@ -75,7 +77,14 @@ export interface WorkforceEvent {
   toolCalls?: number
 }
 export interface WorkforceStatus {
+  /** The first device is retained for older clients. */
   device?: WorkforceDevice
+  devices?: WorkforceDevice[]
+  managed?: {
+    device: WorkforceDevice
+    details?: WorkforceStatus['details']
+    assignments?: WorkforceStatus['assignments']
+  }[]
   pending?: {deviceId: string; name: string}
   /** Owner-only management details. Timestamps are Unix milliseconds. */
   assignments?: {workspace: string; member: string}[]
