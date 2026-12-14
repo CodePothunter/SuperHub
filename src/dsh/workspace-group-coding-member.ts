@@ -103,13 +103,14 @@ export class CodingMemberRunner implements MemberRunner {
     } catch { return 'rejected' }
   }
 
-  cancel(callId: string, group: GroupIdentity) {
+  cancel(callId: string, group: GroupIdentity): boolean {
     const key = groupCallKey(group, callId)
     const run = this.runs.get(key)
-    if (!run) return
+    if (!run) return false
     run.cancelled = true
     run.controller.abort()
     if (!run.active) this.runs.delete(key)
+    return true
   }
 
   /** 进程活不过宿主重启：按中断处理。同一运行器里还在跑的（引擎重建、宿主没重启）改报给新的引擎。 */

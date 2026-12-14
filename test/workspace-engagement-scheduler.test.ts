@@ -22,7 +22,7 @@ function fixture(engage?: GroupEngineOptions['engage']) {
   const runner: MemberRunner = {
     async run(call, sink) { calls.push({call, sink}) },
     async continue() {},
-    cancel() {},
+    cancel() { return true },
     async reattach(call) { reattached.push(call.callId); return false },
     dispose() {},
   }

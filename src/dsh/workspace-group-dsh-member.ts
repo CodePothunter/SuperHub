@@ -459,11 +459,11 @@ export class DshMemberRunner implements MemberRunner {
     tracker.call.group.sessions.inputSteer(tracker.call.callId, steer.request)
   }
 
-  cancel(callId: string, group: GroupIdentity) {
+  cancel(callId: string, group: GroupIdentity): boolean {
     const key = groupCallKey(group, callId)
     const tracker = this.byCall.get(key)
-    this.ended.delete(key)
-    if (!tracker) return
+    const ended = this.ended.delete(key)
+    if (!tracker) return ended
     tracker.cancelled = true
     const agent = this.ctx.agents.get(tracker.sessionId) as unknown as Agent | undefined
     let withdrawn = false
@@ -474,6 +474,7 @@ export class DshMemberRunner implements MemberRunner {
     try { this.ctx.sessionController.cancel?.({ sessionId: tracker.sessionId }) }
     catch { agent?.cancel?.({ kind: 'hook', reason: '主人叫停了这位成员' }, { keepInbox: true }) }
     if (!tracker.taken && (!this.options.durableDeliveries || withdrawn)) this.finish(tracker, 'cancelled')
+    return true
   }
 
   async reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean> {

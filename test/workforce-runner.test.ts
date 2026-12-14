@@ -21,19 +21,24 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
   const ack = vi.fn()
   const device = {deviceId:'pc',name:'工作电脑',online:true,orders,files,coding:false}
   const first = {...device,deviceId:'other',coding:true}
+  const revocations = new Set<(deviceId: string) => void>()
+  const state = {removed:false}
   const runner = new WorkforceRunner({
     bindContext,
     enqueue: (deviceId, command) => {
       expect(deviceId).toBe('pc')
+      if (state.removed) throw Error('工作节点尚未确认或已移除')
       commands.push(command)
     },
+    known: (_, execution) => commands.some(row => row.executionId === execution),
+    onRevoke: listener => { revocations.add(listener); return () => { revocations.delete(listener) } },
     current: (_, execution) => commands.findLast(row => row.executionId === execution && ['run','continue'].includes(row.kind)),
     stopping: (_, execution) => commands.some(row => row.executionId === execution && row.kind === 'stop'),
     subscribe: (_, id, listener) => {
       listeners.set(id, listener)
       return () => { listeners.delete(id) }
     },
-    status: () => multi ? {device:first,devices:[first,device]} : {device}, ack,
+    status: () => state.removed ? {} : multi ? {device:first,devices:[first,device]} : {device}, ack,
   }, orders ? gate : undefined, attachments)
   const call: MemberCall = {
     callId:'c1', deliveryId:'a', member:{kind:'dsh', id:'m', name:'后端', location:{deviceId:'pc',directory:'D:\\src'}},
@@ -44,8 +49,82 @@ function setup(orders = false, attachments?: ConstructorParameters<typeof Workfo
     recoveredSteer:vi.fn(), remoteState:vi.fn()} satisfies MemberCallSink
   const send = ({executionId,deliveryId}:WorkforceCommand, kind:WorkforceEvent['kind'],text?:string,planUsage?:WorkforceEvent['planUsage']) =>
     listeners.get(executionId)?.({executionId,deliveryId,kind,text,planUsage,eventId:crypto.randomUUID()})
-  return {device, commands, runner, call, sink, send, ack, close, gate, listeners, contexts, bindContext}
+  /** Simulates WorkforceHub.revoke: the device leaves the list, then subscribers are told. */
+  const revoke = () => {
+    state.removed = true
+    for (const listener of [...revocations]) listener('pc')
+  }
+  return {device, commands, runner, call, sink, send, ack, close, gate, listeners, contexts, bindContext, revoke, revocations, state}
 }
+
+const REMOVED = '工作节点已移除，这一回合的结果无法确认'
+
+describe('工作节点的确定出口', () => {
+  it('重启时中心从未投递的回合为 absent，设备已移除为 revoked，有记录但对不上仍为 false', async () => {
+    const {runner,call,sink,commands,send,revoke} = setup()
+    expect(await runner.reattach(call,sink)).toBe('absent')
+    const first = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await first
+    runner.dispose()
+    expect(await runner.reattach({...call,deliveryId:'different'},sink)).toBe(false)
+    revoke()
+    expect(await runner.reattach(call,sink)).toBe('revoked')
+    expect(sink.remoteState).not.toHaveBeenCalled()
+    runner.dispose()
+  })
+
+  it('撤销设备时结算进行中和待接收的回合并带说明，释放监听，迟到回执不再计入', async () => {
+    const {runner,call,sink,commands,send,revoke,revocations,listeners} = setup()
+    const started = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await started
+    const pending = runner.run({...call,callId:'c2',deliveryId:'b',group:{...call.group,groupId:'g2'}},sink)
+    expect(revocations.size).toBe(1)
+    revoke()
+    await expect(pending).rejects.toThrow(REMOVED)
+    expect(sink.finished).toHaveBeenCalledTimes(2)
+    expect(sink.finished).toHaveBeenCalledWith('c1',expect.objectContaining({status:'failed',abandoned:true,detail:REMOVED}))
+    expect(sink.finished).toHaveBeenCalledWith('c2',expect.objectContaining({status:'failed',abandoned:true,detail:REMOVED}))
+    expect(listeners.size).toBe(0)
+    expect(revocations.size).toBe(0)
+    send(commands[0]!,'finished','迟到')
+    expect(sink.finished).toHaveBeenCalledTimes(2)
+    expect(runner.cancel('c1',call.group)).toBe(false)
+  })
+
+  it('重启后对不上投递的回合仍未确认，撤销设备时一并结算并释放监听', async () => {
+    const {runner,call,sink,commands,send,revoke,revocations} = setup()
+    const first = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await first
+    runner.dispose()
+    expect(revocations.size).toBe(0)
+    expect(await runner.reattach({...call,deliveryId:'different'},sink)).toBe(false)
+    expect(revocations.size).toBe(1)
+    expect(sink.finished).not.toHaveBeenCalled()
+    revoke()
+    expect(sink.finished).toHaveBeenCalledTimes(1)
+    expect(sink.finished).toHaveBeenCalledWith('c1',expect.objectContaining({status:'failed',abandoned:true,detail:REMOVED}))
+    expect(revocations.size).toBe(0)
+    runner.dispose()
+  })
+
+  it('叫停时设备已被撤销，直接结算而不停在尚未确认停止', async () => {
+    const {runner,call,sink,commands,send,state} = setup()
+    const started = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await started
+    // 撤销通知尚未送达（例如中心刚重启接回）：叫停入队失败，设备也已不在列表里。
+    state.removed = true
+    expect(runner.cancel('c1',call.group)).toBe(true)
+    expect(sink.finished).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(sink.remoteState).not.toHaveBeenCalledWith('c1','stopping')
+    expect(sink.finished).toHaveBeenCalledWith('c1',expect.objectContaining({status:'failed',abandoned:true,detail:REMOVED}))
+    expect(runner.cancel('c1',call.group)).toBe(false)
+  })
+})
 
 describe('中心工作节点代理', () => {
   it.each(['codex','claude-code'] as const)('按指定设备确认 %s 能力，换卡后原回合不换执行器', async kind => {

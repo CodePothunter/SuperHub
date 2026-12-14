@@ -139,6 +139,8 @@ export interface MemberMemory {
   /** ④ 的 memoryInOrders 开着、这是工单回合：这场会话里的记忆可以续用（关着时工单回合换新会话、不带记忆）。 */
   orders?: true
 }
+/** `true` attached; `false` not running or unconfirmed; `'absent'` / `'revoked'` definitely settled by the caller. */
+export type MemberReattachResult = boolean | 'absent' | 'revoked'
 export type MemberReattach = Omit<MemberCall, 'prompt' | 'recap' | 'recapInputs' | 'ownerRecapInputs' | keyof MemberInputs>
 export interface MemberWords extends MemberInputs { id: string; text: string
   /** 这次插话带进去的群行用过的个人记忆版本：之后这场会话里的发言照样盖章，撤权时这场会话不再续用。 */
@@ -146,7 +148,9 @@ export interface MemberWords extends MemberInputs { id: string; text: string
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
 
-export interface MemberFinish extends GroupRemoteDelivery { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string }
+export interface MemberFinish extends GroupRemoteDelivery { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string
+  /** A remote execution whose device was removed. Its result can never be confirmed: settle with `detail` and never retry. */
+  abandoned?: true }
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {
@@ -184,10 +188,13 @@ export interface MemberRunner {
   run(call: MemberCall, sink: MemberCallSink): Promise<void>
   /** 同一会话再推一次（调度器的续推）；送达后兑现。 */
   continue(callId: string, text: string, group: GroupIdentity, deliveryId?: string): Promise<void>
-  /** 停掉在跑的回合；之后迟到的上报由调度器忽略。 */
-  cancel(callId: string, group: GroupIdentity): void
-  /** 宿主重启后：这一回合是否还在跑；在跑就接着把事件报给 `sink`（已结束的会马上报 `finished`）。 */
-  reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean>
+  /** 停掉在跑的回合；之后迟到的上报由调度器忽略。`false`：本进程没有这一回合（没有可停的东西）。 */
+  cancel(callId: string, group: GroupIdentity): boolean
+  /**
+   * 宿主重启后：这一回合是否还在跑；在跑就接着把事件报给 `sink`（已结束的会马上报 `finished`）。
+   * Only a remote runner returns `'absent'` (the delivery never left the center) or `'revoked'` (its device was removed).
+   */
+  reattach(call: MemberReattach, sink: MemberCallSink): Promise<MemberReattachResult>
   dispose(): void
 }
 

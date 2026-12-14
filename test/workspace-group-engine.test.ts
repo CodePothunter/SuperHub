@@ -6,7 +6,7 @@ import type { StaffMember } from '../src/core/workspace-staff.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import { memoryFileMarks } from '../src/dsh/memory-file-marks.ts'
 import { GroupEngine, GROUP_ADMIN_NOTE, GROUP_DELIVERY, linkedGroupFiles, memberIdentity, memberPrompt, type GroupEngineOptions } from '../src/dsh/workspace-group-engine.ts'
-import { groupRoster, GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner } from '../src/dsh/workspace-group-members.ts'
+import { groupRoster, GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberReattachResult, type MemberRunner } from '../src/dsh/workspace-group-members.ts'
 import {planKey} from '../src/dsh/workspace-plan-budget.ts'
 import { GROUP_LIMITS, type GroupEffect } from '../src/dsh/workspace-group-scheduler.ts'
 import { MEMORY_BINDING, type MemoryRef, type MemoryTurnContext } from '../src/core/personal-memory.ts'
@@ -37,8 +37,8 @@ class FakeRunner implements MemberRunner {
     return Promise.resolve()
   }
   continue(callId: string, text: string) { this.continued.push({ callId, text }); return Promise.resolve() }
-  cancel(callId: string) { this.cancelled.push(callId) }
-  async reattach(call: MemberReattach, sink: MemberCallSink) {
+  cancel(callId: string) { this.cancelled.push(callId); return true }
+  async reattach(call: MemberReattach, sink: MemberCallSink): Promise<MemberReattachResult> {
     this.reattached.push(call)
     if (!this.alive.has(call.callId)) return false
     this.sinks.set(call.callId, sink)
@@ -1830,6 +1830,61 @@ describe('工作节点的群聊回合', () => {
     reporter.finished(call.callId,{text:'',toolCalls:0,status:'cancelled'})
     expect(resumed.engine.hasRemote).toBe(false)
     expect(resumed.dsh.calls).toEqual([])
+  })
+
+  class LostRunner extends NodeRunner {
+    lost = new Map<string, 'absent' | 'revoked'>()
+    override async reattach(call: MemberReattach, sink: MemberCallSink) {
+      const loss = this.lost.get(call.callId)
+      if (!loss) return super.reattach(call, sink)
+      this.reattached.push(call)
+      return loss
+    }
+  }
+
+  it.each([false,true])('中心从未交给节点的回合重启后按中断或已停止结算，成员可接新活（叫停中=%s）', async stopping => {
+    const remote = new LostRunner()
+    const t = setup({roster, remote})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 查订单')
+    const {call} = remote.last('res')
+    if (stopping) t.engine.stop('res')
+    t.engine.dispose()
+    remote.lost.set(call.callId,'absent')
+    const resumed = setup({dir:t.dir, roster, remote})
+    await resumed.engine.start()
+    expect(remote.reattached.at(-1)).toMatchObject({callId:call.callId,member:{location}})
+    expect(resumed.lines().at(-1)).toContain(stopping ? '尚未送到工作节点，已停止' : '因重启中断')
+    expect(resumed.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('idle')
+    expect(resumed.engine.ledger.all().some(line => line.text.includes('不确定'))).toBe(false)
+    resumed.engine.ownerSay('@研究员 再查一次')
+    await flush()
+    expect(remote.calls).toHaveLength(2)
+    expect(remote.calls[1]?.member.location).toEqual(location)
+  })
+
+  it.each([false,true])('设备移除后的回合带说明结算，不再被跳过（重启=%s）', async restart => {
+    const remote = new LostRunner()
+    const t = setup({roster, remote})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 查订单')
+    let {call, sink} = remote.last('res')
+    let engine = t
+    if (restart) {
+      t.engine.dispose()
+      remote.lost.set(call.callId,'revoked')
+      engine = setup({dir:t.dir, roster, remote})
+      await engine.engine.start()
+    } else {
+      engine.engine.stop('res')
+      expect(engine.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('stopping')
+      sink.finished(call.callId,{status:'failed',text:'',toolCalls:0,detail:'工作节点已移除，这一回合的结果无法确认',abandoned:true})
+    }
+    expect(engine.lines().at(-1)).toBe('event:SuperHub:研究员：工作节点已移除，这一回合的结果无法确认。')
+    expect(engine.engine.view().members.find(row => row.memberId === 'res')?.status).toBe('idle')
+    engine.engine.ownerSay('@研究员 再查一次')
+    await flush()
+    expect(remote.calls).toHaveLength(2)
   })
 
   it('准备中收到的补充分开投递，叫停先到则不再开始', async () => {

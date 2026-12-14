@@ -17,7 +17,7 @@ afterEach(async () => {
 })
 const invitation = (url = 'https://example.test') => Buffer.from(JSON.stringify({url, code: 'single-use'})).toString('base64url')
 
-function fixture(promptDelay?: Promise<void>) {
+function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>) {
   const home = mkdtempSync(join(tmpdir(), 'workforce-node-'))
   const services = new Map<string, unknown>()
   const prompts: {mode: string; sessionId: string; requestId: string; content: NativePromptPart[]}[] = []
@@ -64,7 +64,7 @@ function fixture(promptDelay?: Promise<void>) {
     agents: {get: () => agent},
     sessionController: {
       resolveAgent: async (session: string) => session === id ? {agent} : {error: {code: 'session/not-found'}},
-      create: async ({sessionId, cwd}: {sessionId: string; cwd: string}) => { expect(cwd).toBe(home); id = sessionId },
+      create: async ({sessionId, cwd}: {sessionId: string; cwd: string}) => { expect(cwd).toBe(home); await createDelay; id = sessionId },
       rename: async () => {},
       prompt: async (request: typeof prompts[number]) => {
         prompts.push(request)
@@ -353,6 +353,22 @@ it('can stop during a slow native prompt acknowledgement and cannot restart afte
   await f.restart()
   expect(f.node.status()).toBeUndefined()
   expect(f.prompts).toHaveLength(1)
+})
+
+it('acknowledges a stop at once when the native runner has no record yet, with one terminal event', async () => {
+  const created = Promise.withResolvers<void>()
+  const f = fixture(undefined, created.promise)
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await vi.waitFor(() => expect(f.node.status()?.active).toBe(1))
+  f.send(f.command('stop', 'stop'))
+  await f.seen('stop', 'stopped')
+  expect(f.node.status()?.active).toBe(0)
+  created.resolve()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  expect(f.prompts).toHaveLength(0)
+  expect(f.cancel).not.toHaveBeenCalled()
+  expect(f.events.filter(e => e.kind === 'stopped' || e.kind === 'rejected' || e.kind === 'finished')).toHaveLength(1)
 })
 
 it('checks every order delivery and tool against the center, keeping ordinary file inputs on the node', async () => {
@@ -704,6 +720,46 @@ it('does not restart a CLI process for an active delivery recovered after a cras
   await f.seen('start','unknown')
   expect(h.calls).toHaveLength(1)
   expect(f.prompts).toHaveLength(0)
+})
+
+it('retires a CLI delivery that cannot be reattached so a later stop is acknowledged at once', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec,_prompt,{interrupted}) => { await interrupted; return 0 })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const cmd = {...f.command('run','start'),executor:'codex' as const}
+  f.send(cmd)
+  await f.seen('start','accepted')
+  await f.restart()
+  f.send(cmd)
+  await f.seen('start','unknown')
+  await vi.waitFor(() => expect(f.node.status()?.active).toBe(0))
+  f.send({...cmd,kind:'stop',deliveryId:'stop'})
+  await f.seen('stop','stopped')
+  f.send({...cmd,kind:'steer',deliveryId:'late',text:'补充'},{...cmd,kind:'continue',deliveryId:'again',text:'继续'})
+  await f.seen('late','rejected')
+  await f.seen('again','stopped')
+  expect(h.calls).toHaveLength(1)
+  expect(f.node.status()?.active).toBe(0)
+  expect(f.events.filter(e => e.kind === 'stopped')).toHaveLength(2)
+})
+
+it('acknowledges a stop recovered before the node restarted when the CLI process is gone', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec,_prompt,{interrupted}) => { await interrupted; return 0 })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const cmd = {...f.command('run','start'),executor:'codex' as const}
+  f.send(cmd)
+  await f.seen('start','accepted')
+  f.transport.offline = true
+  await f.node.stop()
+  await f.restart()
+  f.transport.offline = false
+  f.node.retry()
+  await f.seen('start','stopped')
+  expect(f.events.filter(e => e.deliveryId === 'start').map(e => e.kind)).not.toContain('unknown')
+  expect(f.node.status()?.active).toBe(0)
 })
 
 it.each([true,false])('stages CLI files outside the project and rechecks authorization after storage (allow=%s)', async allow => {

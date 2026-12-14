@@ -36,7 +36,7 @@ class FakeRunner implements MemberRunner {
     return Promise.resolve()
   }
   continue() { return Promise.resolve() }
-  cancel() {}
+  cancel() { return true }
   async reattach(_call: MemberReattach) { return false }
   dispose() {}
   of(memberId: string) { return this.calls.filter(row => row.member.id === memberId) }

@@ -33,7 +33,7 @@ import { GROUP_FILE_TYPES } from './workforce-files.ts'
 import type { WorkforceContextPage, WorkforceContextQuery, WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
 import { experienceHistory, experiencePrompt, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
 import {
-  GroupScheduler, HOST_ID, HOST_NAME, OWNER_ID, OWNER_NAME, type GroupCall, type GroupCallReason, type GroupCallStatus, type GroupEffect, type GroupLimits, type GroupMember, type GroupSchedulerOptions, type GroupSchedulerState, type MemberActivity,
+  GroupScheduler, HOST_ID, HOST_NAME, OWNER_ID, OWNER_NAME, type GroupCall, type GroupCallReason, type GroupCallStatus, type GroupEffect, type GroupLimits, type GroupMember, type GroupSchedulerOptions, type GroupSchedulerState, type MemberActivity, type RemoteLoss,
 } from './workspace-group-scheduler.ts'
 
 export const GROUP_SCHEDULER_FILE = 'scheduler.json'
@@ -468,6 +468,8 @@ export class GroupEngine {
     this.scheduler = scheduler
     if (this.retired) scheduler.retire()
     const alive: string[] = []
+    // Remote calls the center knows will never report back (never handed over, or the device was removed).
+    const lost = new Map<string, RemoteLoss>()
     const settled = new Set(this.ledger.all().flatMap(line => {
       const callId = line.engagement?.callId ?? (line.ownerQuestionCheck ? line.memberCallId : undefined)
       return callId ? [callId] : []
@@ -500,8 +502,10 @@ export class GroupEngine {
         if (experience) this.callExperience.set(call.id, experience)
         const identity = memberIdentity(experience ? {...member, memories: undefined} : member, this.options.info(), group.workDir)
         const live = this.sessions.live(call.id)
-        if (await runner.reattach({ callId: call.id, deliveryId: call.deliveryId, group:this.executionContext(group, call, call.id), member, identity, experience,
-          ...call.planKey && {planKey:call.planKey,performanceFile:this.performanceFile(call.id)}, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)) {
+        const attached = await runner.reattach({ callId: call.id, deliveryId: call.deliveryId, group:this.executionContext(group, call, call.id), member, identity, experience,
+          ...call.planKey && {planKey:call.planKey,performanceFile:this.performanceFile(call.id)}, ...call.workOrderId && { workOrderId: call.workOrderId } }, this.sink)
+        if ((attached === 'absent' || attached === 'revoked') && call.location) lost.set(call.id, attached)
+        else if (attached === true) {
           if (this.closing || !call.location && blocked?.(call.workOrderId)) runner.cancel(call.id, group)
           else {
             alive.push(call.id)
@@ -527,7 +531,7 @@ export class GroupEngine {
         const group = this.context()
         const resumed = await runner.reattach({callId:row.callId,planKey:row.key,workOrderId:row.order,member,
           group:{...group,canStart:()=>false},identity:''},this.sink)
-        if (resumed) {
+        if (resumed === true) {
           alive.push(row.callId)
           runner.cancel(row.callId,group)
         }
@@ -538,7 +542,7 @@ export class GroupEngine {
     }
     if (this.disposed) return
     this.ready = true
-    this.handle(s => s.restart(alive, settled),true,!!state?.planBudget)
+    this.handle(s => s.restart(alive, settled, lost),true,!!state?.planBudget)
     for (const run of this.early.splice(0)) run()
     this.refreshMembers()
   }

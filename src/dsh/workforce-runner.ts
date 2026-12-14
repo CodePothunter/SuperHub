@@ -3,9 +3,10 @@ import type { WorkforceGate } from './workforce-gate.ts'
 import type { WorkforceHub } from './workforce-hub.ts'
 import type { WorkforceCommand, WorkforceEvent, WorkforceInput } from './workforce-protocol.ts'
 import { groupCallKey, MemberInputError, type GroupIdentity, type MemberCall, type MemberCallSink,
-  type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
+  type MemberInputs, type MemberReattach, type MemberReattachResult, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
+import { REMOTE_DEVICE_REMOVED } from './workspace-group-scheduler.ts'
 
-type Broker = Pick<WorkforceHub, 'enqueue' | 'subscribe' | 'ack' | 'current' | 'stopping' | 'status' | 'bindContext'>
+type Broker = Pick<WorkforceHub, 'enqueue' | 'subscribe' | 'ack' | 'current' | 'stopping' | 'status' | 'bindContext' | 'known' | 'onRevoke'>
 interface Binding {
   call: MemberReattach
   closeGate?: () => void
@@ -27,9 +28,14 @@ interface Binding {
 function withoutInputs({inputs: _inputs, ...command}: WorkforceCommand): WorkforceCommand { return command }
 
 /** The binding outlives staff edits. Only an explicit wire payload leaves this process. */
+const REMOVED_RESULT = {status:'failed', text:'', toolCalls:0, detail:REMOTE_DEVICE_REMOVED, abandoned:true} as const
+
 export class WorkforceRunner implements MemberRunner {
   private readonly bindings = new Map<string, Binding>()
   private timer?: NodeJS.Timeout
+  private unrevoke?: () => void
+  /** Recovered calls the hub cannot match. No receipt reaches them, but removing their device still settles them. */
+  private readonly orphans = new Map<string, Pick<Binding, 'callId' | 'deviceId' | 'sink'>>()
   private readonly preparing = new Map<string, {controller: AbortController; ready: Promise<void>; sink: MemberCallSink}>()
 
   constructor(private readonly hub: Broker, private readonly gate?: Pick<WorkforceGate, 'snapshot' | 'bind'>,
@@ -45,7 +51,8 @@ export class WorkforceRunner implements MemberRunner {
     const check = () => {
       const device = this.device(deviceId)
       if (signal.aborted || group.canStart?.() === false) throw new MemberInputError('当前回合已结束或材料授权已变化')
-      if (!device?.files) throw new MemberInputError('工作节点暂不支持群附件，请更新节点插件')
+      if (!device) throw new MemberInputError('工作节点已移除或更换，未派发本次任务')
+      if (!device.files) throw new MemberInputError('工作节点暂不支持群附件，请更新节点插件')
       if (workOrderId && (!this.gate || !device.orders)) throw new MemberInputError('工作节点不支持工单')
     }
     check()
@@ -98,6 +105,7 @@ export class WorkforceRunner implements MemberRunner {
   private bind(call: MemberReattach, sink: MemberCallSink, command: WorkforceCommand, deviceId: string) {
     const { executionId } = command
     this.release(executionId)
+    this.orphans.delete(executionId)
     const binding: Binding = {
       controller:new AbortController(), sentInputs:new Set(command.inputs?.map(input => input.id)),
       call, callId: call.callId, memberId: call.member.id, deviceId, command:withoutInputs(command), sink,
@@ -119,7 +127,45 @@ export class WorkforceRunner implements MemberRunner {
       else deliver()
     })
     this.timer ??= setInterval(() => this.checkConnection(), 2000).unref()
+    this.watchRevocations()
     return binding
+  }
+
+  private watchRevocations() {
+    this.unrevoke ??= this.hub.onRevoke(deviceId => this.revoked(deviceId))
+  }
+
+  private unwatchRevocations() {
+    if (this.bindings.size || this.orphans.size) return
+    this.unrevoke?.()
+    this.unrevoke = undefined
+  }
+
+  /** Removing a device is the owner giving up on it: its calls settle now instead of waiting for a receipt. */
+  private revoked(deviceId: string) {
+    let failure: unknown
+    for (const binding of [...this.bindings.values()]) {
+      if (binding.deviceId !== deviceId) continue
+      // One group failing to save must not leave the device's other calls waiting forever.
+      try { this.abandon(binding) } catch (error) { failure ??= error }
+    }
+    for (const [executionId, orphan] of [...this.orphans]) {
+      if (orphan.deviceId !== deviceId || this.orphans.get(executionId) !== orphan) continue
+      this.orphans.delete(executionId)
+      try { orphan.sink.finished(orphan.callId, {...REMOVED_RESULT}) } catch (error) { failure ??= error }
+    }
+    this.unwatchRevocations()
+    if (failure) throw failure
+  }
+
+  private abandon(binding: Binding) {
+    const {callId, command, sink} = binding
+    if (this.bindings.get(command.executionId) !== binding) return
+    const admission = binding.admission
+    binding.admission = undefined
+    this.release(command.executionId)
+    sink.finished(callId, {...REMOVED_RESULT})
+    admission?.reject(new MemberInputError(REMOTE_DEVICE_REMOVED))
   }
 
   private checkConnection() {
@@ -142,6 +188,7 @@ export class WorkforceRunner implements MemberRunner {
       clearInterval(this.timer)
       this.timer = undefined
     }
+    this.unwatchRevocations()
   }
 
   private receive(binding: Binding, event: WorkforceEvent) {
@@ -238,13 +285,24 @@ export class WorkforceRunner implements MemberRunner {
     return binding.admission.promise
   }
 
-  async reattach(call: MemberReattach, sink: MemberCallSink): Promise<boolean> {
+  async reattach(call: MemberReattach, sink: MemberCallSink): Promise<MemberReattachResult> {
     const location = call.member.location
     if (!location) return false
-    const command = this.hub.current(location.deviceId, groupCallKey(call.group, call.callId))
-    if (!command || (command.executor ?? 'dsh') !== call.member.kind || command.directory !== location.directory || (call.deliveryId && call.deliveryId !== command.deliveryId)) return false
+    const executionId = groupCallKey(call.group, call.callId)
+    // Nothing of this execution ever left the center (it was cut off while preparing): definitely not run.
+    if (!this.hub.known(location.deviceId, executionId)) return 'absent'
+    // The owner removed the device. No receipt can arrive any more.
+    if (!this.device(location.deviceId)) return 'revoked'
+    const command = this.hub.current(location.deviceId, executionId)
+    // Stays unconfirmed. Only removing the device can still settle it.
+    const orphan = () => {
+      this.orphans.set(executionId, {callId: call.callId, deviceId: location.deviceId, sink})
+      this.watchRevocations()
+      return false
+    }
+    if (!command || (command.executor ?? 'dsh') !== call.member.kind || command.directory !== location.directory || (call.deliveryId && call.deliveryId !== command.deliveryId)) return orphan()
     if (command.order?.id !== call.workOrderId || command.order?.planKey !== call.planKey ||
-        (command.order && (!this.gate || command.order.memberId !== call.member.id))) return false
+        (command.order && (!this.gate || command.order.memberId !== call.member.id))) return orphan()
     const binding = this.bind(call, sink, command, location.deviceId)
     binding.offline = true
     sink.remoteState?.(call.callId, binding.stopping ? 'stopping' : 'unknown')
@@ -293,17 +351,17 @@ export class WorkforceRunner implements MemberRunner {
     return 'pending'
   }
 
-  cancel(callId: string, group: GroupIdentity) {
+  cancel(callId: string, group: GroupIdentity): boolean {
     const executionId = groupCallKey(group, callId)
     const pending = this.preparing.get(executionId)
     if (pending && !pending.controller.signal.aborted) {
       pending.controller.abort()
       // No command left the center. A local stop is definitive.
       queueMicrotask(() => pending.sink.finished(callId,{status:'cancelled',text:'',toolCalls:0}))
-      return
+      return true
     }
     const binding = this.bindings.get(executionId)
-    if (!binding) return
+    if (!binding) return false
     binding.controller.abort()
     binding.stopping = true
     binding.closeContext?.()
@@ -313,13 +371,18 @@ export class WorkforceRunner implements MemberRunner {
       const {context: _context, ...command} = binding.command
       this.hub.enqueue(binding.deviceId, { ...command, kind: 'stop', deliveryId: executionId + ':stop', text: '' })
     } catch {
-      // A revoked device can no longer acknowledge a stop. Never infer success.
-      binding.sink.remoteState?.(callId, 'stopping')
+      // A removed device can no longer acknowledge a stop: settle like a revocation (after the
+      // scheduler has applied this cancel effect). Otherwise never infer success.
+      if (!this.device(binding.deviceId)) queueMicrotask(() => this.abandon(binding))
+      else binding.sink.remoteState?.(callId, 'stopping')
     }
+    return true
   }
 
   dispose() {
     for (const pending of this.preparing.values()) pending.controller.abort()
+    this.orphans.clear()
     for (const id of this.bindings.keys()) this.release(id)
+    this.unwatchRevocations()
   }
 }

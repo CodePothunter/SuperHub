@@ -38,6 +38,11 @@ export const GROUP_LIMITS = {
 } as const
 export type GroupLimits = { [K in keyof typeof GROUP_LIMITS]: number }
 
+/** A removed work node can never report how its call ended. */
+export const REMOTE_DEVICE_REMOVED = '工作节点已移除，这一回合的结果无法确认'
+/** Restart reconciliation of a remote call: never handed to its node, or its device was removed. */
+export type RemoteLoss = 'absent' | 'revoked'
+
 export const OWNER_ID = 'owner'
 export const OWNER_NAME = '主人'
 /** 宿主自己写的事件行与唤醒的发起者。 */
@@ -892,7 +897,7 @@ export class GroupScheduler {
    *   （groups.js:1611-1635）；主人直接叫的批次不唤醒任何人。
    * `toolCalls` 给只在结束时报工具数的执行器用（多出的按非团队工具算）。
    */
-  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage, remoteFiles, deliveryIssues }: GroupRemoteDelivery & { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage'] } = {}): GroupEffect[] {
+  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage, remoteFiles, deliveryIssues, abandoned }: GroupRemoteDelivery & { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; abandoned?: boolean } = {}): GroupEffect[] {
     const call = this.running(callId)
     if (!call) {
       // A requested cancellation removes the call immediately, but its runner may settle later.
@@ -900,6 +905,12 @@ export class GroupScheduler {
       return []
     }
     const effects: GroupEffect[] = []
+    if (abandoned && call.location) {
+      if (toolCalls !== undefined && toolCalls > call.toolCalls) call.toolCalls = toolCalls
+      this.loseRemote(call, 'revoked', effects)
+      this.pump(effects)
+      return effects
+    }
     const member = this.member(call.memberId)!
     this.recordActivity(call)
     if (call.status === 'stopping') {
@@ -1078,12 +1089,14 @@ export class GroupScheduler {
    * 宿主重启后：`alive` 是仍在跑的回合（callId）。不在其中的回合作废并离开批次；批次因此落地且有结果的，
    * 唤醒派活者一次；排队的叫人照常开始（groups.js:1082-1114 `settleRoomBatches`）。
    */
-  restart(alive: Iterable<string>, settled: ReadonlySet<string> = new Set()): GroupEffect[] {
+  restart(alive: Iterable<string>, settled: ReadonlySet<string> = new Set(), lost: ReadonlyMap<string, RemoteLoss> = new Map()): GroupEffect[] {
     this.pruneStaleEngagements()
     const effects: GroupEffect[] = []
     const keep = new Set(alive)
     for (const call of [...this.state.calls]) {
       if (!RUNNING.includes(call.status)) continue
+      const loss = call.location && lost.get(call.id)
+      if (loss) { this.loseRemote(call, loss, effects); continue }
       if (call.status === 'stopping') {
         effects.push({ type: 'cancel', callId: call.id, memberId: call.memberId, ...dispatchOf(call) })
         continue
@@ -1106,6 +1119,27 @@ export class GroupScheduler {
     }
     this.pump(effects)
     return effects
+  }
+
+  /**
+   * The center knows no receipt will ever come: the call never reached the hub (settled like a local call cut off by
+   * a restart), or its device was removed (the result stays unknown, so say so). A pending stop counts as done.
+   */
+  private loseRemote(call: GroupCall, loss: RemoteLoss, effects: GroupEffect[]) {
+    const name = this.nameOf(call.memberId)
+    const stopping = call.status === 'stopping'
+    if (call.planKey) {
+      if (loss === 'absent') this.refusePlan(call.id)
+      else this.concludePlan(call.id, {tools: call.toolCalls}, undefined, REMOTE_DEVICE_REMOVED + '。')
+    }
+    if (!stopping) this.flush(call, effects)
+    if (loss === 'revoked') {
+      if (stopping) this.event('stopped', `${name}：${REMOTE_DEVICE_REMOVED}。`, effects)
+      else this.event('failed', `${name}：${REMOTE_DEVICE_REMOVED}。`, effects, call)
+    } else if (stopping) this.event('stopped', `${name} 的工作尚未送到工作节点，已停止。`, effects)
+    else if (!call.planKey) this.event('interrupted', `${name} 的工作因重启中断了；还需要的话可以让它接着做。`, effects, call)
+    if (stopping) this.removeCall(call)
+    else this.endCall(call, false, effects)
   }
 
   // -------------------------------------------------------------------------------------------

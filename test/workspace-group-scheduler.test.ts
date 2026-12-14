@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GroupLedger, type GroupLine, type GroupLineInput, type GroupSay } from '../src/dsh/workspace-group-ledger.ts'
 import {
-  CONTINUE_TEXT, GROUP_LIMITS, GroupScheduler, HOST_ID, OWNER_ID, isIdleRelayText, isPass, promisesWork, stripOwnName,
+  CONTINUE_TEXT, GROUP_LIMITS, REMOTE_DEVICE_REMOVED, GroupScheduler, HOST_ID, OWNER_ID, isIdleRelayText, isPass, promisesWork, stripOwnName,
   type GroupEffect, type GroupMember,
 } from '../src/dsh/workspace-group-scheduler.ts'
 
@@ -687,6 +687,47 @@ describe('workspace node dispatch', () => {
   const remote = {id: 'eng', name: '工程师', location, online: true}
   const members = [MEMBERS[0]!, remote]
 
+  it('settles a remote call the center never handed to its node on restart, then accepts new work', () => {
+    const {sched, ledger} = setup(members)
+    const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+    const restored = new GroupScheduler({members,say:ledger,state:sched.snapshot()})
+    const effects = restored.restart([], new Set(), new Map([[run.callId,'absent']]))
+    expect(events(effects)).toEqual(['interrupted'])
+    expect(effects.some(e => e.type === 'cancel')).toBe(false)
+    expect(ledger.lines.at(-1)?.text).toContain('因重启中断')
+    expect(restored.calls).toEqual([])
+    expect(restored.activity()[1]).toMatchObject({memberId:'eng',status:'idle'})
+    expect(startOf(restored.ownerSaid({text:'@工程师 再看一次'}).effects,'eng').location).toEqual(location)
+  })
+
+  it('a pending stop of a never-delivered remote call settles as stopped on restart', () => {
+    const {sched, ledger} = setup(members)
+    const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+    sched.stop('eng')
+    const restored = new GroupScheduler({members,say:ledger,state:sched.snapshot()})
+    const effects = restored.restart([], new Set(), new Map([[run.callId,'absent']]))
+    expect(events(effects)).toEqual(['stopped'])
+    expect(effects.some(e => e.type === 'cancel')).toBe(false)
+    expect(restored.calls).toEqual([])
+    expect(who(restored.ownerSaid({text:'@工程师 新任务'}).effects)).toEqual(['eng'])
+  })
+
+  it.each(['unknown','stopping'] as const)('a removed device settles its %s call with a note on restart or when the runner abandons it', state => {
+    for (const via of ['restart','runner'] as const) {
+      const {sched, ledger} = setup(members)
+      const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+      if (state === 'stopping') sched.stop('eng')
+      else sched.remoteState(run.callId,'unknown')
+      const restored = new GroupScheduler({members,say:ledger,state:sched.snapshot()})
+      const effects = via === 'restart' ? restored.restart([], new Set(), new Map([[run.callId,'revoked']]))
+        : (restored.restart([run.callId]), restored.finished(run.callId,{status:'failed',detail:REMOTE_DEVICE_REMOVED,abandoned:true}))
+      expect(events(effects)).toEqual([state === 'stopping' ? 'stopped' : 'failed'])
+      expect(ledger.lines.at(-1)?.text).toBe('工程师：' + REMOTE_DEVICE_REMOVED + '。')
+      expect(restored.calls).toEqual([])
+      expect(who(restored.ownerSaid({text:'@工程师 新任务'}).effects)).toEqual(['eng'])
+    }
+  })
+
   it('pins execution and identifies each delivery independently of the group-local call id', () => {
     const {sched, ledger} = setup(members)
     const first = startOf(sched.ownerSaid({text:'@工程师 看日志'}).effects, 'eng')
@@ -821,6 +862,25 @@ describe('工作节点工单与分工回执', () => {
     expect(restored.planBook().receipts[0]).toMatchObject({state:'settled',actual:{turns:1,calls:3,tools:2},actions:1,result:'1'})
     expect(ledger.lines).toHaveLength(1)
     expect(ledger.lines[0]).toMatchObject({workOrderId:'order',memberCompleted:true,planKey:event.key})
+  })
+
+  it.each(['absent','revoked'] as const)('重启时远程分析步骤 %s：回执作废或带说明结算，不留占用', loss => {
+    const {sched,event,ledger} = plan()
+    const start = startOf(sched.replayPlan(event).effects,'eng')
+    const restored = new GroupScheduler({members:[engineer],say:ledger,state:sched.snapshot()})
+    restored.restart([],new Set(),new Map([[start.callId,loss]]))
+    expect(restored.calls).toEqual([])
+    expect(restored.planReceipt(start.callId)).toBeUndefined()
+    const row = restored.planBook().receipts[0]!
+    if (loss === 'absent') {
+      expect(row.state).toBe('void')
+      expect(ledger.lines.some(line => line.kind === 'event')).toBe(false)
+    } else {
+      expect(row).toMatchObject({state:'settled',done:{error:REMOTE_DEVICE_REMOVED + '。'}})
+      expect(ledger.lines.at(-1)?.text).toBe('工程师：' + REMOTE_DEVICE_REMOVED + '。')
+    }
+    restored.finished(start.callId,{text:'迟到回执',planUsage:{tools:3}})
+    expect(ledger.lines.some(line => line.text === '迟到回执')).toBe(false)
   })
 
   it.each(['撤权','停止','停单'])('%s后重启仍然叫停，迟到发言无效，收到停止回执才结算', action => {
