@@ -251,7 +251,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
   const current = () => { if (disposed) workspaceError(409, '工作区运行环境已切换，请重新打开') }
   store.configureAgreementClock(timeZone,now)
   const followup = new WorkspaceFollowup(store, read, current, timeZone, now, order => {
-    const token = activeMember(order.workspaceId,order.staffId).token
+    // 只取可见范围的令牌，不是新派单：节点幕僚的群聊工单也要能出周报。
+    const token = activeMember(order.workspaceId,order.staffId,false).token
     return source.staffSources?.(store.traceBinding(store.session(order.workspaceId,order.sessionId)),order.id,token) ?? new Set<string>()
   },{follow,remind})
   const notices = new WorkspaceResultNotices(store, source, current, now, () => runAcceptances(),
@@ -2904,7 +2905,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     if (!message) return workspaceError(410, '这条原消息在当前会话或工单不可查看，请改选或取消引用后再发送')
     if (message.role === 'agent' && source.replyReadable) {
       const staffId = orderId && store.delegation(session.workspaceId,orderId).staffId
-      const staffToken = staffId ? activeMember(session.workspaceId,staffId).token : undefined
+      const staffToken = staffId ? activeMember(session.workspaceId,staffId,false).token : undefined
       if (!source.replyReadable(session,message,orderId,staffToken)) {
         return workspaceError(410, '当前收件人无法查看这条原消息，请改选或取消引用后再发送')
       }
