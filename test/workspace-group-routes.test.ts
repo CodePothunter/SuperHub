@@ -279,6 +279,27 @@ describe('工作节点专属幕僚', () => {
     expect(f.store().view(ws.id).orders).toHaveLength(1)
   })
 
+  it('节点幕僚负责的群聊工单可出周报，节点离线时也不误报只支持群聊工单', async () => {
+    const remote = new FakeRunner()
+    const device: WorkforceDevice = {deviceId:'laptop',name:'开发电脑',orders:true,online:true}
+    const f = fixture({remote,device:() => device})
+    const ws = await f.workspace(), session = await f.group(ws)
+    const staffId = f.staff().apply(ws.id,{requestId:f.id(),action:'create',name:'后端',brief:'查订单',location}).members.find(m => m.name === '后端')!.id
+    const assign = (key:string,title:string) => f.route().assign(key,title,undefined,ws.id,session.id,{title,promise:'排查报告'},staffId,'ask').delegation
+    const first = assign('weekly-a','核对订单列表'), second = assign('weekly-b','核对退款列表')
+    await vi.waitFor(() => expect(remote.count(staffId)).toBeGreaterThan(0))
+    const draft = (orderId:string) => f.call<{reports:{id:string}[]}>('/'+ws.id+'/delegations/'+orderId+'/followup',{requestId:f.id(),action:'draft'})
+    const online = await draft(first.id)
+    expect(online.status).toBe(200)
+    expect(online.data.reports).toHaveLength(1)
+    // 离线只挡新派单；周报按令牌核对可见来源，不检查接单能力。
+    device.online = false
+    expect(() => assign('weekly-c','再查一次')).toThrow('离线')
+    const offline = await draft(second.id)
+    expect(offline.status).toBe(200)
+    expect(offline.data.reports).toHaveLength(1)
+  })
+
   it('群里唯一一张工单不会自动接走普通对话，工单与计划均排除旧版节点幕僚', async () => {
     const remote = new FakeRunner()
     const f = fixture({remote, judge:'complete', device:() => ({deviceId:'laptop', name:'开发电脑', online:true})})
