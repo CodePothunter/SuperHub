@@ -261,7 +261,7 @@ export function groupRoster(input: {
     const duty = context?.duty ?? membership.duty
     const compatible = kind === 'dsh' || member.coding === true
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
-      ...member.location && {location:member.location, online:member.online ?? false, orders:compatible && member.orders === true,
+      ...member.location && {location:member.location, online:member.online ?? false, orders:compatible && member.orders === true, ...member.removed && {removed:true},
         ...member.coding && {coding:true}, ...compatible && member.files && {files:true}, ...member.deviceName && {deviceName:member.deviceName}},
       ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())

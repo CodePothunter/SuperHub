@@ -12,7 +12,7 @@ import { Transcript } from '../src/client/workspace-v2-talk.tsx'
 import { CreateSession, WorkOrderPage } from '../src/client/workspace-v2.tsx'
 import { byMember, PendingCommandApprovals } from '../src/client/workspace-execution.tsx'
 import {
-  busyMembers, GroupDeliveries, GroupStatus, insertMention, mentionKey, MentionMenu, mentionOptions, mentionQuery, offlineMentionHint, type MentionOption,
+  busyMembers, GroupDeliveries, GroupStatus, insertMention, MemberBadges, mentionKey, MentionMenu, mentionOptions, mentionQuery, offlineMentionHint, type MentionOption,
 } from '../src/client/workspace-group.tsx'
 import { isApprovalList, isSessionView, pendingApproval, type GroupState, type SessionLine } from '../src/client/workspace-v2-response.ts'
 import { WORKSPACE_V2_STYLE } from '../src/client/workspace-v2-style.ts'
@@ -134,8 +134,26 @@ describe('@ 菜单', () => {
     expect(offlineMentionHint(group,'`@研究员`\n> @研究员 查一下')).toBeUndefined()
     expect(offlineMentionHint([remote,{...engineer,location:remote.location,online:false}],'@所有人')).toContain('2 位成员')
     expect(offlineMentionHint(members,'@所有人')).toBeUndefined()
+    const removed = {...engineer,location:remote.location,online:false,removed:true}
+    expect(offlineMentionHint([removed,liaison],'@工程师 查一下')).toBe('工程师 所在的设备已从中心移除，需要在幕僚设置里重新选设备。你仍可在群里发言。')
+    expect(offlineMentionHint([remote,removed],'@所有人')).toBe('研究员 离线，暂时不能接新任务；工程师 所在的设备已从中心移除，需要在幕僚设置里重新选设备。你仍可在群里发言。')
     remote.online = true
     expect(offlineMentionHint(group,'@研究员 查一下')).toBeUndefined()
+  })
+
+  it('marks a coding member on a node without coding support as needing a node update, and a removed device as removed', () => {
+    const node = {...engineer, location:{deviceId:'n',directory:'/private'}, deviceName:'工作电脑', online:true, orders:false}
+    const html = renderToStaticMarkup(<MemberBadges member={node}/>)
+    expect(html).toContain('工作电脑 · 需更新节点插件')
+    expect(html).not.toContain('仅讨论')
+    expect(renderToStaticMarkup(<MemberBadges member={{...node, coding:true}}/>)).toContain('工作电脑 · 仅讨论')
+    expect(renderToStaticMarkup(<MemberBadges member={{...node, coding:true, orders:true}}/>)).not.toContain(' · ')
+    const removed = {...researcher, location:node.location, online:false, removed:true}
+    expect(renderToStaticMarkup(<MemberBadges member={removed}/>)).toContain('工作节点 · 设备已移除')
+    const valid = {...sessionView, group:{members:[removed], approvals:[]}}
+    const malformed = {...sessionView, group:{members:[{...removed, removed:'yes'}], approvals:[]}}
+    expect(isSessionView(valid, sessionPath)).toBe(true)
+    expect(isSessionView(malformed, sessionPath)).toBe(false)
   })
 
   it('shows each option with its avatar, marks and duty, and picks on press without taking the focus', () => {

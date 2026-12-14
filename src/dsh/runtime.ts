@@ -189,11 +189,12 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     // The plugin's home is private storage, never a project directory for coding tools.
     // Every new workspace conversation is a group on the group engine; older sessions keep their old path until migrated.
     const workspaceStore = new WorkspaceV2Store(root, brainScope, undefined, { internal: [chiefHome], rosterGroups: true })
+    const workforceDevices = () => {
+      const status = opts.workforce?.status()
+      return status?.devices ?? (status?.device ? [status.device] : [])
+    }
     const staffStore = new WorkspaceStaffStore(root,brainScope,() => brain.staff(),id=>workspaceStore.workspace(id),undefined,
-      id=>workspaceArchived(workspaceStore.workspace(id)), () => {
-        const status = opts.workforce?.status()
-        return status?.devices ?? status?.device
-      })
+      id=>workspaceArchived(workspaceStore.workspace(id)), workforceDevices)
     brain.assertStaffExecutor = (id,executor) => staffStore.assertNativeExecutor(id,executor)
     const learningProblem = (error: unknown) => ctx.logger.warn('经验处理待重试：%s', String(error))
     const liaisonModel = () => {
@@ -1445,6 +1446,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     const groupHost = new WorkspaceGroupHost({ root: realpathSync(root), scope: brainScope, store: workspaceStore, approvals: gate, logger: ctx.logger, experience, inputAttachments,
       memory: personalMemory, memoryInOrders, memoryZones,
       runners: { remote: workforceRunner, dsh: dshMembers, codex: codexMembers, 'claude-code': claudeMembers },
+      ...opts.workforce && { devices: workforceDevices },
       roster: workspaceId => groupRoster({ workspaceId, staff: staffStore.view(workspaceId).members, native: brain.staff(), defaults: modelDefaults(),
         context: id => staffStore.context(workspaceId, id), liaisonName: LIAISON_AUTHOR }) })
     releases.push(() => groupHost.dispose())

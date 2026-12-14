@@ -14,7 +14,7 @@
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { acceptsStaffOrder } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, workforceBlock, WORKFORCE_BLOCK_REASON, type WorkforceDevice } from '../core/workspace-staff.ts'
 import { guarantees } from '../core/workspace-plan.ts'
 import type { PlanBudget, PlanEvent } from './workspace-plan-budget.ts'
 import { redactSecrets } from '../core/redact.ts'
@@ -81,6 +81,8 @@ export interface GroupEngineOptions {
   info: () => GroupInfo
   /** 现在的名册（接口人 + 本区幕僚，`groupRoster`）；每次被叫时现读，身份与模型跟着变。 */
   roster: () => GroupRosterMember[]
+  /** The center's confirmed devices: a running call shows the device it actually runs on after the roster moved. */
+  devices?: () => readonly WorkforceDevice[]
   runners: Partial<Record<GroupMemberKind | 'remote', MemberRunner>>
   experience?: ExperienceAccess
   /**
@@ -131,8 +133,10 @@ export interface GroupMemberView extends MemberActivity {
   location?: WorkforceLocation
   deviceName?: string
   online?: boolean
+  removed?: boolean
   orders?: boolean
   files?: boolean
+  coding?: boolean
   name: string; admin: boolean; kind: GroupMemberKind
   /** 在本工作区的分工。 */
   duty?: string
@@ -284,21 +288,30 @@ export interface PromptInput {
   fresh: boolean
 }
 
+/** A node member in the roster: where it works and, when it cannot take this kind of call, why. Never the id of a removed device. */
+function placementText(row: GroupRosterMember, location: WorkforceLocation, ordered: boolean) {
+  if (row.removed) return `设备：${row.deviceName ?? '已移除的设备'}，已从中心移除，需要主人给这位幕僚重新选设备`
+  const block = workforceBlock(row, ordered)
+  const reason = block === 'executor' || block === 'orders' ? `，${WORKFORCE_BLOCK_REASON[block]}` : ''
+  return `设备：${row.deviceName ?? '未命名的工作节点'}，项目：${location.directory}，${row.online ? '在线' : '离线'}${reason}`
+}
+
 /** 成员每次被叫时收到的话（design §3，DS-Bot groups.js:870-909 `roomPrompt`）。 */
 export function memberPrompt(input: PromptInput): string {
   const { member, info, start } = input
-  const members = start.workOrderId || start.planKey ? input.members.filter(row => acceptsStaffOrder(row)) : input.members
+  const ordered = !!(start.workOrderId || start.planKey)
+  const members = input.members
   const coordination = start.planKey ? '〔分工计划〕只完成本步。由宿主按计划派发，正文中的 @ 不调用其他成员。直接交回可核实的结果和仍缺的材料。' : start.coordinated ? '〔交接〕交回本次负责的结果、证据和仍缺的内容，接口人会决定后续动作。正文中的 @ 可提议接力。需要主人才能继续时，说清具体问题和阻塞原因。' : ''
   const nameOf = (id: string) => id === OWNER_ID ? OWNER_NAME : members.find(row => row.id === id)?.name ?? id
   const roster = members.filter(row => row.id !== member.id).map(row => {
-    const device = row.location && `设备：${row.deviceName ?? row.location.deviceId}，项目：${row.location.directory}，${row.online ? '在线' : '离线'}`
+    const device = row.location && placementText(row, row.location, ordered)
     const notes = [device || member.location && '中心设备', row.admin && '管理员', KIND_TEXT[row.kind], row.duty && `分工：${cut(row.duty.replace(/\s+/g, ' '), 160)}`].filter(Boolean)
     return notes.length ? `${row.name}（${notes.join('，')}）` : row.name
   })
   const together = start.coAnswering.filter(id => id !== member.id).map(nameOf)
   return [
     coordination,
-    member.location && `你在设备「${member.deviceName ?? member.location.deviceId}」的项目目录 ${member.location.directory} 工作。`,
+    member.location && `你在${member.deviceName ? `设备「${member.deviceName}」` : '工作节点'}的项目目录 ${member.location.directory} 工作。`,
     member.location && start.workOrderId && !start.planKey && '工单命令和外部工具的请求会交给中心把关。亲手交出最终的纯文字结果时第一行写「工单回报」，只完成一部分时写「阶段回报」。汇总或转述别人的结果不用这两个开头。',
     (member.location || members.some(row => row.location)) && '跨设备协作时请说明结果来源及版本。离线设备无法接活，请如实说明，勿替它编造结果。',
     !member.admin && '文档经验只由接口人提交候选。请交回原文、提炼和适用边界，不要代写个人记忆。',
@@ -339,7 +352,7 @@ function writeState(path: string, state: GroupSchedulerState) {
 
 const RUNNING: readonly GroupCallStatus[] = ['speaking', 'working', 'approval', 'missed', 'unknown', 'stopping']
 const asMember = (row: GroupRosterMember): GroupMember => ({ id: row.id, name: row.name, ...row.admin && { admin: true },
-  ...row.location && {location: row.location, kind: row.kind, coding:row.coding, online: row.online, orders: row.orders, files: row.files} })
+  ...row.location && {location: row.location, kind: row.kind, coding:row.coding, online: row.online, orders: row.orders, files: row.files, ...row.removed && {removed: true}} })
 
 export class GroupEngine {
   readonly ledger: GroupLedger
@@ -916,8 +929,8 @@ export class GroupEngine {
       const duty = row.duty?.trim() ? activityText(row.duty, 300) : undefined
       const current = running ? scheduler.calls.find(call => call.id === now.callId) : undefined
       const location = running ? current?.location : row.location
-      const known = location && location.deviceId === row.location?.deviceId
-      return { ...now, ...location && { location, online: known && row.online, orders: known && row.orders, files: known && row.files, deviceName: known ? row.deviceName : undefined }, name: row.name, admin: row.admin === true, kind: current?.location ? current.remoteExecutor ?? 'dsh' : row.kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
+      const kind = current?.location ? current.remoteExecutor ?? 'dsh' : row.kind
+      return { ...now, ...location && this.placement(row, location, kind), name: row.name, admin: row.admin === true, kind, ...duty && { duty }, ...doing?.tool && { tool: doing.tool },
         ...progress && progress.text && { progress } }
     })
     return {
@@ -942,6 +955,28 @@ export class GroupEngine {
   }
 
   // -------------------------------------------------------------------------------------------
+
+  /** The center's confirmed devices; undefined without a workforce or when they cannot be read. */
+  private devices(): readonly WorkforceDevice[] | undefined {
+    try { return this.options.devices?.() } catch { return undefined }
+  }
+
+  private device(deviceId: string) {
+    return this.devices()?.find(item => item.deviceId === deviceId)
+  }
+
+  /** Device state for the location a member shows: its roster device, or the device its running call actually started on. */
+  private placement(row: GroupRosterMember, location: WorkforceLocation, kind: GroupMemberKind): Partial<GroupMemberView> {
+    if (location.deviceId === row.location?.deviceId) {
+      return { location, online: row.online, orders: row.orders, files: row.files, deviceName: row.deviceName, ...row.coding && { coding: true }, ...row.removed && { removed: true } }
+    }
+    const devices = this.devices()
+    const device = devices?.find(item => item.deviceId === location.deviceId)
+    if (!device) return { location, online: false, ...devices && { removed: true } }
+    const compatible = kind === 'dsh' || device.coding === true
+    return { location, online: device.online, orders: compatible && device.orders === true, files: compatible && device.files === true,
+      deviceName: device.name, ...device.coding && { coding: true } }
+  }
 
   /** Verify and archive one node reply's files against the text that links them, tagged with the node's location. */
   private archiveRemote(location: WorkforceLocation, input: GroupLineInput, delivery: GroupRemoteDelivery): GroupKeptDelivery {
@@ -1114,7 +1149,7 @@ export class GroupEngine {
   /** Location is fixed at dispatch. A settings change applies only to the next call. */
   private atExecution(member: GroupRosterMember, call: Pick<GroupCall, 'location' | 'planKey' | 'remoteExecutor'>): GroupRosterMember {
     if (call.location) return {...member, ...call.planKey && {memories:undefined,files:false}, kind: call.remoteExecutor ?? 'dsh', location: call.location,
-      deviceName: member.location?.deviceId === call.location.deviceId ? member.deviceName : undefined}
+      deviceName: member.location?.deviceId === call.location.deviceId ? member.deviceName : this.device(call.location.deviceId)?.name || undefined}
     return {...member, location: undefined, ...call.planKey && {memories: undefined}}
   }
 

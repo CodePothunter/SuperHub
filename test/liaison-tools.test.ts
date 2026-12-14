@@ -36,6 +36,7 @@ import { HEALTH, fakeModel, holdingFacts, liaison as liaisonReader, memoryDirect
 import { workspaceHistoryRoutes } from '../src/dsh/workspace-history.ts'
 import { mutationKey, WorkspaceV2Store } from '../src/dsh/workspace-v2-store.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
+import { WORKFORCE_BLOCK_REASON, type WorkforceDevice } from '../src/core/workspace-staff.ts'
 import { workspaceV2Routes } from '../src/dsh/workspace-v2.ts'
 import { WorkspaceGroupHost } from '../src/dsh/workspace-group-host.ts'
 import { groupRoster } from '../src/dsh/workspace-group-members.ts'
@@ -64,7 +65,7 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
   memoryRefsOf?: (id: string) => MemoryRef[] | undefined; memoryUsed?: (id: string) => boolean; memoryInOrders?: () => boolean
   memory?: PersonalMemoryService; memoryDirectory?: MemoryDirectory; memoryOwnerChanged?: (id: string, refs: readonly MemoryRef[]) => void; orderJudge?: CommandJudge
   liaisonConnectors?: LiaisonConnectors; bindConnector?: ScheduleAccess['bindConnector']
-  importReview?: Pick<Parameters<typeof registerTools>[1]['importer'], 'reviewConnector' | 'adoptConnector'> } = {}) {
+  importReview?: Pick<Parameters<typeof registerTools>[1]['importer'], 'reviewConnector' | 'adoptConnector'>; devices?: () => WorkforceDevice[] } = {}) {
   const groupTurns = new Map<string, GroupTurn>()
   const directory = mkdtempSync(join(tmpdir(), 'chief-liaison-tools-'))
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -132,7 +133,7 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
   const history = workspaceHistoryRoutes({scope,brain,rooms,roster,goals:{list:() => []}})
   cleanup.push(() => history.dispose())
   const workspaceStore = new WorkspaceV2Store(root, scope, undefined, { rosterGroups: options.groups === true })
-  const staffStore = new WorkspaceStaffStore(root,scope,()=>brain.staff(),id=>workspaceStore.workspace(id),undefined,id=>workspaceArchived(workspaceStore.workspace(id)))
+  const staffStore = new WorkspaceStaffStore(root,scope,()=>brain.staff(),id=>workspaceStore.workspace(id),undefined,id=>workspaceArchived(workspaceStore.workspace(id)),options.devices)
   const messages = new Map<string,V2Message[]>()
   const memberCalls: string[] = []
   const quiet = { run: async (call: { member: { id: string } }) => { memberCalls.push(call.member.id) }, continue: async () => {}, cancel: () => {}, reattach: async () => false, dispose: () => {} }
@@ -2080,6 +2081,25 @@ describe('讨论里的只读调查与派工', () => {
     expect(inTurnOwnerMessages('lead', events)).toEqual(['lead:5', 'lead:6:1'])
     expect(inTurnOwnerMessages('lead', [...events, { type: 'turn/end', seq: 7, time: 7, data: {} }])).toEqual([])
   })
+})
+
+it('list_staff 按原生卡的执行器和设备能力判断能否接工单，已移除的设备不写名字', async()=>{
+  const device: WorkforceDevice = {deviceId:'node',name:'工作电脑',online:true,orders:true,coding:true}
+  const devices = [device]
+  const f = host({devices:() => devices})
+  const {workspace} = f.workspaceStore.assign('codex-node','建立节点试点')
+  f.staffStore.apply(workspace.id,{action:'join',staffId:'engineer',duty:'效果评测',requestId:'join-engineer'})
+  f.staffStore.saveSettings(workspace.id,'engineer',mutationKey(['locate'],{requestId:'locate'}),{location:{deviceId:'node',directory:'/work'}},()=>{})
+  const list = async (id:string) => ((await f.call('chief_workspace',{action:'list_staff',name:workspace.name},
+    f.liaison(f.ownerTurn('看看' + workspace.name + '里有哪些幕僚',id)))) as {members:Record<string,unknown>[]}).members.find(row => row.id === 'engineer')
+  expect(await list('list-coding')).toMatchObject({executor:'codex',deviceName:'工作电脑',online:true,orders:true,groupChatOnly:false})
+  device.coding = false
+  const old = await list('list-old-node')
+  expect(old).toMatchObject({executor:'codex',online:true,orders:false,groupChatOnly:true,unavailable:WORKFORCE_BLOCK_REASON.executor})
+  devices.length = 0
+  const removed = await list('list-removed')
+  expect(removed).toMatchObject({removed:true,online:false,groupChatOnly:true,unavailable:WORKFORCE_BLOCK_REASON.removed})
+  expect(removed).not.toHaveProperty('deviceName')
 })
 
 it('接口人只从宿主确认的位置给点名的本区幕僚开单，并逐字保存主人明确纠正的做法', async()=>{
