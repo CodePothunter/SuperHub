@@ -14,9 +14,16 @@ execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1'
   '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert], {stdio:'pipe'})
 const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{WORKFORCE_FIXTURE_NODE:'1',NODE_EXTRA_CA_CERTS:cert}})
 let offline = false
+let rejectEvents = false
 const contextResponses = []
 const server = createServer({cert:readFileSync(cert), key:readFileSync(key)}, (req,res) => {
   if (offline) { res.writeHead(503); res.end(); return }
+  if (rejectEvents && req.url === '/chief/api/workforce/event') {
+    req.resume()
+    res.writeHead(400, {'content-type':'application/json'})
+    res.end(JSON.stringify({error:'temporary gateway error'}))
+    return
+  }
   const upstream = request(center.base + req.url, {method:req.method, headers:req.headers}, response => {
     if (req.url === '/chief/api/workforce/context') contextResponses.push(response.statusCode)
     res.writeHead(response.statusCode, response.headers)
@@ -44,6 +51,10 @@ try {
   const {deviceId} = await until(async () => (await manage()).pending,'等待接入')
   await manage({action:'confirm',deviceId})
   await until(async () => (await manage()).device?.online,'中心确认')
+  // A body-only client treats any 403 as revocation, including a poll with queued replies.
+  const legacy = await center.api('/workforce/poll',{deviceId,key:'legacy'},{login:'',raw:true})
+  assert.equal(legacy.status,426)
+  assert.equal((await legacy.json()).code,'workforce-upgrade')
   const paired = await manage()
   assert.ok(paired.details.pairedAt <= paired.details.lastSeenAt)
   assert.equal(paired.details.context,true)
@@ -104,12 +115,19 @@ try {
     return status.pendingEvents && !status.connected && status.retryAt && status
   },'离线回执及重试状态')
   assert.ok(waiting.lastSeenAt)
+  rejectEvents = true
   offline = false
+  await local({action:'retry'})
+  await until(async () => {
+    const {node:status} = await local()
+    return status.issue?.includes('400') && status.retryAt && status.pendingEvents === waiting.pendingEvents
+  },'网关返回临时 JSON 错误时保留完整回执')
+  rejectEvents = false
   await local({action:'retry'})
   await until(async () => JSON.stringify(await api(group)).includes('重连后的唯一回话'),'重连回传')
   await until(async () => (await manage()).device?.online,'恢复领任务')
   await until(async () => (await local()).node?.pendingEvents===0,'断线回执已补送')
-  console.log('PASS 邀请失效、中心别名与绑定、重启后离线、立即重试和回执补送')
+  console.log('PASS 旧协议提示升级、邀请失效、中心别名与绑定、重启后离线、网关临时拒绝与回执补送')
   await send('@后端工程师 核对第三次')
   await until(active,'第三次点名')
   await api(group+'/stop',{})
