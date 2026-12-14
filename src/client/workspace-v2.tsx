@@ -878,13 +878,19 @@ export function CreateWorkOrder({ view, inSession, staff, close, done }: {
   const [pickedId,setPickedId] = useState('')
   const [session,setSession] = useState('')
   const [planFirst,setPlanFirst] = useState(false)
-  const roster = useV2Read(pickingStaff || staff?.location ? staffPath(view.workspace.id) : undefined,isStaffView,5000)
+  // Only a roster with a node member is refreshed, for its online state; without one the roster is read once.
+  const [located,setLocated] = useState(!!staff?.location)
+  const roster = useV2Read(pickingStaff || staff?.location ? staffPath(view.workspace.id) : undefined,isStaffView,located ? 5000 : undefined)
+  const nodeRoster = !!staff?.location || (roster.data ? roster.data.members.some(m=>!!m.location) : located)
+  if (nodeRoster !== located) setLocated(nodeRoster)
   const target = inSession || session
   const rosterTarget = !target || view.sessions.some(s => s.id === target && s.engine === 'roster')
   const candidates = roster.data?.members.filter(member=>canTakeOrder(member) && (!member.location || rosterTarget)) ?? []
   const assigned = staff?.location ? candidates.find(m=>m.id === staff.id) : staff ?? candidates.find(m => m.id === pickedId)
   const unavailable = !!(pickedId || staff?.location) && !assigned || !!assigned?.location && !!roster.error
   const available = view.sessions.filter(s => !s.closed && (!assigned || s.executor === 'dsh') && (!assigned?.location || s.engine === 'roster'))
+  // A chosen conversation the picked member cannot join falls back to a new one instead of silently disabling the form.
+  if (session && !available.some(s=>s.id === session)) setSession('')
   const existing = available.find(s => s.id === inSession)
   const canPlan = !unavailable && !assigned && (!target || available.some(s => s.id === target && s.engine === 'roster'))
   const blocked = write.busy || unavailable || !!target && !available.some(s=>s.id === target) || planFirst && !canPlan
