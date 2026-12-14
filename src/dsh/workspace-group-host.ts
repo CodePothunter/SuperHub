@@ -25,7 +25,7 @@ import { snapshotDocumentMedia } from './workspace-document-media.ts'
 import { redactSecrets } from '../core/redact.ts'
 import { GROUP_LEDGER_FILE, readGroupLedger, type GroupLine } from './workspace-group-ledger.ts'
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
-import { GROUP_MEMBERS_FILE, groupCallKey, GroupMemberSessions, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberRunner, type MemberWords } from './workspace-group-members.ts'
+import { GROUP_MEMBERS_FILE, groupCallKey, GroupMemberSessions, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberReattach, type MemberReattachResult, type MemberRunner, type MemberWords } from './workspace-group-members.ts'
 import type { GroupEffect, GroupLimits } from './workspace-group-scheduler.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { scopedDirectory } from './workspace-v2-dialogue.ts'
@@ -439,15 +439,15 @@ export class GroupDirectoryLocks {
       },
       cancel(callId: string, group: GroupIdentity) {
         self.abandon(groupCallKey(group, callId))
-        inner.cancel(callId, group)
+        return inner.cancel(callId, group)
       },
       async reattach(call: MemberReattach, sink: MemberCallSink) {
         // Held before the runner catches up (it may report the end at once); given back when the call is gone.
         const callKey = groupCallKey(call.group, call.callId)
         self.resume(call.group, callKey)
-        let alive = false
+        let alive: MemberReattachResult = false
         try { alive = await inner.reattach(call, sinkFor(call.group, sink)) }
-        finally { if (!alive) self.leave(callKey) }
+        finally { if (alive !== true) self.leave(callKey) }
         return alive
       },
       ...inner.steer && { steer: (callId: string, words: MemberWords, group: GroupIdentity) => inner.steer!(callId, words, group) },

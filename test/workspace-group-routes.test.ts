@@ -65,7 +65,7 @@ class FakeRunner implements MemberRunner {
     return Promise.resolve()
   }
   continue() { return Promise.resolve() }
-  cancel(callId: string) { this.cancelled.push(callId) }
+  cancel(callId: string) { this.cancelled.push(callId); return true }
   async reattach(call: MemberReattach, sink: MemberCallSink) {
     this.reattached.push(call.callId)
     if (!this.alive.has(call.callId)) return false
@@ -4550,7 +4550,7 @@ describe('续上的成员回合也占着目录', () => {
     const sessions = new GroupMemberSessions(mkdtempSync(join(tmpdir(), 'chief-group-lock-')))
     const g: GroupContext = { scope: 's', workspaceId: 'w', groupId: 'g', workspaceName: 'w', title: 't', workDir: '/repo', sessions, commandsPath: '/dev/null' }
     const sink: MemberCallSink = { stepped() {}, tool() {}, touched() {}, approval() {}, finished() {} }
-    const ended = placed.wrap({ ...new FakeRunner(), run: async () => {}, continue: async () => {}, cancel() {}, dispose() {},
+    const ended = placed.wrap({ ...new FakeRunner(), run: async () => {}, continue: async () => {}, cancel() { return true }, dispose() {},
       reattach: async (_call, s) => { s.finished('c1', { text: 'done', status: 'completed', toolCalls: 1 }); return true } })
     await expect(ended.reattach({ callId: 'c1', group: g, member: { id: 'm', name: 'm', kind: 'dsh' }, identity: '' }, sink)).resolves.toBe(true)
     expect(locks.busy('dir:/repo')).toBe(false)

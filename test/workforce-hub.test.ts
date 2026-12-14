@@ -96,6 +96,28 @@ it('等待中的长轮询不占用其他请求，入队唤醒，撤销时重新�
   expect((await pair()).deviceId).not.toBe(auth.deviceId)
 })
 
+it('区分从未入队与已清空的投递，撤销后只在本进程通知订阅者', async () => {
+  const auth = await pair()
+  const other = vi.fn()
+  const removed: string[] = []
+  const off = hub.onRevoke(deviceId => removed.push(deviceId))
+  hub.onRevoke(other)()
+  expect(hub.known(auth.deviceId,command.executionId)).toBe(false)
+  hub.enqueue(auth.deviceId,command)
+  expect(hub.known(auth.deviceId,command.executionId)).toBe(true)
+  expect(hub.known('elsewhere',command.executionId)).toBe(false)
+  hub.revoke(auth.deviceId)
+  expect(removed).toEqual([auth.deviceId])
+  expect(other).not.toHaveBeenCalled()
+  expect(hub.current(auth.deviceId,command.executionId)).toBeUndefined()
+  expect(hub.known(auth.deviceId,command.executionId)).toBe(true)
+  off()
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  expect(hub.known(auth.deviceId,command.executionId)).toBe(true)
+  expect(hub.status().device).toBeUndefined()
+})
+
 it('投递重试保留原编号与内容，插话不能越过首次派活，重启只重放未记账的事件', async () => {
   const auth = await pair()
   const {deviceId} = auth

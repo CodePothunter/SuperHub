@@ -69,6 +69,13 @@ export class WorkforceHub {
   private readonly polls = new Map<string, Poll>()
   private gate?: Pick<WorkforceGate, 'check'>
   private readonly checks = new Map<AbortController, string>()
+  private readonly revocations = new Set<(deviceId: string) => void>()
+
+  /** In-process only: the owner removed a device. Nothing is written to the event journal. */
+  onRevoke(listener: (deviceId: string) => void) {
+    this.revocations.add(listener)
+    return () => { this.revocations.delete(listener) }
+  }
 
   bindContext(executionId: string, deliveryId: string, read: ContextReader) {
     const binding = {deliveryId, read}
@@ -273,6 +280,14 @@ export class WorkforceHub {
     this.polls.delete(deviceId)
     this.cancelChecks(deviceId)
     this.wake(deviceId)
+    for (const listener of [...this.revocations]) {
+      try { listener(deviceId) } catch { this.warn?.('移除工作节点后未能结算其进行中的回合') }
+    }
+  }
+
+  /** Whether any delivery of this execution was ever queued for the device, including cleared ones. */
+  known(deviceId: string, executionId: string) {
+    return !!this.db?.prepare('SELECT 1 FROM deliveries WHERE device=? AND execution=? LIMIT 1').get(deviceId, executionId)
   }
 
   current(deviceId: string, executionId: string): WorkforceCommand | undefined {

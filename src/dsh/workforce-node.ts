@@ -78,6 +78,8 @@ export class WorkforceNode {
   private sending = false
   private readonly starting = new Map<string, Promise<void>>()
   private readonly calls = new Map<Active, MemberCall>()
+  /** Settles a launched row through the same one-shot gate as its runner's own result. */
+  private readonly ends = new Map<Active, (kind: 'finished' | 'retired') => void>()
 
   constructor(private readonly ctx: HostContext, private readonly home: string,
     private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig}) {
@@ -344,7 +346,7 @@ export class WorkforceNode {
     if (row && (cmd.sessionKey !== row.command.sessionKey || cmd.directory !== row.command.directory)) return this.emit(s, cmd, 'rejected')
     if (kind === 'stop') {
       if (!row) {
-        s.stopped.push(executionId)
+        if (!s.stopped.includes(executionId)) s.stopped.push(executionId)
         return this.emit(s, cmd, 'stopped')
       }
       return this.stopOne(s, row, deliveryId)
@@ -416,8 +418,11 @@ export class WorkforceNode {
       for (const path of row.protectedPaths ?? []) value = value.replaceAll(path, '〔节点只读附件〕')
       return value
     }
-    const finish = (kind: 'finished' | 'rejected', extra?: Payload) => {
+    // 'retired': nothing runs here any more (not reattached, or the runner has no record of it).
+    // Only a requested stop is acknowledged; otherwise the row leaves a tombstone so the execution cannot resume.
+    const finish = (kind: 'finished' | 'rejected' | 'retired', extra?: Payload) => {
       if (!this.calls.delete(row)) return
+      if (this.ends.get(row) === finish) this.ends.delete(row)
       const waiting = sessions.live(deliveryId)?.inputSteers ?? []
       for (const id of row.steers ?? []) {
         // CLI acknowledgements are recorded as soon as observed. A crash can lose a reply after accepting input.
@@ -425,9 +430,13 @@ export class WorkforceNode {
       }
       s.active = s.active.filter(item => item !== row)
       if (row.stopping) this.emit(s, {executionId, deliveryId: row.stopping}, 'stopped')
-      else this.emit(s, cmd, kind, extra)
+      else if (kind === 'retired') {
+        if (!s.stopped.includes(executionId)) s.stopped.push(executionId)
+        this.save()
+      } else this.emit(s, cmd, kind, extra)
       sessions.clearLive(deliveryId)
     }
+    this.ends.set(row, finish)
     let last = 0
     const sink: MemberCallSink = {
       recoveredSteer: (_, id, outcome) => this.settleSteer(s, row, id, outcome),
@@ -466,7 +475,12 @@ export class WorkforceNode {
             // The request is recorded before prompt() and its receipt before the binding is removed.
             else if (!waiting.some(item => item.id === id)) this.settleSteer(s, row, id, 'rejected')
           }
-          if (!attached) return this.emit(s, cmd, 'unknown')
+          if (!this.calls.has(row)) {
+            // Stopped and retired while reattaching: never leave a recovered turn running unobserved.
+            if (attached) this.runnerFor(row)?.cancel(call.callId, call.group)
+            return
+          }
+          if (!attached) return this.unreachable(s, row, finish)
         } else {
           if (!isAbsolute(workDir) || !statSync(workDir, {throwIfNoEntry: false})?.isDirectory()) return finish('rejected', {text: '节点项目目录不可用'})
           if (cmd.order !== undefined) {
@@ -482,11 +496,17 @@ export class WorkforceNode {
           }
           Object.assign(call, this.prepare(row, inputs))
           await this.runnerFor(row)!.run(call, sink)
+          if (!this.calls.has(row) && row.stopping) this.runnerFor(row)?.cancel(call.callId, call.group)
         }
         if (this.calls.has(row) && !row.stopping) this.emit(s, cmd, 'accepted')
       } catch (error) {
         if (recovering || error instanceof NativeDeliveryUnknown || error instanceof CodingDeliveryUnknown) {
+          // Already settled (a stop found nothing to cancel). Never follow a terminal event with 'unknown'.
+          if (!this.calls.has(row)) return
           for (const id of row.steers ?? []) this.settleSteer(s, row, id, 'unknown')
+          // A failed reattachment or a CLI that exited unacknowledged leaves no local call. A pending
+          // native delivery still has its runner record, which a later stop cancels.
+          if (recovering || error instanceof CodingDeliveryUnknown) return this.unreachable(s, row, finish)
           this.emit(s, cmd, 'unknown')
         } else finish('rejected', {text: error instanceof MemberInputError ? '节点未能投递本次附件' :
           cmd.executor ? '节点未能启动 ' + (cmd.executor === 'codex' ? 'Codex' : 'Claude Code') + '，请检查节点本机安装、登录和命令把关配置' : '节点未能启动 DSH 回合'})
@@ -499,9 +519,18 @@ export class WorkforceNode {
     }
   }
 
+  /** The outcome may be unknown, but nothing runs here any more. A requested stop is acknowledged at once. */
+  private unreachable(s: NodeState, row: Active, finish: (kind: 'finished' | 'retired') => void) {
+    if (!row.stopping) this.emit(s, row.command, 'unknown')
+    finish('retired')
+  }
+
   private cancel(row: Active) {
     const call = this.calls.get(row)
-    if (call) this.runnerFor(row)?.cancel(call.callId, call.group)
+    // Not launched yet: open() cancels it right after reattaching.
+    if (!call) return
+    // The runner has no record of it (never registered or already gone): nothing is left to stop.
+    if (this.runnerFor(row)?.cancel(call.callId, call.group) === false) this.ends.get(row)?.('retired')
   }
 
   private async stopOne(s: NodeState, row: Active, stopId: string) {
@@ -538,6 +567,7 @@ export class WorkforceNode {
     this.startGate = undefined
     this.coding = undefined
     this.calls.clear()
+    this.ends.clear()
     this.starting.clear()
   }
 }
