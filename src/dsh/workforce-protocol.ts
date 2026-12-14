@@ -70,7 +70,8 @@ export interface WorkforceEvent {
   executionId: string
   deliveryId: string
   eventId: string
-  kind: 'accepted' | 'rejected' | 'stepped' | 'tool' | 'touched' | 'finished' | 'stopped' | 'unknown'
+  /** `received`: the node recorded this run, continuation or steer. Delivery only; never progress or admission. */
+  kind: 'received' | 'accepted' | 'rejected' | 'stepped' | 'tool' | 'touched' | 'finished' | 'stopped' | 'unknown'
   text?: string
   status?: 'completed' | 'failed' | 'cancelled'
   planUsage?: {tools: number; calls?: number; actions?: number}

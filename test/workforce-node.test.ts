@@ -7,6 +7,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { Agent, Tools, HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { cliHost } from './coding-cli-fake.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
+import { CodingMemberRunner } from '../src/dsh/workspace-group-coding-member.ts'
+import { MemberInputError } from '../src/dsh/workspace-group-members.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceInput } from '../src/dsh/workforce-protocol.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -17,7 +19,7 @@ afterEach(async () => {
 })
 const invitation = (url = 'https://example.test') => Buffer.from(JSON.stringify({url, code: 'single-use'})).toString('base64url')
 
-function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>) {
+function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steerWaitMs?: number) {
   const home = mkdtempSync(join(tmpdir(), 'workforce-node-'))
   const services = new Map<string, unknown>()
   const prompts: {mode: string; sessionId: string; requestId: string; content: NativePromptPart[]}[] = []
@@ -117,11 +119,12 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>) {
     events.push(body.event)
     return Response.json({ok: true})
   })
-  let node = new WorkforceNode(ctx, home, {pluginRoot:home})
+  const nodeOptions = {pluginRoot:home, ...steerWaitMs !== undefined && {steerWaitMs}}
+  let node = new WorkforceNode(ctx, home, nodeOptions)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
   return {context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
-    async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, {pluginRoot:home}); node.start() },
+    async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, nodeOptions); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
       expect(events.some(e => e.kind === kind && e.deliveryId === deliveryId)).toBe(true), {timeout: 3500}),
   }
@@ -333,7 +336,7 @@ it('matches the complete delivery ID on a long steer and rejects misaddressed an
   await f.seen(id + '2', 'accepted')
   expect(new Set(f.prompts.map(p => p.requestId)).size).toBe(3)
   expect(f.prompts.every(p => p.requestId.length < 120)).toBe(true)
-  expect(f.events.filter(e => e.deliveryId === id + '1')).toHaveLength(1)
+  expect(f.events.filter(e => e.deliveryId === id + '1' && e.kind !== 'received')).toHaveLength(1)
 })
 
 it('can stop during a slow native prompt acknowledgement and cannot restart after revocation', async () => {
@@ -636,8 +639,8 @@ it('旧中心和计划回合不开放背景工具', async () => {
   expect(f.contexts).toHaveLength(0)
 })
 
-function codingFixture() {
-  const f = fixture()
+function codingFixture(steerWaitMs?: number) {
+  const f = fixture(undefined, undefined, steerWaitMs)
   mkdirSync(join(f.home,'lib'))
   writeFileSync(join(f.home,'lib','coding-gate-hook.js'),'')
   for (const name of ['codex','claude']) writeFileSync(join(f.home,name),'',{mode:0o700})
@@ -828,8 +831,29 @@ it.each([true,false])('keeps the Claude steer receipt on process failure (replay
   await f.seen('start','accepted')
   f.send({...f.command('steer','more'),executor,text:'追加要求'})
   await f.seen('start','finished')
-  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual([replay ? 'accepted' : 'unknown'])
+  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual(['received', replay ? 'accepted' : 'unknown'])
   expect(f.events.at(-1)?.status).toBe('failed')
+})
+
+it('keeps an unconfirmed Claude steer unknown after a successful turn, since the CLI may have read it', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec, _prompt, {say,nextSteer}) => {
+    say({type:'system',subtype:'init',session_id:'claude-1'})
+    say({type:'assistant',session_id:'claude-1',message:{content:[{type:'text',text:'正在看'}]}})
+    await nextSteer()
+    say({type:'result',subtype:'success',session_id:'claude-1',num_turns:1,result:'看完了'})
+    return 0
+  }, {replay:false})
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const executor = 'claude-code' as const
+  f.send({...f.command('run','start'),executor})
+  await f.seen('start','accepted')
+  f.send({...f.command('steer','more'),executor,text:'追加要求'})
+  await f.seen('start','finished')
+  expect(h.calls[0]?.steers).toEqual(['追加要求'])
+  expect(f.events.at(-1)?.status).toBe('completed')
+  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual(['received','unknown'])
 })
 
 it.each([true,false])('distinguishes Codex steer refusal from a lost RPC response (lost=%s)', async lost => {
@@ -846,7 +870,7 @@ it.each([true,false])('distinguishes Codex steer refusal from a lost RPC respons
   f.send({...f.command('steer','more'),executor,text:'追加要求'})
   await f.seen('more',lost ? 'unknown' : 'rejected')
   if (lost) await f.seen('start','finished')
-  expect(f.events.filter(event => event.deliveryId === 'more')).toHaveLength(1)
+  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual(['received', lost ? 'unknown' : 'rejected'])
 })
 
 it('does not resubmit a resumed Codex turn when turn/start has no acknowledgment', async () => {
@@ -867,5 +891,131 @@ it('does not resubmit a resumed Codex turn when turn/start has no acknowledgment
   await f.seen('next','unknown')
   expect(broken.calls).toHaveLength(1)
   expect(broken.calls[0]?.resume).toBe('thread-1')
-  expect(f.events.filter(event => event.deliveryId === 'next').map(event => event.kind)).toEqual(['unknown'])
+  expect(f.events.filter(event => event.deliveryId === 'next').map(event => event.kind)).toEqual(['received','unknown'])
+})
+
+/** A coding turn that ends when told to, with the runner's steer call under the test's control. */
+function lingeringSteer(steerWaitMs?: number) {
+  const f = codingFixture(steerWaitMs)
+  const release = Promise.withResolvers<void>()
+  const h = cliHost(async (_spec,_prompt,{say}) => {
+    await release.promise
+    say({type:'item.completed',item:{id:'m',type:'agent_message',text:'核查完毕'}})
+    say({type:'turn.completed'})
+    return 0
+  })
+  f.services.set('subprocess',h.subprocess)
+  const called = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<'steered' | 'rejected'>()
+  const spy = vi.spyOn(CodingMemberRunner.prototype,'steer').mockImplementation(() => { called.resolve(); return answer.promise })
+  cleanups.push(async () => { spy.mockRestore() })
+  const kinds = (deliveryId: string) => f.events.filter(event => event.deliveryId === deliveryId).map(event => event.kind)
+  const start = async () => {
+    await f.node.join(invitation(),'设备')
+    f.send({...f.command('run','start'),executor:'codex'})
+    await f.seen('start','accepted')
+    f.send({...f.command('steer','more'),executor:'codex',text:'追加要求'})
+    await called.promise
+    await f.seen('more','received')
+  }
+  return {...f, h, release, answer, kinds, start, f}
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+
+it.each(['steered','rejected'] as const)('a normal coding turn end waits for an in-flight steer to return (%s)', async outcome => {
+  const t = lingeringSteer()
+  await t.start()
+  t.release.resolve()
+  await t.seen('start','finished')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received'])
+  expect(t.node.status()?.active).toBe(0)
+  t.answer.resolve(outcome)
+  const kind = outcome === 'steered' ? 'accepted' : 'rejected'
+  await t.seen('more',kind)
+  await settle()
+  expect(t.kinds('more')).toEqual(['received',kind])
+  // The center releases the held end once this real outcome arrives.
+  const order = t.events.map(event => event.deliveryId + ':' + event.kind)
+  expect(order.indexOf('start:finished')).toBeLessThan(order.indexOf('more:' + kind))
+})
+
+it('bounds the wait for an in-flight steer after the turn end and ignores its late answer', async () => {
+  const t = lingeringSteer(100)
+  await t.start()
+  t.release.resolve()
+  await t.seen('start','finished')
+  await t.seen('more','unknown')
+  t.answer.resolve('steered')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received','unknown'])
+})
+
+it('reports an in-flight steer left at a turn end as unknown after the node restarts, once', async () => {
+  const t = lingeringSteer()
+  await t.start()
+  t.release.resolve()
+  await t.seen('start','finished')
+  await settle()
+  await t.restart()
+  await t.seen('more','unknown')
+  t.answer.resolve('steered')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received','unknown'])
+  await t.restart()
+  await settle()
+  expect(t.kinds('more')).toEqual(['received','unknown'])
+})
+
+it('a stop settles an in-flight steer at once and its late answer adds nothing', async () => {
+  const t = lingeringSteer()
+  await t.start()
+  t.send({...t.command('stop','stop'),executor:'codex'})
+  await t.seen('stop','stopped')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received','unknown'])
+  t.answer.resolve('steered')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received','unknown'])
+  expect(t.events.filter(event => event.kind === 'stopped')).toHaveLength(1)
+  expect(t.events.some(event => event.kind === 'finished')).toBe(false)
+})
+
+it.each([
+  ['a failed call', () => Error('lost'), 'unknown'],
+  ['refused input', () => new MemberInputError('附件无效'), 'rejected'],
+] as const)('reports a steer whose runner call throws (%s) exactly once', async (_label, failure, kind) => {
+  const t = lingeringSteer()
+  await t.start()
+  t.answer.reject(failure())
+  await t.seen('more',kind)
+  t.release.resolve()
+  await t.seen('start','finished')
+  await settle()
+  expect(t.kinds('more')).toEqual(['received',kind])
+})
+
+it('confirms each recorded run, continuation and steer once, but not stops or deliveries refused at once', async () => {
+  const f = fixture()
+  await f.node.join(invitation(),'设备')
+  const run = f.command('run','start')
+  f.send(run,run)
+  await f.seen('start','accepted')
+  f.send(f.command('steer','more'),{...f.command('steer','wrong'),sessionKey:'other'})
+  await f.seen('more','received')
+  await f.seen('wrong','rejected')
+  f.emit('assistant/message', {message: {content: '已完成'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('start','finished')
+  f.send(f.command('continue','next'))
+  await f.seen('next','received')
+  f.send(f.command('stop','stop','idle'))
+  await f.seen('stop','stopped')
+  const kinds = (deliveryId: string) => f.events.filter(event => event.deliveryId === deliveryId).map(event => event.kind)
+  expect(kinds('start')[0]).toBe('received')
+  expect(kinds('start').filter(kind => kind === 'received')).toHaveLength(1)
+  expect(kinds('wrong')).toEqual(['rejected'])
+  expect(kinds('stop')).toEqual(['stopped'])
+  expect(kinds('next')[0]).toBe('received')
 })
