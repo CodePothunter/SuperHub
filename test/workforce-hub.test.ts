@@ -801,3 +801,49 @@ it('带时间字段的旧单槽迁移保留待确认申请，确认后允许第�
   const second = await pairAnother()
   expect(hub.status().devices?.map(device => device.deviceId)).toEqual([deviceId,second.deviceId])
 })
+
+it('只有设备不存在、密钥不符、配对被拒或撤销时才附带凭据失效标识', async () => {
+  const credential = {error:expect.any(String), code:'workforce-credential'}
+  const stale = invite()
+  expect(await post('join', {...stale,code:randomBytes(32).toString('base64url')}, 403)).not.toHaveProperty('code')
+  const request = await post('join', stale)
+  const pending = {deviceId:request.deviceId,key}
+  // 待确认不是被拒：节点不能因此清掉本机状态。
+  for (const action of ['event','check','context']) expect(await post(action, {...pending,event:reply}, 403)).not.toHaveProperty('code')
+  expect(await post('poll', pending)).toEqual({confirmed:false,commands:[]})
+  hub.confirm(request.deviceId)
+  const wrong = randomBytes(32).toString('base64url')
+  for (const action of ['poll','event','check','context']) {
+    expect(await post(action, {...pending,key:wrong}, 403)).toEqual(credential)
+    expect(await post(action, {deviceId:'missing',key}, 403)).toEqual(credential)
+    expect(await post(action, {deviceId:request.deviceId,key:'short'}, 403)).not.toHaveProperty('code')
+    const get = await fetch(base + action, {headers:{'x-chief-request':'1'}})
+    expect(get.status).toBe(403)
+    expect(await get.json()).not.toHaveProperty('code')
+  }
+  const waiting = post('poll', pending, 403)
+  await new Promise(resolve => server.once('request', resolve))
+  hub.revoke(request.deviceId)
+  expect(await waiting).toEqual(credential)
+  expect(await post('event', {...pending,event:reply}, 403)).toEqual(credential)
+  const rejected = await post('join', invite())
+  hub.reject(rejected.deviceId)
+  expect(await post('poll', {deviceId:rejected.deviceId,key}, 403)).toEqual(credential)
+})
+
+it('关闭中或尚无设备库的中心不对节点宣告凭据失效', async () => {
+  // 未建库：中心无从判断这把密钥，节点不能因此清掉本机状态。
+  expect(await post('poll', {deviceId:'device',key}, 403)).not.toHaveProperty('code')
+  const auth = await pair()
+  hub.enqueue(auth.deviceId,{...command, order:{id:'O9',memberId:'alice',permission:'ask'}})
+  const started = Promise.withResolvers<void>()
+  hub.attachGate({async check(_device, _input, signal) {
+    started.resolve()
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    return {decision:'allow',reason:'关闭'}
+  }})
+  const response = post('check',{...auth,check:{executionId:command.executionId,deliveryId:command.deliveryId,requestId:'closing'}},503)
+  await started.promise
+  hub.dispose()
+  expect(await response).not.toHaveProperty('code')
+})

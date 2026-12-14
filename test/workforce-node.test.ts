@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { connect } from 'node:net'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -85,7 +85,11 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
   const transport = {polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false, coding:false,
     context: async () => Response.json({messages:[]}),
-    check: async () => Response.json({decision: 'allow', reason: '已核验'})}
+    check: async () => Response.json({decision: 'allow', reason: '已核验'}),
+    /** Answers every non-join request, e.g. a reverse proxy in front of the center. */
+    refuse: undefined as (() => Response) | undefined,
+    /** Answers one reported event instead of the center accepting it. */
+    event: undefined as ((event: WorkforceEvent) => Response | undefined) | undefined}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     keys.add(body.key)
@@ -94,7 +98,8 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
       if (transport.joinOffline) throw Error('sensitive network error')
       return Response.json({deviceId: 'device'})
     }
-    if (transport.revoked) return Response.json({}, {status: 403})
+    if (transport.revoked) return Response.json({error: '工作节点凭据无效', code: 'workforce-credential'}, {status: 403})
+    if (transport.refuse) return transport.refuse()
     if (url.endsWith('/poll')) {
       transport.polls++
       if (transport.pollOffline) throw Error('sensitive network error')
@@ -116,13 +121,15 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
       return transport.check()
     }
     if (transport.offline) throw Error('offline')
+    const answer = transport.event?.(body.event)
+    if (answer) return answer
     events.push(body.event)
     return Response.json({ok: true})
   })
   const nodeOptions = {pluginRoot:home, ...steerWaitMs !== undefined && {steerWaitMs}}
   let node = new WorkforceNode(ctx, home, nodeOptions)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
-  return {context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
+  return {warn: ctx.logger.warn as ReturnType<typeof vi.fn>, context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, nodeOptions); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
@@ -138,13 +145,15 @@ it('shows only the center host and wakes the existing join attempt without regen
   await f.node.join(invitation('https://hub.example.test:444/private/route'), '测试电脑')
   await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeGreaterThanOrEqual(before + 2000))
   expect(f.node.status()).toEqual({name:'测试电脑', centerHost:'hub.example.test:444', pendingEvents:0,
-    active:0, confirmed:false, connected:false, retryAt:expect.any(Number)})
+    active:0, confirmed:false, connected:false, retryAt:expect.any(Number), issue:'暂时无法连接中心，请检查网络和中心服务'})
+  expect(JSON.stringify(f.node.status())).not.toContain('sensitive')
   f.transport.joinOffline = false
   f.node.retry()
   f.node.retry()
   f.send(f.command('run','pending'))
   await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
   expect(f.node.status()?.confirmed).toBe(false)
+  expect(f.node.status()?.issue).toBeUndefined()
   expect(f.node.status()?.lastSeenAt).toBeGreaterThanOrEqual(before)
   expect(f.node.status()?.retryAt).toBeUndefined()
   expect(f.prompts).toHaveLength(0)
@@ -1038,4 +1047,185 @@ it('confirms each recorded run, continuation and steer once, but not stops or de
   expect(kinds('wrong')).toEqual(['rejected'])
   expect(kinds('stop')).toEqual(['stopped'])
   expect(kinds('next')[0]).toBe('received')
+})
+
+it('treats a 403 without the credential code, also a proxy page, as temporary and keeps the node state', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  const file = join(f.home, 'workforce-node.json')
+  for (const refuse of [
+    () => Response.json({error: '缺少请求标记'}, {status: 403}),
+    () => new Response('<html>Forbidden</html>', {status: 403, headers: {'content-type': 'text/html'}}),
+  ]) {
+    f.transport.refuse = refuse
+    f.send()
+    await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+    expect(f.node.status()).toMatchObject({connected: false, active: 1, issue: expect.stringContaining('反向代理')})
+    expect(JSON.parse(readFileSync(file, 'utf8')).key).toBe([...f.keys][0])
+    f.transport.refuse = undefined
+    f.node.retry()
+    f.send()
+    await vi.waitFor(() => expect(f.node.status()?.connected).toBe(true))
+    expect(f.node.status()?.issue).toBeUndefined()
+  }
+  // A refused event is retried in order, then the turn's reply still arrives.
+  f.transport.refuse = () => new Response('maintenance', {status: 403})
+  f.emit('assistant/message', {message: {content: '已完成'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await vi.waitFor(() => expect(f.node.status()?.issue).toContain('反向代理'))
+  expect(f.node.status()?.pendingEvents).toBeGreaterThan(0)
+  f.transport.refuse = undefined
+  f.node.retry()
+  await f.seen('run', 'finished')
+  await vi.waitFor(() => expect(f.node.status()).toMatchObject({pendingEvents: 0, active: 0}))
+  expect(f.keys.size).toBe(1)
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('only the credential code disconnects and deletes the node state', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  f.transport.revoked = true
+  f.send()
+  await vi.waitFor(() => expect(f.node.status()).toBeUndefined())
+  expect(existsSync(join(f.home, 'workforce-node.json'))).toBe(false)
+  expect(f.cancel).toHaveBeenCalled()
+})
+
+it('drops an event the center refuses for good and keeps sending the rest in order', async () => {
+  const f = fixture()
+  let transient = 0
+  f.transport.event = event => {
+    if (event.deliveryId === 'run' && event.kind === 'received') return Response.json({error: '事件与节点投递不符'}, {status: 409})
+    // A gateway's 400 page is not the center's verdict: retry it.
+    if (event.kind === 'accepted' && transient++ === 0) return new Response('<html>Bad Request</html>', {status: 400})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  f.node.retry()
+  await f.seen('run', 'accepted')
+  expect(f.events.filter(event => event.deliveryId === 'run').map(event => event.kind)).not.toContain('received')
+  expect(transient).toBe(2)
+  expect(f.warn).toHaveBeenCalledWith(expect.stringContaining('中心拒收'))
+  f.emit('assistant/message', {message: {content: '已完成'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('run', 'finished')
+  await vi.waitFor(() => expect(f.node.status()?.pendingEvents).toBe(0))
+})
+
+it('resends a final reply without its files once the center refuses their size', async () => {
+  const f = fixture()
+  f.transport.files = true
+  const refused: WorkforceEvent[] = []
+  f.transport.event = event => {
+    if (event.kind !== 'finished' || !event.files) return
+    refused.push(event)
+    return new Response('<html>413 Request Entity Too Large</html>', {status: 413})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  writeFileSync(join(f.home, 'result.md'), '报告')
+  f.emit('assistant/message', {message: {content: '[结果](result.md)'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('run', 'finished')
+  expect(refused).toHaveLength(1)
+  const final = f.events.find(event => event.kind === 'finished')!
+  expect(final).toMatchObject({text: '[结果](result.md)', status: 'completed'})
+  expect(final.files).toBeUndefined()
+  expect(final.deliveryIssues).toEqual([expect.stringContaining('超出中心接收上限')])
+  expect(final.eventId).not.toBe(refused[0]!.eventId)
+  await vi.waitFor(() => expect(f.node.status()?.pendingEvents).toBe(0))
+})
+
+it('keeps the recent receipt lists bounded without losing active, lingering or unsent work', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  await f.node.dispose()
+  const file = join(f.home, 'workforce-node.json')
+  const state = JSON.parse(readFileSync(file, 'utf8'))
+  const filler = (prefix: string) => Array.from({length: 1500}, (_, i) => prefix + i)
+  state.received = ['out-d', 'linger-d', ...state.received, ...filler('r-')]
+  state.stopped = ['out-e', 'linger-e', 'exec', ...filler('s-')]
+  state.outbox.push({eventId: 'unsent', executionId: 'out-e', deliveryId: 'out-d', kind: 'stopped'})
+  state.lingering = [{executionId: 'linger-e', deliveryId: 'linger-d'}]
+  writeFileSync(file, JSON.stringify(state))
+  f.transport.offline = true
+  await f.restart()
+  const saved = () => JSON.parse(readFileSync(file, 'utf8')) as {received: string[]; stopped: string[]; active: unknown[]}
+  await vi.waitFor(() => expect(saved().received.length).toBeLessThan(1100))
+  const {received, stopped, active} = saved()
+  expect(active).toHaveLength(1)
+  expect(received).toEqual(expect.arrayContaining(['run', 'out-d', 'linger-d', 'r-1499']))
+  expect(received).not.toContain('r-0')
+  expect(stopped).toEqual(expect.arrayContaining(['out-e', 'linger-e', 'exec', 's-1499']))
+  expect(stopped).not.toContain('s-0')
+  // A redelivered recent or active delivery is still recognized.
+  f.send(f.command('run', 'run'), {...f.command('run', 'r-1499'), executionId: 'gone'})
+  f.send(f.command('stop', 'halt', 'idle'))
+  await vi.waitFor(() => expect(saved().received).toContain('halt'))
+  expect(saved().active).toHaveLength(1)
+  expect(f.prompts).toHaveLength(1)
+  f.transport.offline = false
+  f.node.retry()
+  await f.seen('halt', 'stopped')
+  await f.seen('out-d', 'stopped')
+  expect(f.events.some(event => event.deliveryId === 'r-1499')).toBe(false)
+  expect(f.events.filter(event => event.deliveryId === 'run' && event.kind === 'rejected')).toHaveLength(0)
+})
+
+it('resends a final reply once without files or delivery issues when the center took no files for this delivery', async () => {
+  const f = fixture()
+  f.transport.files = true
+  const refused: WorkforceEvent[] = []
+  f.transport.event = event => {
+    if (event.kind !== 'finished' || !event.files && !event.deliveryIssues) return
+    refused.push(event)
+    return Response.json({error: '这次投递未启用文件传递'}, {status: 409})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  writeFileSync(join(f.home, 'result.md'), '报告')
+  f.emit('assistant/message', {message: {content: '[结果](result.md)'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await f.seen('run', 'finished')
+  expect(refused).toHaveLength(1)
+  const final = f.events.find(event => event.kind === 'finished')!
+  expect(final.files).toBeUndefined()
+  expect(final.deliveryIssues).toBeUndefined()
+  expect(final.text).toMatch(/^\[结果\]\(result\.md\)\n\n（交付文件未能带回/)
+  expect(final.eventId).not.toBe(refused[0]!.eventId)
+  await vi.waitFor(() => expect(f.node.status()).toMatchObject({pendingEvents: 0, connected: true}))
+  expect(f.node.status()?.issue).toBeUndefined()
+})
+
+it('drops a final reply the center keeps refusing after one resend without files', async () => {
+  const f = fixture()
+  f.transport.files = true
+  const attempts: WorkforceEvent[] = []
+  // The center already holds a different final reply for this delivery: every other content conflicts.
+  f.transport.event = event => {
+    if (event.kind !== 'finished') return
+    attempts.push(event)
+    return Response.json({error: '同一投递的交付内容已改变'}, {status: 409})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run', 'run'))
+  await f.seen('run', 'accepted')
+  writeFileSync(join(f.home, 'result.md'), '报告')
+  f.emit('assistant/message', {message: {content: '[结果](result.md)'}})
+  f.emit('turn/end', {turn: 1, reason: {kind: 'completed'}})
+  await vi.waitFor(() => expect(f.node.status()?.pendingEvents).toBe(0))
+  expect(attempts.map(event => !!event.files)).toEqual([true, false])
+  expect(f.warn).toHaveBeenCalledWith(expect.stringContaining('中心拒收'))
+  f.send(f.command('run', 'next', 'other'))
+  await f.seen('next', 'accepted')
 })

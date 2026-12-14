@@ -16,6 +16,7 @@ export function isNodeStatus(v: unknown): v is NonNullable<WorkforceStatus['node
     && count(v.active) && (v.pendingEvents === undefined || count(v.pendingEvents))
     && (v.lastSeenAt === undefined || timestamp(v.lastSeenAt)) && (v.retryAt === undefined || timestamp(v.retryAt))
     && (v.centerHost === undefined || typeof v.centerHost === 'string' && /^[a-z0-9.:[\]_-]+$/i.test(v.centerHost))
+    && (v.issue === undefined || typeof v.issue === 'string' && !!v.issue && v.issue.length <= 200)
 }
 
 function validManagement({device,details,assignments}: Record<string,unknown>) {
@@ -286,6 +287,7 @@ export function NodeSetup({node,refresh,back}: {node?: WorkforceStatus['node']; 
       </dl>
       {!node.confirmed && node.connected && <p>请在中心的“管理工作节点”中核对本机名称并确认接入。</p>}
       {!node.connected && <p>请检查网络和中心服务。连接恢复后会自动核对进度，请勿重复派工。</p>}
+      {node.issue && <p>{node.issue}。</p>}
       {node.retryAt !== undefined && <p>下次自动重试时间为 {dateText(node.retryAt)}。</p>}
       <div className="wr-setup-form">
         {(!node.connected || node.retryAt !== undefined) && <button type="button" disabled={busy} onClick={()=>void send({action:'retry'})}>立即重试</button>}

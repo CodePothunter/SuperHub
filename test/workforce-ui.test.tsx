@@ -91,6 +91,12 @@ it('shows node backoff and pending receipts without accepting a path or credenti
   const html = renderToStaticMarkup(<NodeSetup node={node} refresh={async()=>{}} back={()=>{}}/>)
   for (const text of ['[::1]:3000','2 条回执','下次自动重试','立即重试','请勿重复派工','断开并退出节点']) expect(html).toContain(text)
   expect(html).not.toContain('确认退出')
+  const issue = '中心拒绝了请求，请检查反向代理或网关设置'
+  expect(isWorkforceStatus({node:{...node,issue}})).toBe(true)
+  expect(isWorkforceStatus({node:{...node,issue:3}})).toBe(false)
+  expect(isWorkforceStatus({node:{...node,issue:''}})).toBe(false)
+  expect(renderToStaticMarkup(<NodeSetup node={{...node,issue}} refresh={async()=>{}} back={()=>{}}/>)).toContain(issue)
+  expect(html).not.toContain('反向代理')
 })
 
 it('keeps paired devices visible alongside an invitation and separates their actions and assignments',()=>{

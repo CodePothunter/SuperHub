@@ -12,9 +12,9 @@ import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
 import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
 import { collectWorkforceFiles } from './workforce-delivery.ts'
-import { validateInputs } from './workforce-files.ts'
+import { MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
-import type { WorkforceContextQuery, WorkforceContextPage, WorkforceInput, WorkforceCheck, WorkforceCommand as Command, WorkforceEvent as Event, WorkforceStatus } from './workforce-protocol.ts'
+import { WORKFORCE_CREDENTIAL, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
 import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { executable, type CodingTool } from './workspace-v2-coding.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
@@ -55,7 +55,26 @@ function decode(invite: string) {
   throw Error('请输入中心生成的 HTTPS 邀请码')
 }
 
+/** The center refused this device's credential. The only failure that discards the key and the outbox. */
 class Refused extends Error {}
+/** Any other non-2xx answer. `center` marks the center's own `{error}` body rather than a proxy or gateway page. */
+class CenterError extends Error {
+  constructor(readonly status: number, readonly center: boolean) { super('工作节点连接失败') }
+}
+
+/** Receipt and stop lists keep this many recent entries, plus whatever active or unsent work still refers to. */
+const RECENT_LIMIT = 1000
+
+/** Readable, without the transport's own error text (which may contain the center URL). */
+function issueOf(error: unknown) {
+  if (!(error instanceof CenterError)) return '暂时无法连接中心，请检查网络和中心服务'
+  if (error.status === 403) return '中心拒绝了请求，请检查反向代理或网关设置'
+  return error.status >= 500 ? `中心暂时无法处理请求（HTTP ${error.status}）` : `中心未接受请求（HTTP ${error.status}）`
+}
+
+/** The center's verdict on this very event, which a resend cannot change. A gateway's 400 page is retried. */
+const permanent = (error: unknown) => error instanceof CenterError &&
+  (error.status === 413 || (error.status === 400 || error.status === 409) && error.center)
 
 /** Keep speech within the original HTTP envelope and collect only links in the transmitted text. */
 function wireText(value: string) {
@@ -70,6 +89,8 @@ export class WorkforceNode {
   private state?: NodeState
   private connected = false
   private eventFailed = false
+  private pollIssue?: string
+  private eventIssue?: string
   private savedContact?: number
   private readonly retries = new Map<AbortController, number>()
   private controller?: AbortController
@@ -98,11 +119,13 @@ export class WorkforceNode {
     const s = this.state
     if (!s) return
     const retryAt = Math.min(...this.retries.values())
+    const issue = (this.eventFailed && this.eventIssue) || (!this.connected && this.pollIssue) || undefined
     return {
       name: s.name, connected: this.connected && !this.eventFailed, confirmed: s.confirmed, active: s.active.length,
       centerHost: new URL(s.url).host, pendingEvents: s.outbox.length,
       ...s.lastSeenAt !== undefined && {lastSeenAt: s.lastSeenAt},
       ...Number.isFinite(retryAt) && {retryAt},
+      ...issue && {issue},
     }
   }
 
@@ -125,11 +148,28 @@ export class WorkforceNode {
   }
 
   private save() {
+    if (this.state) this.prune(this.state)
     const tmp = this.file + '.' + randomUUID()
     mkdirSync(this.home, {recursive: true, mode: 0o700})
     writeFileSync(tmp, JSON.stringify(this.state), {mode: 0o600, flag: 'wx', flush: true})
     renameSync(tmp, this.file)
     this.savedContact = this.state?.lastSeenAt
+  }
+
+  /** Bound the dedupe lists. Never forget a delivery or execution that active, lingering or unsent work still refers to. */
+  private prune(s: NodeState) {
+    if (s.received.length <= RECENT_LIMIT && s.stopped.length <= RECENT_LIMIT) return
+    const keep = new Set<string>()
+    for (const {command, steers, stopping} of s.active) {
+      keep.add(command.executionId).add(command.deliveryId)
+      for (const id of steers ?? []) keep.add(id)
+      if (stopping) keep.add(stopping)
+    }
+    for (const {executionId, deliveryId} of [...s.lingering ?? [], ...s.outbox]) keep.add(executionId).add(deliveryId)
+    const trim = (list: string[]) => list.length <= RECENT_LIMIT ? list
+      : list.filter((id, index) => index >= list.length - RECENT_LIMIT || keep.has(id))
+    s.received = trim(s.received)
+    s.stopped = trim(s.stopped)
   }
 
   private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check' | 'context', signal: AbortSignal,
@@ -142,8 +182,13 @@ export class WorkforceNode {
       body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true, coding: true}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
-    if (response.status === 403 || action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
-    if (!response.ok) throw Error('工作节点连接失败')
+    if (action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
+    if (!response.ok) {
+      const body = await response.json().catch(() => undefined) as {error?: unknown; code?: unknown} | undefined
+      // A reverse proxy, WAF or maintenance page may also answer 403. Only the center's explicit code is final.
+      if (response.status === 403 && body?.code === WORKFORCE_CREDENTIAL) throw new Refused('中心已移除本设备，请重新生成邀请码')
+      throw new CenterError(response.status, typeof body?.error === 'string')
+    }
     return await response.json() as T
   }
 
@@ -204,6 +249,7 @@ export class WorkforceNode {
         if (typeof confirmed !== 'boolean' || !Array.isArray(commands)) throw Error('中心未返回有效的轮询结果')
         const changed = !this.connected || s.confirmed !== confirmed
         this.connected = true
+        this.pollIssue = undefined
         delay = 2000
         s.confirmed = confirmed
         s.lastSeenAt = Date.now()
@@ -220,6 +266,7 @@ export class WorkforceNode {
         if (signal.aborted) return
         this.connected = false
         if (error instanceof Refused) { await this.disconnect(); return }
+        this.pollIssue = issueOf(error)
         await this.backoff(signal, delay)
         delay = Math.min(30_000, delay * 2)
       }
@@ -306,19 +353,29 @@ export class WorkforceNode {
     const send = async () => {
       let delay = 1500
       while (!signal.aborted && s.outbox.length) {
+        const event = s.outbox[0]!
         try {
-          const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, {event:s.outbox[0]})
+          const {ok} = await this.post<{ok: boolean}>(s, 'event', signal, {event})
           if (signal.aborted) return
           if (!ok) throw Error('尚未确认回执')
           this.eventFailed = false
+          this.eventIssue = undefined
           delay = 1500
           s.lastSeenAt = Date.now()
           s.outbox.shift()
           this.save()
         } catch (error) {
           if (signal.aborted) return
+          if (error instanceof Refused) { this.eventFailed = true; await this.disconnect(); return }
+          if (permanent(error) && s.outbox[0] === event) {
+            // A permanent refusal must not hold back every later receipt of this device. The center did answer.
+            this.eventFailed = false
+            this.eventIssue = undefined
+            this.refused(s, event, (error as CenterError).status)
+            continue
+          }
           this.eventFailed = true
-          if (error instanceof Refused) { await this.disconnect(); return }
+          this.eventIssue = issueOf(error)
           await this.backoff(signal, delay)
           delay = Math.min(30_000, delay * 2)
         }
@@ -327,6 +384,26 @@ export class WorkforceNode {
     void send().catch(() => this.ctx.logger.warn('工作节点回执发送失败')).finally(() => {
       if (signal === this.controller?.signal) { this.sending = false; this.flush(s) }
     })
+  }
+
+  /** Resend a final reply once without the files the center would not take, otherwise drop the event.
+   * Safe against double entry: a refused event left no record on the center, and once the center holds a final reply
+   * for this delivery, any other content is refused again ("同一投递的交付内容已改变") or counted as a duplicate. */
+  private refused(s: NodeState, event: Event, status: number) {
+    const {files, deliveryIssues, ...rest} = event
+    if (event.kind === 'finished' && files?.length && (status === 413 || status === 400)) {
+      const note = status === 413 ? '交付文件超出中心接收上限，未能带回。' : '交付文件未通过中心校验，未能带回。'
+      // A new event ID: the center keeps no fingerprint of a refused request, but a fresh one never collides.
+      s.outbox[0] = {...rest, eventId: randomUUID(), deliveryIssues: [...deliveryIssues ?? [], note].slice(-MAX_WORKFORCE_FILES)}
+    } else if (event.kind === 'finished' && status === 409 && (files?.length || deliveryIssues?.length)) {
+      // E.g. "这次投递未启用文件传递": such a delivery takes neither files nor delivery issues, so the note goes into the text.
+      const text = wireText((rest.text ? rest.text + '\n\n' : '') + '（交付文件未能带回：中心未接收这次投递的文件。）')
+      s.outbox[0] = {...rest, eventId: randomUUID(), text}
+    } else {
+      this.ctx.logger.warn(`中心拒收了一条工作节点回执（${event.kind}，HTTP ${status}），已跳过以免阻塞后续回执`)
+      s.outbox.shift()
+    }
+    this.save()
   }
 
   private emit(s: NodeState, {executionId, deliveryId}: Pick<Command, 'executionId' | 'deliveryId'>, kind: Event['kind'],
@@ -603,6 +680,7 @@ export class WorkforceNode {
     this.controller = undefined
     this.retries.clear()
     this.connected = this.sending = this.eventFailed = false
+    this.pollIssue = this.eventIssue = undefined
     this.cleanup?.()
     this.cleanup = undefined
     this.runner = undefined
