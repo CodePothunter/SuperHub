@@ -5,9 +5,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { API_PREFIX, serveApi } from '../src/dsh/http.ts'
+import { API_PREFIX } from '../src/dsh/http.ts'
+import { MAX_GATE_REQUEST } from '../src/core/workforce-limits.ts'
+import { request as httpRequest } from 'node:http'
 import { WorkforceHub } from '../src/dsh/workforce-hub.ts'
-import type { WorkforceCommand, WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
+import { workforceHeaders, type WorkforceCommand, type WorkforceEvent } from '../src/dsh/workforce-protocol.ts'
 
 const command: WorkforceCommand = {
   kind:'run', executionId:'group:1', deliveryId:'run1', directory:'D:\\订单', sessionKey:'native1', identity:'后端工程师', text:'请只读检查订单',
@@ -22,7 +24,7 @@ let server: ReturnType<typeof createServer>
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), 'workforce-hub-'))
   hub = new WorkforceHub(home)
-  server = createServer((req,res) => serveApi(req,res,'dsh',[hub.route],false))
+  server = createServer((req,res) => hub.serve(req,res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   if (!address || typeof address === 'string') throw Error('缺少测试端口')
@@ -35,9 +37,12 @@ afterEach(() => {
   server.closeAllConnections()
 })
 
-async function post(action: string, body: object, expected = 200) {
+// A node sends its credential in headers as well. `headers` overrides them, e.g. to test a mismatch.
+async function post(action: string, body: object, expected = 200, headers?: Record<string,string>) {
+  const {deviceId, key} = body as {deviceId?: unknown; key?: unknown}
+  const credential = typeof key === 'string' ? workforceHeaders(key, action === 'join' || typeof deviceId !== 'string' ? undefined : deviceId) : {}
   const response = await fetch(base + action, {
-    method:'POST', headers:{'x-chief-request':'1','content-type':'application/json'}, body:JSON.stringify(body),
+    method:'POST', headers:{'x-chief-request':'1','content-type':'application/json',...headers ?? credential}, body:JSON.stringify(body),
   })
   const data = await response.json()
   expect(response.status, JSON.stringify(data)).toBe(expected)
@@ -82,7 +87,7 @@ it('等待中的长轮询不占用其他请求，入队唤醒，撤销时重新�
   const auth = await pair()
   const poll = post('poll', auth)
   await vi.waitFor(() => expect(hub.status().device?.online).toBe(true))
-  await post('missing', {},404)
+  await post('missing', {},403)
   hub.enqueue(auth.deviceId,command)
   expect(await poll).toEqual({confirmed:true,commands:[command]})
   const waiting = post('poll',auth,403)
@@ -473,7 +478,8 @@ it('满额 2 MiB 输入分次轮询，回传可越过普通 JSON 限额，其他
   }
   await post('event',{...auth,event:{...reply,files,text:'文'.repeat(80_000)}})
   await post('event',{...auth,event:{...reply,text:'x'.repeat(260*1024)}},413)
-  await post('check',{...auth,pad:'x'.repeat(260*1024)},413)
+  // 核验与本机命令钩子同一上限：超过普通 JSON 限额仍进入核验，超过 1 MiB 才拒绝。
+  await post('check',{...auth,pad:'x'.repeat(MAX_GATE_REQUEST)},413)
 })
 
 it('计划投递拒绝双向传递文件，取消指令不会携带原件', async () => {
@@ -846,4 +852,120 @@ it('关闭中或尚无设备库的中心不对节点宣告凭据失效', async (
   await started.promise
   hub.dispose()
   expect(await response).not.toHaveProperty('code')
+})
+
+/** 发出请求头后只写一部分请求体且永不结束。中心若读取请求体就会一直挂着。 */
+function endless(action: string, headers: Record<string,string> = {}) {
+  return new Promise<{status: number; body: Record<string,unknown>}>((resolve, reject) => {
+    const req = httpRequest(base + action, {method:'POST', headers:{'x-chief-request':'1','content-type':'application/json',...headers}}, res => {
+      let text = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => { text += chunk })
+      res.on('end', () => { resolve({status:res.statusCode!, body:JSON.parse(text)}); req.destroy() })
+    })
+    req.on('error', reject)
+    req.write('{"pad":"' + 'x'.repeat(64*1024))
+  })
+}
+
+it('核验请求与本机命令钩子同一上限，约 300 KiB 的参数进入核验', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId,{...command, order:{id:'O1',memberId:'alice',permission:'ask'}})
+  const decide = vi.fn(async () => ({decision:'allow' as const,reason:'大参数'}))
+  hub.attachGate({check:decide})
+  const content = 'x'.repeat(300*1024)
+  const check = {executionId:command.executionId,deliveryId:command.deliveryId,requestId:'large',
+    request:{tool:'Write',input:{file_path:'big.md',content}}}
+  expect(await post('check',{...auth,check})).toMatchObject({decision:'allow'})
+  expect(decide).toHaveBeenCalledTimes(1)
+  expect((decide.mock.calls[0] as unknown[])[1]).toMatchObject({request:{input:{content}}})
+})
+
+it('机器接口先核对请求头再读请求体，凭据不符时立即拒绝', async () => {
+  // 从未配对、没有邀请：不读请求体，也不建设备库。
+  for (const action of ['join','poll','event','check','context']) {
+    const {status, body} = await endless(action, workforceHeaders(key, action === 'join' ? undefined : 'device'))
+    expect(status).toBe(403)
+    expect(body).not.toHaveProperty('code')
+  }
+  expect(readdirSync(home)).toEqual([])
+  // 待确认的申请不为陌生人敞开接入口：只有申请者本人带着同一把密钥重试时才读请求体。
+  const {deviceId: applicant} = await post('join', invite())
+  expect((await endless('join')).status).toBe(403)
+  expect((await endless('join', workforceHeaders(randomBytes(32).toString('base64url')))).status).toBe(403)
+  hub.confirm(applicant)
+  const auth = {deviceId:applicant,key}
+  // 邀请已用完、请求头里也没有已配对的密钥：接入申请不读请求体。
+  expect((await endless('join')).status).toBe(403)
+  expect((await endless('join', workforceHeaders(randomBytes(32).toString('base64url')))).status).toBe(403)
+  const wrong = randomBytes(32).toString('base64url')
+  for (const action of ['poll','event','check','context']) {
+    const missing = await endless(action)
+    expect(missing.status).toBe(403)
+    expect(missing.body).not.toHaveProperty('code')
+    expect(await endless(action, workforceHeaders(wrong, auth.deviceId))).toEqual({status:403, body:{error:expect.any(String), code:'workforce-credential'}})
+  }
+  // 请求头与请求体须是同一把凭据。请求头有效时不能让节点误删本机密钥。
+  hub.enqueue(auth.deviceId,command)
+  expect(await post('event',{...auth,key:wrong,event:reply},403,workforceHeaders(key,auth.deviceId))).not.toHaveProperty('code')
+  expect(await post('event',{...auth,event:reply},403,workforceHeaders(wrong,auth.deviceId))).toHaveProperty('code','workforce-credential')
+  await post('event',{...auth,event:reply})
+  hub.dispose()
+  expect((await endless('poll', workforceHeaders(key, auth.deviceId))).status).toBe(503)
+})
+
+const receipts = () => {
+  const db = new DatabaseSync(join(home,'workforce-hub','hub.db'), {readOnly:true})
+  try { return db.prepare('SELECT delivery FROM authorization_receipts ORDER BY rowid').all().map(row => row.delivery) }
+  finally { db.close() }
+}
+
+it('核验回执随投递失效清理：回合结束、续推、叫停和撤销设备', async () => {
+  const auth = await pair()
+  const order = {id:'O1',memberId:'alice',permission:'ask' as const}
+  hub.attachGate({check:async () => ({decision:'allow' as const,reason:'通过'})})
+  const check = (executionId: string, deliveryId: string, requestId: string, expected = 200) =>
+    post('check',{...auth,check:{executionId,deliveryId,requestId}},expected)
+  hub.enqueue(auth.deviceId,{...command,order})
+  await check('group:1','run1','one')
+  expect(receipts()).toEqual(['run1'])
+  expect((await check('group:1','run1','one',409)).error).toContain('不能重复授权')
+  // 结束事件到达后、运行器入账前，投递仍算当前：回执继续拦住重放。
+  await post('event',{...auth,event:reply})
+  expect((await check('group:1','run1','one',409)).error).toContain('不能重复授权')
+  hub.ack(reply.eventId)
+  expect(receipts()).toEqual([])
+  expect((await check('group:1','run1','one',409)).error).toContain('回合已变化')
+
+  const turn = {...command,order,executionId:'turn',deliveryId:'turn-1'}
+  hub.enqueue(auth.deviceId,turn)
+  await check('turn','turn-1','two')
+  hub.enqueue(auth.deviceId,{...turn,kind:'continue',deliveryId:'turn-2'})
+  expect(receipts()).toEqual([])
+  await check('turn','turn-2','three')
+  expect(receipts()).toEqual(['turn-2'])
+  hub.enqueue(auth.deviceId,{...turn,kind:'stop',deliveryId:'turn-stop'})
+  expect(receipts()).toEqual([])
+  expect((await check('turn','turn-2','three',409)).error).toContain('回合已变化')
+
+  hub.enqueue(auth.deviceId,{...command,order,executionId:'last',deliveryId:'last-1'})
+  await check('last','last-1','four')
+  expect(receipts()).toEqual(['last-1'])
+  hub.revoke(auth.deviceId)
+  expect(receipts()).toEqual([])
+})
+
+it('旧核验回执表升级时补投递列并清掉无法归属的旧回执', async () => {
+  await pair()
+  hub.dispose()
+  const db = new DatabaseSync(join(home,'workforce-hub','hub.db'))
+  try {
+    db.exec(`DROP TABLE authorization_receipts; CREATE TABLE authorization_receipts (request TEXT PRIMARY KEY);
+      INSERT INTO authorization_receipts VALUES ('old')`)
+  } finally { db.close() }
+  hub = new WorkforceHub(home)
+  expect(receipts()).toEqual([])
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  expect(receipts()).toEqual([])
 })

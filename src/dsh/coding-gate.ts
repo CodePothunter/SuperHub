@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { classifyToolCall, commandBody, type CodingRisk } from '../core/coding-risk.ts'
 import { redactSecrets } from '../core/redact.ts'
+import { MAX_GATE_REQUEST } from '../core/workforce-limits.ts'
 import { externalTool, READ_ONLY_SCOPE, REPORT_SCOPE, restrictedTools } from '../core/workspace-access.ts'
 import { codingPermission, type V2CodingPermission, type V2CommandDecision, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { PendingCommand } from './approvals.ts'
@@ -36,7 +37,6 @@ export const HOOK_SLACK_MS = 30_000
 /** Tool-side hook timeout after the approval window. */
 export const TOOL_SLACK_SECONDS = 90
 export const REVIEW_TIMEOUT_MS = 60_000
-const MAX_REQUEST = 1024 * 1024
 /** Longest command the owner or the reviewer is asked about; it is shown in full, never cut. */
 export const APPROVAL_COMMAND_LIMIT = 16_000
 const SOCKET_PATH_LIMIT = 100
@@ -492,7 +492,7 @@ export class CodingGate {
     socket.on('data', (chunk: string) => {
       if (handled) return
       buffer += chunk
-      if (buffer.length > MAX_REQUEST) { handled = true; socket.destroy(); return }
+      if (buffer.length > MAX_GATE_REQUEST) { handled = true; socket.destroy(); return }
       const end = buffer.indexOf('\n')
       if (end === -1) return
       handled = true

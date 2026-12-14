@@ -31,6 +31,7 @@ import type { SuperhubIntake } from './superhub.ts'
 import type { Llm } from './ports.ts'
 import { canonicalSelection, modelCatalog } from './models.ts'
 import { pageQuery } from '../core/paging.ts'
+import { MAX_GATE_REQUEST } from '../core/workforce-limits.ts'
 
 export const API_PREFIX = '/chief/api'
 const MAX_BODY = 256 * 1024
@@ -42,12 +43,20 @@ export function json(res: ServerResponse, status: number, value: unknown) {
   res.end(JSON.stringify(value))
 }
 
-async function readBody(req: IncomingMessage, workforceEvent: boolean): Promise<Record<string, unknown>> {
+/** Request body cap by route. Only the machine endpoints on the DSH web service get more room than an owner write. */
+function bodyLimit(via: Via, path: string) {
+  if (via !== 'dsh') return MAX_BODY
+  // A node's tool call carries the same arguments a local hook may send, so the remote gate gets the local limit.
+  return path === '/workforce/event' ? MAX_WORKFORCE_EVENT : path === '/workforce/check' ? MAX_GATE_REQUEST : MAX_BODY
+}
+
+async function readBody(req: IncomingMessage, via: Via, path: string): Promise<Record<string, unknown>> {
+  const limit = bodyLimit(via, path)
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req as AsyncIterable<Buffer>) {
     size += chunk.length
-    if (size > (workforceEvent ? MAX_WORKFORCE_EVENT : MAX_BODY)) throw Object.assign(new Error('请求体过大'), { status: 413 })
+    if (size > limit) throw Object.assign(new Error('请求体过大'), { status: 413 })
     chunks.push(chunk)
   }
   if (!size) return {}
@@ -56,7 +65,8 @@ async function readBody(req: IncomingMessage, workforceEvent: boolean): Promise<
   catch { throw Object.assign(new Error('请求体不是有效的 JSON。'), { status: 400 }) }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Object.assign(new Error('请求体应为 JSON 对象'), { status: 400 })
   const body = value as Record<string, unknown>
-  if (size > MAX_BODY) {
+  // Only a final reply with delivered files may use the event's extra room.
+  if (size > MAX_BODY && limit === MAX_WORKFORCE_EVENT) {
     const event = body.event as {kind?: unknown; files?: unknown} | undefined
     if (event?.kind !== 'finished' || !Array.isArray(event.files) || !event.files.length)
       throw Object.assign(new Error('请求体过大'), {status:413})
@@ -93,7 +103,7 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
     let body: Record<string, unknown> = {}
     if (method === 'POST') {
       if (req.headers['x-chief-request'] !== '1') return json(res, 403, { error: '缺少请求标记' })
-      if (path !== '/input-attachments') body = await readBody(req, via === 'dsh' && path === '/workforce/event')
+      if (path !== '/input-attachments') body = await readBody(req, via, path)
     } else if (method !== 'GET') return json(res, 405, { error: '只支持 GET / POST' })
     const call: ApiCall = { method, path, seg, url, via, body, owner, request: req }
     for (const route of routes) if (await route(call, res)) return

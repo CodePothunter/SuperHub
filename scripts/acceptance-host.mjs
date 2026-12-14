@@ -115,10 +115,10 @@ export async function acceptanceHost({ candidate = process.env.CHIEF_ACCEPTANCE_
     if (!keep && process.env.CHIEF_KEEP_ACCEPTANCE !== '1') rmSync(work, { recursive: true, force: true })
   })
   async function request(path, body, options = {}) {
-    const { baseUrl = base, login = cookie, marked = true, raw = false } = options
+    const { baseUrl = base, login = cookie, marked = true, raw = false, headers = {} } = options
     const response = await fetch(baseUrl + path, {
       signal: AbortSignal.timeout(18_000), headers: {
-        cookie: login, ...(body === undefined ? {} : { 'content-type': 'application/json', ...(marked ? { 'x-chief-request': '1' } : {}) }),
+        cookie: login, ...headers, ...(body === undefined ? {} : { 'content-type': 'application/json', ...(marked ? { 'x-chief-request': '1' } : {}) }),
       }, ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }), redirect: 'manual',
     })
     if (raw) return response

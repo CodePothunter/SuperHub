@@ -365,7 +365,8 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       // Only these machine endpoints use the node credential. Never expose owner routes here.
       if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/.test(req.url ?? '')) {
         if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
-        await serveApi(req, res, 'dsh', [workforce.route], false)
+        // Authenticates from headers (or an open invitation) before any body is read.
+        await workforce.serve(req, res)
         return
       }
       const connection = ctx.get('connection')

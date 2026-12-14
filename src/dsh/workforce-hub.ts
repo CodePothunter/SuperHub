@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { redactSecrets } from '../core/redact.ts'
 import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
-import { json, type Route } from './http.ts'
+import { API_PREFIX, json, serveApi, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
-import { readContextQuery, WORKFORCE_CREDENTIAL } from './workforce-protocol.ts'
+import { readContextQuery, WORKFORCE_CREDENTIAL, workforceCredential } from './workforce-protocol.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceContextPage, WorkforceContextQuery, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
@@ -18,6 +19,7 @@ const validName = (value: unknown): value is string => typeof value === 'string'
   value.trim().length <= 100 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(value)
 const conflict = (message: string) => Object.assign(new Error(message), {status:409})
 const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v)
+const PATHS = ['/workforce/join','/workforce/poll','/workforce/event','/workforce/check','/workforce/context']
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0')
 
 /** 只允许最终回话携带交付物。工具参数和原生命令输出不落到中心。 */
@@ -121,7 +123,7 @@ export class WorkforceHub {
           delivery TEXT PRIMARY KEY, inputs TEXT, capable INTEGER NOT NULL DEFAULT 0, finished TEXT
         );
         CREATE TABLE IF NOT EXISTS context_grants (delivery TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS authorization_receipts (request TEXT PRIMARY KEY, delivery TEXT);
         CREATE TABLE IF NOT EXISTS deliveries (
           delivery TEXT PRIMARY KEY, device TEXT NOT NULL, execution TEXT NOT NULL,
           kind TEXT NOT NULL, binding TEXT NOT NULL, payload TEXT, pending INTEGER NOT NULL DEFAULT 1,
@@ -139,6 +141,10 @@ export class WorkforceHub {
       `)
       // Preserve old credentials, in-flight invitations and nullable timestamps atomically.
       db.exec('BEGIN IMMEDIATE')
+      // Unpublished receipts without their delivery can never be cleaned up. Their deliveries are long gone.
+      if (!db.prepare('PRAGMA table_info(authorization_receipts)').all().some(row => row.name === 'delivery'))
+        db.exec('ALTER TABLE authorization_receipts ADD COLUMN delivery TEXT; DELETE FROM authorization_receipts')
+      db.exec('CREATE INDEX IF NOT EXISTS authorization_delivery ON authorization_receipts(delivery)')
       const fields = db.prepare('PRAGMA table_info(pairing)').all().map(row => row.name)
       const legacy = fields.includes('singleton')
       if (legacy) db.exec('ALTER TABLE pairing RENAME TO old_pairing')
@@ -275,6 +281,7 @@ export class WorkforceHub {
         if (owned.get(execution,deviceId)) revoked.push(execution)
       }
       db.prepare('UPDATE deliveries SET pending=0, payload=NULL WHERE device=?').run(deviceId)
+      db.prepare('DELETE FROM authorization_receipts WHERE delivery IN (SELECT delivery FROM deliveries WHERE device=?)').run(deviceId)
     })
     for (const execution of revoked) this.contexts.delete(execution)
     this.polls.delete(deviceId)
@@ -334,9 +341,21 @@ export class WorkforceHub {
       db.prepare('INSERT INTO deliveries (delivery,device,execution,kind,binding,payload) VALUES (?,?,?,?,?,?)')
         .run(deliveryId, deviceId, executionId, kind, binding, payload)
       if (inputHash) db.prepare('INSERT INTO file_receipts (delivery,inputs) VALUES (?,?)').run(deliveryId,inputHash)
+      this.expire(db, executionId)
     })
     this.wake(deviceId)
     for (const message of released) this.notify(deviceId, executionId, message)
+  }
+
+  /**
+   * A one-use authorization receipt only guards a delivery that can still pass `current()`. A delivery that was
+   * superseded, stopped or cleared never becomes current again, so a replay of its request is refused anyway.
+   * The receipt stays until the delivery stops being current, not merely until its end event arrives.
+   */
+  private expire(db: DatabaseSync, executionId: string) {
+    const latest = db.prepare(`SELECT delivery,payload FROM deliveries WHERE execution=? AND kind IN ('run','continue') ORDER BY rowid DESC LIMIT 1`).get(executionId)
+    const live = latest?.payload && !db.prepare("SELECT 1 FROM deliveries WHERE execution=? AND kind='stop'").get(executionId) ? String(latest.delivery) : ''
+    db.prepare('DELETE FROM authorization_receipts WHERE delivery IN (SELECT delivery FROM deliveries WHERE execution=? AND delivery<>?)').run(executionId, live)
   }
 
   /** Hand a held turn end to the runner. The replay order puts it after its steer's verdict and before a stop receipt. */
@@ -447,7 +466,10 @@ export class WorkforceHub {
       // 叫停与正常结束可能交错到达。停止回执之前必须保留执行快照以便中心重启后继续等待。
       // 回合已凭回话结算时，迟到的停止回执只留记录。
       const settled = kind === 'stopped' && !!db.prepare("SELECT 1 FROM events WHERE execution=? AND disposition='settled'").get(executionId)
-      if (settled) db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(executionId)
+      if (settled) {
+        db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(executionId)
+        this.expire(db, executionId)
+      }
       const ignored = settled || kind !== 'stopped' && this.stopping(deviceId, executionId)
       const disposition = kind === 'stopped' ? 'stopped' : terminal && waiting ? 'held' : 'ready'
       db.prepare('INSERT INTO events (event,device,execution,fingerprint,payload,disposition) VALUES (?,?,?,?,?,?)')
@@ -495,13 +517,13 @@ export class WorkforceHub {
         db.prepare("UPDATE events SET disposition='settled' WHERE event=?").run(eventId)
         db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='stopped'").run(event.executionId)
         db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=? AND pending=0').run(event.executionId)
-        return
-      }
-      if (event.kind === 'stopped') {
+      } else if (event.kind === 'stopped') {
         db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(event.executionId)
       } else if (['finished','rejected'].includes(event.kind) && !this.stopping(String(row.device),event.executionId)) {
         db.prepare('UPDATE deliveries SET payload=NULL WHERE delivery=? AND pending=0').run(event.deliveryId)
       } else db.prepare("UPDATE deliveries SET payload=NULL WHERE delivery=? AND kind='steer'").run(event.deliveryId)
+      // The turn has ended for the runner: its authorizations go with it.
+      this.expire(db, event.executionId)
     })
   }
 
@@ -509,8 +531,41 @@ export class WorkforceHub {
     for (const [resume,target] of this.waits) if (!deviceId || deviceId === target) resume()
   }
 
-  readonly route: Route = async ({path, method, body, via}, res) => {
-    if (!['/workforce/join','/workforce/poll','/workforce/event','/workforce/check','/workforce/context'].includes(path)) return false
+  /**
+   * Decide before reading any request body. A join is read only while an invitation or an application awaits it.
+   * Other calls need the device credential in their headers. Never creates the device database.
+   */
+  admission(path: string, headers: IncomingHttpHeaders): {status: number; error: string; code?: string} | undefined {
+    if (this.closed) return {status:503, error:'中心正在关闭'}
+    const denied = {status:403, error:'工作节点凭据或邀请码无效'}
+    const db = this.db
+    if (!db || !PATHS.includes(path)) return denied
+    const {deviceId, key} = workforceCredential(headers)
+    if (path === '/workforce/join') {
+      // Only an unclaimed invitation lets an unknown key in. A node whose first answer was lost retries with its own
+      // key in the header, also after the owner confirmed it; a waiting application alone admits nobody else.
+      const open = db.prepare('SELECT 1 FROM pairing WHERE device IS NULL AND expires>?').get(Date.now())
+      return open || token(key) && db.prepare('SELECT 1 FROM pairing WHERE keyHash=?').get(digest(key)) ? undefined : denied
+    }
+    // A proxy that strips headers must not make the node discard a valid key: no credential code for a malformed one.
+    if (!id(deviceId) || !token(key)) return denied
+    if (db.prepare('SELECT 1 FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))) return
+    return {status:403, error:'工作节点凭据无效或设备已移除', code:WORKFORCE_CREDENTIAL}
+  }
+
+  /** The machine entry on the DSH web service. A refused request is answered without reading its body. */
+  readonly serve = async (req: IncomingMessage, res: ServerResponse) => {
+    const path = new URL(req.url ?? '/', 'http://local').pathname.slice(API_PREFIX.length).replace(/\/+$/, '')
+    const rejection = this.admission(path, req.headers)
+    if (!rejection) return serveApi(req, res, 'dsh', [this.route], false)
+    const {status, ...body} = rejection
+    // Close the connection instead of draining a body nobody will read.
+    res.writeHead(status, {'content-type':'application/json; charset=utf-8', 'cache-control':'no-store', connection:'close'})
+    res.end(JSON.stringify(body))
+  }
+
+  readonly route: Route = async ({path, method, body, via, request}, res) => {
+    if (!PATHS.includes(path)) return false
     const deny = () => { json(res, 403, {error:'工作节点凭据或邀请码无效'}); return true }
     const closing = () => { json(res, 503, {error:'中心正在关闭'}); return true }
     // Only this answer lets a node discard its key and outbox. A proxy's 403 or any other refusal stays retryable.
@@ -531,6 +586,9 @@ export class WorkforceHub {
     }
     const {deviceId, key} = body
     if (!id(deviceId) || !token(key)) return deny()
+    // The headers were checked before the body was read. Both copies must name the same credential.
+    const header = request ? workforceCredential(request.headers) : {}
+    if (header.deviceId !== deviceId || header.key !== key) return deny()
     const authenticate = () => this.db?.prepare('SELECT confirmed FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))
     let pairing = authenticate()
     if (!pairing) return revoked()
@@ -568,7 +626,7 @@ export class WorkforceHub {
       if (!gate || !current()) throw conflict('工作节点回合已变化')
       // Persist only an opaque one-use receipt. Neither the arguments nor the grant can be replayed.
       const receipt = digest(JSON.stringify([deviceId, input.requestId]))
-      if (!this.db!.prepare('INSERT OR IGNORE INTO authorization_receipts VALUES (?)').run(receipt).changes)
+      if (!this.db!.prepare('INSERT OR IGNORE INTO authorization_receipts (request,delivery) VALUES (?,?)').run(receipt, input.deliveryId).changes)
         throw conflict('核验请求已处理，不能重复授权')
       const controller = new AbortController()
       const abort = () => controller.abort()
