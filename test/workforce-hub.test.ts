@@ -172,7 +172,7 @@ it('叫停抢在派活之前，断线和重启后也只送停止，关闭中的�
   await waiting
 })
 
-it('先收到结束事件时，等插话对账后再投递结束。插话不明时既不重派也不释放回合', async () => {
+it('先收到结束事件时，等插话对账后再投递结束。插话的最终结论为不明时放行结束，插话不再重派', async () => {
   const auth = await pair()
   const {deviceId} = auth
   const steer: WorkforceCommand = {...command,kind:'steer',deliveryId:'s1',text:'只检查索引'}
@@ -185,7 +185,10 @@ it('先收到结束事件时，等插话对账后再投递结束。插话不明�
   expect((await post('poll',auth)).commands).toEqual([steer])
   const unknown: WorkforceEvent = {executionId:command.executionId,deliveryId:steer.deliveryId,eventId:'unsure',kind:'unknown'}
   await post('event',{...auth,event:unknown})
-  expect(received).toEqual(['unknown'])
+  await Promise.resolve()
+  // The node never reports this steer again: its end is released, the steer itself settles.
+  expect(received).toEqual(['unknown','finished'])
+  expect(hub.management().details).toMatchObject({pending:0})
   hub.dispose()
   hub = new WorkforceHub(home)
   const resume: string[] = []
@@ -193,15 +196,112 @@ it('先收到结束事件时，等插话对账后再投递结束。插话不明�
   const other = {...command,executionId:'other',deliveryId:'other'}
   hub.enqueue(deviceId,other)
   expect((await post('poll',auth)).commands).toEqual([other])
-  expect(resume).toEqual(['unknown'])
-  await post('event',{...auth,event:{...unknown,eventId:'resolved',kind:'rejected'}})
-  expect(resume).toEqual(['unknown','rejected','finished'])
+  expect(resume).toEqual(['unknown','finished'])
+  // A late duplicate of the final verdict changes nothing.
+  await post('event',{...auth,event:unknown})
+  expect(resume).toEqual(['unknown','finished'])
   hub.dispose()
   hub = new WorkforceHub(home)
   const afterCrash: string[] = []
   hub.subscribe(deviceId,command.executionId,event => afterCrash.push(event.kind))
   await Promise.resolve()
   expect(afterCrash).toEqual(resume)
+})
+
+it('收尾后插话才报不明时放行被扣住的结束事件', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  hub.enqueue(deviceId,command)
+  expect((await post('poll',auth)).commands).toEqual([command])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'run1',eventId:'r-run',kind:'received'}})
+  hub.enqueue(deviceId,{...command,kind:'steer',deliveryId:'s1',text:'只检查索引'})
+  expect((await post('poll',auth)).commands.map((row: WorkforceCommand) => row.deliveryId)).toEqual(['s1'])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'r-steer',kind:'received'}})
+  const kinds: string[] = []
+  hub.subscribe(deviceId,command.executionId,event => kinds.push(event.kind))
+  await post('event',{...auth,event:reply})
+  await Promise.resolve()
+  expect(kinds).toEqual([])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'s-unknown',kind:'unknown'}})
+  await Promise.resolve()
+  expect(kinds).toEqual(['unknown','finished'])
+  expect(hub.management().details).toMatchObject({pending:0,stopping:0})
+})
+
+it('结束事件被扣住时叫停，已传回中心的回话和交付文件照常交给运行器，重启也只按原顺序重放', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  hub.enqueue(deviceId,command)
+  expect((await post('poll',{...auth,files:true})).commands).toEqual([command])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'run1',eventId:'r-run',kind:'received'}})
+  hub.enqueue(deviceId,{...command,kind:'steer',deliveryId:'s1',text:'只检查索引'})
+  expect((await post('poll',{...auth,files:true})).commands.map((row: WorkforceCommand) => row.deliveryId)).toEqual(['s1'])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'r-steer',kind:'received'}})
+  const finished: WorkforceEvent = {...reply,files:[note]}
+  await post('event',{...auth,event:finished})
+  const received: WorkforceEvent[] = []
+  hub.subscribe(deviceId,command.executionId,event => received.push(event))
+  await Promise.resolve()
+  expect(received).toEqual([])
+  hub.enqueue(deviceId,{...command,kind:'stop',deliveryId:'stop1'})
+  await Promise.resolve()
+  expect(received).toEqual([finished])
+  // The steer's late verdict is no longer delivered after the stop.
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'late',kind:'accepted'}})
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'stop1',eventId:'st',kind:'stopped'}})
+  await Promise.resolve()
+  expect(received.map(event => event.kind)).toEqual(['finished','stopped'])
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  const replay: WorkforceEvent[] = []
+  hub.subscribe(deviceId,command.executionId,event => replay.push(event))
+  await Promise.resolve()
+  expect(replay).toEqual(received)
+  hub.ack(reply.eventId)
+  hub.ack('st')
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  const acked: WorkforceEvent[] = []
+  hub.subscribe(deviceId,command.executionId,event => acked.push(event))
+  await Promise.resolve()
+  expect(acked).toEqual([])
+})
+
+it('回合已凭叫停前的回话结算后，迟到的停止回执只留记录，不再交给运行器，也不保留任务正文', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  hub.enqueue(deviceId,command)
+  expect((await post('poll',auth)).commands).toEqual([command])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'run1',eventId:'r-run',kind:'received'}})
+  hub.enqueue(deviceId,{...command,kind:'steer',deliveryId:'s1',text:'只检查索引'})
+  expect((await post('poll',auth)).commands.map((row: WorkforceCommand) => row.deliveryId)).toEqual(['s1'])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'r-steer',kind:'received'}})
+  await post('event',{...auth,event:reply})
+  const received: string[] = []
+  hub.subscribe(deviceId,command.executionId,event => received.push(event.kind))
+  hub.enqueue(deviceId,{...command,kind:'stop',deliveryId:'stop1'})
+  await Promise.resolve()
+  expect(received).toEqual(['finished'])
+  // The runner records the reply and settles the turn.
+  hub.ack(reply.eventId)
+  expect((await post('poll',auth)).commands.map((row: WorkforceCommand) => row.kind)).toEqual(['stop'])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'stop1',eventId:'st',kind:'stopped'}})
+  await Promise.resolve()
+  expect(received).toEqual(['finished'])
+  expect(hub.management().details).toMatchObject({pending:0,stopping:0})
+  // A duplicate receipt is still recognized, and the stopped execution cannot be dispatched again.
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'stop1',eventId:'st',kind:'stopped'}})
+  expect(() => hub.enqueue(deviceId,{...command,kind:'continue',deliveryId:'again'})).toThrow()
+  hub.dispose()
+  const db = new DatabaseSync(join(home,'workforce-hub','hub.db'))
+  expect(db.prepare('SELECT count(*) AS n FROM events WHERE payload IS NOT NULL').get()).toEqual({n:0})
+  expect(db.prepare('SELECT count(*) AS n FROM deliveries WHERE payload IS NOT NULL').get()).toEqual({n:0})
+  db.close()
+  hub = new WorkforceHub(home)
+  const replay: string[] = []
+  hub.subscribe(deviceId,command.executionId,event => replay.push(event.kind))
+  await Promise.resolve()
+  expect(replay).toEqual([])
 })
 
 it('节点回执已收到后不再重发投递。插话收到后仍扣住结束事件，等真实结果再放行，回执不通知运行器', async () => {
@@ -556,8 +656,9 @@ it('分别统计未确认投递和等待停止回执，不把未收到停止确�
   hub.enqueue(deviceId,{...command,kind:'steer',deliveryId:'add'})
   counts(2,0)
   await post('event',{...auth,event:{...reply,kind:'accepted'}})
+  // The node's unknown is its final verdict on the steer: nothing is left to confirm.
   await post('event',{...auth,event:{...reply,eventId:'uncertain',kind:'unknown',deliveryId:'add'}})
-  counts(1,0)
+  counts(0,0)
   hub.enqueue(deviceId,{...command,kind:'stop',deliveryId:'stop'})
   counts(0,1)
   await post('event',{...auth,event:{...reply,eventId:'late'}})

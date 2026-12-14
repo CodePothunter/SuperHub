@@ -150,14 +150,17 @@ export class MemberInputError extends Error {}
 
 export interface MemberFinish extends GroupRemoteDelivery { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string
   /** A remote execution whose device was removed. Its result can never be confirmed: settle with `detail` and never retry. */
-  abandoned?: true }
+  abandoned?: true
+  /** A remote turn end the center received before it sent a stop. Its reply is recorded; nothing else follows. */
+  beforeStop?: true }
 
 /** 成员回合里发生的事，按 `callId` 报给引擎（引擎转给调度器）。 */
 export interface MemberCallSink {
   afterPersist?(fn: () => void): void
   remoteState?(callId: string, state: "unknown" | "stopping" | "online"): void
-  /** An in-flight native steer reconciled against the inbox and session events after a restart. */
-  recoveredSteer?(memberId: string, id: string, outcome: 'steered' | 'rejected'): void
+  /** An in-flight native steer reconciled against the inbox and session events after a restart.
+   * `unknown`: a node's final verdict that it cannot tell whether the words were taken. Never queue them again. */
+  recoveredSteer?(memberId: string, id: string, outcome: 'steered' | 'rejected' | 'unknown'): void
   /** 干活中途说的话（之后还调了工具，或还有下一句）。 */
   stepped(callId: string, text: string): void
   /**

@@ -194,12 +194,15 @@ export class WorkforceRunner implements MemberRunner {
   private receive(binding: Binding, event: WorkforceEvent) {
     const { callId, command, sink, memberId } = binding
     const { kind, deliveryId, text = '' } = event
-    // A delivery receipt says nothing about progress or admission.
-    if (kind === 'received' || binding.stopping && kind !== 'stopped') return
+    // A delivery receipt says nothing about progress or admission. While stopping, the hub only hands over
+    // a turn end that reached the center before the stop: its reply is kept, everything else waits for the receipt.
+    const beforeStop = binding.stopping && kind === 'finished' && deliveryId === command.deliveryId
+    if (kind === 'received' || binding.stopping && kind !== 'stopped' && !beforeStop) return
     const steer = deliveryId.startsWith(command.executionId + ':steer-')
-    if (steer && (kind === 'accepted' || kind === 'rejected')) {
-      sink.recoveredSteer?.(memberId, deliveryId.slice(command.executionId.length + 1), kind === 'accepted' ? 'steered' : 'rejected')
-      return
+    if (steer && (kind === 'accepted' || kind === 'rejected' || kind === 'unknown')) {
+      // A node's unknown is final: the scheduler must neither queue these words again nor wait for them.
+      sink.recoveredSteer?.(memberId, deliveryId.slice(command.executionId.length + 1), kind === 'accepted' ? 'steered' : kind)
+      if (kind !== 'unknown') return
     }
     if (deliveryId !== command.deliveryId && !(kind === 'stopped' && deliveryId === command.executionId + ':stop') && !(steer && kind === 'unknown')) return
     if (kind === 'unknown') {
@@ -233,6 +236,7 @@ export class WorkforceRunner implements MemberRunner {
           ...kind === 'finished' && !command.order?.planKey && event.deliveryIssues?.length && {deliveryIssues:event.deliveryIssues},
           ...command.order?.planKey && event.planUsage && {planUsage: event.planUsage},
           ...kind === 'rejected' && { detail: text || '工作节点未接收任务' },
+          ...beforeStop && {beforeStop: true as const},
         })
         admission?.reject(new MemberInputError(kind === 'stopped' ? '工作已停止' : text || '节点未接收任务'))
         // A continuation may have been dispatched synchronously from finished().

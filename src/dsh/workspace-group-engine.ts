@@ -141,7 +141,8 @@ export interface GroupMemberView extends MemberActivity {
   progress?: { text: string; at: number }
 }
 /** 主人一句话对每位该叫的人的去向：送进了它在跑的回合（`steered` / `pending`），或开始 / 排队一次新的回合。 */
-export type GroupDeliveryOutcome = Exclude<MemberSteer, 'rejected'> | 'started' | 'queued' | 'failed'
+/** `unknown`: a node cannot tell whether a running turn took the words. They are not queued again. */
+export type GroupDeliveryOutcome = Exclude<MemberSteer, 'rejected'> | 'started' | 'queued' | 'failed' | 'unknown'
 export interface GroupDelivery { memberId: string; outcome: GroupDeliveryOutcome; detail?: string }
 /** 每位该叫的人的去向；送进在跑回合的要等运行器答复（DSH 会话要等它认领），所以是 Promise。 */
 export interface PendingDelivery { memberId: string; detail?: string; outcome: Promise<GroupDeliveryOutcome> }
@@ -184,7 +185,7 @@ export interface GroupView {
 export const GROUP_DELIVERIES_FILE = 'deliveries.json'
 /** 主人每句话对每位该叫的人的去向，按行序号存（只留最近这么多句）。 */
 const DELIVERY_KEEP = 500
-const GROUP_DELIVERY_OUTCOMES: readonly GroupDeliveryOutcome[] = ['started', 'queued', 'steered', 'pending', 'failed']
+const GROUP_DELIVERY_OUTCOMES: readonly GroupDeliveryOutcome[] = ['started', 'queued', 'steered', 'pending', 'failed', 'unknown']
 /** 状态里给界面看的一行字最多这么长。 */
 const ACTIVITY_TEXT_MAX = 160
 /** 界面上的一行：合成一行、隐去密钥、截短。 */
@@ -409,6 +410,11 @@ export class GroupEngine {
         const match = /^steer-(\d+)$/.exec(id)
         const line = match && this.ledger.get(Number(match[1]))
         if (!line || !this.deliveryOf(line.seq)?.some(row => row.memberId === memberId && row.outcome === 'pending')) return []
+        if (outcome === 'unknown') {
+          // Queuing them again could repeat work the turn already did. Say so once; the owner decides.
+          this.setDelivery(line.seq, memberId, 'unknown', ['pending'])
+          return s.steerUnknown(memberId, line.seq, line.text, line.workOrderId)
+        }
         this.setDelivery(line.seq, memberId, outcome === 'steered' ? 'steered' : 'queued', ['pending'])
         if (outcome === 'steered') { this.ledger.markSeen(memberId, line.seq); return [] }
         const call = s.calls.find(row => row.memberId === memberId && row.location)

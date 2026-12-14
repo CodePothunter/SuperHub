@@ -31,7 +31,7 @@ const STATUS_ORDER: Record<GroupMemberState['status'], number> = { approval: 0, 
 /** Where the owner's words went for one member they called. */
 export const DELIVERY_LABEL: Record<GroupDeliveryState['outcome'], (name: string) => string> = {
   started: name => name + '开始回答', queued: name => '已排队，' + name + '忙完手上的就看', steered: name => '已送进' + name + '这一轮', pending: name => '正在送进' + name + '这一轮',
-  failed: name => '未送达' + name,
+  failed: name => '未送达' + name, unknown: name => '无法确认' + name + '是否采纳',
 }
 
 /** Under an owner line: for each member it called, whether a new call answers it, it waits, or it went into the running call. */

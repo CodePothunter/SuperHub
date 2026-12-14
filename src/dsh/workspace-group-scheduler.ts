@@ -228,7 +228,7 @@ export type GroupEffect =
   /** 写了一行事件；成员回合没做完（`failed` / `interrupted`）时带那一回合的成员与工单。 */
   | { type: 'event'; event: GroupEventReason; seq: number; text: string; undeliveredSeq?: number; memberId?: string; workOrderId?: string }
 
-export type GroupEventReason = 'stopping' | 'missed' | 'paused' | 'stopped' | 'admin-passed' | 'failed' | 'interrupted'
+export type GroupEventReason = 'stopping' | 'missed' | 'paused' | 'stopped' | 'admin-passed' | 'failed' | 'interrupted' | 'unconfirmed'
 
 export type FinishStatus = 'completed' | 'failed' | 'cancelled'
 
@@ -440,6 +440,20 @@ export class GroupScheduler {
     this.callIn([effect.memberId], { by: OWNER_ID, reason: effect.reason, note: effect.note, triggerSeq: effect.seq,
       ...effect.workOrderId !== undefined && { workOrderId: effect.workOrderId } })
     this.pump(effects)
+    return effects
+  }
+
+  /**
+   * 工作节点无法确认主人的补充要求是否被采纳（最终结论）：不重新排队，也不当作被拒，只留一句说明，由主人决定要不要再说一次。
+   * 叫停之前的补充要求不再提。
+   */
+  steerUnknown(memberId: string, seq: number, words: string, workOrderId: string | undefined): GroupEffect[] {
+    if ((this.state.stoppedThrough?.[memberId] ?? 0) >= seq) return []
+    const effects: GroupEffect[] = []
+    const plain = words.replace(/\s+/g, ' ').trim()
+    const quote = plain.length > 40 ? plain.slice(0, 40) + '…' : plain
+    this.event('unconfirmed', `无法确认 ${this.nameOf(memberId)} 是否采纳了补充要求${quote ? `「${quote}」` : ''}，需要的话请再说一次。`, effects,
+      undefined, undefined, workOrderId)
     return effects
   }
 
@@ -897,7 +911,7 @@ export class GroupScheduler {
    *   （groups.js:1611-1635）；主人直接叫的批次不唤醒任何人。
    * `toolCalls` 给只在结束时报工具数的执行器用（多出的按非团队工具算）。
    */
-  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage, remoteFiles, deliveryIssues, abandoned }: GroupRemoteDelivery & { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; abandoned?: boolean } = {}): GroupEffect[] {
+  finished(callId: string, { text = '', status = 'completed', toolCalls, detail, nativeTurn, planUsage, remoteFiles, deliveryIssues, abandoned, beforeStop }: GroupRemoteDelivery & { text?: string; status?: FinishStatus; toolCalls?: number; detail?: string; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; abandoned?: boolean; beforeStop?: boolean } = {}): GroupEffect[] {
     const call = this.running(callId)
     if (!call) {
       // A requested cancellation removes the call immediately, but its runner may settle later.
@@ -914,9 +928,18 @@ export class GroupScheduler {
     const member = this.member(call.memberId)!
     this.recordActivity(call)
     if (call.status === 'stopping') {
-      if (status !== 'cancelled') return []
+      // Only the stop receipt, or a turn end the center already had when it sent the stop, settles a stopping call.
+      if (status !== 'cancelled' && !beforeStop) return []
       this.concludePlan(call.id, {...planUsage, tools:Math.max(call.toolCalls,toolCalls ?? 0,planUsage?.tools ?? 0)})
-      this.event('stopped', `${member.name} 所在的设备已确认停止。`, effects)
+      if (status === 'cancelled') this.event('stopped', `${member.name} 所在的设备已确认停止。`, effects)
+      else {
+        // Record the reply and its files once. It neither relays nor continues: the owner asked to stop.
+        const reply = status === 'completed' && !call.planKey ? stripOwnName(member.name, String(text ?? '').trim()) : ''
+        const delivery = status === 'completed' && !call.planKey && (remoteFiles?.length || deliveryIssues?.length) ? {remoteFiles,deliveryIssues} : undefined
+        const kept = !isPass(reply) && (reply !== '' || delivery) && this.post(call, 'message', reply, effects,
+          {delivery, nativeTurn, ownerQuestionCheck:false, repeated:true, substantiveReply:!promisesWork(reply) && !isIdleRelayText(reply, this.members, [])})
+        this.event('stopped', `${member.name} 在叫停送达前已经结束这一回合${kept ? '，回话已保留' : ''}。`, effects)
+      }
       this.removeCall(call)
       this.pump(effects)
       return effects
@@ -1360,9 +1383,9 @@ export class GroupScheduler {
   }
 
   private event(event: GroupEventReason, text: string, effects: GroupEffect[], call?: GroupCall,
-    supplement?: {memberId: string; seq: number}): number {
+    supplement?: {memberId: string; seq: number}, workOrderId = call?.workOrderId): number {
     const line = this.say.say({ kind: 'event', speakerId: HOST_ID, author: HOST_NAME, text, event,
-      ...call?.workOrderId !== undefined && { workOrderId: call.workOrderId },
+      ...workOrderId !== undefined && { workOrderId },
       ...call?.engagement && (event === 'failed' || event === 'interrupted') && {
         engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement },
       },

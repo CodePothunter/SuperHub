@@ -310,6 +310,7 @@ export class WorkforceHub {
     const payload = JSON.stringify({...command, inputs:inputs.length ? inputs : undefined})
     if (Buffer.byteLength(payload) > POLL_PAYLOAD_BYTES) throw new Error('工作节点投递内容过大')
     const binding = digest(JSON.stringify([deviceId, sessionKey, directory, ...command.executor ? [command.executor] : [], ...command.order ? [command.order.id,command.order.planKey] : []]))
+    let released: string[] = []
     this.transaction(db => {
       const previous = db.prepare('SELECT execution,kind,binding FROM deliveries WHERE delivery=?').get(deliveryId)
       if (previous) {
@@ -327,13 +328,22 @@ export class WorkforceHub {
       }
       if (kind === 'stop') {
         db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
-        db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
+        // A reply that reached the center before the stop is kept. The stop only overrides what arrives later.
+        released = this.release(db, executionId)
       }
       db.prepare('INSERT INTO deliveries (delivery,device,execution,kind,binding,payload) VALUES (?,?,?,?,?,?)')
         .run(deliveryId, deviceId, executionId, kind, binding, payload)
       if (inputHash) db.prepare('INSERT INTO file_receipts (delivery,inputs) VALUES (?,?)').run(deliveryId,inputHash)
     })
     this.wake(deviceId)
+    for (const message of released) this.notify(deviceId, executionId, message)
+  }
+
+  /** Hand a held turn end to the runner. The replay order puts it after its steer's verdict and before a stop receipt. */
+  private release(db: DatabaseSync, executionId: string) {
+    const held = db.prepare(`SELECT payload FROM events WHERE execution=? AND disposition='held' AND payload IS NOT NULL ORDER BY rowid`).all(executionId)
+    db.prepare("UPDATE events SET disposition='released' WHERE execution=? AND disposition='held'").run(executionId)
+    return held.map(row => String(row.payload))
   }
 
   private queue(deviceId: string, {orders,files,context,coding}: Poll) {
@@ -416,36 +426,35 @@ export class WorkforceHub {
           db.prepare('UPDATE file_receipts SET finished=? WHERE delivery=?').run(result, deliveryId)
         }
       }
-      // 插话去向不明时，既不能再次投递，也不能让稍早返回的结束事件释放本回合。
-      // 1 表示等待送达，2 表示只等待对账。两者都要在结束前处理掉。
+      // 插话尚未结算时，既不能再次投递，也不能让稍早返回的结束事件释放本回合。
+      // 1 表示等待送达，2 表示节点已收到、等待结果。节点报的 unknown 是最终结论，此后不会再有这条插话的事件：
+      // 插话就此结算，不再投递，也不再扣住结束事件，由运行器告诉调度器它去向不明。
       const steer = delivery.kind === 'steer'
       const terminal = (delivery.kind === 'run' || delivery.kind === 'continue') && (kind === 'finished' || kind === 'rejected')
       if (terminal) db.prepare('DELETE FROM context_grants WHERE delivery=?').run(deliveryId)
       // Once the node acknowledges receipt it owns the bytes. Keep only execution metadata for reattachment.
       // A stop remains unconfirmed until a stopped receipt arrives. A rejection is not evidence of a stop.
-      const awaiting = steer && kind === 'unknown' || delivery.kind === 'stop' && kind !== 'stopped'
+      const awaiting = delivery.kind === 'stop' && kind !== 'stopped'
       db.prepare("UPDATE deliveries SET pending=?,payload=json_remove(payload,'$.inputs') WHERE delivery=? AND pending<>0")
         .run(awaiting ? 2 : 0, deliveryId)
       if (kind === 'stopped') {
         db.prepare('DELETE FROM context_grants WHERE delivery IN (SELECT delivery FROM deliveries WHERE execution=?)').run(executionId)
         db.prepare("UPDATE deliveries SET pending=0,payload=json_remove(payload,'$.inputs') WHERE execution=?").run(executionId)
-        db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='held'").run(executionId)
+        // A stop issued on the node itself has no center stop to release a held end first.
+        ready.push(...this.release(db, executionId))
       }
       const waiting = db.prepare("SELECT 1 FROM deliveries WHERE execution=? AND kind='steer' AND pending<>0").get(executionId)
       // 叫停与正常结束可能交错到达。停止回执之前必须保留执行快照以便中心重启后继续等待。
-      const ignored = kind !== 'stopped' && this.stopping(deviceId, executionId)
+      // 回合已凭回话结算时，迟到的停止回执只留记录。
+      const settled = kind === 'stopped' && !!db.prepare("SELECT 1 FROM events WHERE execution=? AND disposition='settled'").get(executionId)
+      if (settled) db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(executionId)
+      const ignored = settled || kind !== 'stopped' && this.stopping(deviceId, executionId)
       const disposition = kind === 'stopped' ? 'stopped' : terminal && waiting ? 'held' : 'ready'
       db.prepare('INSERT INTO events (event,device,execution,fingerprint,payload,disposition) VALUES (?,?,?,?,?,?)')
         .run(eventId, deviceId, executionId, fingerprint, ignored ? null : payload, disposition)
       if (ignored) return
       if (disposition !== 'held') ready.push(payload)
-      if (steer && !waiting && kind !== 'stopped') {
-        const held = db.prepare(`SELECT payload FROM events WHERE execution=? AND disposition='held' AND payload IS NOT NULL ORDER BY rowid`).all(executionId)
-        if (held.length) {
-          db.prepare("UPDATE events SET disposition='released' WHERE execution=? AND disposition='held'").run(executionId)
-          for (const row of held) ready.push(String(row.payload))
-        }
-      }
+      if (steer && !waiting && kind !== 'stopped') ready.push(...this.release(db, executionId))
       more = !!db.prepare('SELECT 1 FROM deliveries WHERE execution=? AND pending=1').get(executionId)
     })
     if (more) this.wake(deviceId)
@@ -466,7 +475,7 @@ export class WorkforceHub {
     const key = JSON.stringify([deviceId, executionId])
     this.listeners.set(key, listener)
     const backlog = this.db?.prepare(`SELECT payload FROM events WHERE device=? AND execution=? AND payload IS NOT NULL
-      AND disposition<>'held' ORDER BY disposition='released',rowid`).all(deviceId, executionId)
+      AND disposition<>'held' ORDER BY disposition='stopped',disposition='released',rowid`).all(deviceId, executionId)
     for (const row of backlog ?? []) this.notify(deviceId, executionId, String(row.payload))
     return () => { if (this.listeners.get(key) === listener) this.listeners.delete(key) }
   }
@@ -479,6 +488,15 @@ export class WorkforceHub {
       if (!row?.payload) return
       const event: WorkforceEvent = JSON.parse(String(row.payload))
       db.prepare('UPDATE events SET payload=NULL WHERE event=?').run(eventId)
+      const latest = db.prepare(`SELECT delivery FROM deliveries WHERE execution=? AND kind IN ('run','continue') ORDER BY rowid DESC LIMIT 1`).get(event.executionId)
+      if (event.kind === 'finished' && latest?.delivery === event.deliveryId) {
+        // The runner settled the turn with this reply, also one that reached the center before a stop or beside a stop
+        // issued on the node. A stop receipt for it has no reader any more: keep its record, drop the words.
+        db.prepare("UPDATE events SET disposition='settled' WHERE event=?").run(eventId)
+        db.prepare("UPDATE events SET payload=NULL WHERE execution=? AND disposition='stopped'").run(event.executionId)
+        db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=? AND pending=0').run(event.executionId)
+        return
+      }
       if (event.kind === 'stopped') {
         db.prepare('UPDATE deliveries SET payload=NULL WHERE execution=?').run(event.executionId)
       } else if (['finished','rejected'].includes(event.kind) && !this.stopping(String(row.device),event.executionId)) {
