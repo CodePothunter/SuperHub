@@ -17,7 +17,7 @@ import {progressOnly} from './workspace-revision.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
 import { acceptsStaffOrder } from '../core/workspace-staff.ts'
 import type { WorkforceCommand, WorkforceLocation } from './workforce-protocol.ts'
-import type { GroupLine, GroupLineInput, GroupRemoteDelivery, GroupSay } from './workspace-group-ledger.ts'
+import { REMOTE_FILES_UNSAVED, type GroupKeptDelivery, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from './workspace-group-ledger.ts'
 
 /** 时限与上限，数值与 DS-Bot 一致。 */
 export const GROUP_LIMITS = {
@@ -167,6 +167,8 @@ export interface GroupCall extends RemoteDispatch {
   lastLine?: string
   lastPosted?: string
   engagement?: { generation?: number }
+  /** Node turns: the files and problems a reply delivered before the continuation, archived for the final reply. */
+  heldDelivery?: GroupKeptDelivery
 }
 
 export interface GroupBatch {
@@ -754,6 +756,42 @@ export class GroupScheduler {
     this.post(call, 'progress', text, effects)
   }
 
+  /** A node turn's final delivery: this reply's transported files with what it kept before a continuation. */
+  private delivery(call: GroupCall, remoteFiles: GroupRemoteDelivery['remoteFiles'], deliveryIssues: string[] | undefined): GroupRemoteDelivery | undefined {
+    const kept = call.heldDelivery
+    delete call.heldDelivery
+    if (!remoteFiles?.length && !deliveryIssues?.length && !kept) return undefined
+    return {...remoteFiles?.length && {remoteFiles}, ...deliveryIssues?.length && {deliveryIssues}, ...kept && {kept}}
+  }
+
+  /**
+   * A stopped node turn that never finished still keeps the files an earlier reply delivered before its continuation:
+   * they already reached the center. Posted once beside the words that linked them, as a record only: the turn neither
+   * completes, relays nor hands back to the coordinator, so the stopped work cannot start again from it.
+   */
+  private keepStopped(call: GroupCall, effects: GroupEffect[]) {
+    const kept = call.heldDelivery
+    delete call.heldDelivery
+    if (!kept || call.planKey) return
+    return this.post(call, 'message', call.lastLine ?? '', effects, {delivery: {kept}, substantiveReply: false, ownerQuestionCheck: false, repeated: true, stopped: true})
+  }
+
+  /** Archive a node reply's files before its continuation. Only metadata waits in the call, never the transported bytes. */
+  private keepDelivery(call: GroupCall, text: string, delivery: GroupRemoteDelivery): GroupKeptDelivery | undefined {
+    // Like `post`: a turn that may not publish never archives files for its final reply either.
+    if (this.canPublish && !this.canPublish(call)) return undefined
+    const member = this.member(call.memberId)!
+    let kept: GroupKeptDelivery | undefined
+    try {
+      kept = this.say.keep?.({kind: 'message', speakerId: member.id, author: member.name, text, mentions: [], memberCallId: call.id,
+        replyTo: call.triggerSeq, ...call.workOrderId !== undefined && {workOrderId: call.workOrderId}}, delivery)
+    } catch { /* reported below */ }
+    kept ??= {deliveryIssues: [...new Set([...delivery.deliveryIssues ?? [], ...delivery.remoteFiles?.length ? [REMOTE_FILES_UNSAVED] : []])]}
+    const attachments = kept.attachments?.length ? kept.attachments : undefined
+    const deliveryIssues = kept.deliveryIssues?.length ? kept.deliveryIssues : undefined
+    return attachments || deliveryIssues ? {...attachments && {attachments}, ...deliveryIssues && {deliveryIssues}} : undefined
+  }
+
   private callsSomeone(call: GroupCall, text: string) {
     const { ids, all } = parseMentions(text, this.members, { except: call.memberId })
     return ids.length > 0 || (all && this.member(call.memberId)?.admin === true)
@@ -761,7 +799,9 @@ export class GroupScheduler {
 
   /** 以成员身份写一行并处理其中的 `@`。 */
   private post(call: GroupCall, kind: 'message' | 'progress', text: string, effects: GroupEffect[],
-    terminal?: {delivery?: GroupRemoteDelivery; substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; planRisk?:GroupLine['planRisk']}) {
+    terminal?: {delivery?: GroupRemoteDelivery; substantiveReply: boolean; ownerQuestionCheck: boolean; repeated?: true; nativeTurn?: GroupLine['nativeTurn']; planUsage?: GroupLine['planUsage']; planRisk?:GroupLine['planRisk']
+      /** A stopped turn's record: never a hand-back to the coordinator. */
+      stopped?: true}) {
     if (this.canPublish && !this.canPublish(call)) return
     const member = this.member(call.memberId)!
     const { ids, all } = call.planKey ? {ids:[],all:false} : parseMentions(text, this.members, { except: member.id })
@@ -777,7 +817,7 @@ export class GroupScheduler {
       ...terminal?.nativeTurn && {nativeTurn:terminal.nativeTurn},
       ...terminal?.substantiveReply && { memberCompleted: true as const },
       ...terminal?.ownerQuestionCheck && { ownerQuestionCheck: true as const },
-      ...terminal && call.engagement && { engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement } },
+      ...terminal && !terminal.stopped && call.engagement && { engagement: { callId: call.id, triggerSeq: call.triggerSeq, memberId: call.memberId, by: call.by, ...call.engagement } },
     }, terminal?.delivery)
     call.posted.push(line.seq)
     if (!this.retired && !call.planKey && !call.engagement && !terminal?.repeated) this.callFrom(call, text, line.seq, effects)
@@ -931,14 +971,16 @@ export class GroupScheduler {
       // Only the stop receipt, or a turn end the center already had when it sent the stop, settles a stopping call.
       if (status !== 'cancelled' && !beforeStop) return []
       this.concludePlan(call.id, {...planUsage, tools:Math.max(call.toolCalls,toolCalls ?? 0,planUsage?.tools ?? 0)})
-      if (status === 'cancelled') this.event('stopped', `${member.name} 所在的设备已确认停止。`, effects)
-      else {
+      if (status === 'completed') {
         // Record the reply and its files once. It neither relays nor continues: the owner asked to stop.
-        const reply = status === 'completed' && !call.planKey ? stripOwnName(member.name, String(text ?? '').trim()) : ''
-        const delivery = status === 'completed' && !call.planKey && (remoteFiles?.length || deliveryIssues?.length) ? {remoteFiles,deliveryIssues} : undefined
+        const reply = !call.planKey ? stripOwnName(member.name, String(text ?? '').trim()) : ''
+        const delivery = !call.planKey ? this.delivery(call, remoteFiles, deliveryIssues) : undefined
         const kept = !isPass(reply) && (reply !== '' || delivery) && this.post(call, 'message', reply, effects,
           {delivery, nativeTurn, ownerQuestionCheck:false, repeated:true, substantiveReply:!promisesWork(reply) && !isIdleRelayText(reply, this.members, [])})
         this.event('stopped', `${member.name} 在叫停送达前已经结束这一回合${kept ? '，回话已保留' : ''}。`, effects)
+      } else {
+        const files = this.keepStopped(call, effects) ? '，已交回的文件已保留' : ''
+        this.event('stopped', status === 'cancelled' ? `${member.name} 所在的设备已确认停止${files}。` : `${member.name} 在叫停送达前已经结束这一回合${files}。`, effects)
       }
       this.removeCall(call)
       this.pump(effects)
@@ -978,6 +1020,9 @@ export class GroupScheduler {
     if (!this.retired && call.toolCalls === 0 && !call.retried && promisesWork(reply) && !this.callsSomeone(call, reply)) {
       call.retried = true
       call.lastLine = reply
+      // The reply becomes a progress line, which never carries files: keep them for the final reply of this turn.
+      const kept = call.location && (remoteFiles?.length || deliveryIssues?.length) ? this.keepDelivery(call, reply, {remoteFiles, deliveryIssues}) : undefined
+      if (kept) call.heldDelivery = kept
       call.held.push(reply)
       this.flush(call, effects)
       if (call.location) call.deliveryId = crypto.randomUUID()
@@ -991,7 +1036,7 @@ export class GroupScheduler {
     const substantiveReply = !isPass(reply) && !promisesWork(reply) && !isIdleRelayText(reply, this.members, [])
     const ownerQuestionCheck = this.checkOwnerQuestions && substantiveReply && call.workOrderId === undefined && !call.engagement && !member.admin
     // A repeated final reply may carry its first verified file snapshot. Never archive from a progress event.
-    const delivery = call.location && (remoteFiles?.length || deliveryIssues?.length) ? {remoteFiles,deliveryIssues} : undefined
+    const delivery = call.location ? this.delivery(call, remoteFiles, deliveryIssues) : undefined
     const terminal = {substantiveReply, ownerQuestionCheck, nativeTurn, delivery}
     if (final !== '') this.post(call, 'message', final, effects, terminal)
     // A repeated progress line still needs a durable completion, with no second pass through the relay.

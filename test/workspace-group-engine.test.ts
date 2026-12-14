@@ -11,6 +11,7 @@ import {planKey} from '../src/dsh/workspace-plan-budget.ts'
 import { GROUP_LIMITS, type GroupEffect } from '../src/dsh/workspace-group-scheduler.ts'
 import { MEMORY_BINDING, type MemoryRef, type MemoryTurnContext } from '../src/core/personal-memory.ts'
 import { WorkspaceStaffStore } from '../src/dsh/workspace-staff-store.ts'
+import { workforceOrigin } from '../src/dsh/workforce-delivery.ts'
 
 const roots: string[] = []
 function temp() { const p = mkdtempSync(join(tmpdir(), 'chief-group-engine-')); roots.push(p); return p }
@@ -1735,6 +1736,81 @@ describe('工作节点的群聊回合', () => {
     t.engine.stop('res')
     stopped.sink.finished(stopped.call.callId,{text,status:'completed',toolCalls:1,remoteFiles:[file]})
     expect(archived).toEqual([text])
+  })
+
+  it('续推前回话里交付的节点文件随最终回话入账，标明来源，与最后一次交付按来源和路径合并', async () => {
+    const remote = new NodeRunner()
+    const design = {name:'设计文档',path:'docs/design.md',sha256:'a'.repeat(64),data:'Zmlyc3Q='}
+    const notes = {name:'笔记',path:'notes.md',sha256:'c'.repeat(64),data:'bm90ZXM='}
+    const archived:string[] = []
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,files:true}],remote,workDir:()=>{ throw Error('中心目录不可用') },
+      handoff:{archiveRemoteFiles:(files,source)=>{
+        archived.push(source.text)
+        return {attachments:files.map(f=>({name:f.name,path:f.path,version:f.sha256})),
+          ...files.some(f=>f.path==='notes.md') && {deliveryIssues:['另一个文件缺失']}}
+      }}})
+    await t.engine.start()
+    const origin = workforceOrigin(location)
+    for (const final of [false, true]) {
+      t.engine.ownerSay('@研究员 出设计')
+      const {call,sink} = remote.last('res')
+      const ack = '收到，我去排查一下，草稿见[设计文档](docs/design.md)和[笔记](notes.md)'
+      sink.finished(call.callId,{text:ack,status:'completed',toolCalls:0,remoteFiles:[design,notes],deliveryIssues:['一份文件超过限制']})
+      expect(remote.continued.at(-1)?.callId).toBe(call.callId)
+      expect(t.engine.ledger.all().at(-1)).toMatchObject({kind:'progress',text:ack})
+      expect(t.engine.ledger.all().at(-1)?.attachments).toBeUndefined()
+      const revised = {...design,sha256:'b'.repeat(64)}
+      sink.finished(call.callId,final
+        ? {text:'已补齐，见[设计文档](docs/design.md)',status:'completed',toolCalls:1,remoteFiles:[revised],deliveryIssues:['一份文件超过限制']}
+        : {text:'设计已补齐。',status:'completed',toolCalls:1})
+      expect(archived.splice(0)).toEqual(final ? [ack,'已补齐，见[设计文档](docs/design.md)'] : [ack])
+      const line = t.engine.ledger.all().at(-1)!
+      expect(line).toMatchObject({kind:'message',memberCompleted:true,deliveryIssues:['一份文件超过限制','另一个文件缺失']})
+      expect(line.attachments).toEqual(final
+        ? [{name:'设计文档',path:'docs/design.md',version:revised.sha256,origin},{name:'笔记',path:'notes.md',version:notes.sha256,origin}]
+        : [{name:'设计文档',path:'docs/design.md',version:design.sha256,origin},{name:'笔记',path:'notes.md',version:notes.sha256,origin}])
+    }
+    expect(origin).not.toBe(workforceOrigin({...location,directory:'D:\\other'}))
+    expect(origin).not.toBe(workforceOrigin({...location,deviceId:'node-b'}))
+    expect(JSON.stringify(t.engine.ledger.all())).not.toContain('orders')
+  })
+
+  it('回合进行中改了幕僚的项目目录，这一回合交回的文件仍按实际执行的位置标明来源', async () => {
+    const remote = new NodeRunner()
+    const design = {name:'设计文档',path:'docs/design.md',sha256:'a'.repeat(64),data:'Zmlyc3Q='}
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,files:true}],remote,workDir:()=>{ throw Error('中心目录不可用') },
+      handoff:{archiveRemoteFiles:files=>({attachments:files.map(f=>({name:f.name,path:f.path,version:f.sha256}))})}})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 出设计')
+    const {call,sink} = remote.last('res')
+    sink.finished(call.callId,{text:'收到，我去排查一下，草稿见[设计文档](docs/design.md)',status:'completed',toolCalls:0,remoteFiles:[design]})
+    const moved = {...location,directory:'D:\\moved'}
+    t.setRoster([ROSTER[0]!,{...remoteMember,files:true,location:moved}])
+    t.engine.refreshMembers()
+    sink.finished(call.callId,{text:'已补齐，见[设计文档](docs/design.md)',status:'completed',toolCalls:1,remoteFiles:[{...design,sha256:'b'.repeat(64)}]})
+    const line = t.engine.ledger.all().findLast(row => row.kind === 'message' && row.speakerId === 'res')
+    expect(line?.attachments).toEqual([{name:'设计文档',path:'docs/design.md',version:'b'.repeat(64),origin:workforceOrigin(location)}])
+    expect(workforceOrigin(location)).not.toBe(workforceOrigin(moved))
+  })
+
+  it('续推后被叫停的节点回合，收到停止回执时保留续推前已交回的文件', async () => {
+    const remote = new NodeRunner()
+    const design = {name:'设计文档',path:'docs/design.md',sha256:'a'.repeat(64),data:'Zmlyc3Q='}
+    const t = setup({roster:[ROSTER[0]!,{...remoteMember,files:true}],remote,workDir:()=>{ throw Error('中心目录不可用') },
+      handoff:{archiveRemoteFiles:files=>({attachments:files.map(f=>({name:f.name,path:f.path,version:f.sha256}))})}})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 出设计')
+    const {call,sink} = remote.last('res')
+    const ack = '收到，我去排查一下，草稿见[设计文档](docs/design.md)'
+    sink.finished(call.callId,{text:ack,status:'completed',toolCalls:0,remoteFiles:[design]})
+    t.engine.stop('res')
+    sink.finished(call.callId,{text:'',status:'cancelled',toolCalls:0})
+    const lines = t.engine.ledger.all()
+    const message = lines.findLast(line => line.kind === 'message' && line.speakerId === 'res')
+    expect(message).toMatchObject({text:ack,attachments:[{name:'设计文档',path:'docs/design.md',version:design.sha256,origin:workforceOrigin(location)}]})
+    expect(message?.memberCompleted).toBeUndefined()
+    expect(lines.at(-1)).toMatchObject({kind:'event',event:'stopped'})
+    expect(lines.at(-1)?.text).toContain('已交回的文件已保留')
   })
 
   it('已支持附件的节点能接力，按工单隔离原话、原件和补充要求', async () => {

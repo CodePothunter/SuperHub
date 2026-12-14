@@ -28,8 +28,9 @@ import { changedFiles, writesFile, type MemoryFileMarks } from './memory-file-ma
 import { INITIAL_WORKSPACE_TRACE } from './workspace-dialogue-trace.ts'
 import { WORKSPACE_ARCHIVED, type V2PendingApproval } from '../core/workspace-v2.ts'
 import type { Logger } from './ports.ts'
-import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from './workspace-group-ledger.ts'
+import { GroupLedger, LEDGER_FIRST_LOOK, type GroupAttachment, type GroupLedgerTrace, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupKeptDelivery, type GroupSay, attachmentIdentity, REMOTE_FILES_UNSAVED } from './workspace-group-ledger.ts'
 import { GROUP_FILE_TYPES } from './workforce-files.ts'
+import { workforceOrigin } from './workforce-delivery.ts'
 import type { WorkforceContextPage, WorkforceContextQuery, WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
 import { experienceHistory, experiencePrompt, GroupMemberSessions, LIAISON_MEMBER_ID, MemberInputError, type ExperienceAccess, type GroupContext, type GroupIdentity, type GroupMemberKind, type GroupRosterMember, type MemberCall, type MemberCallSink, type MemberInputs, type MemberRunner, type MemberSteer } from './workspace-group-members.ts'
 import {
@@ -466,7 +467,8 @@ export class GroupEngine {
       state.batches = state.batches.filter(batch => !blocked(batch.workOrderId))
     }
     // Members' lines link their files (`[名字](相对路径)`): those inside the group's working directory become attachments.
-    const say: GroupSay = { say: (input, delivery) => this.stampMemory(this.ledger.say(this.withFiles(input, delivery))) }
+    const say: GroupSay = { say: (input, delivery) => this.stampMemory(this.ledger.say(this.withFiles(input, delivery))),
+      keep: (input, delivery) => this.keepRemote(input, delivery) }
     const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage,
       checkOwnerQuestions: this.options.checkOwnerQuestions, idPrefix: this.options.idPrefix, ...state && { state }, ...this.options.limits && { limits: this.options.limits },
       ...this.options.holdOrderWakes && { holdOrderWakes: true },
@@ -941,6 +943,32 @@ export class GroupEngine {
 
   // -------------------------------------------------------------------------------------------
 
+  /** Verify and archive one node reply's files against the text that links them, tagged with the node's location. */
+  private archiveRemote(location: WorkforceLocation, input: GroupLineInput, delivery: GroupRemoteDelivery): GroupKeptDelivery {
+    const issues = [...delivery.deliveryIssues ?? []]
+    let attachments: GroupAttachment[] | undefined
+    if (delivery.remoteFiles?.length) {
+      try {
+        const archived = this.options.archiveRemoteFiles?.(delivery.remoteFiles, input)
+        if (archived?.attachments?.length) {
+          const origin = workforceOrigin(location)
+          attachments = archived.attachments.map(file => ({...file, origin}))
+        }
+        if (archived?.deliveryIssues?.length) issues.push(...archived.deliveryIssues)
+        else if (!archived?.attachments?.length) issues.push(REMOTE_FILES_UNSAVED)
+      } catch { issues.push(REMOTE_FILES_UNSAVED) }
+    }
+    const deliveryIssues = issues.slice(0, 12).map(issue => activityText(issue, 500).slice(0, 500))
+    return {...attachments && {attachments}, ...deliveryIssues.length && {deliveryIssues}}
+  }
+
+  /** A node reply posted as progress before its turn continues: its files wait, archived, for the final reply. */
+  private keepRemote(input: GroupLineInput, delivery: GroupRemoteDelivery): GroupKeptDelivery {
+    const location = input.memberCallId ? this.scheduler?.calls.find(call => call.id === input.memberCallId)?.location : undefined
+    if (!location || input.planKey || !this.kinds.has(input.speakerId)) return {}
+    return this.archiveRemote(location, input, {remoteFiles: delivery.remoteFiles, deliveryIssues: delivery.deliveryIssues})
+  }
+
   /** A member's message or progress line: the files it links inside the working directory, as its attachments. */
   private withFiles(input: GroupLineInput, delivery?: GroupRemoteDelivery): GroupLineInput {
     const remote = input.memberCallId && this.scheduler?.calls.find(call => call.id === input.memberCallId)?.location
@@ -958,16 +986,14 @@ export class GroupEngine {
     if (input.kind === 'event' || input.ref !== undefined || input.attachments?.length || !this.kinds.has(input.speakerId)) return input
     if (remote) {
       if (!delivery || input.kind !== 'message' || input.planKey) return input
-      const issues = [...delivery.deliveryIssues ?? []]
-      if (delivery.remoteFiles?.length) {
-        try {
-          const archived = this.options.archiveRemoteFiles?.(delivery.remoteFiles, input)
-          if (archived?.attachments?.length) input = {...input, attachments: archived.attachments}
-          if (archived?.deliveryIssues?.length) issues.push(...archived.deliveryIssues)
-          else if (!archived?.attachments?.length) issues.push('工作节点文件未能保存，请补交。')
-        } catch { issues.push('工作节点文件未能保存，请补交。') }
-      }
-      return issues.length ? {...input, deliveryIssues: issues.slice(0, 12).map(issue => activityText(issue, 500).slice(0, 500))} : input
+      const {attachments, deliveryIssues} = this.archiveRemote(remote, input, delivery)
+      // The final reply's version of a file replaces the one kept before the continuation.
+      const files = new Map<string, GroupAttachment>()
+      for (const file of [...delivery.kept?.attachments ?? [], ...attachments ?? []]) files.set(attachmentIdentity(file), file)
+      const issues = [...new Set([...delivery.kept?.deliveryIssues ?? [], ...deliveryIssues ?? []])]
+      // Kept problems may come from the scheduler's fallback when archiving failed: bound them like the ledger does.
+      return {...input, ...files.size && {attachments: [...files.values()]},
+        ...issues.length && {deliveryIssues: issues.slice(0, 12).map(issue => activityText(issue, 500).slice(0, 500))}}
     }
     let workDir: string
     try { workDir = this.options.workDir() } catch { return input }

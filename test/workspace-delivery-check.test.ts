@@ -6,6 +6,7 @@ import {snapshotDocumentMedia} from '../src/dsh/workspace-document-media.ts'
 import {keepGroupFile} from '../src/dsh/workspace-group-files.ts'
 import type {GroupLine} from '../src/dsh/workspace-group-ledger.ts'
 import {checkDelivery, deliveryPreview, deliveryTerms, extractRequirements} from '../src/dsh/workspace-delivery-check.ts'
+import {workforceOrigin} from '../src/dsh/workforce-delivery.ts'
 
 describe('交付硬条件', () => {
   it('仅从明确的交付要求识别文件、附件和配图', () => {
@@ -115,6 +116,33 @@ describe('交付硬条件', () => {
       expect(checkDelivery(dir, dir, snapshot, [old, extra], undefined, ['请交付三份文件']).issues.join()).toContain('文件')
       expect(checkDelivery(dir, dir, snapshot, [old, extra], new Set(['g-1-0']), ['请提交摘要.md']).issues.join()).toContain('缺少约定文件「摘要.md」')
       expect(snapshot).toEqual({names:['报告.md'], minFiles:2, images:1})
+    } finally { rmSync(dir, {recursive:true, force:true}) }
+  })
+
+  it('节点交付按来源区分同名文件：不同设备或目录各算一份，同来源同路径只认最新版本', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'deliveries-')))
+    try {
+      const first = keepGroupFile(dir, {format:'markdown', content:'甲设备的报告'})
+      const second = keepGroupFile(dir, {format:'markdown', content:'乙设备的报告'})
+      const deviceA = workforceOrigin({deviceId:'dev-a', directory:'/srv/app'})
+      const deviceB = workforceOrigin({deviceId:'dev-b', directory:'/srv/app'})
+      const otherDir = workforceOrigin({deviceId:'dev-a', directory:'/srv/other'})
+      expect(new Set([deviceA, deviceB, otherDir]).size).toBe(3)
+      expect(deviceA).toMatch(/^[a-f0-9]{64}$/)
+      expect(deviceA).not.toContain('srv')
+      const line = (seq: number, speakerId: string, version: string, origin?: string): GroupLine => ({
+        seq, at:'', kind:'message', author:speakerId, speakerId, text:'[报告](report.md)', mentions:[],
+        attachments:[{name:'报告', path:'report.md', version, ...origin && {origin}}],
+      })
+      const both = checkDelivery(dir, dir, {names:[], minFiles:2, images:0}, [line(1, 'a', first, deviceA), line(2, 'b', second, deviceB)])
+      expect(both.files.map(file => file.id)).toEqual(['g-1-0', 'g-2-0'])
+      expect(both.issues).toEqual([])
+      expect(checkDelivery(dir, dir, {names:[], minFiles:2, images:0}, [line(1, 'a', first, deviceA), line(2, 'a', second, otherDir)]).files).toHaveLength(2)
+      const replaced = checkDelivery(dir, dir, {names:[], minFiles:2, images:0}, [line(1, 'a', first, deviceA), line(2, 'a', second, deviceA)])
+      expect(replaced.files.map(file => file.id)).toEqual(['g-2-0'])
+      expect(replaced.issues.join()).toContain('再提交 1 份')
+      // Records written before origins existed keep the path as their identity.
+      expect(checkDelivery(dir, dir, {names:[], minFiles:2, images:0}, [line(1, 'a', first), line(2, 'b', second)]).files.map(file => file.id)).toEqual(['g-2-0'])
     } finally { rmSync(dir, {recursive:true, force:true}) }
   })
 
