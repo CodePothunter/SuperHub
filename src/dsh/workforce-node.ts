@@ -41,6 +41,8 @@ interface NodeState {
   stopped: string[]
   received: string[]
   outbox: Event[]
+  /** Steers whose runner call outlived a normal turn end. A restart cannot learn their outcome. */
+  lingering?: Pick<Command, 'executionId' | 'deliveryId'>[]
 }
 
 function decode(invite: string) {
@@ -80,9 +82,13 @@ export class WorkforceNode {
   private readonly calls = new Map<Active, MemberCall>()
   /** Settles a launched row through the same one-shot gate as its runner's own result. */
   private readonly ends = new Map<Active, (kind: 'finished' | 'retired') => void>()
+  /** Steers whose runner call has not returned yet. In memory only: a restart loses the call itself. */
+  private readonly inflight = new Set<string>()
+  /** Steers left after their turn ended, each with its deadline. Cleared with the process that waits for them. */
+  private readonly lingering = new Map<string, NodeJS.Timeout>()
 
   constructor(private readonly ctx: HostContext, private readonly home: string,
-    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig}) {
+    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig; steerWaitMs?: number}) {
     this.materials = new WorkforceNodeInputs(ctx)
     this.file = join(home, 'workforce-node.json')
     if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
@@ -280,6 +286,12 @@ export class WorkforceNode {
       gate.dispose()
       approvals.dispose()
     }
+    // The calls that would have answered these steers died with the previous process.
+    if (s.lingering?.length) {
+      for (const {executionId, deliveryId} of s.lingering) s.outbox.push({eventId: randomUUID(), executionId, deliveryId, kind: 'unknown'})
+      delete s.lingering
+      this.save()
+    }
     for (const row of [...s.active]) {
       if (this.runner !== runner) return
       await this.launch(s, row, true)
@@ -366,17 +378,24 @@ export class WorkforceNode {
       row.steers ??= []
       row.steers.push(deliveryId)
       this.save()
-      await this.starting.get(executionId)
-      const call = this.calls.get(row)
-      if (!call || row.stopping) return this.settleSteer(s, row, deliveryId, 'rejected')
+      // Recorded: the center stops resending, but still holds the turn's end until the steer settles.
+      this.emit(s, cmd, 'received')
+      // A normal turn end leaves this steer to its own call, which reports the real outcome.
+      this.inflight.add(deliveryId)
       try {
+        await this.starting.get(executionId)
+        const call = this.calls.get(row)
+        if (!call || row.stopping) return this.settleSteer(s, row, deliveryId, 'rejected')
         if (inputs.length && row.command.order && (await this.authorize(s, row)).decision !== 'allow')
           return this.settleSteer(s, row, deliveryId, 'rejected')
         const result = await this.runnerFor(row)!.steer(call.callId, {id: deliveryId, text: cmd.text, ...this.prepare(row, inputs)}, call.group)
         if (result !== 'pending') this.settleSteer(s, row, deliveryId, result)
+        // The turn already ended without acknowledging the words: nothing will report them any more.
+        else if (!this.calls.has(row)) this.settleSteer(s, row, deliveryId, 'unknown')
       } catch (error) {
-        if (error instanceof MemberInputError) return this.settleSteer(s, row, deliveryId, 'rejected')
-        if (row.steers?.includes(deliveryId)) this.emit(s, cmd, 'unknown')
+        this.settleSteer(s, row, deliveryId, error instanceof MemberInputError ? 'rejected' : 'unknown')
+      } finally {
+        this.inflight.delete(deliveryId)
       }
       return
     }
@@ -384,12 +403,21 @@ export class WorkforceNode {
     const active = {command: cmd, files: files && !cmd.order?.planKey}
     s.active.push(active)
     this.save()
+    this.emit(s, cmd, 'received')
     await this.launch(s, active, false, inputs)
   }
 
+  /** One terminal event per steer. After its turn ended, only a steer this process still waits for may settle. */
   private settleSteer(s: NodeState, row: Active, deliveryId: string, outcome: 'steered' | 'rejected' | 'unknown') {
     if (!row.steers?.includes(deliveryId)) return
+    if (!s.active.includes(row) && !this.lingering.has(deliveryId)) return
     row.steers = row.steers.filter(id => id !== deliveryId)
+    if (this.lingering.has(deliveryId)) {
+      clearTimeout(this.lingering.get(deliveryId))
+      this.lingering.delete(deliveryId)
+      s.lingering = s.lingering?.filter(item => item.deliveryId !== deliveryId)
+      if (!s.lingering?.length) delete s.lingering
+    }
     this.emit(s, {executionId: row.command.executionId, deliveryId}, outcome === 'steered' ? 'accepted' : outcome)
   }
 
@@ -424,9 +452,23 @@ export class WorkforceNode {
       if (!this.calls.delete(row)) return
       if (this.ends.get(row) === finish) this.ends.delete(row)
       const waiting = sessions.live(deliveryId)?.inputSteers ?? []
+      // A normal end leaves steers whose runner call is still out to that call (bounded wait). The center holds
+      // this turn's end until they settle. A stop or retirement is final: nothing here answers them any more.
+      const linger = kind !== 'retired' && !row.stopping ? (row.steers ?? []).filter(id => this.inflight.has(id)) : []
       for (const id of row.steers ?? []) {
+        if (linger.includes(id)) continue
         // CLI acknowledgements are recorded as soon as observed. A crash can lose a reply after accepting input.
+        // A CLI steer still open at a normal end was written but never confirmed: Claude Code ends a successful turn only
+        // after echoing every message, so it either failed or cannot echo; Codex lost the RPC answer. Either may have read it.
         this.settleSteer(s, row, id, cmd.executor || waiting.some(item => item.id === id) ? 'unknown' : 'rejected')
+      }
+      if (linger.length) {
+        s.lingering = [...s.lingering ?? [], ...linger.map(id => ({executionId, deliveryId: id}))]
+        for (const id of linger) {
+          const timer = setTimeout(() => this.settleSteer(s, row, id, 'unknown'), this.options?.steerWaitMs ?? 30_000)
+          timer.unref()
+          this.lingering.set(id, timer)
+        }
       }
       s.active = s.active.filter(item => item !== row)
       if (row.stopping) this.emit(s, {executionId, deliveryId: row.stopping}, 'stopped')
@@ -569,5 +611,9 @@ export class WorkforceNode {
     this.calls.clear()
     this.ends.clear()
     this.starting.clear()
+    // The persisted list settles these as unknown once the node opens again.
+    for (const timer of this.lingering.values()) clearTimeout(timer)
+    this.lingering.clear()
+    this.inflight.clear()
   }
 }

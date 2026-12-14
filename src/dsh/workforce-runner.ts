@@ -194,7 +194,8 @@ export class WorkforceRunner implements MemberRunner {
   private receive(binding: Binding, event: WorkforceEvent) {
     const { callId, command, sink, memberId } = binding
     const { kind, deliveryId, text = '' } = event
-    if (binding.stopping && kind !== 'stopped') return
+    // A delivery receipt says nothing about progress or admission.
+    if (kind === 'received' || binding.stopping && kind !== 'stopped') return
     const steer = deliveryId.startsWith(command.executionId + ':steer-')
     if (steer && (kind === 'accepted' || kind === 'rejected')) {
       sink.recoveredSteer?.(memberId, deliveryId.slice(command.executionId.length + 1), kind === 'accepted' ? 'steered' : 'rejected')

@@ -24,7 +24,7 @@ const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 &&
 function readEvent(value: unknown): WorkforceEvent {
   const e = value as Partial<WorkforceEvent> | undefined
   if (!e || !id(e.executionId) || !id(e.deliveryId) || !id(e.eventId)
-    || !e.kind || !['accepted','rejected','stepped','tool','touched','finished','stopped','unknown'].includes(e.kind)
+    || !e.kind || !['received','accepted','rejected','stepped','tool','touched','finished','stopped','unknown'].includes(e.kind)
     || (e.text !== undefined && typeof e.text !== 'string')
     || (e.status !== undefined && !['completed','failed','cancelled'].includes(e.status))
     || (e.toolCalls !== undefined && (!Number.isSafeInteger(e.toolCalls) || e.toolCalls < 0))) {
@@ -47,7 +47,7 @@ function readEvent(value: unknown): WorkforceEvent {
     ...files && {files}, ...issues && {deliveryIssues:issues.map(issue => /[\\/]/.test(issue) ? '工作节点交付文件不可用，请核对后重新交付。' : redactSecrets(issue))},
     ...usage && {planUsage:{tools:usage.tools, calls:usage.calls, actions:usage.actions}},
     executionId: e.executionId, deliveryId: e.deliveryId, eventId: e.eventId, kind: e.kind,
-    text: e.kind === 'tool' || e.kind === 'touched' ? undefined : e.text,
+    text: e.kind === 'tool' || e.kind === 'touched' || e.kind === 'received' ? undefined : e.text,
     status: e.status, toolCalls: e.toolCalls,
   }
 }
@@ -386,10 +386,19 @@ export class WorkforceHub {
     this.transaction(db => {
       const delivery = db.prepare('SELECT kind FROM deliveries WHERE device=? AND execution=? AND delivery=?').get(deviceId, executionId, deliveryId)
       if (!delivery || (delivery.kind === 'stop' && !['stopped','unknown','rejected'].includes(kind))
-        || (delivery.kind === 'steer' && !['accepted','unknown','rejected','stopped'].includes(kind))) throw conflict('事件与节点投递不符')
+        || (delivery.kind === 'steer' && !['received','accepted','unknown','rejected','stopped'].includes(kind))) throw conflict('事件与节点投递不符')
       const previous = db.prepare('SELECT fingerprint,device FROM events WHERE event=?').get(eventId)
       if (previous) {
         if (previous.device !== deviceId || previous.fingerprint !== fingerprint) throw conflict('事件编号已被占用')
+        return
+      }
+      if (kind === 'received') {
+        // The node owns the delivery now: stop resending it. A steer keeps holding its turn's end until it settles.
+        db.prepare("UPDATE deliveries SET pending=?,payload=json_remove(payload,'$.inputs') WHERE delivery=? AND pending=1")
+          .run(delivery.kind === 'steer' ? 2 : 0, deliveryId)
+        db.prepare("INSERT INTO events (event,device,execution,fingerprint,disposition) VALUES (?,?,?,?,'received')")
+          .run(eventId, deviceId, executionId, fingerprint)
+        more = !!db.prepare('SELECT 1 FROM deliveries WHERE execution=? AND pending=1').get(executionId)
         return
       }
       if (kind === 'finished') {

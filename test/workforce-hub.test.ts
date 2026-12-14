@@ -204,6 +204,47 @@ it('先收到结束事件时，等插话对账后再投递结束。插话不明�
   expect(afterCrash).toEqual(resume)
 })
 
+it('节点回执已收到后不再重发投递。插话收到后仍扣住结束事件，等真实结果再放行，回执不通知运行器', async () => {
+  const auth = await pair()
+  const {deviceId} = auth
+  const kinds: string[] = []
+  hub.subscribe(deviceId,command.executionId,event => kinds.push(event.kind))
+  const start = Date.now()
+  const later = (ms: number) => vi.spyOn(Date,'now').mockReturnValue(start + ms)
+  hub.enqueue(deviceId,command)
+  expect((await post('poll',auth)).commands).toEqual([command])
+  const receipt = (deliveryId: string, eventId: string): WorkforceEvent =>
+    ({executionId:command.executionId,deliveryId,eventId,kind:'received',text:'不应保留'})
+  await post('event',{...auth,event:receipt('run1','r-run')})
+  await post('event',{...auth,event:receipt('run1','r-run')})
+  const steer: WorkforceCommand = {...command,kind:'steer',deliveryId:'s1',text:'只检查索引'}
+  hub.enqueue(deviceId,steer)
+  later(4000)
+  // The run is not resent after its receipt, and no longer blocks the steer behind it.
+  expect((await post('poll',auth)).commands).toEqual([steer])
+  await post('event',{...auth,event:receipt('s1','r-steer')})
+  await post('event',{...auth,event:reply})
+  later(8000)
+  const other = {...command,executionId:'other',deliveryId:'other'}
+  hub.enqueue(deviceId,other)
+  expect((await post('poll',auth)).commands).toEqual([other])
+  expect(hub.management().details).toMatchObject({pending:2})
+  await Promise.resolve()
+  expect(kinds).toEqual([])
+  await post('event',{...auth,event:{executionId:command.executionId,deliveryId:'s1',eventId:'s-ok',kind:'accepted'}})
+  await Promise.resolve()
+  expect(kinds).toEqual(['accepted','finished'])
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  const replay: string[] = []
+  hub.subscribe(deviceId,command.executionId,event => replay.push(event.kind))
+  await Promise.resolve()
+  expect(replay).toEqual(['accepted','finished'])
+  // A stop has no receipt of its own.
+  hub.enqueue(deviceId,{...other,kind:'stop',deliveryId:'other-stop'})
+  await post('event',{...auth,event:{...receipt('other-stop','r-stop'),executionId:'other'}},409)
+})
+
 it('停止请求覆盖尚未收到的结束事件，重启仍保留原回合直至收到停止回执', async () => {
   const auth = await pair()
   const {deviceId} = auth

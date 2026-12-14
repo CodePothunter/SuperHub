@@ -155,6 +155,27 @@ describe('中心工作节点代理', () => {
     runner.dispose()
   })
 
+  it('节点的收到回执不算进度、接纳或恢复在线', async () => {
+    const {runner,call,sink,send,commands} = setup()
+    const started = runner.run(call,sink)
+    let admitted = false
+    void started.then(() => { admitted = true })
+    send(commands[0]!,'received')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(admitted).toBe(false)
+    expect(sink.touched).not.toHaveBeenCalled()
+    expect(sink.remoteState).not.toHaveBeenCalled()
+    expect(sink.finished).not.toHaveBeenCalled()
+    send(commands[0]!,'accepted')
+    await started
+    expect(sink.touched).toHaveBeenCalledTimes(1)
+    await runner.steer(call.callId,{id:'steer-1',text:'补充'},call.group)
+    send(commands[1]!,'received')
+    expect(sink.recoveredSteer).not.toHaveBeenCalled()
+    expect(sink.touched).toHaveBeenCalledTimes(1)
+    runner.dispose()
+  })
+
   it('一个节点在线不覆盖另一个设备的离线状态', async () => {
     vi.useFakeTimers()
     const {runner,call,sink,send,device,commands} = setup(false,undefined,false,true)
