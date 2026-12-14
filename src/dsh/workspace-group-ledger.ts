@@ -30,6 +30,16 @@ export interface GroupAttachment {
   name: string; path: string; mime?: string; size?: number
   /** Digest of the published bytes (missing on messages written before versioning). */
   version?: string
+  /**
+   * Worker-node deliveries only: an opaque digest of the device and project directory the file came from. Node paths
+   * are relative, so the same path on two devices or directories is two files. Absent: the center path is the identity.
+   */
+  origin?: string
+}
+
+/** The file an attachment stands for: decides "same file, newer version". Never display it or resolve it as a path. */
+export function attachmentIdentity(file: Pick<GroupAttachment, 'path' | 'origin'>) {
+  return file.origin ? file.origin + '\0' + file.path : file.path
 }
 
 export interface GroupLine {
@@ -99,8 +109,17 @@ export function memberCompletionEvidenceId(sessionId: string, line: GroupLine, f
 export interface GroupRemoteDelivery {
   remoteFiles?: import('./workforce-protocol.ts').WorkforceFile[]
   deliveryIssues?: string[]
+  /** What an earlier reply of the same turn delivered before its continuation, already verified and archived. */
+  kept?: GroupKeptDelivery
 }
-export interface GroupSay { say(line: GroupLineInput, delivery?: GroupRemoteDelivery): GroupLine }
+export const REMOTE_FILES_UNSAVED = '工作节点文件未能保存，请补交。'
+/** Archived metadata only, never bytes: it may wait in the scheduler snapshot while the turn continues. */
+export interface GroupKeptDelivery { attachments?: GroupAttachment[]; deliveryIssues?: string[] }
+export interface GroupSay {
+  say(line: GroupLineInput, delivery?: GroupRemoteDelivery): GroupLine
+  /** Verify and archive the files a node reply delivered before the turn continues; its final line attaches them. */
+  keep?(line: GroupLineInput, delivery: GroupRemoteDelivery): GroupKeptDelivery
+}
 
 /** 文件本身不能是符号链接或别的东西（只看最后一级，上级目录是否经链接不影响）。 */
 function ownedFile(path: string) {
@@ -170,7 +189,8 @@ function validLine(value: unknown): value is GroupLine {
       && typeof (line.quote as {text?: unknown}).text === 'string'))
     && (line.attachments === undefined || (Array.isArray(line.attachments) && line.attachments.every(item => item && typeof item === 'object'
       && typeof (item as GroupAttachment).name === 'string' && typeof (item as GroupAttachment).path === 'string'
-      && ((item as GroupAttachment).version === undefined || /^[a-f0-9]{64}$/.test((item as GroupAttachment).version!)))))
+      && ((item as GroupAttachment).version === undefined || /^[a-f0-9]{64}$/.test((item as GroupAttachment).version!))
+      && ((item as GroupAttachment).origin === undefined || /^[a-f0-9]{64}$/.test(String((item as GroupAttachment).origin))))))
 }
 
 /** 读出整本账本：跳过空行、读不出的行和序号不前进的行（重复或乱序的写入）。 */

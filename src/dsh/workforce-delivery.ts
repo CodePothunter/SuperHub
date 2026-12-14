@@ -7,7 +7,7 @@ import { readVerifiedFile } from './workspace-document-media.ts'
 import { groupFileContent, keepGroupFile } from './workspace-group-files.ts'
 import type { GroupAttachment, GroupLineInput } from './workspace-group-ledger.ts'
 import { isWorkforceName, isWorkforcePath, MAX_WORKFORCE_BYTES, MAX_WORKFORCE_FILES, MAX_WORKFORCE_FILE_BYTES, validateFiles } from './workforce-files.ts'
-import type { WorkforceFile } from './workforce-protocol.ts'
+import type { WorkforceFile, WorkforceLocation } from './workforce-protocol.ts'
 
 const unsupported = '节点交付链接不可用，请使用项目内的相对路径。'
 const unavailable = '节点交付文件不可读、格式不符或超过大小限制，请核对后重新交付。'
@@ -53,6 +53,14 @@ export function collectWorkforceFiles(text: string, workDir: string): {files?: W
     }
   } catch { issues.add(unavailable) }
   return {...files.length && {files}, ...issues.size && {deliveryIssues:[...issues]}}
+}
+
+/**
+ * The source of a node's delivered files: the same relative path on another device or project directory is another file.
+ * A digest, so attachment records never carry the node's directory.
+ */
+export function workforceOrigin(location: WorkforceLocation) {
+  return createHash('sha256').update(JSON.stringify(['workforce-origin', location.deviceId, location.directory])).digest('hex')
 }
 
 /** Node paths are identifiers only. Never resolve them, embedded images or uploads on the center. */

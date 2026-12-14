@@ -25,7 +25,7 @@ import { acceptsStaffOrder, isStaffMemberExecutor, type WorkforceLocation } from
 import { GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember } from './workspace-group-members.ts'
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
-import { memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
+import { attachmentIdentity, memberCompletionEvidenceId, type GroupAttachment, type GroupLine } from './workspace-group-ledger.ts'
 import {ownerMessageId} from './workspace-v2-group.ts'
 import { reportMode, requestedReview, verifiedReports } from './workspace-native-report.ts'
 import {agreementView, unsupportedRemoval, type Reading} from './workspace-agreement.ts'
@@ -646,7 +646,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
   }
   const groupFileOf = (lines: readonly GroupLine[]) => (id: string) => {
     const [, seq, index] = /^g-(\d+)-(\d+)$/.exec(id) ?? []
-    return seq ? lines.find(line => line.seq === Number(seq))?.attachments?.[Number(index)]?.path : undefined
+    const file = seq ? lines.find(line => line.seq === Number(seq))?.attachments?.[Number(index)] : undefined
+    return file && attachmentIdentity(file)
   }
   function groupVersions(session: V2Session) {
     return new Map([...store.groupEvidence(), ...store.resultNotices()].filter(result => result.workspaceId === session.workspaceId && result.sessionId === session.id)
@@ -1156,8 +1157,9 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const match = /^g-(\d+)-(\d+)$/.exec(fileId)
     if (!match) return
     const line = lines.find(item => item.seq === Number(match[1]) && item.workOrderId === result.orderId)
-    const path = line?.attachments?.[Number(match[2])]?.path
-    if (line && path && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID) return {line, path}
+    const file = line?.attachments?.[Number(match[2])]
+    // `path` names the file for display; `identity` decides whether two attachments are versions of one file.
+    if (line && file?.path && line.speakerId !== OWNER_ID && line.speakerId !== HOST_ID) return {line, path: file.path, identity: attachmentIdentity(file)}
   }
 
   function artifactSource(evidence: Pick<ExperienceEvidence, 'workspaceId' | 'sessionId' | 'orderId' | 'fileId' | 'version'>) {
@@ -1247,12 +1249,12 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const final = (entry: StoredResult, line: GroupLine | undefined) => entry.kind === 'report'
       && !!(line?.memberCompleted || /^checkpoint:\d+:final$/.test(entry.requestId ?? ''))
     const authoritative = final(result, publishedLine) && published.some(entry => entry.id === result.id)
-    // A completed publication of a new version at the same path supersedes the previous publication.
+    // A completed publication of a new version of the same file (path, and a node's device and directory) supersedes the previous publication.
     const versions = published.filter(entry => (entry.traceId ?? INITIAL_WORKSPACE_TRACE) === activeTrace
       && final(entry, lines.find(line => line.seq === lineSeq(entry.messageId))))
       .flatMap(entry => entry.attachments.flatMap(file => {
         const revision = artifactLine(lines, entry, file.id)
-        return revision && revision.path === attached.path && revision.line.speakerId === attached.line.speakerId
+        return revision && revision.identity === attached.identity && revision.line.speakerId === attached.line.speakerId
           ? [{seq:revision.line.seq,file}] : []
       })).sort((a,b) => b.seq - a.seq)
     if (versions.some(item => item.seq > attached.line.seq && item.file.version !== ref.version)) provenance.current = false
@@ -1507,15 +1509,15 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const refs = candidates.filter(row => cited.size ? cited.has(row.seq) : partial ? row.seq === settled :
       row.attachments?.length || row.deliveryIssues?.length ? latest.get(row.speakerId) === row.seq : !!row.engagement)
     // An explicit carry-over may use only readable files actually attached to the preceding final.
-    // Select by physical source path, never by the member's display label or by file hash alone.
+    // Select by physical source file (path, and a node's device and directory), never by the member's display label or by file hash alone.
     const base = partial ? undefined : store.revisionBase(order, engine.traceId ?? INITIAL_WORKSPACE_TRACE)
     const prior = base?.prior
     const revision = base?.revision
     const dir = groups!.paths(session).dir
     const previous:ProofFile[] = []
     const inherited = new Set<string>()
-    const currentFiles = new Map(refs.flatMap(row => (row.attachments ?? []).map((file, index) => [file.path, lineId(row.seq) + '-' + index] as const)))
-    const paths = new Set(currentFiles.keys())
+    const currentFiles = new Map(refs.flatMap(row => (row.attachments ?? []).map((file, index) => [attachmentIdentity(file), lineId(row.seq) + '-' + index] as const)))
+    const claimed = new Set(currentFiles.keys())
     const inheritedRows = new Map<number, GroupLine>()
     if (prior) for (const file of prior.attachments) {
       const source = artifactLine(visible, prior, file.id)
@@ -1527,8 +1529,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       if (old && !old.media?.some(asset => !readDocumentMedia(store.root,old,asset.id))) {
         previous.push({name,version:file.version,content:old.content,images:old.media?.map(asset=>asset.id) ?? []})
       }
-      if (!revision?.inherit || paths.has(source.path) || revision.exclude?.includes(name)) continue
-      paths.add(source.path)
+      if (!revision?.inherit || claimed.has(source.identity) || revision.exclude?.includes(name)) continue
+      claimed.add(source.identity)
       inherited.add(file.id)
       inheritedRows.set(source.line.seq, source.line)
     }

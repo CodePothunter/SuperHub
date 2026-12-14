@@ -835,6 +835,90 @@ describe('workspace node dispatch', () => {
     expect(who(sched.ownerSaid({text:'@工程师 新任务'}).effects)).toEqual(['eng'])
   })
 
+  describe('files a reply delivered before its continuation', () => {
+    const report = {name:'报告',path:'docs/design.md',sha256:'a',data:'YQ=='}
+    const kept = {attachments:[{name:'报告',path:'docs/design.md',version:'1'.repeat(64)}],deliveryIssues:['一份文件超过限制']}
+    function capture(members: GroupMember[]) {
+      const t = setup(members)
+      const deliveries: GroupRemoteDelivery[] = []
+      const keeps: {text: string; delivery: GroupRemoteDelivery}[] = []
+      const say = t.ledger.say.bind(t.ledger)
+      Object.assign(t.ledger, {
+        say: (input: GroupLineInput, delivery?: GroupRemoteDelivery) => { if (delivery) deliveries.push(delivery); return say(input) },
+        keep: (input: GroupLineInput, delivery: GroupRemoteDelivery) => { keeps.push({text:input.text,delivery}); return kept },
+      })
+      return {...t, deliveries, keeps}
+    }
+
+    it('keeps them through the continuation and attaches them to the final reply', () => {
+      const {sched, ledger, deliveries, keeps} = capture(members)
+      const run = startOf(sched.ownerSaid({text:'@工程师 出设计'}).effects,'eng')
+      const ack = '收到，我去排查一下，草稿见[报告](docs/design.md)'
+      const pushed = sched.finished(run.callId,{text:ack,remoteFiles:[report],deliveryIssues:['一份文件超过限制']})
+      expect(pushed.map(e => e.type)).toEqual(['continue'])
+      expect(keeps).toEqual([{text:ack,delivery:{remoteFiles:[report],deliveryIssues:['一份文件超过限制']}}])
+      // The snapshot keeps archived metadata only, never the transported bytes.
+      expect(JSON.stringify(sched.snapshot())).not.toContain(report.data)
+      const restored = new GroupScheduler({members,say:ledger,now:() => 1_000_000,state:sched.snapshot()})
+      restored.finished(run.callId,{text:'设计已补齐。'})
+      expect(ledger.lines.at(-1)).toMatchObject({kind:'message',text:'设计已补齐。',memberCompleted:true})
+      expect(deliveries).toEqual([{kept}])
+      expect(restored.calls).toEqual([])
+    })
+
+    it('merges them with the files of the final reply', () => {
+      const {sched, deliveries} = capture(members)
+      const run = startOf(sched.ownerSaid({text:'@工程师 出设计'}).effects,'eng')
+      sched.finished(run.callId,{text:'收到，我去排查一下，草稿见[报告](docs/design.md)',remoteFiles:[report]})
+      const final = {...report,sha256:'b'}
+      sched.finished(run.callId,{text:'已补齐，见[报告](docs/design.md)',remoteFiles:[final],deliveryIssues:['一份文件超过限制']})
+      expect(deliveries).toEqual([{remoteFiles:[final],deliveryIssues:['一份文件超过限制'],kept}])
+    })
+
+    it('keeps them through a stop: with a reply the node finished before the stop, or on its own after a stop receipt', () => {
+      for (const end of ['before', 'receipt', 'failed'] as const) {
+        const {sched, ledger, deliveries} = capture(members)
+        const run = startOf(sched.ownerSaid({text:'@工程师 出设计'}).effects,'eng')
+        const ack = '收到，我去排查一下，草稿见[报告](docs/design.md)'
+        sched.finished(run.callId,{text:ack,remoteFiles:[report]})
+        sched.stop('eng')
+        const effects = sched.finished(run.callId,end === 'receipt' ? {status:'cancelled'} : end === 'failed' ? {status:'failed',beforeStop:true} : {text:'设计已补齐。',beforeStop:true})
+        expect(deliveries).toEqual([{kept}])
+        const [message, stopped] = ledger.lines.slice(-2)
+        // The files the node already returned stay beside the words that linked them; the stopped turn neither completes nor relays.
+        expect(message).toMatchObject({kind:'message',text:end === 'before' ? '设计已补齐。' : ack})
+        if (end !== 'before') expect(message?.memberCompleted).toBeUndefined()
+        expect(stopped?.text).toContain(end === 'before' ? '回话已保留' : '已交回的文件已保留')
+        expect(effects.filter(e => e.type === 'start' || e.type === 'continue')).toEqual([])
+        expect(sched.calls).toEqual([])
+      }
+    })
+
+    it('never hands a stopped turn\'s kept files back to the coordinator', () => {
+      const {sched, ledger, deliveries} = capture(members)
+      const said = sched.ownerSaid({text:'@工程师 出设计'})
+      const run = startOf(said.effects,'eng')
+      const call = sched.calls.find(c => c.id === run.callId)!
+      call.engagement = {generation:1}
+      sched.finished(run.callId,{text:'收到，我去排查一下，草稿见[报告](docs/design.md)',remoteFiles:[report]})
+      sched.stop('eng')
+      sched.finished(run.callId,{status:'cancelled'})
+      expect(deliveries).toEqual([{kept}])
+      expect(ledger.lines.findLast(line => line.kind === 'message')?.engagement).toBeUndefined()
+    })
+
+    it('reports a save problem when the host cannot keep them', () => {
+      const {sched, ledger} = setup(members)
+      const deliveries: GroupRemoteDelivery[] = []
+      const say = ledger.say.bind(ledger)
+      ledger.say = (input: GroupLineInput, delivery?: GroupRemoteDelivery) => { if (delivery) deliveries.push(delivery); return say(input) }
+      const run = startOf(sched.ownerSaid({text:'@工程师 出设计'}).effects,'eng')
+      sched.finished(run.callId,{text:'收到，我去排查一下，草稿见[报告](docs/design.md)',remoteFiles:[report]})
+      sched.finished(run.callId,{text:'设计已补齐。'})
+      expect(deliveries).toEqual([{kept:{deliveryIssues:['工作节点文件未能保存，请补交。']}}])
+    })
+  })
+
   it('persists pending stop, rejects late replies and never retries a pre-stop steer', () => {
     const {sched, ledger} = setup(members)
     const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')

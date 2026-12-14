@@ -1,7 +1,7 @@
 import type {Comparison} from '../core/workspace-comparison.ts'
 import {comparisonIssues,type ComparisonArchive} from './workspace-comparison.ts'
 import {basename} from 'node:path'
-import type {GroupAttachment, GroupLine} from './workspace-group-ledger.ts'
+import {attachmentIdentity, type GroupAttachment, type GroupLine} from './workspace-group-ledger.ts'
 import {readKeptGroupFile} from './workspace-group-files.ts'
 import {readDocumentMedia} from './workspace-document-media.ts'
 import type {V2Attachment} from '../core/workspace-v2.ts'
@@ -159,14 +159,15 @@ export function checkDelivery(root: string, dir: string, terms: string | Deliver
   const requiredNames = new Set([...required.names, ...owner.names])
   const minFiles = Math.max(required.minFiles, owner.minFiles, requiredNames.size)
   const minImages = Math.max(required.images, owner.images)
-  // Count distinct source paths, retaining only their latest selected versions and images.
+  // Count distinct source files (a node's path within its device and directory), retaining only their latest selected versions and images.
   const selected = new Map<string, {seq:number; id:string; file:GroupAttachment}>()
   for (const line of lines) {
     for (const issue of line.deliveryIssues ?? []) issues.add(issue)
     for (const [index, file] of (line.attachments ?? []).entries()) {
       const id = 'g-' + line.seq + '-' + index
       if (include && !include.has(id)) continue
-      if ((selected.get(file.path)?.seq ?? -1) <= line.seq) selected.set(file.path, {seq:line.seq, id, file})
+      const identity = attachmentIdentity(file)
+      if ((selected.get(identity)?.seq ?? -1) <= line.seq) selected.set(identity, {seq:line.seq, id, file})
     }
   }
   for (const {id, file} of selected.values()) {

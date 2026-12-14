@@ -6,6 +6,7 @@ import {parseEngagement} from '../src/dsh/workspace-engagement.ts'
 import type {WordingReviewer} from '../src/dsh/workspace-wording.ts'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -324,6 +325,37 @@ describe('工作节点专属幕僚', () => {
     await vi.waitFor(() => expect(remote.count(staffId)).toBe(1))
     expect(remote.last(staffId).call.workOrderId).toBeUndefined()
     expect(f.dsh.count(staffId)).toBe(0)
+  })
+
+  it('换了项目目录后交付的同名文件不是上版文件的新版本，修订继承照旧保留上版', async () => {
+    const remote = new FakeRunner()
+    const device: WorkforceDevice = {deviceId:'laptop',name:'开发电脑',orders:true,files:true,online:true}
+    const f = fixture({remote,device:() => device,coordinate:async ({turn,order,source}) => turn === 'member' && order
+      ? {kind:'deliver',final:true,text:source.text} : {kind:'none'}})
+    const ws = await f.workspace()
+    const first = {...location,directory:'/srv/first'}
+    const staffId = f.staff().apply(ws.id,{requestId:f.id(),action:'create',name:'后端',brief:'出报告',location:first}).members.find(m => m.name === '后端')!.id
+    const {session,delegation:{id}} = f.route().assign('original','请提交一份报告。',undefined,ws.id,undefined,{title:'报告',promise:'一份报告'},staffId)
+    const deliver = (count:number, content:string) => vi.waitFor(() => expect(remote.count(staffId)).toBe(count)).then(() => {
+      const {call,sink} = remote.last(staffId)
+      const data = Buffer.from(content)
+      sink.finished(call.callId,{text:'[报告](report.md)',status:'completed',toolCalls:1,
+        remoteFiles:[{name:'报告',path:'report.md',data:data.toString('base64'),sha256:createHash('sha256').update(data).digest('hex')}]})
+    })
+    const finals = async () => (await f.call<ResultNoticeList>('/notices',undefined,true)).data.items.filter(row => row.orderId === id && row.kind === 'report')
+    await deliver(1,'第一个目录的报告')
+    await vi.waitFor(async () => expect(await finals()).toHaveLength(1))
+    const lines = () => f.host().lines(session)
+    expect(lines().findLast(line => line.attachments?.length)?.attachments).toEqual([expect.objectContaining({path:'report.md',origin:expect.stringMatching(/^[a-f0-9]{64}$/)})])
+    expect(JSON.stringify(lines())).not.toContain('/srv/first')
+    expect(f.staff().apply(ws.id,{requestId:f.id(),action:'edit',staffId,expectedRun:{executor:'dsh',model:'',reasoningEffort:'',location:first},
+      location:{...location,directory:'/srv/second'}}).members.find(m => m.id === staffId)?.location?.directory).toBe('/srv/second')
+    expect((await f.say(session,'@后端 请重新修订，其余文件保留不变，再交一份新的报告。',{workOrderId:id})).status).toBe(200)
+    await deliver(2,'第二个目录的报告')
+    // The earlier file is carried over beside the new one instead of being replaced by it, so the names collide.
+    await vi.waitFor(() => expect(remote.count(staffId)).toBe(3))
+    expect(remote.last(staffId).call.prompt).toContain('同名文件')
+    expect(await finals()).toHaveLength(1)
   })
 })
 
