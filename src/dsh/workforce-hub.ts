@@ -6,7 +6,7 @@ import { redactSecrets } from '../core/redact.ts'
 import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
 import { json, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
-import { readContextQuery } from './workforce-protocol.ts'
+import { readContextQuery, WORKFORCE_CREDENTIAL } from './workforce-protocol.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceContextPage, WorkforceContextQuery, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
@@ -513,6 +513,14 @@ export class WorkforceHub {
     if (!['/workforce/join','/workforce/poll','/workforce/event','/workforce/check','/workforce/context'].includes(path)) return false
     const deny = () => { json(res, 403, {error:'工作节点凭据或邀请码无效'}); return true }
     const closing = () => { json(res, 503, {error:'中心正在关闭'}); return true }
+    // Only this answer lets a node discard its key and outbox. A proxy's 403 or any other refusal stays retryable.
+    // A closing center, or one without its device database, cannot judge a credential: never report a removal then.
+    const revoked = () => {
+      if (this.closed) return closing()
+      if (!this.db) return deny()
+      json(res, 403, {error:'工作节点凭据无效或设备已移除', code:WORKFORCE_CREDENTIAL})
+      return true
+    }
     if (this.closed) return closing()
     if (via !== 'dsh' || method !== 'POST') return deny()
     if (path === '/workforce/join') {
@@ -525,7 +533,7 @@ export class WorkforceHub {
     if (!id(deviceId) || !token(key)) return deny()
     const authenticate = () => this.db?.prepare('SELECT confirmed FROM pairing WHERE device=? AND keyHash=?').get(deviceId, digest(key))
     let pairing = authenticate()
-    if (!pairing) return deny()
+    if (!pairing) return revoked()
     if (path === '/workforce/context') {
       if (!pairing.confirmed) return deny()
       const {executionId, deliveryId} = body
@@ -569,7 +577,9 @@ export class WorkforceHub {
       try {
         const answer = await gate.check(deviceId, input, controller.signal)
         if (res.destroyed) return true
-        if (!authenticate()?.confirmed) return deny()
+        const paired = authenticate()
+        if (!paired) return revoked()
+        if (!paired.confirmed) return deny()
         if (controller.signal.aborted || this.gate !== gate || !current()) throw conflict('工作节点回合已结束')
         json(res, 200, answer)
       } finally {
@@ -610,7 +620,7 @@ export class WorkforceHub {
       if (res.destroyed) return true
       if (this.closed) return closing()
       pairing = authenticate()
-      if (!pairing) return deny()
+      if (!pairing) return revoked()
       result = this.queue(deviceId, poll)
     }
     json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, commands:result.commands})

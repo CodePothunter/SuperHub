@@ -31,6 +31,8 @@ export interface WorkforceFile {
   data: string
   sha256: string
 }
+/** The center's 403 `code` when the device is unknown, its key does not match, or its pairing was refused or removed. */
+export const WORKFORCE_CREDENTIAL = 'workforce-credential'
 export interface WorkforceContextQuery {
   query?: string
   before?: number
@@ -95,6 +97,8 @@ export interface WorkforceStatus {
   node?: {
     name: string; connected: boolean; confirmed: boolean; active: number
     lastSeenAt?: number; pendingEvents?: number; retryAt?: number; centerHost?: string
+    /** Readable reason for the current retry. Never contains a key, URL path or transport error text. */
+    issue?: string
   }
   invite?: string
 }
