@@ -1,7 +1,7 @@
 import {ownerCheckTask} from '../core/workspace-experience.ts'
 import {assessments,type Assessment,type Observation} from '../core/workspace-experience-observation.ts'
 import { useState, type FormEvent } from 'react'
-import { isStaffMemberExecutor, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, workforceBlock, WORKFORCE_BLOCK_LABEL, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
 import { deviceLabel } from './workforce-devices.ts'
 import { WORKFORCE_FILE_NOTE } from './workforce-files.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
@@ -38,6 +38,12 @@ function formData(event:FormEvent<HTMLFormElement>) { event.preventDefault(); re
 const field = (data:FormData,key:string) => String(data.get(key) ?? '').trim()
 type Executor = NonNullable<StaffMemberView['executor']>
 const EXECUTORS: Record<Executor,string> = {dsh:'DSH', codex:'Codex', 'claude-code':'Claude Code', remote:'远程'}
+
+/** Why a node member cannot take a call, judged like the scheduler and the group badge (the view's executor is the effective one). */
+function placementLabel(member: StaffMemberView) {
+  const block = workforceBlock(member)
+  return block && WORKFORCE_BLOCK_LABEL[block]
+}
 
 export function expectedRun(member: StaffMemberView, includeLocation = true) {
   return {executor:member.unknownExecutor ?? member.executor ?? 'dsh',model:member.model ?? '',reasoningEffort:member.reasoningEffort ?? '',...includeLocation && member.location && {location:member.location}}
@@ -233,8 +239,7 @@ export function StaffBoard(props:Props) {
         <header className="v2-section-head"><div className="v2-staff-identity"><ChatAvatar portrait={member.portrait ?? defaultStaffPortrait(member.id)}/><div><small>{member.homeWorkspaceId ? label(member.homeWorkspaceId)+'专属' : '全局幕僚'}</small><h2>{member.name}</h2></div></div>
           {assign && canTakeOrder(member) && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
         <p className="v2-staff-brief">{member.brief}</p>
-        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {!member.online ? '离线' : member.executor && member.executor !== 'dsh' && !member.coding ? '需更新节点插件' :
-          canTakeOrder(member) ? '在线，可接工单' : '在线，仅限群聊讨论'} · <code>{member.location.directory}</code></p>}
+        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {placementLabel(member) ?? (canTakeOrder(member) ? '在线，可接工单' : '在线，仅限群聊讨论')} · <code>{member.location.directory}</code></p>}
         <p className="v2-quiet">{runLabel(member)}{member.modelSource && ' · 来源：'+member.modelSource}
           {member.modelNote && <small>{member.modelNote}</small>}</p>
         {!readOnly && member.unknownExecutor === undefined && (!member.homeWorkspaceId || member.homeWorkspaceId === workspaceId) &&
@@ -274,7 +279,7 @@ export function StaffBoard(props:Props) {
         <button className="v2-button" onClick={()=>open('create')}><V2Icon name="plus"/>{workspace ? '创建专属幕僚' : '创建全局幕僚'}</button></div>}</div>
       {readOnly && <p className="v2-quiet">{ARCHIVED_NOTE}</p>}
       <div className="v2-card">{view.members.map(m=><button key={m.id} className="v2-row" aria-label={m.name} onClick={()=>choose(m.id)}>
-        <span className="v2-row-title"><span className="v2-staff-identity"><ChatAvatar portrait={m.portrait ?? defaultStaffPortrait(m.id)}/><strong>{m.name}</strong>{m.location && <small>{m.deviceName ?? '工作节点'}{!m.online && ' · 离线'}</small>}</span><V2Icon name="next"/></span>
+        <span className="v2-row-title"><span className="v2-staff-identity"><ChatAvatar portrait={m.portrait ?? defaultStaffPortrait(m.id)}/><strong>{m.name}</strong>{m.location && <small>{m.deviceName ?? '工作节点'}{placementLabel(m) && ' · ' + placementLabel(m)}</small>}</span><V2Icon name="next"/></span>
         <small>{m.homeWorkspaceId ? label(m.homeWorkspaceId)+'专属' : '全局幕僚'}{m.brief && ' · '+m.brief.split('\n')[0]}</small></button>)}
         {!view.members.length && <p className="v2-quiet">{workspace ? '这个工作区还没有幕僚。' : '尚未建立幕僚名册。'}</p>}</div>
       {!workspace && showShared(sharedMemories)}

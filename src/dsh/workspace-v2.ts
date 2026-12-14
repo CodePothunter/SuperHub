@@ -21,7 +21,7 @@ import { orderPlanContext } from './workspace-plan.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { INTERJECTION_UNKNOWN, UNKNOWN_TURN, WorkspaceV2Store, commandText, mutationKey, assignmentTurn, isRosterGroup, type AcceptanceOutcome, type AssignmentStart, type EngagementJob, type GroupStart, type LiaisonDialogueCancellation, type LiaisonDialogueRecord, type LiaisonDialogueRequest, type LiaisonOrderContext, type Mutation, type OwnerCommand, type WorkspaceTarget } from './workspace-v2-store.ts'
 import { mentionSegments, type MentionSegment } from '../core/mentions.ts'
-import { acceptsStaffOrder, isStaffMemberExecutor, type WorkforceLocation } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, isStaffMemberExecutor, workforceBlock, WORKFORCE_BLOCK_REASON, type WorkforceLocation } from '../core/workspace-staff.ts'
 import { GroupMemberSessions, LIAISON_MEMBER_ID, type GroupRosterMember } from './workspace-group-members.ts'
 import { GROUP_COMMANDS_FILE, groupMemoryReader, liaisonGapReason, type GroupEngine, type GroupDeliveryOutcome } from './workspace-group-engine.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
@@ -163,6 +163,10 @@ export interface GroupMemberState {
   files?: boolean
   deviceName?: string
   online?: boolean
+  /** The center no longer knows its device. */
+  removed?: boolean
+  /** Its device runs Codex and Claude Code members. */
+  coding?: boolean
   status: 'idle' | 'queued' | 'speaking' | 'working' | 'approval' | 'missed' | 'unknown' | 'stopping'
   since?: string; queued: number; note?: string; workOrderId?: string
   /** Its duty in this workspace (shortened). */
@@ -197,6 +201,15 @@ interface TurnExtra { directory?: string; merged?: V2Interjection[]; replySource
 interface SendMode { owner?: boolean; wait?: boolean; discussion?: boolean; revision?: boolean; merged?: V2Interjection[]; replySource?: MessageReply }
 
 /** The executor's answers of a turn and what its files hold, as the liaison reads them for its review. */
+/** A roster member as the coordinator sees it: everyone stays listed, and those who cannot take this kind of work say why.
+ * The reason carries its own instruction so the shared coordinator prompt stays unchanged for centers without nodes. */
+function coordinationMember(member: GroupRosterMember, order: boolean) {
+  const {id, name, location, online, deviceName, orders, removed} = member
+  const block = workforceBlock(member, order)
+  return {id, name, ...location && (removed ? {deviceName: deviceName ?? '已移除的设备'} : {location, online, deviceName, orders}),
+    ...block && {unavailable: `这次接不了，不要选：${WORKFORCE_BLOCK_REASON[block]}`}}
+}
+
 export function resultSummary(evidence: SavedOrderResults, limit = RESULTS_LIMIT) {
   let text = evidence.messages.map(message => [message.text.trim(), deliveryIssuesText(message.deliveryIssues)].filter(Boolean).join('\n')).filter(Boolean).join('\n\n')
   for (const file of evidence.attachments) {
@@ -702,7 +715,8 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const view = engine.view()
     const iso = (at: number) => new Date(at).toISOString()
     const members: GroupMemberState[] = view.members.map(row => ({id: row.memberId, speakerId: groupSpeaker(session, row.memberId), name: row.name, admin: row.admin, kind: row.kind,
-      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false, orders:row.orders === true, files:row.files === true},
+      ...row.location && {location:row.location, deviceName:row.deviceName, online:row.online ?? false, orders:row.orders === true, files:row.files === true,
+        ...row.removed && {removed:true}, ...row.coding && {coding:true}},
       status: row.status, queued: row.queued, ...row.since !== undefined && {since: iso(row.since)}, ...row.note && {note: row.note},
       ...row.workOrderId && {workOrderId: row.workOrderId}, ...row.duty && {duty: row.duty},
       ...row.tool && {tool: {name: row.tool.name, ...row.tool.detail && {detail: row.tool.detail}, at: iso(row.tool.at)}},
@@ -1787,8 +1801,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
           ...(order && {order: {id: order.id, title: order.title, promise: order.promise, agreement:agreementView(store.agreement(order)), original: original || order.promise, reporting: order.reporting,
             generation: order.generation, remainingTurns: order.remainingTurns}}),
           pending, activeMembers, ...(order && {deliveredCheckpoints: store.engagementCheckpoints(order.id, order.generation, job.traceId)}),
-          members: engine.members().filter(member => !order || acceptsStaffOrder(member)).map(({id,name,location,online,deviceName,orders}) =>
-            ({id,name,...location && {location,online,deviceName,orders}})), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
+          members: engine.members().map(member => coordinationMember(member, !!order)), triggerSeq: job.triggerSeq, now: (now?.() ?? new Date()).toISOString()}
         decision=await verify('coordinate',JSON.stringify(input),ACCEPTANCE_TIMEOUT_MS,signal=>coordinate!(input,signal))
       } catch (error) {
         if (disposed || !store.engagementActive(job.id)) return

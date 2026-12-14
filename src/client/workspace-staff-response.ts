@@ -77,6 +77,7 @@ export function isStaffView(v:unknown,resource:string): v is StaffView {
       && (x.orders === undefined || typeof x.orders === 'boolean')
       && (x.files === undefined || typeof x.files === 'boolean')
       && optional(x.deviceName) && (x.online === undefined || typeof x.online === 'boolean')
+      && (x.removed === undefined || typeof x.removed === 'boolean')
       && (x.native === undefined || typeof x.native === 'boolean')
       && (x.executor === undefined ? optional(x.unknownExecutor) : x.unknownExecutor === undefined
         && (isStaffMemberExecutor(x.executor) || (x.native === true && x.executor === 'remote')))

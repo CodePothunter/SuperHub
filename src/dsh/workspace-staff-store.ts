@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
-import { acceptsStaffOrder, isStaffMemberExecutor, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, workforceBlock, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
 import { checkApplies, EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerCheckTask, ownerConfirmedExperience, relevantExperience,
   type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
   type ExperienceMemory, type ExperienceQuery, type ExperienceMaintenance, type ExperienceRef, type ExperienceSelection,
@@ -520,7 +520,7 @@ export class WorkspaceStaffStore {
     const device = devices.find(row => row.deviceId === member.location?.deviceId)
     return device
       ? {online:device.online,deviceName:device.name,orders:device.orders === true,files:device.files === true,coding:device.coding === true}
-      : {online:false,orders:false,files:false}
+      : {online:false,orders:false,files:false,removed:true}
   }
 
   private present(db: StaffState, workspaceId?: string, sharedOnly = false): Omit<StaffView,'members'> & {members:LocatedStaffMember[]} {
@@ -1224,12 +1224,10 @@ export class WorkspaceStaffStore {
         if (forOrder !== 'group-order') return workspaceError(409,'工作节点幕僚只支持工作区群聊工单')
         const state = this.connectivity(member,devicesOf(this.device))
         const executor = this.roster().find(row => row.id === staffId)?.executor ?? member.executor
-        if (state.online && executor && executor !== 'dsh' && (!isStaffMemberExecutor(executor) || !state.coding)) {
-          return workspaceError(409,'工作节点不支持这位幕僚的执行器，请检查本区设备设置')
-        }
-        if (!acceptsStaffOrder({location:member.location,...state})) {
-          return workspaceError(409,state.online ? '此节点仅支持无工单群聊，请更新节点插件' : '工作节点离线，暂时无法接单')
-        }
+        const block = workforceBlock({location:member.location,...state,executor},true)
+        if (block === 'executor') return workspaceError(409,'工作节点不支持这位幕僚的执行器，请检查本区设备设置')
+        if (block === 'orders') return workspaceError(409,'此节点仅支持无工单群聊，请更新节点插件')
+        if (block) return workspaceError(409,block === 'removed' ? '工作节点已从中心移除，请重新选择设备' : '工作节点离线，暂时无法接单')
       }
     }
     return this.buildContext(db,workspaceId,staffId)

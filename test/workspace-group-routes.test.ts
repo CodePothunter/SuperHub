@@ -15,7 +15,7 @@ import { WORKSPACE_ARCHIVED, workspaceArchived, type V2Attachment, type V2Delega
 import { workspaceFingerprint } from '../src/dsh/superhub-goals.ts'
 import type { ChatInputAttachment } from '../src/core/chat-attachments.ts'
 import { orderPlanContext } from '../src/dsh/workspace-plan.ts'
-import type { WorkforceDevice, StaffView } from '../src/core/workspace-staff.ts'
+import { WORKFORCE_BLOCK_REASON, type WorkforceDevice, type StaffView } from '../src/core/workspace-staff.ts'
 import type { ChatAttachments } from '../src/dsh/chat-attachments.ts'
 import { serveApi } from '../src/dsh/http.ts'
 import type { AgreementProposal, AgreementReader } from '../src/dsh/workspace-agreement-model.ts'
@@ -325,6 +325,28 @@ describe('工作节点专属幕僚', () => {
     await vi.waitFor(() => expect(remote.count(staffId)).toBe(1))
     expect(remote.last(staffId).call.workOrderId).toBeUndefined()
     expect(f.dsh.count(staffId)).toBe(0)
+  })
+
+  it('工单协调输入保留旧版节点成员并写明原因，协调器选中它也不派发', async () => {
+    const remote = new FakeRunner()
+    const inputs: EngagementInput[] = []
+    let staffId = ''
+    const coordinate = vi.fn<EngagementCoordinator>(async input => {
+      inputs.push(input)
+      return input.turn === 'member' && input.order ? {kind:'continue', text:'请后端看一下订单列表', memberIds:[staffId]} : {kind:'none'}
+    })
+    const f = fixture({remote, coordinate, device:() => ({deviceId:'laptop', name:'开发电脑', online:true})})
+    const ws = await f.workspace(), session = await f.group(ws)
+    staffId = f.staff().apply(ws.id,{requestId:f.id(),action:'create',name:'后端',brief:'查订单',location}).members.find(m => m.name === '后端')!.id
+    f.route().assign('order','核对',undefined,ws.id,session.id,{title:'核对',promise:'价格表'},'researcher')
+    await vi.waitFor(() => expect(f.dsh.count('researcher')).toBe(1))
+    f.dsh.answer('researcher', '价格表已核对，见下表。', false)
+    await vi.waitFor(() => expect(inputs.some(input => input.turn === 'member' && input.order)).toBe(true))
+    const input = inputs.find(row => row.turn === 'member' && row.order)!
+    expect(input.members.find(m => m.id === staffId)).toMatchObject({name:'后端', online:true, deviceName:'开发电脑', unavailable:`这次接不了，不要选：${WORKFORCE_BLOCK_REASON.orders}`})
+    expect(input.members.find(m => m.id === 'researcher')).not.toHaveProperty('unavailable')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(remote.count(staffId)).toBe(0)
   })
 
   it('换了项目目录后交付的同名文件不是上版文件的新版本，修订继承照旧保留上版', async () => {

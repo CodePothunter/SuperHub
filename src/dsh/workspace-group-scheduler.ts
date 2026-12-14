@@ -15,9 +15,13 @@ import { fits, permitsPlan, reservePlan, revisePlan, settlePlan, type PlanBudget
 import {planFinding} from './workspace-plan-finding.ts'
 import {progressOnly} from './workspace-revision.ts'
 import { parseMentions, type Mentionable } from '../core/mentions.ts'
-import { acceptsStaffOrder } from '../core/workspace-staff.ts'
+import { acceptsStaffOrder, workforceBlock, type WorkforceBlock } from '../core/workspace-staff.ts'
 import type { WorkforceCommand, WorkforceLocation } from './workforce-protocol.ts'
 import { REMOTE_FILES_UNSAVED, type GroupKeptDelivery, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from './workspace-group-ledger.ts'
+
+const DISPATCH_REFUSAL: Record<WorkforceBlock, string> = {
+  removed: '所在的设备已从中心移除', offline: '所在的设备离线', executor: '所在的工作节点暂不支持编程执行器', orders: '所在的工作节点暂不支持工单',
+}
 
 /** 时限与上限，数值与 DS-Bot 一致。 */
 export const GROUP_LIMITS = {
@@ -107,6 +111,8 @@ export interface GroupMember extends Mentionable {
   kind?: 'dsh' | WorkforceCommand['executor']
   coding?: boolean
   online?: boolean
+  /** The center no longer knows its device. */
+  removed?: boolean
   orders?: boolean
   files?: boolean
 }
@@ -1392,13 +1398,10 @@ export class GroupScheduler {
       const queued: GroupCall[] = []
       for (const call of this.state.calls) {
         if (call.memberId !== member.id || call.status !== 'queued') continue
-        const order = call.workOrderId !== undefined || call.planKey
-        const unsupported = member.kind && member.kind !== 'dsh' && !member.coding
-        if (member.location && (member.online === false || unsupported || order && !acceptsStaffOrder(member))) {
-          const reason = member.online === false ? '所在的设备离线'
-            : unsupported ? '所在的工作节点暂不支持编程执行器' : '所在的工作节点暂不支持工单'
+        const block = workforceBlock(member, call.workOrderId !== undefined || !!call.planKey)
+        if (block) {
           if (call.planKey) this.refusePlan(call.id)
-          this.event('failed', `${member.name} ${reason}，这次没有派发。`, effects, call)
+          this.event('failed', `${member.name} ${DISPATCH_REFUSAL[block]}，这次没有派发。`, effects, call)
           this.endCall(call, false, effects)
         } else queued.push(call)
       }

@@ -60,7 +60,7 @@ import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
 import { updateStaffSettings, staffRunView } from './staff-settings.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import { acceptsStaffOrder, isStaffMemberExecutor } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, workforceBlock, WORKFORCE_BLOCK_REASON, type LocatedStaffMember, type WorkforceLocation } from '../core/workspace-staff.ts'
 import type { ExperienceLearning } from './workspace-experience-learning.ts'
 import type { RoomExperienceGrant, RoomExperienceScope } from './rooms.ts'
 import type { WorkspaceGroupHost } from './workspace-group-host.ts'
@@ -529,6 +529,13 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     const run = staffRunView(member, defaults)
     return { ...run, ...!global && run.modelSource === '幕僚卡' && {modelSource: '专属幕僚配置'} }
   }
+  /** The same judgement as the group scheduler, with the effective executor (also a native card's). */
+  const nodePlacement = (member: Omit<LocatedStaffMember, 'executor'> & {location: WorkforceLocation; executor: string}) => {
+    const block = workforceBlock(member, true)
+    const compatible = member.executor === 'dsh' || isStaffMemberExecutor(member.executor) && member.coding === true
+    return {location: member.location, ...member.removed ? {removed: true} : {deviceName: member.deviceName}, online: member.online === true,
+      orders: compatible && member.orders === true, groupChatOnly: !!block, ...block && {unavailable: WORKFORCE_BLOCK_REASON[block]}}
+  }
   const executorName = (executor?: string) => ({ codex: 'Codex', 'claude-code': 'Claude Code' } as Record<string, string>)[executor ?? ''] ?? 'DSH'
   const createWorkspaceStaff = async (args: Record<string, unknown>, execution: ToolExecution) => {
     const { source, space, store } = ownerWorkspace(args, execution, '给工作区加专属幕僚需要本轮接口人会话中经宿主确认的主人原话。这次调用不在主人本轮消息之内，未创建。请等主人亲自提出。')
@@ -921,7 +928,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
             const native = cards.find(card => card.id === member.id)
             const run = runView(native ?? member, defaults, !member.homeWorkspaceId)
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
-              ...member.location && {location:member.location,deviceName:member.deviceName,online:member.online,orders:member.orders,groupChatOnly:!acceptsStaffOrder(member)},
+              ...member.location && nodePlacement({...member,location:member.location,executor:run.executor}),
               scope: member.homeWorkspaceId ? 'workspace' : 'global', ...run, ...native && {modelSource:'全局角色卡 · '+run.modelSource}}
           })}
         }

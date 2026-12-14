@@ -13,7 +13,7 @@ export function orderPlanContext(order: V2Delegation, session: V2Session, view: 
   const roster: Omit<PlanMember, 'capabilities'>[] = groups?.roster(order.workspaceId).map(m => {
     const activity = group?.members.find(r => r.memberId === m.id)?.status
     return {id:m.id,name:m.name,executor:m.kind,
-      ...m.location && {localReview:false as const,deviceName:m.deviceName ?? m.location.deviceId},
+      ...m.location && {localReview:false as const,deviceName:m.deviceName ?? (m.removed ? '已移除的设备' : '未命名的工作节点')},
       available:acceptsStaffOrder(m) && activity !== 'missed' && activity !== 'unknown' && activity !== 'stopping'}
   }) ??
     (session.engine === 'roster' ? [] : [{id:owner,name:order.owner,executor:session.executor,available:true}])

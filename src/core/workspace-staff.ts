@@ -49,10 +49,41 @@ export interface StaffShare {
 export interface LocatedStaffMember extends StaffMember {
   online?: boolean
   deviceName?: string
+  /** The center no longer knows the device: the owner has to choose another one. */
+  removed?: boolean
 }
-export function acceptsStaffOrder(member: Pick<LocatedStaffMember, 'location' | 'online' | 'orders' | 'coding'> & {executor?: string}) {
-  return !member.location || member.online === true && member.orders === true &&
-    (!member.executor || member.executor === 'dsh' || isStaffMemberExecutor(member.executor) && member.coding === true)
+/** A member's placement and the capabilities of its device. `executor` (or a roster's `kind`) is the effective executor. */
+export interface WorkforcePlacement {
+  location?: WorkforceLocation
+  online?: boolean
+  removed?: boolean
+  orders?: boolean
+  coding?: boolean
+  executor?: string
+  kind?: string
+}
+/** Why a node member cannot take a call. `orders` only applies to order and plan calls. */
+export type WorkforceBlock = 'removed' | 'offline' | 'executor' | 'orders'
+/** One judgement for the scheduler, the rosters, the tools and the pages. */
+export function workforceBlock(member: WorkforcePlacement, order = false): WorkforceBlock | undefined {
+  if (!member.location) return undefined
+  if (member.removed) return 'removed'
+  if (member.online !== true) return 'offline'
+  const executor = member.executor ?? member.kind ?? 'dsh'
+  if (executor !== 'dsh' && !(isStaffMemberExecutor(executor) && member.coding === true)) return 'executor'
+  if (order && member.orders !== true) return 'orders'
+  return undefined
+}
+/** Short labels next to a member's device on the pages. */
+export const WORKFORCE_BLOCK_LABEL: Record<WorkforceBlock, string> = {
+  removed: '设备已移除', offline: '离线', executor: '需更新节点插件', orders: '仅讨论',
+}
+/** Reasons given to the liaison and the tools. */
+export const WORKFORCE_BLOCK_REASON: Record<WorkforceBlock, string> = {
+  removed: '设备已从中心移除，需要主人给这位幕僚重新选设备', offline: '设备离线', executor: '节点版本不支持这位幕僚的执行器', orders: '节点版本不支持工单',
+}
+export function acceptsStaffOrder(member: WorkforcePlacement) {
+  return !workforceBlock(member, true)
 }
 /** The legacy remote executor belongs only to native role cards. */
 export interface StaffMemberView extends Omit<LocatedStaffMember,'executor'> {

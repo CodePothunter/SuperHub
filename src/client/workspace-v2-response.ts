@@ -148,6 +148,7 @@ function groupMember(value: unknown): value is GroupMemberState {
     && (value.orders === undefined || typeof value.orders === 'boolean')
     && (value.files === undefined || typeof value.files === 'boolean')
     && optionalText(value.deviceName) && (value.online === undefined || typeof value.online === 'boolean')
+    && (value.removed === undefined || typeof value.removed === 'boolean') && (value.coding === undefined || typeof value.coding === 'boolean')
     && GROUP_MEMBER_KINDS.includes(String(value.kind)) && GROUP_STATUSES.includes(String(value.status)) && Number.isSafeInteger(value.queued)
     && optionalText(value.since) && optionalText(value.note) && optionalText(value.workOrderId) && optionalText(value.duty)
     && (value.tool === undefined || record(value.tool) && strings(value.tool, 'name', 'at') && optionalText(value.tool.detail))

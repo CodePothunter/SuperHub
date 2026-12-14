@@ -40,6 +40,7 @@ export interface GroupHostOptions {
   store: WorkspaceV2Store
   /** The group's roster: the liaison as admin and the workspace's staff (`groupRoster`), read fresh each time. */
   roster: (workspaceId: string) => GroupRosterMember[]
+  devices?: GroupEngineOptions['devices']
   runners: Partial<Record<GroupMemberKind | 'remote', MemberRunner>>
   experience?: GroupEngineOptions['experience']
   /** 个人记忆：DSH 成员回合前准备、群账本行盖记忆来源（Codex/CC 不接入）。 */
@@ -247,6 +248,7 @@ export class WorkspaceGroupHost {
         return { workspaceName: space.name, goal: space.goal, title: stored.title }
       },
       roster: () => this.options.roster(workspaceId),
+      ...this.options.devices && {devices: this.options.devices},
       runners: this.runners,
       experience: this.options.experience,
       memory: this.options.memory,

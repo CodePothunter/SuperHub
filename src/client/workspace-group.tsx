@@ -11,6 +11,7 @@
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { ALL_WORDS, mentionSpans, parseMentions, type Mentionable, type MentionSegment } from '../core/mentions.ts'
 import type { SpeakerPortraits } from '../core/workspace-avatars.ts'
+import { workforceBlock, WORKFORCE_BLOCK_LABEL } from '../core/workspace-staff.ts'
 import type { GroupDeliveryState, GroupMemberState } from '../dsh/workspace-v2.ts'
 import type { Decorate } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
@@ -44,10 +45,12 @@ export function GroupDeliveries({ deliveries, members }: { deliveries?: readonly
 }
 
 /** Small marks next to a member's name: the admin, and the coding tool behind a member. */
-export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online' | 'orders'> }) {
+export function MemberBadges({ member }: { member: Pick<GroupMemberState, 'admin' | 'kind' | 'location' | 'deviceName' | 'online' | 'orders' | 'removed' | 'coding'> }) {
   const kind = MEMBER_KIND_LABEL[member.kind]
+  // Same judgement as the scheduler and the staff card: removed, offline, executor the node cannot run, then chat only.
+  const block = workforceBlock({...member, executor: member.kind}, true)
   return <>{member.admin && <span className="v2-member-badge" data-badge="admin">管理员</span>}
-    {member.location && <span className="v2-member-badge" data-badge="device" data-offline={!member.online || undefined}>{member.deviceName ?? '工作节点'}{!member.online ? ' · 离线' : !member.orders && ' · 仅讨论'}</span>}
+    {member.location && <span className="v2-member-badge" data-badge="device" data-offline={!member.online || undefined}>{member.deviceName ?? '工作节点'}{block && ' · ' + WORKFORCE_BLOCK_LABEL[block]}</span>}
     {kind && <span className="v2-member-badge" data-badge={member.kind}>{kind}</span>}</>
 }
 
@@ -218,8 +221,10 @@ export function offlineMentionHint(members: readonly GroupMemberState[] | undefi
   const {ids, all} = parseMentions(draft, members)
   const unavailable = members.filter(member => member.location && !member.online && (all || ids.includes(member.id)))
   if (!unavailable.length) return
-  const who = unavailable.length === 1 ? unavailable[0]!.name : unavailable.length + ' 位成员'
-  return who + ' 离线，暂时不能接新任务。你仍可在群里发言。'
+  const who = (rows: readonly GroupMemberState[]) => rows.length === 1 ? rows[0]!.name : rows.length + ' 位成员'
+  const removed = unavailable.filter(member => member.removed), offline = unavailable.filter(member => !member.removed)
+  return [offline.length && who(offline) + ' 离线，暂时不能接新任务',
+    removed.length && who(removed) + ' 所在的设备已从中心移除，需要在幕僚设置里重新选设备'].filter(Boolean).join('；') + '。你仍可在群里发言。'
 }
 
 function statusHint(busy: GroupMemberState[]) {

@@ -6,6 +6,7 @@ import { CreateWorkOrder } from '../src/client/workspace-v2.tsx'
 import { executionPatch, expectedRun, runLabel, StaffBoard, StaffForm } from '../src/client/workspace-staff.tsx'
 import { canTakeOrder, isExperienceVersion, isSharedExperienceVersion, isStaffImpact, isStaffView, staffPath } from '../src/client/workspace-staff-response.ts'
 import * as api from '../src/client/workspace-v2-api.ts'
+import { MemberBadges } from '../src/client/workspace-group.tsx'
 import type { StaffMemberView, StaffView } from '../src/core/workspace-staff.ts'
 import type { ExperienceEvidence, ExperienceMaintenance } from '../src/core/workspace-experience.ts'
 import type { V2WorkspaceView } from '../src/core/workspace-v2.ts'
@@ -263,6 +264,24 @@ it('enables remote assignment only for an online node advertising order support 
   own.online = false
   expect(form()).toContain('所选幕僚当前无法接单')
   expect(form()).toContain('disabled="">交给团队')
+})
+
+it('shows a removed device and an executor the node cannot run the same way as the group badge',()=>{
+  const location = {deviceId:'n',directory:'/work/demo'}
+  const coding = {...member,native:true,executor:'codex' as const,deviceName:'项目电脑',location,online:true,orders:true}
+  const badge = (row:StaffMemberView) => renderToStaticMarkup(<MemberBadges member={{admin:false,kind:row.executor === 'codex' ? 'codex' : 'dsh',
+    location:row.location,deviceName:row.deviceName,online:row.online,orders:row.orders,removed:row.removed,coding:row.coding}}/>)
+  const html = card({...local,members:[coding]},view)
+  expect(html).toContain('项目电脑 · 需更新节点插件')
+  expect(html).not.toContain('交给这位幕僚')
+  expect(badge(coding)).toContain('项目电脑 · 需更新节点插件')
+  expect(badge(coding)).not.toContain('仅讨论')
+  const removed = {...member,location,online:false,orders:false,removed:true}
+  expect(card({...local,members:[removed]},view)).toContain('工作节点 · 设备已移除')
+  expect(badge(removed)).toContain('工作节点 · 设备已移除')
+  const list = renderToStaticMarkup(<StaffBoard workspace={view} spaces={[space]} select={()=>{}} openOrder={()=>{}} openMembership={()=>{}}/>)
+  expect(list).toContain('工作节点 · 设备已移除')
+  expect(isStaffView({...local,members:[{...removed,removed:'yes'}]},staffPath(space.id))).toBe(false)
 })
 
 it('binds a global member in only the selected workspace and checks each node for CLI support',()=>{

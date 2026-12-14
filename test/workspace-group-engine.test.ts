@@ -63,7 +63,7 @@ const ROSTER: GroupRosterMember[] = [
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'|'archiveRemoteFiles'|'trace'>; dir?: string; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
+function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'mayDeliver'|'planClaimed'|'canRunPlan'|'engage'|'onChange'|'orderTask'|'recoveryRefusal'|'archiveRemoteFiles'|'trace'>; dir?: string; devices?: GroupEngineOptions['devices']; roster?: GroupRosterMember[]; remote?: FakeRunner; workDir?: () => string; dsh?: FakeRunner; codex?: FakeRunner; now?: () => number;
   experience?: GroupEngineOptions['experience']; memory?: GroupEngineOptions['memory']; memoryInOrders?: () => boolean; memoryFiles?: GroupEngineOptions['memoryFiles'] } = {}) {
   const dir = options.dir ?? temp()
   const dsh = options.dsh ?? new FakeRunner(), codex = options.codex ?? new FakeRunner()
@@ -78,6 +78,7 @@ function setup(options: { handoff?:Pick<GroupEngineOptions,'admit'|'pickedUp'|'m
     approvals: { pending: filter => [{ id: 'a1', workspaceId: filter.workspaceId!, sessionId: filter.sessionId!, workOrderId: null, turnId: 'c3.1', tool: 'codex', memberId: 'eng',
       command: 'rm -rf build', cwd: dir, reason: '删除文件', requestedAt: '2026-11-24T00:00:00.000Z', expiresAt: '2026-11-24T00:30:00.000Z' }] },
     ...options.now && { now: options.now },
+    ...options.devices && { devices: options.devices },
   }
   const engine = new GroupEngine(engineOptions)
   engines.push(engine)
@@ -1863,13 +1864,65 @@ describe('工作节点的群聊回合', () => {
     expect(resumed.engine.hasRemote).toBe(false)
   })
 
-  it('有工单时接口人的可调度名单不含旧版工作节点', async () => {
+  it('有工单时接口人名册保留旧版和离线节点成员并写明原因，点名仍不派发', async () => {
     const remote = new NodeRunner()
     const t = setup({roster, remote})
     await t.engine.start()
     t.engine.ownerSay('看看这张工单', {workOrderId:'order'})
-    expect(t.dsh.last('liaison').call.prompt).not.toContain('工作电脑')
+    const lead = t.dsh.last('liaison')
+    expect(lead.call.prompt).toContain('研究员（设备：工作电脑，项目：D:\\orders，在线，节点版本不支持工单')
+    lead.sink.finished(lead.call.callId, {text:'@研究员 看订单。', status:'completed', toolCalls:0})
+    await flush()
     expect(remote.calls).toHaveLength(0)
+    t.setRoster([ROSTER[0]!,{...remoteMember,online:false,orders:true}])
+    t.engine.refreshMembers()
+    t.engine.ownerSay('再看看这张工单', {workOrderId:'order'})
+    expect(t.dsh.last('liaison').call.prompt).toContain('研究员（设备：工作电脑，项目：D:\\orders，离线')
+    t.engine.ownerSay('@研究员 看订单', {workOrderId:'order'})
+    await flush()
+    expect(remote.calls).toHaveLength(0)
+  })
+
+  it('设备已移除：接口人看到显示名或“已移除的设备”，不看原始编号，名册投影标为已移除', async () => {
+    const removed = {...remoteMember, online:false, removed:true}
+    const base = {member: ROSTER[0]!, info: {workspaceName:'w', goal:'', title:'t'}, start: {note:'主人说话', coAnswering:[]}, lines: [], results: [], busy: [], fresh: false}
+    const named = memberPrompt({...base, members:[ROSTER[0]!, removed]})
+    expect(named).toContain('研究员（设备：工作电脑，已从中心移除，需要主人给这位幕僚重新选设备')
+    const {deviceName:_name, ...unnamed} = removed
+    const anonymous = memberPrompt({...base, members:[ROSTER[0]!, unnamed]})
+    expect(anonymous).toContain('研究员（设备：已移除的设备，已从中心移除')
+    expect(anonymous).not.toContain('node-a')
+    expect(memberPrompt({...base, start:{...base.start, workOrderId:'order'}, members:[ROSTER[0]!, unnamed]})).toContain('已移除的设备')
+    const self = memberPrompt({...base, member:{...remoteMember, deviceName:undefined}, members:[ROSTER[0]!, remoteMember]})
+    expect(self).toContain('你在工作节点的项目目录 D:\\orders 工作。')
+    expect(self).not.toContain('node-a')
+    expect(memberPrompt({...base, member:remoteMember, members:[ROSTER[0]!, remoteMember]})).toContain('你在设备「工作电脑」的项目目录')
+    const remote = new NodeRunner()
+    const t = setup({roster:[ROSTER[0]!, unnamed], remote})
+    await t.engine.start()
+    expect(t.engine.view().members.find(row => row.memberId === 'res')).toMatchObject({removed:true, online:false})
+    const line = t.engine.ownerSay('@研究员 看订单')
+    await flush()
+    expect(remote.calls).toHaveLength(0)
+    expect(t.engine.deliveryOf(line.seq)).toMatchObject([{memberId:'res',outcome:'failed',detail:expect.stringContaining('已从中心移除')}])
+  })
+
+  it('回合进行中改了位置，状态区仍按实际执行的设备显示在线状态和名字', async () => {
+    const remote = new NodeRunner()
+    const devices = [{deviceId:'node-a',name:'工作电脑',online:true,orders:true},{deviceId:'node-b',name:'新电脑',online:false}]
+    const t = setup({roster, remote, devices:() => devices})
+    await t.engine.start()
+    t.engine.ownerSay('@研究员 看订单')
+    const {call,sink} = remote.last('res')
+    t.setRoster([ROSTER[0]!,{...remoteMember,location:{deviceId:'node-b',directory:'/new'},deviceName:'新电脑',online:false}])
+    t.engine.refreshMembers()
+    expect(t.engine.view().members.find(row => row.memberId === 'res')).toMatchObject({location, online:true, deviceName:'工作电脑', orders:true})
+    devices.shift()
+    expect(t.engine.view().members.find(row => row.memberId === 'res')).toMatchObject({location, online:false, removed:true})
+    expect(t.engine.view().members.find(row => row.memberId === 'res')?.deviceName).toBeUndefined()
+    sink.finished(call.callId,{status:'completed',toolCalls:0,text:'好了'})
+    await flush()
+    expect(t.engine.view().members.find(row => row.memberId === 'res')).toMatchObject({location:{deviceId:'node-b',directory:'/new'}, online:false, deviceName:'新电脑'})
   })
 
   it('接口人看到设备，接力带回窗口之外的原话，不把相对链接挂成中心附件', async () => {
