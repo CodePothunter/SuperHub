@@ -14,7 +14,7 @@ import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
 import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
-import { WORKFORCE_CREDENTIAL, workforceHeaders, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
+import { WORKFORCE_CREDENTIAL, WORKFORCE_EVENT_REJECTED, workforceHeaders, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
 import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { executable, type CodingTool } from './workspace-v2-coding.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
@@ -57,9 +57,9 @@ function decode(invite: string) {
 
 /** The center refused this device's credential. The only failure that discards the key and the outbox. */
 class Refused extends Error {}
-/** Any other non-2xx answer. `center` marks the center's own `{error}` body rather than a proxy or gateway page. */
+/** A generic HTTP status or JSON error string cannot identify a permanent refusal. */
 class CenterError extends Error {
-  constructor(readonly status: number, readonly center: boolean) { super('工作节点连接失败') }
+  constructor(readonly status: number, readonly rejectedEvent: boolean) { super('工作节点连接失败') }
 }
 
 /** Receipt and stop lists keep this many recent entries, plus whatever active or unsent work still refers to. */
@@ -68,13 +68,14 @@ const RECENT_LIMIT = 1000
 /** Readable, without the transport's own error text (which may contain the center URL). */
 function issueOf(error: unknown) {
   if (!(error instanceof CenterError)) return '暂时无法连接中心，请检查网络和中心服务'
+  if (error.status === 426) return '请升级工作节点插件，并检查反向代理是否保留凭据请求头'
   if (error.status === 403) return '中心拒绝了请求，请检查反向代理或网关设置'
   return error.status >= 500 ? `中心暂时无法处理请求（HTTP ${error.status}）` : `中心未接受请求（HTTP ${error.status}）`
 }
 
 /** The center's verdict on this very event, which a resend cannot change. A gateway's 400 page is retried. */
-const permanent = (error: unknown) => error instanceof CenterError &&
-  (error.status === 413 || (error.status === 400 || error.status === 409) && error.center)
+const permanent = (error: unknown): error is CenterError => error instanceof CenterError &&
+  error.rejectedEvent && [400,409,413].includes(error.status)
 
 /** Keep speech within the original HTTP envelope and collect only links in the transmitted text. */
 function wireText(value: string) {
@@ -188,7 +189,7 @@ export class WorkforceNode {
       const body = await response.json().catch(() => undefined) as {error?: unknown; code?: unknown} | undefined
       // A reverse proxy, WAF or maintenance page may also answer 403. Only the center's explicit code is final.
       if (response.status === 403 && body?.code === WORKFORCE_CREDENTIAL) throw new Refused('中心已移除本设备，请重新生成邀请码')
-      throw new CenterError(response.status, typeof body?.error === 'string')
+      throw new CenterError(response.status, action === 'event' && body?.code === WORKFORCE_EVENT_REJECTED)
     }
     return await response.json() as T
   }
@@ -372,7 +373,7 @@ export class WorkforceNode {
             // A permanent refusal must not hold back every later receipt of this device. The center did answer.
             this.eventFailed = false
             this.eventIssue = undefined
-            this.refused(s, event, (error as CenterError).status)
+            this.refused(s, event, error.status)
             continue
           }
           this.eventFailed = true

@@ -7,7 +7,7 @@ import { redactSecrets } from '../core/redact.ts'
 import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
 import { API_PREFIX, json, serveApi, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
-import { readContextQuery, WORKFORCE_CREDENTIAL, workforceCredential } from './workforce-protocol.ts'
+import { readContextQuery, WORKFORCE_CREDENTIAL, WORKFORCE_EVENT_REJECTED, WORKFORCE_UPGRADE, workforceCredential } from './workforce-protocol.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceContextPage, WorkforceContextQuery, WorkforceEvent, WorkforceStatus } from './workforce-protocol.ts'
 
 const POLL_MS = 15_000
@@ -535,12 +535,16 @@ export class WorkforceHub {
    * Decide before reading any request body. A join is read only while an invitation or an application awaits it.
    * Other calls need the device credential in their headers. Never creates the device database.
    */
-  admission(path: string, headers: IncomingHttpHeaders): {status: number; error: string; code?: string} | undefined {
+  admission(path: string, headers: IncomingHttpHeaders, method = 'POST'): {status: number; error: string; code?: string} | undefined {
     if (this.closed) return {status:503, error:'中心正在关闭'}
     const denied = {status:403, error:'工作节点凭据或邀请码无效'}
     const db = this.db
-    if (!db || !PATHS.includes(path)) return denied
+    if (!PATHS.includes(path)) return denied
     const {deviceId, key} = workforceCredential(headers)
+    // Body-only nodes erase their journal on ANY 403. Refuse without reading even when the database is unavailable.
+    if (method === 'POST' && path !== '/workforce/join' && !deviceId)
+      return {status:426, code:WORKFORCE_UPGRADE, error:'请升级工作节点插件，并检查反向代理是否保留凭据请求头'}
+    if (!db) return denied
     if (path === '/workforce/join') {
       // Only an unclaimed invitation lets an unknown key in. A node whose first answer was lost retries with its own
       // key in the header, also after the owner confirmed it; a waiting application alone admits nobody else.
@@ -556,9 +560,10 @@ export class WorkforceHub {
   /** The machine entry on the DSH web service. A refused request is answered without reading its body. */
   readonly serve = async (req: IncomingMessage, res: ServerResponse) => {
     const path = new URL(req.url ?? '/', 'http://local').pathname.slice(API_PREFIX.length).replace(/\/+$/, '')
-    const rejection = this.admission(path, req.headers)
+    const rejection = this.admission(path, req.headers, req.method)
     if (!rejection) return serveApi(req, res, 'dsh', [this.route], false)
     const {status, ...body} = rejection
+    if (status === 426) res.setHeader('Upgrade','Chief-Workforce/2')
     // Close the connection instead of draining a body nobody will read.
     res.writeHead(status, {'content-type':'application/json; charset=utf-8', 'cache-control':'no-store', connection:'close'})
     res.end(JSON.stringify(body))
@@ -648,7 +653,19 @@ export class WorkforceHub {
     }
     if (path === '/workforce/event') {
       if (!pairing.confirmed) return deny()
-      this.receive(deviceId, readEvent(body.event))
+      let event: WorkforceEvent
+      try { event = readEvent(body.event) }
+      catch (error) {
+        json(res, (error as {status?:number}).status ?? 400, {error:(error as Error).message, code:WORKFORCE_EVENT_REJECTED})
+        return true
+      }
+      try { this.receive(deviceId, event) }
+      catch (error) {
+        if ((error as {status?:number}).status === 409)
+          json(res, 409, {error:(error as Error).message, code:WORKFORCE_EVENT_REJECTED})
+        else json(res, 503, {error:'中心暂时无法保存回执，请稍后重试'})
+        return true
+      }
       json(res, 200, {ok:true})
       return true
     }

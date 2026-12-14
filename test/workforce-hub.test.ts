@@ -133,8 +133,8 @@ it('投递重试保留原编号与内容，插话不能越过首次派活，重�
   const steer: WorkforceCommand = {...command,kind:'steer',deliveryId:'s1',text:'记得看索引'}
   hub.enqueue(deviceId,steer)
   expect((await post('poll',auth)).commands).toEqual([command])
-  await post('event',{...auth,event:{...reply,executionId:'other'}},409)
-  await post('event',{...auth,event:{...reply,kind:'bad'}},400)
+  expect(await post('event',{...auth,event:{...reply,executionId:'other'}},409)).toHaveProperty('code','workforce-event-rejected')
+  expect(await post('event',{...auth,event:{...reply,kind:'bad'}},400)).toHaveProperty('code','workforce-event-rejected')
   const events: WorkforceEvent[] = []
   hub.subscribe(deviceId,command.executionId,event => events.push(event))
   await post('event',{...auth,event:{...reply,eventId:'t1',kind:'tool',args:'私有参数',text:'命令输出'}})
@@ -477,7 +477,7 @@ it('满额 2 MiB 输入分次轮询，回传可越过普通 JSON 限额，其他
     expect(poll.commands[0].inputs).toHaveLength(4)
   }
   await post('event',{...auth,event:{...reply,files,text:'文'.repeat(80_000)}})
-  await post('event',{...auth,event:{...reply,text:'x'.repeat(260*1024)}},413)
+  expect(await post('event',{...auth,event:{...reply,text:'x'.repeat(260*1024)}},413)).toHaveProperty('code','workforce-event-rejected')
   // 核验与本机命令钩子同一上限：超过普通 JSON 限额仍进入核验，超过 1 MiB 才拒绝。
   await post('check',{...auth,pad:'x'.repeat(MAX_GATE_REQUEST)},413)
 })
@@ -901,8 +901,8 @@ it('机器接口先核对请求头再读请求体，凭据不符时立即拒绝'
   const wrong = randomBytes(32).toString('base64url')
   for (const action of ['poll','event','check','context']) {
     const missing = await endless(action)
-    expect(missing.status).toBe(403)
-    expect(missing.body).not.toHaveProperty('code')
+    expect(missing.status).toBe(426)
+    expect(missing.body.code).toBe('workforce-upgrade')
     expect(await endless(action, workforceHeaders(wrong, auth.deviceId))).toEqual({status:403, body:{error:expect.any(String), code:'workforce-credential'}})
   }
   // 请求头与请求体须是同一把凭据。请求头有效时不能让节点误删本机密钥。
@@ -968,4 +968,23 @@ it('旧核验回执表升级时补投递列并清掉无法归属的旧回执', a
   hub.dispose()
   hub = new WorkforceHub(home)
   expect(receipts()).toEqual([])
+})
+
+it('旧节点只在正文传递凭据时提示升级，保留原配对和待送达任务', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId, command)
+  for (const action of ['poll', 'event', 'check', 'context']) {
+    const result = await post(action, {...auth, event:reply}, 426, {})
+    expect(result.code).toBe('workforce-upgrade')
+  }
+  expect((await post('poll',auth)).commands).toEqual([command])
+  await post('event',{...auth,event:reply})
+})
+
+it('中心内部故障不能标成永久拒绝', async () => {
+  const auth = await pair()
+  hub.enqueue(auth.deviceId, command)
+  vi.spyOn(hub as unknown as {receive():void}, 'receive').mockImplementationOnce(() => { throw Error('temporary failure') })
+  expect(await post('event',{...auth,event:reply},503)).not.toHaveProperty('code')
+  await post('event',{...auth,event:reply})
 })

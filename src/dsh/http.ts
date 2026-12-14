@@ -31,6 +31,7 @@ import type { SuperhubIntake } from './superhub.ts'
 import type { Llm } from './ports.ts'
 import { canonicalSelection, modelCatalog } from './models.ts'
 import { pageQuery } from '../core/paging.ts'
+import { WORKFORCE_EVENT_REJECTED } from './workforce-protocol.ts'
 import { MAX_GATE_REQUEST } from '../core/workforce-limits.ts'
 
 export const API_PREFIX = '/chief/api'
@@ -110,7 +111,9 @@ export async function serveApi(req: IncomingMessage, res: ServerResponse, via: V
     json(res, 404, { error: '未知接口' })
   } catch (error) {
     if (res.headersSent) return
-    json(res, (error as { status?: number }).status ?? 400, { error: (error as Error).message })
+    const status = (error as { status?: number }).status ?? 400
+    const oversizedEvent = via === 'dsh' && path === '/workforce/event' && status === 413
+    json(res, status, { error: (error as Error).message, ...oversizedEvent && {code:WORKFORCE_EVENT_REJECTED} })
   }
 }
 

@@ -1108,7 +1108,7 @@ it('drops an event the center refuses for good and keeps sending the rest in ord
   const f = fixture()
   let transient = 0
   f.transport.event = event => {
-    if (event.deliveryId === 'run' && event.kind === 'received') return Response.json({error: '事件与节点投递不符'}, {status: 409})
+    if (event.deliveryId === 'run' && event.kind === 'received') return Response.json({error: '事件与节点投递不符',code:'workforce-event-rejected'}, {status: 409})
     // A gateway's 400 page is not the center's verdict: retry it.
     if (event.kind === 'accepted' && transient++ === 0) return new Response('<html>Bad Request</html>', {status: 400})
   }
@@ -1133,7 +1133,7 @@ it('resends a final reply without its files once the center refuses their size',
   f.transport.event = event => {
     if (event.kind !== 'finished' || !event.files) return
     refused.push(event)
-    return new Response('<html>413 Request Entity Too Large</html>', {status: 413})
+    return Response.json({error:'请求体过大',code:'workforce-event-rejected'}, {status:413})
   }
   await f.node.join(invitation(), '设备')
   f.send(f.command('run', 'run'))
@@ -1196,7 +1196,7 @@ it('resends a final reply once without files or delivery issues when the center 
   f.transport.event = event => {
     if (event.kind !== 'finished' || !event.files && !event.deliveryIssues) return
     refused.push(event)
-    return Response.json({error: '这次投递未启用文件传递'}, {status: 409})
+    return Response.json({error: '这次投递未启用文件传递',code:'workforce-event-rejected'}, {status: 409})
   }
   await f.node.join(invitation(), '设备')
   f.send(f.command('run', 'run'))
@@ -1223,7 +1223,7 @@ it('drops a final reply the center keeps refusing after one resend without files
   f.transport.event = event => {
     if (event.kind !== 'finished') return
     attempts.push(event)
-    return Response.json({error: '同一投递的交付内容已改变'}, {status: 409})
+    return Response.json({error: '同一投递的交付内容已改变',code:'workforce-event-rejected'}, {status: 409})
   }
   await f.node.join(invitation(), '设备')
   f.send(f.command('run', 'run'))
@@ -1236,4 +1236,50 @@ it('drops a final reply the center keeps refusing after one resend without files
   expect(f.warn).toHaveBeenCalledWith(expect.stringContaining('中心拒收'))
   f.send(f.command('run', 'next', 'other'))
   await f.seen('next', 'accepted')
+})
+
+it.each([400,409,413,426])('keeps the complete final reply across gateway HTTP %i and restart', async status => {
+  const f = fixture()
+  f.transport.files = true
+  const attempts: WorkforceEvent[] = []
+  f.transport.event = event => {
+    if (event.kind !== 'finished') return
+    attempts.push(event)
+    if (attempts.length === 1) return Response.json({error:'gateway',code:'other'}, {status})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run','run'))
+  await f.seen('run','accepted')
+  writeFileSync(join(f.home,'result.md'),'原始文件')
+  f.emit('assistant/message',{message:{content:'[结果](result.md)'}})
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  expect(attempts).toHaveLength(1)
+  expect(attempts[0]?.files).toHaveLength(1)
+  expect(JSON.parse(readFileSync(join(f.home,'workforce-node.json'),'utf8')).outbox[0]).toEqual(attempts[0])
+  await f.restart()
+  await f.seen('run','finished')
+  expect(attempts).toEqual([attempts[0],attempts[0]])
+  expect(f.keys.size).toBe(1)
+  expect(f.prompts).toHaveLength(1)
+})
+
+it('retries a text-only reply after a temporary JSON gateway error', async () => {
+  const f = fixture()
+  const attempts: WorkforceEvent[] = []
+  f.transport.event = event => {
+    if (event.kind !== 'finished') return
+    attempts.push(event)
+    if (attempts.length === 1) return Response.json({error:'temporary gateway error'}, {status:400})
+  }
+  await f.node.join(invitation(), '设备')
+  f.send(f.command('run','run'))
+  await f.seen('run','accepted')
+  f.emit('assistant/message',{message:{content:'唯一回话'}})
+  f.emit('turn/end',{turn:1,reason:{kind:'completed'}})
+  await vi.waitFor(() => expect(f.node.status()?.retryAt).toBeDefined())
+  f.node.retry()
+  await f.seen('run','finished')
+  expect(attempts).toEqual([attempts[0],attempts[0]])
+  expect(f.events.filter(event => event.kind === 'finished')).toHaveLength(1)
 })

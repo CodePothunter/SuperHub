@@ -33,6 +33,9 @@ export interface WorkforceFile {
 }
 /** The center's 403 `code` when the device is unknown, its key does not match, or its pairing was refused or removed. */
 export const WORKFORCE_CREDENTIAL = 'workforce-credential'
+/** Only a definitive rejection of this event may advance or rewrite the node outbox. */
+export const WORKFORCE_EVENT_REJECTED = 'workforce-event-rejected'
+export const WORKFORCE_UPGRADE = 'workforce-upgrade'
 /**
  * A node sends its credential in headers too, so the center can refuse before it reads a request body. A join sends
  * only its key: a node whose first answer was lost can still retry after the owner confirmed it.
