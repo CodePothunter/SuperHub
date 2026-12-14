@@ -176,6 +176,40 @@ describe('中心工作节点代理', () => {
     runner.dispose()
   })
 
+  it('插话的最终结论为不明时告知调度器，随后的结束事件照常结算', async () => {
+    const {runner,call,sink,send,commands} = setup()
+    const started = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await started
+    expect(await runner.steer(call.callId,{id:'steer-7',text:'只读'},call.group)).toBe('pending')
+    send(commands[1]!,'received')
+    send(commands[1]!,'unknown')
+    expect(sink.recoveredSteer).toHaveBeenCalledWith('m','steer-7','unknown')
+    send(commands[0]!,'finished','核对完成')
+    expect(sink.finished).toHaveBeenCalledWith('c1',expect.objectContaining({status:'completed',text:'核对完成'}))
+    expect(sink.finished.mock.calls[0]![1]).not.toHaveProperty('beforeStop')
+    expect(commands.map(row => row.kind)).toEqual(['run','steer'])
+    runner.dispose()
+  })
+
+  it('叫停时中心已收到的结束事件带回话和交付文件结算，只结算一次', async () => {
+    const {runner,call,sink,send,commands,listeners} = setup()
+    const started = runner.run(call,sink)
+    send(commands[0]!,'accepted')
+    await started
+    runner.cancel(call.callId,call.group)
+    const files = [{name:'报告',path:'report.md',sha256:'x',data:'YQ=='}]
+    listeners.get(commands[0]!.executionId)?.({executionId:commands[0]!.executionId,deliveryId:'a',eventId:'held',kind:'finished',
+      status:'completed',text:'已查完，见报告',files,deliveryIssues:['第二份文件无法读取']})
+    expect(sink.finished).toHaveBeenCalledTimes(1)
+    expect(sink.finished).toHaveBeenCalledWith('c1',expect.objectContaining({status:'completed',text:'已查完，见报告',
+      remoteFiles:files,deliveryIssues:['第二份文件无法读取'],beforeStop:true}))
+    send(commands[1]!,'stopped')
+    expect(sink.finished).toHaveBeenCalledTimes(1)
+    expect(listeners.size).toBe(0)
+    runner.dispose()
+  })
+
   it('一个节点在线不覆盖另一个设备的离线状态', async () => {
     vi.useFakeTimers()
     const {runner,call,sink,send,device,commands} = setup(false,undefined,false,true)
@@ -234,7 +268,10 @@ describe('中心工作节点代理', () => {
     send(commands[3]!,'accepted')
     expect(sink.recoveredSteer).toHaveBeenCalledWith('m','steer-12','steered')
     runner.cancel('c1',call.group)
-    send(commands[2]!,'finished','迟到')
+    send(commands[2]!,'stepped','迟到的进度')
+    send(commands[3]!,'rejected')
+    expect(sink.stepped).not.toHaveBeenCalled()
+    expect(sink.recoveredSteer).toHaveBeenCalledTimes(1)
     expect(sink.finished).toHaveBeenCalledTimes(1)
     send(commands[4]!,'stopped')
     expect(sink.finished).toHaveBeenLastCalledWith('c1',expect.objectContaining({status:'cancelled'}))

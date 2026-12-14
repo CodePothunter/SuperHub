@@ -87,7 +87,7 @@ function fileRef(value: unknown): value is V2AttachmentRef {
 const GROUP_LINE_KINDS = ['message', 'progress', 'event']
 const GROUP_MEMBER_KINDS = ['dsh', 'codex', 'claude-code']
 const GROUP_STATUSES = ['idle', 'queued', 'speaking', 'working', 'approval', 'missed', 'unknown', 'stopping']
-export const GROUP_DELIVERY_OUTCOMES: readonly GroupDeliveryState['outcome'][] = ['started', 'queued', 'steered', 'pending', 'failed']
+export const GROUP_DELIVERY_OUTCOMES: readonly GroupDeliveryState['outcome'][] = ['started', 'queued', 'steered', 'pending', 'failed', 'unknown']
 function groupDelivery(value: unknown): value is GroupDeliveryState {
   return record(value) && typeof value.memberId === 'string' && GROUP_DELIVERY_OUTCOMES.some(outcome => outcome === value.outcome) && optionalText(value.detail)
 }

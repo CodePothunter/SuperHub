@@ -856,6 +856,26 @@ it('keeps an unconfirmed Claude steer unknown after a successful turn, since the
   expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual(['received','unknown'])
 })
 
+it('reports a Claude steer the turn took as accepted even when its echo differs from the written words', async () => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec, _prompt, {say,nextSteer}) => {
+    say({type:'system',subtype:'init',session_id:'claude-1'})
+    await nextSteer()
+    say({type:'user',isReplay:true,session_id:'claude-1',message:{role:'user',content:[{type:'text',text:'改写过的追加要求'}]}})
+    say({type:'result',subtype:'success',session_id:'claude-1',num_turns:1,result:'看完了'})
+    return 0
+  })
+  f.services.set('subprocess',h.subprocess)
+  await f.node.join(invitation(),'设备')
+  const executor = 'claude-code' as const
+  f.send({...f.command('run','start'),executor})
+  await f.seen('start','accepted')
+  f.send({...f.command('steer','more'),executor,text:'追加要求'})
+  await f.seen('start','finished')
+  expect(f.events.at(-1)?.status).toBe('completed')
+  expect(f.events.filter(event => event.deliveryId === 'more').map(event => event.kind)).toEqual(['received','accepted'])
+})
+
 it.each([true,false])('distinguishes Codex steer refusal from a lost RPC response (lost=%s)', async lost => {
   const f = codingFixture()
   const h = cliHost(async (_spec, _prompt, {nextSteer,interrupted}) => {

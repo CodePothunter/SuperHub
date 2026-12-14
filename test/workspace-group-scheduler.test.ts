@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { GroupLedger, type GroupLine, type GroupLineInput, type GroupSay } from '../src/dsh/workspace-group-ledger.ts'
+import { GroupLedger, type GroupLine, type GroupLineInput, type GroupRemoteDelivery, type GroupSay } from '../src/dsh/workspace-group-ledger.ts'
 import {
   CONTINUE_TEXT, GROUP_LIMITS, REMOTE_DEVICE_REMOVED, GroupScheduler, HOST_ID, OWNER_ID, isIdleRelayText, isPass, promisesWork, stripOwnName,
   type GroupEffect, type GroupMember,
@@ -785,6 +785,54 @@ describe('workspace node dispatch', () => {
     const next = startOf(restored.finished(run.callId,{text:'订单无误。'}),'eng')
     expect(next.deliveryId).not.toBe(run.deliveryId)
     expect(ledger.lines.at(-1)?.text).toBe('订单无误。')
+  })
+
+  it('notes a steer whose adoption cannot be confirmed, never queues it again, and frees the member after its reply', () => {
+    const {sched, ledger} = setup(members)
+    const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+    const {line, effects} = sched.ownerSaid({text:'@工程师 只看不改',steer:true})
+    expect(effects).toMatchObject([{type:'steer',callId:run.callId}])
+    const noted = sched.steerUnknown('eng',line.seq,'只看不改',undefined)
+    expect(events(noted)).toEqual(['unconfirmed'])
+    expect(noted.some(e => e.type === 'start' || e.type === 'continue')).toBe(false)
+    expect(ledger.lines.at(-1)).toMatchObject({kind:'event',event:'unconfirmed'})
+    expect(ledger.lines.at(-1)?.text).toContain('「只看不改」')
+    expect(ledger.lines.at(-1)?.text).toContain('再说一次')
+    expect(sched.calls.filter(call => call.status === 'queued')).toEqual([])
+    expect(starts(sched.finished(run.callId,{text:'订单无误。'}))).toEqual([])
+    expect(ledger.lines.at(-1)?.text).toBe('订单无误。')
+    expect(sched.calls).toEqual([])
+    expect(who(sched.ownerSaid({text:'@工程师 新任务'}).effects)).toEqual(['eng'])
+  })
+
+  it('stays silent about an unconfirmed steer sent before a stop', () => {
+    const {sched} = setup(members)
+    startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+    const {line} = sched.ownerSaid({text:'@工程师 只看不改',steer:true})
+    sched.stop('eng')
+    expect(sched.steerUnknown('eng',line.seq,'只看不改',undefined)).toEqual([])
+  })
+
+  it('keeps a reply the node returned before the stop reached it, with its files, and dispatches nothing more', () => {
+    const {sched, ledger} = setup(members)
+    const deliveries: unknown[] = []
+    const say = ledger.say.bind(ledger)
+    ledger.say = (input: GroupLineInput, delivery?: GroupRemoteDelivery) => { if (delivery) deliveries.push(delivery); return say(input) }
+    const run = startOf(sched.ownerSaid({text:'@工程师 查看订单'}).effects,'eng')
+    sched.ownerSaid({text:'@工程师 只看不改',steer:true})
+    sched.stop('eng')
+    const remoteFiles = [{name:'报告',path:'report.md',sha256:'x',data:'YQ=='}]
+    // Without the runner's assurance a result during a stop is still a late reply.
+    expect(sched.finished(run.callId,{text:'@接口人 已完成，见报告',remoteFiles})).toEqual([])
+    const effects = sched.finished(run.callId,{text:'@接口人 已完成，见报告',remoteFiles,beforeStop:true})
+    expect(events(effects)).toEqual(['stopped'])
+    expect(effects.some(e => e.type === 'start' || e.type === 'continue')).toBe(false)
+    expect(ledger.lines.find(row => row.text === '@接口人 已完成，见报告')).toMatchObject({speakerId:'eng',memberCallId:run.callId,memberCompleted:true})
+    expect(deliveries).toEqual([{remoteFiles,deliveryIssues:undefined}])
+    expect(ledger.lines.at(-1)?.text).toContain('叫停送达前已经结束这一回合，回话已保留')
+    expect(sched.calls).toEqual([])
+    expect(sched.finished(run.callId,{status:'cancelled'})).toEqual([])
+    expect(who(sched.ownerSaid({text:'@工程师 新任务'}).effects)).toEqual(['eng'])
   })
 
   it('persists pending stop, rejects late replies and never retries a pre-stop steer', () => {

@@ -16,7 +16,7 @@ import type { CodingGate, GateAnswer, GateLease, GateTurn } from './coding-gate.
 import type { Logger, Subprocess } from './ports.ts'
 import { appendCommandLog, type CommandLine } from './workspace-command-log.ts'
 import { DOCUMENT_MEDIA_GUIDE } from './workspace-document-prompt.ts'
-import { codingTurn, CodingTurnError, processSummary, type CodingInput, type CodingSteer, type CodingTool } from './workspace-v2-coding.ts'
+import { codingTurn, CodingTurnError, processSummary, type CodingInput, type CodingSteer, type CodingTool, type CodingTurnResult } from './workspace-v2-coding.ts'
 import { experienceDelta, experienceHistory, experiencePrompt, experienceRevoked, groupCallKey, memberInputs, memoriesRevoked, seenMemories, type GroupIdentity, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
 /** 一次被叫最长跑多久（与编程会话的单轮上限相同）。 */
@@ -199,6 +199,12 @@ export class CodingMemberRunner implements MemberRunner {
     const turnId = `${call.callId}.${run.push}`
     const who = { memberId: call.member.id, memberName: call.member.name }
     let invalid = false
+    // A node reports each steer once. Claude Code may echo the words it took in a different form: at the turn end
+    // its own record of what it took is the receipt, before the node settles the rest as unknown.
+    const taken = (result: CodingTurnResult) => {
+      if (!this.options.nodeOrder) return
+      for (const row of result.interjections) if (row.delivered) run.sink.recoveredSteer?.(call.member.id, row.id, 'steered')
+    }
     const attempt = async (resume: string | undefined, body: string, materials?: MemberInputs) => {
       let lease: GateLease | undefined
       try {
@@ -305,7 +311,10 @@ export class CodingMemberRunner implements MemberRunner {
             this.log(call, { ...row, endedAt: new Date().toISOString(), ...event.exitCode !== undefined && { exitCode: event.exitCode },
               ...event.failed && { failed: true }, ...event.outputTail && { outputTail: event.outputTail }, ...event.unmatched && { unmatched: true } })
           },
-        }).then(result => { current(); return result })
+        }).then(result => { taken(result); current(); return result }, (error: unknown) => {
+          if (error instanceof CodingTurnError) taken(error.result)
+          throw error
+        })
       } finally {
         lease?.close()
         for (const row of commands.values()) this.log(call, { ...row, unfinished: true })
