@@ -33,6 +33,19 @@ export interface WorkforceFile {
 }
 /** The center's 403 `code` when the device is unknown, its key does not match, or its pairing was refused or removed. */
 export const WORKFORCE_CREDENTIAL = 'workforce-credential'
+/**
+ * A node sends its credential in headers too, so the center can refuse before it reads a request body. A join sends
+ * only its key: a node whose first answer was lost can still retry after the owner confirmed it.
+ */
+export const WORKFORCE_DEVICE_HEADER = 'x-chief-workforce-device'
+export const workforceHeaders = (key: string, deviceId?: string): Record<string, string> =>
+  ({...deviceId !== undefined && {[WORKFORCE_DEVICE_HEADER]: deviceId}, authorization: 'Bearer ' + key})
+/** The header credential. Absent or repeated fields are undefined; formats are checked by the center. */
+export function workforceCredential(headers: Record<string, string | string[] | undefined>): {deviceId?: string; key?: string} {
+  const deviceId = headers[WORKFORCE_DEVICE_HEADER], authorization = headers.authorization
+  const key = typeof authorization === 'string' ? /^Bearer ([^\s]+)$/.exec(authorization)?.[1] : undefined
+  return {...typeof deviceId === 'string' && {deviceId}, ...key && {key}}
+}
 export interface WorkforceContextQuery {
   query?: string
   before?: number

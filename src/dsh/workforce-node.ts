@@ -14,7 +14,7 @@ import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
 import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
-import { WORKFORCE_CREDENTIAL, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
+import { WORKFORCE_CREDENTIAL, workforceHeaders, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
 import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { executable, type CodingTool } from './workspace-v2-coding.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
@@ -178,7 +178,8 @@ export class WorkforceNode {
     const timeout = payload.check?.request ? 25 * 3600_000 : action === 'poll' ? 25_000 : 12_000
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
-      headers: {'content-type': 'application/json', 'x-chief-request': '1'},
+      // The header credential lets the center refuse before reading the body. The body keeps its copy.
+      headers: {'content-type': 'application/json', 'x-chief-request': '1', ...workforceHeaders(s.key, action === 'join' ? undefined : s.deviceId)},
       body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true, coding: true}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })

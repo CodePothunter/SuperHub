@@ -83,7 +83,7 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
   let poll = Promise.withResolvers<WorkforceCommand[]>()
   const pending: WorkforceCommand[] = []
   const send = (...cmds: WorkforceCommand[]) => { pending.push(...cmds); poll.resolve(pending) }
-  const transport = {polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false, coding:false,
+  const transport = {credentials: [] as string[], headerIssues: [] as string[], polls: 0, pollOffline: false, joins: 0, joinOffline: false, offline: false, revoked: false, confirmed: true, orders: false, files: false, requestedFiles: false, requestedContext:false, coding:false,
     context: async () => Response.json({messages:[]}),
     check: async () => Response.json({decision: 'allow', reason: '已核验'}),
     /** Answers every non-join request, e.g. a reverse proxy in front of the center. */
@@ -93,6 +93,12 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     keys.add(body.key)
+    // The center authenticates from headers before reading a body: both copies must agree on every request.
+    const headers = new Headers(init.headers)
+    const action = url.slice(url.lastIndexOf('/') + 1)
+    transport.credentials.push(action)
+    if (headers.get('authorization') !== 'Bearer ' + body.key ||
+        headers.get('x-chief-workforce-device') !== (action === 'join' ? null : body.deviceId)) transport.headerIssues.push(action)
     if (url.endsWith('/join')) {
       transport.joins++
       if (transport.joinOffline) throw Error('sensitive network error')
@@ -128,7 +134,7 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
   })
   const nodeOptions = {pluginRoot:home, ...steerWaitMs !== undefined && {steerWaitMs}}
   let node = new WorkforceNode(ctx, home, nodeOptions)
-  cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}) })
+  cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}); expect(transport.headerIssues).toEqual([]) })
   return {warn: ctx.logger.warn as ReturnType<typeof vi.fn>, context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, nodeOptions); node.start() },
@@ -406,6 +412,8 @@ it('checks every order delivery and tool against the center, keeping ordinary fi
   expect(f.checks.at(-1)).toMatchObject({deliveryId: 'next', executionId: 'exec'})
   expect(new Set(f.checks.map(check => check.requestId)).size).toBe(6)
   expect(f.prompts).toHaveLength(1)
+  expect(new Set(f.transport.credentials)).toEqual(new Set(['join','poll','check','event']))
+  expect(f.transport.headerIssues).toEqual([])
 })
 
 it('denies unavailable checks without replay, and discards approval received after stop', async () => {
