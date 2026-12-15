@@ -363,7 +363,12 @@ it('节点上的全局幕僚：按那台设备校验，各区一份执行设置�
   expect((await f.call(true,{...place,location:null})).status).toBe(200)
   expect(f.staff.view(f.workspaceId).members[0]).not.toHaveProperty('placementRun')
   expect(roster(f.workspaceId)).toMatchObject({kind:'dsh',model:{provider:'demo',model:'two'}})
-  // Placed again: the global executor, with the device's own model.
+  // Placed again: the global executor, with the device's own model. A device that does not offer that executor is refused.
+  const pc = {deviceId:'pc',name:'pc',online:true,orders:true,coding:true,capabilities:{at:1,executors:[{id:'codex' as const,models:[]}]}}
+  const onlyCodex = fixture([pc])
+  const refused = await onlyCodex.call(true,{...place,location:{deviceId:'pc',directory:'/p'}})
+  expect(refused.status).toBe(400)
+  expect(JSON.stringify(refused.data)).toContain('没有 DSH')
   expect((await f.call(true,{...place,location:a})).status).toBe(200)
   expect(f.staff.view(f.workspaceId).members[0]).not.toHaveProperty('placementRun')
   expect(roster(f.workspaceId)).not.toHaveProperty('model')
@@ -426,4 +431,28 @@ it('执行选项：中心本机现算，节点给最近一次上报（离线也�
   expect((await f.get('/run-options?device=mac')).data).toEqual({scope:'test-brain',deviceId:'mac',name:'mac',online:false,reportedAt:5,executors:nodeCapabilities.executors})
   expect((await f.get('/run-options?device=old')).data).toMatchObject({deviceId:'old',legacy:true,executors:[],message:expect.stringContaining('升级')})
   expect((await f.get('/run-options?device=gone')).status).toBe(404)
+})
+
+it('只换执行器时编程工具自己的模型不带到别的执行器，DSH 的模型仍为切回时保留',async () => {
+  const center = vi.fn(async () => ({at:9,executors:[{id:'dsh' as const,models:[]},
+    {id:'codex' as const,models:[{id:'gpt-5.5',name:'GPT',efforts:[{id:'high',name:'high'}]}]},
+    {id:'claude-code' as const,models:[{id:'opus',name:'opus',efforts:[{id:'max',name:'max'}]}]}]}))
+  const f = fixture([],center)
+  const global = {action:'edit',staffId:'editor',staffScope:'global'}
+  expect((await f.call(true,{...global,model:'demo/one'})).status).toBe(200)
+  expect((await f.call(true,{...global,executor:'codex'})).status).toBe(200)
+  // The DSH choice stays dormant while Codex runs with its own configuration.
+  expect(f.brain.staff()[0]).toMatchObject({executor:'codex',model:'demo/one'})
+  expect((await f.call(true,{...global,model:'gpt-5.5',reasoningEffort:'high'})).status).toBe(200)
+  // The liaison names only the new executor: Codex's model must not reach Claude Code as `--model gpt-5.5`.
+  expect((await f.call(true,{...global,executor:'claude-code'})).status).toBe(200)
+  expect(f.brain.staff()[0]).toMatchObject({executor:'claude-code'})
+  expect(f.brain.staff()[0]).not.toHaveProperty('model')
+  expect(f.brain.staff()[0]).not.toHaveProperty('reasoningEffort')
+  expect((await f.call(true,{...global,model:'opus',reasoningEffort:'max'})).status).toBe(200)
+  expect((await f.call(true,{...global,executor:'dsh'})).status).toBe(200)
+  expect(f.brain.staff()[0]).toMatchObject({executor:'dsh'})
+  expect(f.brain.staff()[0]).not.toHaveProperty('model')
+  const roster = groupRoster({staff:f.open().view(f.workspaceId).members,workspaceId:f.workspaceId,native:f.brain.staff(),defaults:f.defaults})
+  expect(roster[1]).toMatchObject({kind:'dsh',model:f.defaults.liaison})
 })

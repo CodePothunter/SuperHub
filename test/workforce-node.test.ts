@@ -126,7 +126,7 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
-      return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, ...acknowledged && {capabilitiesHash: acknowledged}, commands: pending.splice(0)})
+      return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, ...acknowledged !== undefined && {capabilitiesHash: acknowledged}, commands: pending.splice(0)})
     }
     if (url.endsWith('/context')) {
       contexts.push(body)
@@ -1338,6 +1338,31 @@ it('reports its capabilities once confirmed, then only their digest until they c
   expect(f.transport.reports[count - 2]!.capabilities).toEqual(f.transport.local)
   await release(count)
   expect(f.transport.reports[count - 1]).toEqual({capabilitiesHash: hash})
+  f.send()
+})
+
+it('reports again when a center upgraded after the node answers that it holds nothing', async () => {
+  const f = fixture()
+  await f.node.join(invitation(), '设备')
+  const release = async (count: number) => {
+    await vi.waitFor(() => expect(f.transport.reports).toHaveLength(count))
+    f.send()
+  }
+  // An older center: no digest in its answers, so the report goes out once.
+  await release(1)
+  await release(2)
+  expect(f.transport.reports[1]!.capabilities).toEqual(f.transport.local)
+  const hash = f.transport.reports[1]!.capabilitiesHash
+  await release(3)
+  expect(f.transport.reports[2]).toEqual({capabilitiesHash: hash})
+  // The center was upgraded and has nothing stored: it answers an empty digest, and the node sends the report again.
+  let stored = ''
+  f.transport.acknowledge = (claimed, sent) => { if (sent) stored = claimed!; return stored }
+  await release(4)
+  await release(5)
+  expect(f.transport.reports[4]!.capabilities).toEqual(f.transport.local)
+  await release(6)
+  expect(f.transport.reports[5]).toEqual({capabilitiesHash: hash})
   f.send()
 })
 

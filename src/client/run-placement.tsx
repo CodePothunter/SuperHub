@@ -319,7 +319,7 @@ export function RunPlacementForm({state, busy, workspaceName}: {state: RunPlacem
       {draft.deviceId && device && !device.online && options?.reportedAt !== undefined &&
         <p className="v2-quiet" role="status">设备离线，按上次上报的执行器和模型编辑 · 上次上报 · {reported(options.reportedAt)}</p>}
       {legacy && <p role="alert">{options?.message ?? LEGACY_DEVICE_RUN}</p>}
-      {state.error && device && <p role="alert">读不到这台设备的执行器和模型：{state.error}</p>}
+      {state.error && (device || atCenter) && <p role="alert">读不到{atCenter ? '中心本机' : '这台设备'}的执行器和模型：{state.error}</p>}
       <label>由谁执行<select value={run.executor} disabled={busy || legacy && !create} required onChange={event => {
         const value = event.target.value
         if (isStaffMemberExecutor(value) || (native && value === 'remote')) state.pickExecutor(value)

@@ -77,6 +77,8 @@ export class WorkforceHub {
   private readonly revocations = new Set<(deviceId: string) => void>()
   /** Each confirmed device's latest report, mirrored from `pairing`. `hash` is the digest the node last acknowledged. */
   private readonly reports = new Map<string, {value: DeviceCapabilities; hash: string; at: number}>()
+  /** In memory only: the digest of a report this center refused, so the node is not asked to resend it on every poll. */
+  private readonly refusedReports = new Map<string, string>()
 
   /** In-process only: the owner removed a device. Nothing is written to the event journal. */
   onRevoke(listener: (deviceId: string) => void) {
@@ -302,6 +304,7 @@ export class WorkforceHub {
     for (const execution of revoked) this.contexts.delete(execution)
     this.polls.delete(deviceId)
     this.reports.delete(deviceId)
+    this.refusedReports.delete(deviceId)
     this.cancelChecks(deviceId)
     this.wake(deviceId)
     for (const listener of [...this.revocations]) {
@@ -385,16 +388,22 @@ export class WorkforceHub {
   /**
    * Store a confirmed device's capability report. A malformed or oversized report is not stored and never fails the
    * poll. A poll carrying only the digest the center already holds reconfirms the stored report's time.
-   * Returns the digest the center holds, so the node knows whether to send the full report again.
+   * Returns the digest the center holds, so the node knows whether to send the full report again. A node that names a
+   * digest always gets an answer: an empty one when nothing is stored (a center upgraded after the node, or a report
+   * lost), so it sends the full report; the refused digest itself, so a report this center cannot read is not resent
+   * on every poll. An older node (no digest) gets none.
    */
-  private report(deviceId: string, body: Record<string, unknown>, now: number) {
+  private report(deviceId: string, body: Record<string, unknown>, now: number): string | undefined {
     const claimed = capabilitiesHash(body.capabilitiesHash) ? body.capabilitiesHash : undefined
     try {
       const stored = this.reports.get(deviceId)
       if (body.capabilities !== undefined) {
         const value = readCapabilities(body.capabilities)
-        if (!value) this.warn?.('工作节点上报的设备能力格式无效或过大，未保存')
-        else {
+        if (!value) {
+          this.warn?.('工作节点上报的设备能力格式无效或过大，未保存')
+          if (claimed) this.refusedReports.set(deviceId, claimed)
+        } else {
+          this.refusedReports.delete(deviceId)
           this.db!.prepare('UPDATE pairing SET capabilities=?, capabilitiesAt=? WHERE device=? AND confirmed=1').run(JSON.stringify(value), now, deviceId)
           // Acknowledge the digest the node named, so a serialization difference cannot cause endless resends.
           this.reports.set(deviceId, {value, hash: claimed ?? capabilitiesDigest(value), at: now})
@@ -404,7 +413,9 @@ export class WorkforceHub {
         stored.at = now
       }
     } catch { this.warn?.('未能保存工作节点上报的设备能力') }
-    return this.reports.get(deviceId)?.hash
+    if (claimed === undefined) return this.reports.get(deviceId)?.hash
+    if (this.refusedReports.get(deviceId) === claimed) return claimed
+    return this.reports.get(deviceId)?.hash ?? ''
   }
 
   private queue(deviceId: string, {orders,files,context,coding}: Poll) {
@@ -741,7 +752,7 @@ export class WorkforceHub {
       if (!pairing) return revoked()
       result = this.queue(deviceId, poll)
     }
-    json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, ...reported && {capabilitiesHash:reported}, commands:result.commands})
+    json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, ...reported !== undefined && {capabilitiesHash:reported}, commands:result.commands})
     return true
   }
 
@@ -753,6 +764,7 @@ export class WorkforceHub {
     this.listeners.clear()
     this.contexts.clear()
     this.reports.clear()
+    this.refusedReports.clear()
     this.db?.close()
     this.db = undefined
   }

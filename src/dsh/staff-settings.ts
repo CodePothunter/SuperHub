@@ -101,12 +101,16 @@ export async function checkedRunPatch(patch: Patch, saved: Run, canonicalModel?:
   const text = (value: unknown) => value === null ? '' : typeof value === 'string' ? value : workspaceError(400,'请选择有效的模型和思考深度')
   const wanted = {...patch.model !== undefined && {model:text(patch.model)}, ...patch.reasoningEffort !== undefined && {effort:text(patch.reasoningEffort)}}
   const onNode = target.deviceId !== undefined
+  // A coding tool's own model id (Codex's gpt-…, Claude Code's opus) never carries over to another executor; a dormant
+  // DSH provider/model does, so switching back to DSH restores it.
+  const foreign = patch.executor !== undefined && executor !== (saved.executor ?? 'dsh') && !!saved.model && !saved.model.includes('/')
+  const cleared = foreign ? {model:'',reasoningEffort:''} : {}
   if (onNode || executor === 'codex' || executor === 'claude-code') {
     // The device's own list decides. Nothing to check while nothing changes where or how it runs.
-    if (!given && !(onNode && (patch.executor !== undefined || target.moved))) return change
+    if (!given && !(onNode && (patch.executor !== undefined || target.moved))) return {...change,...cleared}
     if (!isStaffMemberExecutor(executor)) return workspaceError(400,'此执行器不能指定工作节点')
     // A dormant DSH choice kept across an executor switch is not a coding tool's model.
-    const savedModel = executor === 'dsh' ? saved.model || undefined : codingModelOf(saved.model)
+    const savedModel = foreign ? undefined : executor === 'dsh' ? saved.model || undefined : codingModelOf(saved.model)
     const model = wanted.model !== undefined ? wanted.model.trim() || undefined : savedModel
     const effort = wanted.effort !== undefined ? wanted.effort.trim() || undefined : model && model === savedModel ? saved.reasoningEffort || undefined : undefined
     const run: PlacementRun = {executor, ...model && {model}, ...effort && {reasoningEffort:effort}}
@@ -115,18 +119,18 @@ export async function checkedRunPatch(patch: Patch, saved: Run, canonicalModel?:
         ...savedModel && saved.reasoningEffort && {reasoningEffort:saved.reasoningEffort}}
     if (!target.checkRun) {
       if (model || effort) return workspaceError(400,'暂时读不到这台设备的执行器和模型，只能跟随该设备配置')
-      return {...change,...given && {model:'',reasoningEffort:''}}
+      return {...change,...(given || foreign) && {model:'',reasoningEffort:''}}
     }
     const checked = await target.checkRun(target.deviceId,run,previous).catch(failed)
-    return given ? {...change,model:checked.model ?? '',reasoningEffort:checked.reasoningEffort ?? ''} : change
+    return given || foreign ? {...change,model:checked.model ?? '',reasoningEffort:checked.reasoningEffort ?? ''} : change
   }
-  if (!given) return change
+  if (!given) return {...change,...cleared}
   if (executor !== 'dsh' && (wanted.model || wanted.effort)) return workspaceError(400,'只有 DSH 执行器可以指定模型和思考深度')
   if (!canonicalModel) {
     if (native) return workspaceError(503,'模型目录暂时无法校验')
     return {...change,model:wanted.model,reasoningEffort:wanted.effort}
   }
-  const selected = await canonicalModel(wanted,{model:saved.model,effort:saved.reasoningEffort})
+  const selected = await canonicalModel(wanted,foreign ? {} : {model:saved.model,effort:saved.reasoningEffort})
     .catch(error => workspaceError(400,error instanceof Error ? error.message : '请选择有效的模型'))
   return {...change,model:selected.model,reasoningEffort:selected.effort}
 }
@@ -239,6 +243,8 @@ export async function updateStaffSettings({staff,brain,canonicalModel,checkRun,r
       const base: PlacementRun = current ?? {executor:isStaffMemberExecutor(globalExecutor) ? globalExecutor : 'dsh'}
       // Earlier own choices are checked again on another device; inherited ones need nothing.
       const run = runGiven || moved && prior ? await check(deviceId,nextRun(base,patch),moved ? {executor:base.executor} : base).catch(failed) : undefined
+      // Inherited settings are not stored, but the new device must still offer the executor that will run there.
+      if (!run && moved) await check(deviceId,{executor:base.executor},{executor:base.executor}).catch(failed)
       changes = {...patch.location !== undefined && {location:patch.location}, ...run && {placementRun:run}}
     }
   } else {

@@ -132,3 +132,61 @@ it('摘要不含构建时间；缓存 10 分钟内复用，强制刷新时重建
   expect(build).toHaveBeenCalledTimes(3)
   expect(cache.peek()?.at).toBe(1000)
 })
+
+it('读不到 Codex 模型时一分钟后重试；卡住的构建不会一直挡住后来的读取', async () => {
+  let now = 0
+  let codexFails = true
+  const build = vi.fn(async () => ({at: now, executors: [{id: 'dsh' as const, models: []},
+    codexFails ? {id: 'codex' as const, models: [], problem: '读不到 Codex 的模型：超时'} : {id: 'codex' as const, models: [{id: 'gpt-5.5', name: 'GPT-5.5', efforts: []}]}]}))
+  const cache = new CapabilityCache(build, 600_000, () => now)
+  await cache.get()
+  now = 59_999
+  await cache.get()
+  expect(build).toHaveBeenCalledTimes(1)
+  codexFails = false
+  now = 60_000
+  expect((await cache.get()).executors[1]!.models).toHaveLength(1)
+  expect(build).toHaveBeenCalledTimes(2)
+  // A good list keeps the normal lifetime.
+  now = 200_000
+  await cache.get()
+  expect(build).toHaveBeenCalledTimes(2)
+
+  let hang = true
+  const stuck = vi.fn(() => hang ? new Promise<DeviceCapabilities>(() => {}) : Promise.resolve(device))
+  const slow = new CapabilityCache(stuck, 600_000, () => now)
+  void slow.get()
+  now += 59_000
+  void slow.get()
+  expect(stuck).toHaveBeenCalledTimes(1)
+  hang = false
+  now += 1_000
+  await expect(slow.get()).resolves.toEqual(device)
+  expect(stuck).toHaveBeenCalledTimes(2)
+})
+
+it('Codex 列表超时或出错时子进程都会被结束', async () => {
+  const signals: AbortSignal[] = []
+  const subprocess: Subprocess = {
+    spawn(spec) {
+      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough()
+      signals.push(spec.signal!)
+      // Ignores its input closing: only the abort ends it.
+      const done = new Promise<unknown>(resolve => spec.signal?.addEventListener('abort', () => { stdout.end(); resolve({exitCode: 1}) }))
+      void (async () => {
+        for await (const line of createInterface({input: stdin})) {
+          const message = JSON.parse(line) as {id?: number; method: string}
+          if (message.method === 'model/list') stdout.write(JSON.stringify({id: message.id, error: {message: 'not signed in'}}) + '\n')
+          else if (message.method === 'initialize' && signals.length > 1) stdout.write(JSON.stringify({id: message.id, result: {}}) + '\n')
+        }
+      })()
+      return {stdin, stdout, stderr, done}
+    },
+  }
+  // First: never answers initialize.
+  await expect(codexModelList(subprocess, '/bin/codex', 30)).rejects.toThrow('超时')
+  expect(signals[0]!.aborted).toBe(true)
+  // Second: model/list is refused; the lingering process is stopped after the grace period.
+  await expect(codexModelList(subprocess, '/bin/codex', 5_000)).rejects.toThrow('not signed in')
+  expect(signals[1]!.aborted).toBe(true)
+})

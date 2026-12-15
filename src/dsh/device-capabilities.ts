@@ -149,10 +149,21 @@ export function capabilitiesDigest(capabilities: DeviceCapabilities): string {
   return createHash('sha256').update(JSON.stringify(capabilities.executors)).digest('hex')
 }
 
-/** A cached build. Concurrent readers share one build; `refresh` starts a new one. */
+/** A failed Codex listing (often a network or login hiccup) is tried again sooner than a good list is rebuilt. */
+export const CAPABILITIES_RETRY_MS = 60_000
+/** A build still running after this long (a model provider that never answers) no longer holds later readers. */
+export const CAPABILITIES_STALE_BUILD_MS = 60_000
+
+const failedRead = (capabilities: DeviceCapabilities) =>
+  capabilities.executors.some(executor => executor.id === 'codex' && !executor.models.length && !!executor.problem)
+
+/**
+ * A cached build. Concurrent readers share one build; `refresh` starts a new one. A list whose Codex models could not
+ * be read expires after `CAPABILITIES_RETRY_MS`, and a build that hangs is replaced after `CAPABILITIES_STALE_BUILD_MS`.
+ */
 export class CapabilityCache {
   private value?: {capabilities: DeviceCapabilities; builtAt: number}
-  private building?: Promise<DeviceCapabilities>
+  private building?: {promise: Promise<DeviceCapabilities>; since: number}
   constructor(private readonly build: () => Promise<DeviceCapabilities>, private readonly ttl = CAPABILITIES_TTL_MS,
     private readonly now: () => number = Date.now) {}
 
@@ -160,19 +171,21 @@ export class CapabilityCache {
   peek() { return this.value?.capabilities }
 
   async get(refresh = false): Promise<DeviceCapabilities> {
-    if (!refresh && this.value && this.now() - this.value.builtAt < this.ttl) return this.value.capabilities
-    if (this.building && !refresh) return this.building
-    const building = this.build().then(capabilities => {
-      if (this.building === building) {
+    const now = this.now()
+    const value = this.value
+    if (!refresh && value && now - value.builtAt < Math.min(this.ttl, failedRead(value.capabilities) ? CAPABILITIES_RETRY_MS : Infinity)) return value.capabilities
+    if (this.building && !refresh && now - this.building.since < CAPABILITIES_STALE_BUILD_MS) return this.building.promise
+    const promise: Promise<DeviceCapabilities> = this.build().then(capabilities => {
+      if (this.building?.promise === promise) {
         this.value = {capabilities, builtAt: this.now()}
         this.building = undefined
       }
       return capabilities
     }, error => {
-      if (this.building === building) this.building = undefined
+      if (this.building?.promise === promise) this.building = undefined
       throw error
     })
-    this.building = building
-    return building
+    this.building = {promise, since: now}
+    return promise
   }
 }

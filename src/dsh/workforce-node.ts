@@ -9,7 +9,7 @@ import { CODING_PERMISSIONS } from '../core/workspace-v2.ts'
 import { commandApprovals } from './approvals.ts'
 import type { CodexApprovalConfig } from './codex-approvals.ts'
 import { CodingGate, type GateAnswer } from './coding-gate.ts'
-import { buildCapabilities, CAPABILITIES_TTL_MS, capabilitiesDigest, CapabilityCache } from './device-capabilities.ts'
+import { buildCapabilities, CAPABILITIES_RETRY_MS, capabilitiesDigest, CapabilityCache } from './device-capabilities.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
 import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
@@ -259,7 +259,8 @@ export class WorkforceNode {
     this.controller = new AbortController()
     const {signal} = this.controller
     this.refreshCapabilities()
-    this.refreshTimer = setInterval(() => this.refreshCapabilities(true), CAPABILITIES_TTL_MS)
+    // The cache decides when to rebuild: every 10 minutes, sooner after a failed Codex listing.
+    this.refreshTimer = setInterval(() => this.refreshCapabilities(), CAPABILITIES_RETRY_MS)
     this.refreshTimer.unref?.()
     void this.listen(s, signal).catch(() => {
       if (!signal.aborted) this.ctx.logger.warn('工作节点连接已停止，请检查节点存储')
