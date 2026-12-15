@@ -1,13 +1,19 @@
 /** Exercise both real owner transports and the scoped model input before and after reset and restart. */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { acceptanceHost, until } from './acceptance-host.mjs'
+import { acceptanceHost, toolPath, until } from './acceptance-host.mjs'
 import { button, signIn } from './workspace-browser-fixture.mjs'
 
-const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs',extraEnv:{CHIEF_STAFF_CATALOG_FIXTURE:'1'}})
+// The center offers only the coding tools it finds: a fake Codex makes the executor list independent of this machine.
+const tools = mkdtempSync(join(tmpdir(),'chief-staff-tools-'))
+copyFileSync(new URL('./workforce-coding-fixture.mjs',import.meta.url),join(tools,'codex'))
+chmodSync(join(tools,'codex'),0o700)
+process.on('exit',() => rmSync(tools,{recursive:true,force:true}))
+const host = await acceptanceHost({mobile:true,probe:'workspace-v2-probe.mjs',extraEnv:{CHIEF_STAFF_CATALOG_FIXTURE:'1',PATH:toolPath(tools)}})
 const { chromium } = await import(pathToFileURL(process.env.CHIEF_PLAYWRIGHT_PATH).href)
 const name = '轮值访谈研究员'
 const dialogueStaff = '社区导览员'
