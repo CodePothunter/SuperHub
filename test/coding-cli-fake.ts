@@ -17,6 +17,8 @@ export interface FakeCall {
   resume?: string
   /** Codex: thread/start or thread/resume parameters. */
   thread?: Record<string, unknown>
+  /** Codex: turn/start parameters. */
+  turn?: Record<string, unknown>
   /** Owner words written into the running turn (turn/steer, or later stream-json user messages). */
   steers: string[]
   /** Codex: requests the client sent, in order. */
@@ -165,6 +167,7 @@ export function cliHost(perform: FakeScript, options: FakeOptions = {}) {
             names.set(params.threadId as string, params.name as string)
             reply({})
           } else if (method === 'turn/start') {
+            call.turn = params
             call.inputs.push(params.input as unknown[])
             call.prompt = text((params.input as unknown[]).map(part => part))
             turnOpen = true

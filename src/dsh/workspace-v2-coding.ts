@@ -47,8 +47,10 @@ export function executable(name: string): string | undefined {
 
 export interface CodingLaunch {
   readOnly?: boolean
-  /** Host-configured model. Absent: the tool's own configuration decides. */
+  /** The owner's or host's model. Absent: the tool's own configuration decides. */
   model?: string
+  /** The owner's reasoning effort. Absent: the tool's own configuration decides. Codex: `turn/start`; Claude Code: `--effort`. */
+  effort?: string
   /** Native session to continue (Codex thread id or Claude Code session id). */
   resume?: string
   /** Extra tool arguments (e.g. command gate hooks); for Codex global options before `app-server`. */
@@ -73,6 +75,7 @@ export function codingArguments(tool: CodingTool, launch: CodingLaunch = {}): st
   if (tool === 'claude-code') return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages',
     ...launch.readOnly ? ['--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
       : ['--permission-mode', 'bypassPermissions'], ...(launch.name ? ['--name', launch.name] : []),
+    ...(launch.model ? ['--model', launch.model] : []), ...(launch.effort ? ['--effort', launch.effort] : []),
     ...(launch.resume ? ['--resume', launch.resume] : []), ...extra]
   return [...extra, 'app-server', '--stdio']
 }
@@ -447,7 +450,7 @@ async function codexProtocol({output, input, prompt, cwd, signal, stop, options,
     }
     signal.throwIfAborted()
     options.beforeInput?.()
-    const begun = await request('turn/start', {threadId, input: codexInput(prompt, options.inputAttachments)}).catch(error => {
+    const begun = await request('turn/start', {threadId, input: codexInput(prompt, options.inputAttachments), ...launch.effort && {effort: launch.effort}}).catch(error => {
       if (error instanceof RpcError) options.onInputRefused?.()
       throw error
     })

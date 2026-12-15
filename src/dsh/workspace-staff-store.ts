@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Staff } from '../core/model.ts'
+import type { PlacementRun } from '../core/device-capabilities.ts'
 import { isStaffMemberExecutor, workforceBlock, type StaffContext, type StaffImpact, type StaffMember, type LocatedStaffMember, type WorkforceDevice, type StaffMemory, type StaffShare, type StaffView } from '../core/workspace-staff.ts'
 import { checkApplies, EXPERIENCE_EVIDENCE_LIMIT, experienceContentKey, matchesExperiencePurpose, ownerCheckTask, ownerConfirmedExperience, relevantExperience,
   type ExperienceDelivery, type ExperienceDeliveryTarget, type ExperienceEntry, type ExperienceEvidence, type ExperienceFeedback,
@@ -61,7 +62,6 @@ function runSettings(body: Body) {
   }
   const text = (key: string, label: string, max: number) => !given(key) ? undefined : body[key] === null || body[key] === '' ? null : field(body[key],label,max)
   const model = text('model','模型',200)
-  if (model && !/^[^/\s]+\/\S+$/.test(model)) return workspaceError(400,'模型需要写成“厂商/模型”')
   const effort = text('reasoningEffort','思考深度',80)
   const executor = !given('executor') ? undefined : body.executor === 'dsh' || body.executor === null || body.executor === '' ? null : body.executor as 'codex' | 'claude-code'
   return {executor, model, effort, location:body.location, given: ['executor','model','reasoningEffort','location'].some(given)}
@@ -96,12 +96,25 @@ function setLocation(target: Pick<StaffMember,'location'>, value: unknown, execu
   target.location = {deviceId,directory}
 }
 
-/** A global card has no default remote location. Never expose another workspace's binding. */
+/** A global card has no default remote location. Never expose another workspace's binding or run settings. */
 function inScope(member: StaffMember, workspaceId?: string): StaffMember {
-  const {location, memberships, ...rest} = member
+  const {location, memberships, placementRun: _run, ...rest} = member
   const local = workspaceId ? memberships.filter(row => row.workspaceId === workspaceId) : memberships
   const selected = workspaceId && (member.homeWorkspaceId ? location : local[0]?.location)
-  return {...rest,...selected && {location:selected}, memberships:local.map(({workspaceId,duty}) => ({workspaceId,duty}))}
+  const run = workspaceId && !member.homeWorkspaceId && local[0]?.location && local[0].run
+  return {...rest,...selected && {location:selected},...run && {placementRun:{...run}},
+    memberships:local.map(({workspaceId,duty}) => ({workspaceId,duty}))}
+}
+
+/** A placement's run settings as the store keeps them. The caller has checked them against the device. */
+function placementRun(value: unknown): PlacementRun {
+  const run = object(value)
+  if (!run || !isStaffMemberExecutor(run.executor) || Object.keys(run).some(key => !['executor','model','reasoningEffort'].includes(key))) {
+    return workspaceError(400,'请选择有效的执行设置')
+  }
+  const model = optional(run.model,'模型',200), effort = optional(run.reasoningEffort,'思考深度',80)
+  if (effort && !model) return workspaceError(400,'指定思考深度前请先选择模型')
+  return {executor:run.executor, ...model && {model}, ...effort && {reasoningEffort:effort}}
 }
 
 function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSettings>, device: DeviceSource) {
@@ -120,6 +133,8 @@ function applyRunSettings(member: StaffMember, settings: ReturnType<typeof runSe
   }
   if (settings.effort === null) delete member.reasoningEffort
   else if (settings.effort) member.reasoningEffort = settings.effort
+  // Only DSH takes a provider/model reference; Codex and Claude Code use their own model ids.
+  if (settings.model && !member.executor && !/^[^/\s]+\/\S+$/.test(settings.model)) workspaceError(400,'模型需要写成“厂商/模型”')
   // A refusal here discards the whole change: `apply` saves only a completed change.
   if (member.reasoningEffort && !member.model) workspaceError(400,'指定思考深度前请先选择模型')
 }
@@ -499,6 +514,11 @@ export class WorkspaceStaffStore {
     if (!isStaffMemberExecutor(executor)) checkNativeExecutor(this.read().members.find(member => member.id === staffId),executor)
   }
 
+  /** The center's confirmed devices with their latest capability reports. */
+  devices(): readonly WorkforceDevice[] {
+    return devicesOf(this.device)
+  }
+
   /** Device settings need only names, never the project path, model or memory records. */
   deviceAssignments(spaces: ReadonlyMap<string, string>) {
     const result = new Map<string, {workspace:string; member:string}[]>()
@@ -589,10 +609,17 @@ export class WorkspaceStaffStore {
     if (member.homeWorkspaceId && member.homeWorkspaceId !== workspaceId) return workspaceError(403,'专属幕僚需要已确认的工作区')
     if (workspaceId && this.archived(workspaceId)) return workspaceError(409,WORKSPACE_ARCHIVED)
     if (!!baseline !== !!saveNative || db.receipts[mutation.key]) return workspaceError(409,'幕僚资料已变化，请重新核对')
-    if (workspaceId && !member.homeWorkspaceId && patch.location !== undefined) {
+    if (workspaceId && !member.homeWorkspaceId && (patch.location !== undefined || patch.placementRun !== undefined)) {
       const membership = member.memberships.find(row => row.workspaceId === workspaceId)!
-      const executor = this.roster().find(row => row.id === staffId)?.executor ?? member.executor
-      setLocation(membership,patch.location,executor,this.device)
+      const run = patch.placementRun === undefined ? membership.run : placementRun(patch.placementRun)
+      const executor = run?.executor ?? this.roster().find(row => row.id === staffId)?.executor ?? member.executor
+      if (patch.location !== undefined) setLocation(membership,patch.location,executor,this.device)
+      else if (membership.location) checkExecutor(executor,devicesOf(this.device).find(row => row.deviceId === membership.location?.deviceId))
+      // Run settings belong to a node placement. Back at the center the global settings apply again.
+      if (!membership.location) {
+        if (patch.placementRun !== undefined) return workspaceError(409,'本区还没有为这位幕僚选择工作节点，请重新打开')
+        delete membership.run
+      } else if (run) membership.run = run
       advance(db,staffId,workspaceId)
     } else if (saveNative && baseline) {
       if (typeof patch.executor === 'string') checkNativeExecutor(member,patch.executor)
@@ -1223,7 +1250,7 @@ export class WorkspaceStaffStore {
       if (member.location) {
         if (forOrder !== 'group-order') return workspaceError(409,'工作节点幕僚只支持工作区群聊工单')
         const state = this.connectivity(member,devicesOf(this.device))
-        const executor = this.roster().find(row => row.id === staffId)?.executor ?? member.executor
+        const executor = member.placementRun?.executor ?? this.roster().find(row => row.id === staffId)?.executor ?? member.executor
         const block = workforceBlock({location:member.location,...state,executor},true)
         if (block === 'executor') return workspaceError(409,'工作节点不支持这位幕僚的执行器，请检查本区设备设置')
         if (block === 'orders') return workspaceError(409,'此节点仅支持无工单群聊，请更新节点插件')

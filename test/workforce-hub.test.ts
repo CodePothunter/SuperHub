@@ -795,7 +795,7 @@ it('带时间字段的旧单槽迁移保留待确认申请，确认后允许第�
         singleton INTEGER PRIMARY KEY CHECK (singleton=1), code TEXT NOT NULL, expires INTEGER NOT NULL,
         device TEXT, name TEXT, keyHash TEXT, confirmed INTEGER NOT NULL DEFAULT 0, pairedAt INTEGER, lastSeenAt INTEGER
       );
-      INSERT INTO pairing SELECT 1, * FROM source;
+      INSERT INTO pairing SELECT 1, code, expires, device, name, keyHash, confirmed, pairedAt, lastSeenAt FROM source;
       DROP TABLE source;
     `)
   } finally { db.close() }
@@ -987,4 +987,41 @@ it('中心内部故障不能标成永久拒绝', async () => {
   vi.spyOn(hub as unknown as {receive():void}, 'receive').mockImplementationOnce(() => { throw Error('temporary failure') })
   expect(await post('event',{...auth,event:reply},503)).not.toHaveProperty('code')
   await post('event',{...auth,event:reply})
+})
+
+it('设备能力：首次附带后按摘要协商，坏数据不落盘也不影响轮询，重启与离线后仍可读，撤销时清除', async () => {
+  const warn = vi.fn()
+  hub.dispose()
+  hub = new WorkforceHub(home, warn)
+  const auth = await pair()
+  const capabilities = {at: 7, executors: [{id: 'dsh', models: [{id: 'demo/one', name: 'One', efforts: []}]}, {id: 'codex', models: []}]}
+  const hash = createHash('sha256').update(JSON.stringify(capabilities.executors)).digest('hex')
+  let n = 0
+  const poll = (body: object) => {
+    const next = {...command, executionId: 'cap:' + ++n, deliveryId: 'cap:' + n}
+    hub.enqueue(auth.deviceId, next)
+    return post('poll', {...auth, ...body})
+  }
+  // An older node reports nothing; nothing changes for it.
+  expect(await poll({})).not.toHaveProperty('capabilitiesHash')
+  expect(hub.status().device).not.toHaveProperty('capabilities')
+  // Malformed or oversized reports are refused quietly: the poll itself goes on.
+  expect((await poll({capabilitiesHash: hash, capabilities: {at: 1, executors: [{id: 'remote', models: []}]}})).commands).toHaveLength(1)
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('格式无效'))
+  expect(hub.status().device).not.toHaveProperty('capabilities')
+  const before = Date.now()
+  expect(await poll({capabilitiesHash: hash, capabilities})).toMatchObject({capabilitiesHash: hash})
+  const stored = hub.status().device?.capabilities
+  expect(stored?.executors).toEqual(capabilities.executors)
+  expect(stored?.at).toBeGreaterThanOrEqual(before)
+  // Unchanged: the digest alone, answered with the same digest.
+  expect(await poll({capabilitiesHash: hash})).toMatchObject({capabilitiesHash: hash})
+  expect(await poll({capabilitiesHash: 'f'.repeat(64)})).toMatchObject({capabilitiesHash: hash})
+  hub.dispose()
+  hub = new WorkforceHub(home)
+  expect(hub.status().device).toMatchObject({online: false, capabilities: {executors: capabilities.executors}})
+  hub.revoke(auth.deviceId)
+  expect(hub.status().device).toBeUndefined()
+  const again = await pair()
+  expect(hub.status().devices?.find(row => row.deviceId === again.deviceId) ?? hub.status().device).not.toHaveProperty('capabilities')
 })

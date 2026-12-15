@@ -11,6 +11,7 @@ import { WorkforceNode } from '../src/dsh/workforce-node.ts'
 import { CodingMemberRunner } from '../src/dsh/workspace-group-coding-member.ts'
 import { MemberInputError } from '../src/dsh/workspace-group-members.ts'
 import type { WorkforceCheck, WorkforceCommand, WorkforceEvent, WorkforceInput } from '../src/dsh/workforce-protocol.ts'
+import type { DeviceCapabilities } from '../src/core/device-capabilities.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -38,7 +39,9 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     listener?.({id}, event)
   }
   const cancel = vi.fn()
-  const agent = {get id() { return id }, status: 'running' as const, session: {
+  const selections: {provider: string; model: string; reasoningEffort?: string}[] = []
+  const agent = {get id() { return id }, status: 'running' as const,
+    model: {current: () => selections.at(-1), select: (selection: typeof selections[number]) => { selections.push(selection) }}, session: {
     snapshotEvents: () => journal,
     append: (name: string, value: unknown) => { if (name === 'sandbox/mode') modes.push((value as {mode:string}).mode) },
   }}
@@ -90,7 +93,11 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     /** Answers every non-join request, e.g. a reverse proxy in front of the center. */
     refuse: undefined as (() => Response) | undefined,
     /** Answers one reported event instead of the center accepting it. */
-    event: undefined as ((event: WorkforceEvent) => Response | undefined) | undefined}
+    event: undefined as ((event: WorkforceEvent) => Response | undefined) | undefined,
+    /** This machine's capabilities as the node builds them, what each poll carried, and the digest the center answers. */
+    local: {executors: [{id: 'dsh', models: [{id: 'p/m', name: 'm', efforts: []}]}], at: 1} as DeviceCapabilities,
+    reports: [] as {capabilitiesHash?: string; capabilities?: DeviceCapabilities}[],
+    acknowledge: undefined as ((hash?: string, sent?: DeviceCapabilities) => string | undefined) | undefined}
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     keys.add(body.key)
@@ -114,10 +121,12 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
       transport.requestedContext = body.context
       transport.requestedFiles = body.files
       transport.coding = body.coding
+      transport.reports.push({...body.capabilitiesHash && {capabilitiesHash: body.capabilitiesHash}, ...body.capabilities && {capabilities: body.capabilities}})
+      const acknowledged = transport.acknowledge?.(body.capabilitiesHash, body.capabilities)
       await poll.promise
       if (init.signal?.aborted) throw Error('aborted')
       poll = Promise.withResolvers<WorkforceCommand[]>()
-      return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, commands: pending.splice(0)})
+      return Response.json({confirmed: transport.confirmed, ...transport.files && {files:true}, ...acknowledged && {capabilitiesHash: acknowledged}, commands: pending.splice(0)})
     }
     if (url.endsWith('/context')) {
       contexts.push(body)
@@ -133,10 +142,10 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     events.push(body.event)
     return Response.json({ok: true})
   })
-  const nodeOptions = {pluginRoot:home, probe:async () => {}, ...steerWaitMs !== undefined && {steerWaitMs}}
+  const nodeOptions = {pluginRoot:home, probe:async () => {}, capabilities: async () => transport.local, ...steerWaitMs !== undefined && {steerWaitMs}}
   let node = new WorkforceNode(ctx, home, nodeOptions)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}); expect(transport.headerIssues).toEqual([]) })
-  return {warn: ctx.logger.warn as ReturnType<typeof vi.fn>, context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
+  return {selections, warn: ctx.logger.warn as ReturnType<typeof vi.fn>, context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
     get node() { return node },
     async restart() { await node.dispose(); node = new WorkforceNode(ctx, home, nodeOptions); node.start() },
     seen: (deliveryId: string, kind: WorkforceEvent['kind']) => vi.waitFor(() =>
@@ -1293,4 +1302,95 @@ it('retries a text-only reply after a temporary JSON gateway error', async () =>
   await f.seen('run','finished')
   expect(attempts).toEqual([attempts[0],attempts[0]])
   expect(f.events.filter(event => event.kind === 'finished')).toHaveLength(1)
+})
+
+it('reports its capabilities once confirmed, then only their digest until they change, the center forgets them or the node restarts', async () => {
+  const f = fixture()
+  let stored: string | undefined
+  f.transport.acknowledge = (hash, sent) => { if (sent) stored = hash; return stored }
+  await f.node.join(invitation(), '设备')
+  const release = async (count: number) => {
+    await vi.waitFor(() => expect(f.transport.reports).toHaveLength(count))
+    f.send()
+  }
+  await release(1)
+  // Not yet known to be confirmed: never the full report.
+  expect(f.transport.reports[0]).not.toHaveProperty('capabilities')
+  await release(2)
+  const hash = f.transport.reports[1]!.capabilitiesHash
+  expect(hash).toMatch(/^[0-9a-f]{64}$/)
+  expect(f.transport.reports[1]!.capabilities).toEqual(f.transport.local)
+  await release(3)
+  expect(f.transport.reports[2]).toEqual({capabilitiesHash: hash})
+  // The center lost what it stored: send again.
+  stored = 'f'.repeat(64)
+  await release(4)
+  await release(5)
+  expect(f.transport.reports[4]!.capabilities).toEqual(f.transport.local)
+  await release(6)
+  expect(f.transport.reports[5]).toEqual({capabilitiesHash: hash})
+  // An older center answers without a digest: the report goes out once, not on every poll.
+  f.transport.acknowledge = undefined
+  await f.restart()
+  // The first poll after a restart may leave before the local list is built.
+  let count = 7
+  while (count < 10 && !f.transport.reports[count - 2]?.capabilities) await release(count++)
+  expect(f.transport.reports[count - 2]!.capabilities).toEqual(f.transport.local)
+  await release(count)
+  expect(f.transport.reports[count - 1]).toEqual({capabilitiesHash: hash})
+  f.send()
+})
+
+it('runs the DSH model the owner chose for this device and refuses the turn when the device lacks it', async () => {
+  const f = fixture()
+  f.services.set('llm', {
+    listProviders: () => [{id: 'demo', name: 'Demo'}],
+    listModels: async () => [{id: 'one', name: 'One'}],
+    resolveModelInfo: async () => ({reasoning: {efforts: [{id: 'high', name: '高'}]}}),
+  })
+  await f.node.join(invitation(), '设备')
+  // Chosen and present: the session switches to it.
+  f.send({...f.command('run', 'ok', 'e1'), model: {provider: 'demo', model: 'one', reasoningEffort: 'high'}, strict: true})
+  await f.seen('ok', 'accepted')
+  expect(f.selections).toEqual([{provider: 'demo', model: 'one', reasoningEffort: 'high'}])
+  // Chosen but missing here: the turn is refused with the reason, nothing is prompted.
+  const prompts = f.prompts.length
+  f.send({...f.command('run', 'missing', 'e2'), sessionKey: 'other', model: {provider: 'demo', model: 'gone'}, strict: true})
+  await f.seen('missing', 'rejected')
+  expect(f.events.find(e => e.deliveryId === 'missing' && e.kind === 'rejected')?.text).toContain('没有所选模型 demo/gone')
+  f.send({...f.command('run', 'effort', 'e3'), sessionKey: 'third', model: {provider: 'demo', model: 'one', reasoningEffort: 'max'}, strict: true})
+  await f.seen('effort', 'rejected')
+  expect(f.events.find(e => e.deliveryId === 'effort' && e.kind === 'rejected')?.text).toContain('思考深度 max')
+  expect(f.prompts).toHaveLength(prompts)
+  // An older center sent its liaison's model as a hint: run on, as before.
+  f.send({...f.command('run', 'hint', 'e4'), sessionKey: 'fourth', model: {provider: 'demo', model: 'gone'}})
+  await f.seen('hint', 'accepted')
+})
+
+it.each(['codex', 'claude-code'] as const)('passes the chosen %s model and effort to the tool on the node', async executor => {
+  const f = codingFixture()
+  const h = cliHost(async (_spec, _prompt, {say}) => {
+    if (executor === 'codex') { say({type:'item.completed',item:{id:'m',type:'agent_message',text:'好'}}); say({type:'turn.completed'}) }
+    else { say({type:'system',subtype:'init',session_id:'c-1'}); say({type:'result',subtype:'success',num_turns:1,session_id:'c-1',result:'好'}) }
+    return 0
+  })
+  f.services.set('subprocess', h.subprocess)
+  await f.node.join(invitation(), '设备')
+  const model = executor === 'codex' ? 'gpt-5.5' : 'opus'
+  f.send({...f.command('run', 'start'), executor, model: {provider: executor, model}, effort: 'high', strict: true})
+  await f.seen('start', 'finished')
+  if (executor === 'codex') {
+    expect(h.calls[0]!.thread).toMatchObject({model})
+    expect(h.calls[0]!.turn).toMatchObject({effort: 'high'})
+  } else {
+    const argv = h.calls[0]!.spec.argv
+    expect(argv.slice(argv.indexOf('--model'), argv.indexOf('--model') + 4)).toEqual(['--model', 'opus', '--effort', 'high'])
+  }
+  // Follow the device's configuration: nothing is passed.
+  f.send({...f.command('run', 'plain', 'other'), sessionKey: 'plain', executor})
+  await f.seen('plain', 'finished')
+  if (executor === 'codex') {
+    expect(h.calls[1]!.thread).not.toHaveProperty('model')
+    expect(h.calls[1]!.turn).not.toHaveProperty('effort')
+  } else expect(h.calls[1]!.spec.argv).not.toContain('--model')
 })

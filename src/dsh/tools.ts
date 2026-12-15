@@ -58,7 +58,8 @@ import type { Notice, Outbox } from './outbox.ts'
 import type { MessageReplySource } from '../core/message-reply.ts'
 import type { V2DocumentReceipt, V2Workspace } from '../core/workspace-v2.ts'
 import { HANDOFF_LIMIT, archivedRefusal, mutationKey, type WorkspaceV2Store } from './workspace-v2-store.ts'
-import { updateStaffSettings, staffRunView } from './staff-settings.ts'
+import { deviceRunCheck, updateStaffSettings, staffRunView } from './staff-settings.ts'
+import type { DeviceCapabilities } from '../core/device-capabilities.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
 import { isStaffMemberExecutor, workforceBlock, WORKFORCE_BLOCK_REASON, type LocatedStaffMember, type WorkforceLocation } from '../core/workspace-staff.ts'
 import type { ExperienceLearning } from './workspace-experience-learning.ts'
@@ -215,7 +216,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
   /** ④：这场原生会话里是否已经有个人记忆（只读，无副作用）。 */
   memoryUsed?: (agentId: string) => boolean
   /** ④ 的 memoryInOrders 开关（每次现读）。 */
-  memoryInOrders?: () => boolean; groupMemoryUsed?: (agentId: string, refs: readonly MemoryRef[]) => void; memoryOwnerChanged?: (agentId: string, refs: readonly MemoryRef[]) => void; memory?: MemoryControlPort; memoryDirectory?: MemoryDirectory; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
+  memoryInOrders?: () => boolean; groupMemoryUsed?: (agentId: string, refs: readonly MemoryRef[]) => void; memoryOwnerChanged?: (agentId: string, refs: readonly MemoryRef[]) => void; memory?: MemoryControlPort; memoryDirectory?: MemoryDirectory; modelDefaults?: () => ModelDefaults; workspaceStore: WorkspaceV2Store; staffStore?:WorkspaceStaffStore; centerCapabilities?: (refresh?: boolean) => Promise<DeviceCapabilities>; learning?: ExperienceLearning; assign?: ReturnType<typeof workspaceV2Routes>['assign']; follow?: ReturnType<typeof workspaceV2Routes>['follow']; orderFollowup:OrderFollowupAccess; calendarWeek: (day?: string) => Promise<CalendarWeek>; personDetail: (id:string) => Promise<HistoryDetail>;
   activeLiaison?: (id: string) => boolean; workspaceDialogue?: LiaisonDialogue; workspaceDialogueStatus?: ReturnType<typeof workspaceV2Routes>['liaisonDialogueStatus'];
   liaisonConnectors?: LiaisonConnectors;
   cleanConnectorContext?: (sessionId: string) => void;
@@ -514,6 +515,8 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     if (!deps.staffStore) throw new Error('当前宿主无法管理工作区幕僚。')
     return { source: turn.source, previous: ownerWordsOf(turn.source, turn.events)[1], callId: undefined, space, store: deps.staffStore }
   }
+  /** The same device-aware check as the web form: a node's latest report or the center's own list. */
+  const checkRun = () => deviceRunCheck(() => deps.staffStore?.devices() ?? [], deps.centerCapabilities)
   /** Executor, model and effort as given by the liaison, the model checked against the DSH catalog. */
   const workspaceRunSettings = async (args: Record<string, unknown>, saved: { model?: string; effort?: string } = {}) => {
     const given = (key: string) => args[key] !== undefined && args[key] !== null
@@ -522,6 +525,11 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       throw new Error('专属幕僚的 executor 只能是 dsh、codex 或 claude-code；远程幕僚请建全局幕僚。未改动。')
     }
     const wanted = { ...typeof args.model === 'string' && { model: args.model }, ...typeof args.reasoning_effort === 'string' && { effort: args.reasoning_effort } }
+    // Codex and Claude Code models come from the center's own lists, like the web form.
+    if ((args.executor === 'codex' || args.executor === 'claude-code') && (wanted.model || wanted.effort)) {
+      const run = await checkRun()(undefined, { executor: args.executor, ...wanted.model && { model: wanted.model }, ...wanted.effort && { reasoningEffort: wanted.effort } })
+      return { executor: args.executor, model: run.model ?? '', reasoningEffort: run.reasoningEffort ?? '' }
+    }
     const chosen = Object.keys(wanted).length ? await canonicalSelection(ctx.get('llm'), wanted, saved) : undefined
     return { ...given('executor') && { executor: args.executor as string },
       ...chosen && { model: chosen.model, reasoningEffort: chosen.effort } }
@@ -606,7 +614,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
       if (!global && scopeQuote) throw new Error('这是专属幕僚，不能改为全局配置。')
       if (space && global && !namedId && !words.includes(member.name.normalize('NFC'))) throw new Error('主人原话没有点明这位幕僚，未改动。')
       if (space && global && (args.brief !== undefined || args.verifier !== undefined)) throw new Error('从工作区只能改全局幕僚的执行器、模型和思考深度，不能改全局职责或验收人。')
-      if (global && (space || scopeQuote)) {
+      // On a node in this workspace the member has this workspace's own run settings: only they change, nothing global.
+      const placement = !!space && global && 'location' in member && !!member.location && !scopeQuote
+      if (global && !placement && (space || scopeQuote)) {
         const group = groupTurnOf(execution)
         const key = JSON.stringify([group?.groupId ?? agentId, space?.id, group?.workOrderId])
         const fingerprint = (text: string) => createHash('sha256').update(JSON.stringify([text, member.id,
@@ -629,9 +639,9 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           if (matchingTurn) pending.answer = turn.source.requestId
         }
       }
-      return {space, source: turn.source, member, global, callId: workspace?.callId}
+      return {space, source: turn.source, member, global, callId: workspace?.callId, placement}
     }
-    const {space, source, member, global, callId} = resolve()
+    const {space, source, member, global, callId, placement} = resolve()
     if (space && args.verifier !== undefined) throw new Error('专属幕僚由接口人在群里验收，不设 verifier。未改动。')
     const brief = str(args.brief)
     if (args.brief !== undefined && (!brief || brief.length < 20)) throw new Error('角色卡太短：brief 要给改完后的全文')
@@ -641,11 +651,19 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     if (!Object.keys(patch).length) throw new Error('update 需要至少一项要改的内容：brief、executor、model 或 reasoning_effort。')
     const requestId = createHash('sha256').update(JSON.stringify(['staff-workspace-update', space?.id, source.requestId, member.id, patch])).digest('hex')
     const saved = await updateStaffSettings({brain, staff: deps.staffStore, workspaceId: space?.id, staffId: member.id, patch, requestId,
-      canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), refresh: id => deps.groups?.refresh(id),
+      canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), checkRun: checkRun(), placement,
+      refresh: id => deps.groups?.refresh(id),
       assertCurrent: () => {
         const now = resolve()
-        if (now.source.requestId !== source.requestId || now.source.text !== source.text || now.callId !== callId || now.space?.id !== space?.id || now.member.id !== member.id || now.global !== global) throw new Error('主人消息或幕僚已变更，请重新核对。')
+        if (now.source.requestId !== source.requestId || now.source.text !== source.text || now.callId !== callId || now.space?.id !== space?.id || now.member.id !== member.id || now.global !== global || now.placement !== placement) throw new Error('主人消息或幕僚已变更，请重新核对。')
       }})
+    if (placement) {
+      const run: {executor: string; model?: string; reasoningEffort?: string} = saved.placementRun ?? {executor: saved.executor}
+      return { workspace: {id: space!.id, name: space!.name}, scope: 'placement',
+        staff: {id: saved.id, name: saved.name, brief: saved.brief, executor: run.executor, ...run.model ? {model: run.model} : {modelSource: '工作节点配置'},
+          ...run.reasoningEffort && {reasoningEffort: run.reasoningEffort}},
+        message: `已更新「${saved.name}」在「${space!.name}」所在工作节点上的执行设置，由 ${executorName(run.executor)} 执行${run.model ? '，模型 ' + run.model : '，模型跟随该设备配置'}。只影响本工作区，下次在群里叫它时生效。` }
+    }
     const run = runView(saved, deps.modelDefaults?.() ?? {liaisonPinned: false}, global)
     return { ...space && {workspace: {id: space.id, name: space.name}}, scope: global ? 'global' : 'workspace',
       staff: {id: saved.id, name: saved.name, brief: saved.brief, ...run},
@@ -928,8 +946,11 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
           return {workspace: {id: space.id, name: space.name}, members:deps.staffStore.view(space.id).members.map(member => {
             const native = cards.find(card => card.id === member.id)
             const run = runView(native ?? member, defaults, !member.homeWorkspaceId)
+            // A global member on a node runs this workspace's own settings (or the global executor with the device's model).
+            const placed: {executor: string; model?: string; reasoningEffort?: string} | undefined = member.location && !member.homeWorkspaceId ? member.placementRun ?? {executor: run.executor} : undefined
             return {id:member.id,name:member.name,brief:member.brief,duty:member.memberships[0]?.duty,
-              ...member.location && nodePlacement({...member,location:member.location,executor:run.executor}),
+              ...member.location && nodePlacement({...member,location:member.location,executor:placed?.executor ?? run.executor}),
+              ...placed && {placementRun: {executor: placed.executor, model: placed.model ?? '跟随该设备配置', ...placed.reasoningEffort && {reasoningEffort: placed.reasoningEffort}}},
               scope: member.homeWorkspaceId ? 'workspace' : 'global', ...run, ...native && {modelSource:'全局角色卡 · '+run.modelSource}}
           })}
         }
@@ -1973,7 +1994,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         '主人要给某个工作区加人时用 create。带主人点名的 workspace，或者先用 chief_workspace list 核实 workspace_id 和目标依据。这里的幕僚只属于该区。填 name、brief、portrait_shape；主人点名执行方式或模型时照填 executor（dsh、codex、claude-code）、model、reasoning_effort，不点名就用默认值。专属幕僚的 id 和 verifier 由系统处理。',
         '工作区内用 name 或 id 核实成员（群内自动限定本区，私聊给出工作区依据）。专属幕僚只改本区；全局幕僚影响所有工作区，工作区内只能改执行配置。范围不清只确认一次，主人已明确就直接办。私聊不带工作区按全局 id 更新，name 是新称呼。',
         `创建时按主要职责选择 portrait_shape：${staffAvatarGuidance}。多个造型同样贴切时，优先选名册里容易区分的轮廓，list 可查 defaultPortrait。不确定时留空，由系统推荐。配色由系统分配，主人已经手选的头像优先显示。`,
-        'update 改一位：给 id 和要改的字段（brief 要给改完后的全文）；model（厂商/模型，空串表示用默认）和 reasoning_effort（思考深度，取该模型支持的档位，空串表示模型默认）只在主人点名时填；',
+        'update 改一位：给 id 和要改的字段（brief 要给改完后的全文）；model（DSH 写厂商/模型；Codex、Claude Code 写那台设备上的模型名，如 opus；空串表示用默认）和 reasoning_effort（思考深度，取该模型支持的档位，空串表示模型默认）只在主人点名时填。幕僚在本区放在工作节点上时，带 workspace 的 update 只改它在本区那台设备上的执行设置，按那台设备实际可用的执行器和模型校验；',
         'retire 让一位退休：给 id。研判官（chief）和审查官（reviewer）不能退休。',
         '注意：研判官（id chief）是负责研判事件的幕僚，不是你。主人要换你自己的模型时用 chief_settings 的 liaison_model。',
         '改完用一两句话告诉主人这位幕僚现在负责什么。',

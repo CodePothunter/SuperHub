@@ -14,7 +14,8 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import { nameProblem } from '../core/mentions.ts'
 import type { Staff } from '../core/model.ts'
 import { LIAISON_AUTHOR } from '../core/workspace-v2.ts'
-import { isStaffMemberExecutor, type StaffContext, type StaffMember } from '../core/workspace-staff.ts'
+import { isStaffMemberExecutor, type LocatedStaffMember, type StaffContext, type StaffMember } from '../core/workspace-staff.ts'
+import { codingModelOf } from '../core/device-capabilities.ts'
 import type { MemoryReader, MemoryRef, PreparedMemory } from '../core/personal-memory.ts'
 import type { PersonalMemoryService } from './personal-memory.ts'
 import { renderExperience, type ExperienceEntry, type ExperienceRef, type ExperienceSelection, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
@@ -67,8 +68,13 @@ export interface GroupRosterMember extends GroupMember {
   duty?: string
   /** 已生效的本区经验与获准的共享文字。 */
   memories?: string[]
-  /** DSH 模型成员的模型（只改它自己的会话）；编程工具成员由工具自己的配置决定。 */
+  /** DSH 模型成员的模型（只改它自己的会话）。工作节点上的成员只带主人明确选的模型，没选时由节点本机默认决定。 */
   model?: ModelSelection
+  /** 编程工具成员主人选定的模型与思考深度；没有时由工具自己的配置决定。 */
+  codingModel?: string
+  codingEffort?: string
+  /** 模型是主人为这台设备明确选的：设备上没有时本回合报错，不改用别的模型。 */
+  strictModel?: true
   /** 幕僚在本区可见资料的令牌（`StaffContext.token`）：每次被叫前核对，变了就按新资料重读身份。 */
   token?: string
 }
@@ -147,6 +153,8 @@ export interface MemberWords extends MemberInputs { id: string; text: string
   memoryRefs?: MemoryRef[] }
 /** Staging or native attachment admission failed for this receiver. Queuing the same delivery cannot fix it. */
 export class MemberInputError extends Error {}
+/** The chosen model or effort is not available on the device that runs the member. The message is shown in the group. */
+export class MemberModelError extends MemberInputError {}
 
 export interface MemberFinish extends GroupRemoteDelivery { planUsage?: import('./workspace-group-ledger.ts').GroupLine['planUsage']; nativeTurn?: import('./workspace-native-report.ts').NativeTurn; text: string; status: FinishStatus; toolCalls: number; detail?: string
   /** A remote execution whose device was removed. Its result can never be confirmed: settle with `detail` and never retry. */
@@ -228,6 +236,23 @@ export function memberRunCard(member: Pick<StaffMember, 'executor' | 'model' | '
 }
 
 /**
+ * 成员在本区按哪份执行设置运行：放在工作节点上的全局幕僚用本区自己的一份（还没有时执行器沿用全局，模型和深度跟随
+ * 那台设备的配置）；专属幕僚和在中心本机运行的成员按 `memberRunCard`。
+ */
+export function placementRunCard(member: Pick<LocatedStaffMember, 'location' | 'homeWorkspaceId' | 'placementRun' | 'executor' | 'model' | 'reasoningEffort'>,
+  native?: Pick<Staff, 'executor' | 'model' | 'reasoningEffort'>): Pick<Staff, 'executor' | 'model' | 'reasoningEffort'> {
+  if (!member.location || member.homeWorkspaceId) return memberRunCard(member, native)
+  const run = member.placementRun
+  if (!run) return { executor: memberRunCard(member, native).executor }
+  return { executor: run.executor, ...run.model && { model: run.model }, ...run.model && run.reasoningEffort && { reasoningEffort: run.reasoningEffort } }
+}
+
+const selectionOf = (card: Pick<Staff, 'model' | 'reasoningEffort'>): ModelSelection | undefined => {
+  const slash = card.model?.indexOf('/') ?? -1
+  return card.model && slash > 0 ? { provider: card.model.slice(0, slash), model: card.model.slice(slash + 1), ...card.reasoningEffort && { reasoningEffort: card.reasoningEffort } } : undefined
+}
+
+/**
  * 本工作区群聊的名册：接口人当管理员排第一，其后是本区幕僚（按幕僚资料里的顺序）。名字叫不到（含 `@`、是全员词……）
  * 或与前面的人同名（不分大小写）的跳过，跳过旧 SSH 执行器，离线工作节点仍保留，总数不超过 12。
  */
@@ -252,18 +277,24 @@ export function groupRoster(input: {
     if (!membership || member.id === LIAISON_MEMBER_ID) continue
     const name = member.name.trim()
     if (nameProblem(name) || taken.has(name.toLowerCase())) continue
-    const card = memberRunCard(member, input.native.find(row => row.id === member.id))
+    const card = placementRunCard(member, input.native.find(row => row.id === member.id))
     if (card.executor === 'remote' || member.location && !isStaffMemberExecutor(card.executor)) continue
     const kind: GroupMemberKind = card.executor === 'codex' ? 'codex' : card.executor === 'claude-code' ? 'claude-code' : 'dsh'
     let context: StaffContext | undefined
     try { context = input.context?.(member.id) } catch { context = undefined }
-    const model = kind === 'dsh' ? teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison : undefined
+    // On a node only the owner's explicit choice travels; without one the node's own default decides, never the center's.
+    const model = kind !== 'dsh' ? undefined : member.location ? selectionOf(card)
+      : teammateSelection({ ...card, executor: 'dsh' }, input.defaults) ?? input.defaults.liaison
+    const codingModel = kind === 'dsh' ? undefined : codingModelOf(card.model)
+    const codingEffort = codingModel && card.reasoningEffort
     const duty = context?.duty ?? membership.duty
     const compatible = kind === 'dsh' || member.coding === true
     roster.push({ id: member.id, name, kind, brief: context?.brief ?? member.brief, ...duty && { duty },
       ...member.location && {location:member.location, online:member.online ?? false, orders:compatible && member.orders === true, ...member.removed && {removed:true},
         ...member.coding && {coding:true}, ...compatible && member.files && {files:true}, ...member.deviceName && {deviceName:member.deviceName}},
-      ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model }, ...context && { token: context.token } })
+      ...context?.memories.length && { memories: context.memories.map(row => row.text) }, ...model && { model },
+      ...codingModel && { codingModel }, ...codingEffort && { codingEffort },
+      ...member.location && (model || codingModel) && { strictModel: true as const }, ...context && { token: context.token } })
     taken.add(name.toLowerCase())
   }
   return roster

@@ -250,7 +250,9 @@ export class CodingMemberRunner implements MemberRunner {
         }
         return await codingTurn(subprocess, tool, binary, call.group.workDir, prompt, signal, {
           inputAttachments: inputs,
-          launch: { readOnly, ...tool === 'codex' && this.options.model && { model: this.options.model }, ...resume && { resume }, ...lease && { extraArgs: lease.args },
+          // The owner's choice for this member wins over the host's configured Codex model.
+          launch: { readOnly, ...(call.member.codingModel ? { model: call.member.codingModel } : tool === 'codex' && this.options.model && { model: this.options.model }),
+            ...call.member.codingEffort && { effort: call.member.codingEffort }, ...resume && { resume }, ...lease && { extraArgs: lease.args },
             name: [call.group.workspaceName, call.group.title, call.member.name].filter(Boolean).join(' · ') },
           ...lease && { env: lease.env },
           ...lease && tool === 'codex' && { gate: lease, ...this.options.trustWaitMs !== undefined && { trustWaitMs: this.options.trustWaitMs } },

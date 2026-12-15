@@ -47,11 +47,26 @@ describe('run-as-owner launch arguments', () => {
   it('runs Claude Code with bypassed permissions, the owner\'s settings and MCP, and a persistent session', () => {
     expect(codingArguments('claude-code')).toEqual(['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
       '--replay-user-messages', '--permission-mode', 'bypassPermissions'])
-    const cli = codingArguments('claude-code', {resume:'session-1', model:'ignored', extraArgs:['--settings', '{}']})
+    const cli = codingArguments('claude-code', {resume:'session-1', extraArgs:['--settings', '{}']})
     expect(cli.slice(-4)).toEqual(['--resume', 'session-1', '--settings', '{}'])
-    for (const removed of ['--mcp-config', '--restricted', '--safe-mode', '--setting-sources', '--tools', '--allowedTools', '--no-session-persistence', '--max-turns', '--strict-mcp-config', '--model']) {
+    for (const removed of ['--mcp-config', '--restricted', '--safe-mode', '--setting-sources', '--tools', '--allowedTools', '--no-session-persistence', '--max-turns', '--strict-mcp-config', '--model', '--effort']) {
       expect(cli).not.toContain(removed)
     }
+  })
+
+  it('starts the Codex thread on the chosen model and the turn with the chosen effort', async () => {
+    const h = host((_spec, _prompt, {say}) => { say({type:'turn.completed'}); return 0 })
+    await codingTurn(h.subprocess, 'codex', 'codex', tmpdir(), 'p', signal(), {publish: () => {}, launch: {model:'gpt-5.5', effort:'high'}})
+    expect(h.calls[0]!.thread).toMatchObject({model:'gpt-5.5'})
+    expect(h.calls[0]!.turn).toMatchObject({effort:'high'})
+  })
+
+  it('passes the owner\'s chosen Claude Code model and effort only when chosen', () => {
+    const cli = codingArguments('claude-code', {model:'opus', effort:'xhigh', resume:'session-1'})
+    expect(cli.slice(cli.indexOf('--model'), cli.indexOf('--model') + 4)).toEqual(['--model', 'opus', '--effort', 'xhigh'])
+    expect(codingArguments('claude-code', {model:'sonnet'})).not.toContain('--effort')
+    expect(codexThreadParams('/work', {model:'gpt-5.5', effort:'high'})).toMatchObject({model:'gpt-5.5'})
+    expect(codexThreadParams('/work', {effort:'high'})).not.toHaveProperty('effort')
   })
 
   it('inherits the full process environment including credentials, without harness-private DSH facts', async () => {
@@ -99,6 +114,8 @@ describe('coding tool stream: commands, native session and process', () => {
     expect(result).toMatchObject({sessionId:'019a-thread', started:true, model:'gpt-6.2-sol', process:{exitCode:0, stderrTail:''}, interjections:[]})
     expect(h.calls[0]!.methods).toEqual(['initialize', 'initialized', 'thread/start', 'turn/start'])
     expect(h.calls[0]!.thread).toMatchObject({sandbox:'danger-full-access', approvalPolicy:'never', config:{bypass_hook_trust:true}})
+    expect(h.calls[0]!.turn).not.toHaveProperty('effort')
+    expect(h.calls[0]!.thread).not.toHaveProperty('model')
     expect(sessions).toEqual(['019a-thread'])
     expect(events.map(e => [e.itemId, e.phase, e.command, e.exitCode, e.failed])).toEqual([
       ['item_0', 'start', 'bash -lc ls', undefined, undefined], ['item_0', 'end', 'bash -lc ls', 0, false], ['item_1', 'end', 'arkcli --version', 127, true]])

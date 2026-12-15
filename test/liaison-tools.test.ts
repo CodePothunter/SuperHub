@@ -2103,6 +2103,34 @@ it('list_staff 按原生卡的执行器和设备能力判断能否接工单，�
   expect(removed).not.toHaveProperty('deviceName')
 })
 
+it('接口人改工作节点上幕僚的执行设置：按那台设备校验，只改本区，不动全局卡', async()=>{
+  const capabilities = {at:1, executors:[{id:'dsh' as const, models:[]}, {id:'codex' as const, models:[{id:'gpt-5.5', name:'GPT-5.5', efforts:[{id:'high', name:'high'}]}]}]}
+  const devices: WorkforceDevice[] = [{deviceId:'node', name:'工作电脑', online:true, orders:true, coding:true, capabilities}]
+  const f = host({groups:true, devices:() => devices})
+  vi.mocked(f.brain.staff).mockRestore()
+  const brief = '调查公开资料并核对来源，说明结论的适用条件以及未确认的事项。'
+  f.brain.saveStaff({...role('observer'), name:'观察员', brief})
+  const body = {requestId:'ws-node', name:'项目乙'}
+  const space = f.workspaceStore.createWorkspace(mutationKey(['v2','workspaces'],body),body).workspace
+  f.staffStore.apply(space.id,{action:'join',staffId:'observer',duty:'核对项目材料',requestId:'join-observer'})
+  f.staffStore.saveSettings(space.id,'observer',mutationKey(['locate'],{requestId:'locate'}),{location:{deviceId:'node',directory:'/work'}},()=>{})
+  const group = (text:string) => {
+    f.groupTurns.set('admin', {workspaceId:space.id, liaison:true, callId:'call', owner:{requestId:'rq-'+text,text}})
+    return {agent:{id:'admin',session:{snapshotEvents:()=>[]}},signal:new AbortController().signal} as never
+  }
+  const before = f.brain.staff()[0]
+  await expect(f.call('chief_staff',{action:'update',id:'observer',executor:'codex',model:'gpt-4'},group('观察员改用 Codex 的 gpt-4'))).rejects.toThrow('没有模型 gpt-4')
+  await expect(f.call('chief_staff',{action:'update',id:'observer',executor:'claude-code'},group('观察员改用 claude-code'))).rejects.toThrow('没有 Claude Code')
+  const result = plain(await f.call('chief_staff',{action:'update',id:'observer',executor:'codex',model:'gpt-5.5',reasoning_effort:'high'},
+    group('观察员改用 Codex 的 gpt-5.5，思考深度 high')))
+  expect(result).toMatchObject({scope:'placement',staff:{executor:'codex',model:'gpt-5.5',reasoningEffort:'high'}})
+  expect(f.staffStore.view(space.id).members[0]).toMatchObject({placementRun:{executor:'codex',model:'gpt-5.5',reasoningEffort:'high'}})
+  expect(f.brain.staff()[0]).toEqual(before)
+  // An older node that never reported: nothing new can be chosen there.
+  delete devices[0]!.capabilities
+  await expect(f.call('chief_staff',{action:'update',id:'observer',model:'gpt-5.4'},group('观察员换成 gpt-5.4'))).rejects.toThrow('升级')
+})
+
 it('接口人只从宿主确认的位置给点名的本区幕僚开单，并逐字保存主人明确纠正的做法', async()=>{
   const f = host()
   const {workspace} = f.workspaceStore.assign('local-member-scope','建立试点')
@@ -2307,7 +2335,8 @@ describe('已归档的工作区与接口人', () => {
     await expect(f.call('chief_staff',{...direct,executor:'dsh',global_scope_quote:'可以'},answer)).rejects.toThrow('待确认全局修改')
     await f.call('chief_staff',{...direct,global_scope_quote:'可以'},answer)
     expect(f.brain.staff()[0]).toMatchObject({executor:'codex',brief})
-    await expect(f.call('chief_staff',{...direct,model:'sample'},group('所有工作区的观察员改成 Codex'))).rejects.toThrow('只有 DSH')
+    // Codex models come from the center's own list, which this host cannot read.
+    await expect(f.call('chief_staff',{...direct,model:'sample'},group('所有工作区的观察员改成 Codex'))).rejects.toThrow('中心本机')
     await f.call('chief_staff',direct,group('所有工作区的观察员改成 Codex'))
     expect(f.brain.staff()[0]).toMatchObject({executor:'codex',brief})
     await f.call('chief_staff',{action:'update',id:'observer',executor:'dsh'},f.liaison(f.ownerTurn('把观察员改回 DSH')))

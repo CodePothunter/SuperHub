@@ -32,7 +32,7 @@ import type { Agent, HostContext, Logger, NativePromptPart, NativeToolCall, PreT
 import { appendCommandLog } from './workspace-command-log.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 import { mergeMemoryRefs, touchesHostRecords, touchesMemoryStore, HOST_RECORDS_REFUSAL, MEMORY_STORE_REFUSAL, type MemoryRef } from '../core/personal-memory.ts'
-import { experienceHistory, experiencePrompt, experienceRevoked, groupCallKey, MemberInputError, memberInputs, memoriesRevoked, seenMemories, toolDetail, type GroupIdentity, type LiveInputSteer, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
+import { experienceHistory, experiencePrompt, experienceRevoked, groupCallKey, MemberInputError, MemberModelError, memberInputs, memoriesRevoked, seenMemories, toolDetail, type GroupIdentity, type LiveInputSteer, type MemberCall, type MemberCallSink, type MemberInputs, type MemberReattach, type MemberRunner, type MemberSteer, type MemberWords } from './workspace-group-members.ts'
 
 /** 群成员不能用的工具：弹窗提问（SuperHub 看不到）、会派出子会话的（逃出按会话的把关）、插件管理。 */
 export const MEMBER_DENY = ['ask_user_question', 'plugin_manager', 'subagent', 'subagent_fork', 'spawn_teammate'] as const
@@ -250,9 +250,34 @@ export class DshMemberRunner implements MemberRunner {
       member.id,group.workDir,planKey).slice(0,28)
   }
 
+  /**
+   * The owner chose this model for this device: it must be in the local catalog, with the chosen effort. Never run the
+   * turn on another model instead. A provider that lists no models (route only) is left to DSH itself.
+   */
+  private async assertModel(call: MemberCall) {
+    const want = call.member.model
+    if (!call.member.strictModel || !want) return
+    const label = `${want.provider}/${want.model}`
+    const missing = () => new MemberModelError(`这台设备上没有所选模型 ${label}，本回合未执行。请在幕僚设置里改选这台设备上的模型，或改为跟随该设备配置。`)
+    const llm = this.ctx.get('llm')
+    if (!llm) throw new MemberModelError(`这台设备的 DSH 读不到模型目录，无法使用所选模型 ${label}，本回合未执行。`)
+    let providers: {id: string}[]
+    try { providers = llm.listProviders() } catch { providers = [] }
+    if (!providers.some(row => row.id === want.provider)) throw missing()
+    const models = await llm.listModels(want.provider).catch(() => undefined)
+    if (!models) throw new MemberModelError(`这台设备暂时读不到 ${want.provider} 的模型列表，无法确认所选模型 ${label}，本回合未执行。`)
+    if (models.length && !models.some(row => row.id === want.model)) throw missing()
+    if (!want.reasoningEffort) return
+    const info = await llm.resolveModelInfo(want.provider, want.model).catch(() => undefined)
+    if (!info?.reasoning?.efforts.some(row => row.id === want.reasoningEffort)) {
+      throw new MemberModelError(`这台设备上的 ${label} 不支持所选思考深度 ${want.reasoningEffort}，本回合未执行。请改选思考深度或模型默认。`)
+    }
+  }
+
   async run(call: MemberCall, sink: MemberCallSink): Promise<void> {
     if (call.group.canStart?.() === false) throw new Error('对话版本已更新')
     if (call.workOrderId && this.options.openOrder && !this.toolGuard) throw new Error('节点工具把关未启动')
+    await this.assertModel(call)
     const latest = call.group.sessions.member(call.member.id)
     const binding = call.group.sessions.native(call.member.id, call.workOrderId)
     const bindingGroup = call.group.traceId && call.group.traceId !== INITIAL_WORKSPACE_TRACE ? call.group.groupId + ':' + call.group.traceId : call.group.groupId
@@ -400,7 +425,8 @@ export class DshMemberRunner implements MemberRunner {
     delete tracker.experienceRecorded
     tracker.request = this.options.durableDeliveries ? 'chief-node-' + dialogueKey(call.callId) : `chief-grp-${call.callId}-${tracker.push}-${randomUUID().slice(0, 8)}`
     tracker.lease = this.lease(tracker)
-    this.prepare(agent ?? this.ctx.agents.get(tracker.sessionId) as Agent | undefined, tracker)
+    try { this.prepare(agent ?? this.ctx.agents.get(tracker.sessionId) as Agent | undefined, tracker) }
+    catch (error) { tracker.lease?.close?.(); throw error }
     this.bySession.set(tracker.sessionId, tracker)
     this.byCall.set(tracker.key, tracker)
     call.group.sessions.setLive(call.callId, { memberId: call.member.id, session: tracker.sessionId, request: tracker.request, push: tracker.push, eventSeq: tracker.eventSeq,
@@ -688,8 +714,12 @@ export class DshMemberRunner implements MemberRunner {
     if (!agent) return
     if (call.member.model && agent.model) {
       try { applySelection(agent.model, call.member.model) }
-      catch (error) { this.options.logger?.warn('群成员 %s 没能换到模型 %s/%s：%s', call.member.name, call.member.model.provider, call.member.model.model, String(error)) }
-    }
+      catch (error) {
+        // A model the owner chose for this device is never swapped for the session's default.
+        if (call.member.strictModel) throw new MemberModelError(`这台设备没能换到所选模型 ${call.member.model.provider}/${call.member.model.model}，本回合未执行。`)
+        this.options.logger?.warn('群成员 %s 没能换到模型 %s/%s：%s', call.member.name, call.member.model.provider, call.member.model.model, String(error))
+      }
+    } else if (call.member.model && call.member.strictModel) throw new MemberModelError('这台设备的 DSH 不支持按会话选择模型，本回合未执行。')
     const policy = this.ctx.get('sandboxPolicy')
     const session = agent.session
     const mode = call.planKey && !call.performanceFile ? 'read-only' :
