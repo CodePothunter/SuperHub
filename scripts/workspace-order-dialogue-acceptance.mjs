@@ -13,7 +13,7 @@
  * The executor arguments choose who is interrupted in AC2 (default: all four). The liaison, its acceptance review,
  * the workspace team and named staff use `--model` (default deepseek-official/deepseek-flash, credential read from the
  * everyday DSH without writing it). `--model openai-codex/<model>` (the production liaison, e.g. gpt-6.1-terra) installs
- * dsh-codex-subscription@3.2.24 in the isolated host and copies ONLY the everyday login's current access token, with a
+ * dsh-codex-subscription@3.3.0 in the isolated host and copies ONLY the everyday login's current access token, with a
  * placeholder refresh token, exactly as scripts/liaison-routing-eval.mjs does: the isolated host can never rotate the
  * owner's login. A missing token or one expiring within two hours stops the run (no silent fallback to another model).
  *
@@ -92,7 +92,7 @@ async function codexSubscription(host) {
   const active = payload?.accounts?.find(row => row.id === payload.activeId) ?? payload?.accounts?.[0]
   if (!active?.credential?.access) throw Error('日常 DSH 没有已登录的 Codex 订阅，未运行（不改用其他模型）')
   if (active.credential.expires - Date.now() < 2 * 3600_000) throw Error('Codex 订阅的访问令牌两小时内到期（隔离宿主不允许刷新），未运行')
-  host.install('dsh-codex-subscription@3.2.24')
+  host.install('dsh-codex-subscription@3.3.0')
   const isolated = {...payload, activeId: active.id, accounts: [{...active, credential: {...active.credential, refresh: 'isolated-eval-refresh-disabled'}}]}
   writeFileSync(join(host.home, '.credentials.yaml'), yaml.stringify({version: 1, records: {'codex-subscription/accounts': {kind: 'grant', payload: isolated}}}), {mode: 0o600})
   const patch = join(host.home, 'profiles/web/cordis.patch.yml')

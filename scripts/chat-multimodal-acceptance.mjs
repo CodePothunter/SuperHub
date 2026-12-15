@@ -103,7 +103,7 @@ try {
     const isolated = { ...login, activeId: active.id, accounts: [{ ...active, credential: { ...active.credential, refresh: 'acceptance-refresh-disabled' } }] }
     writeFileSync(join(host.home, '.credentials.yaml'),
       YAML.stringify({ version: 1, records: { 'codex-subscription/accounts': { kind: 'grant', payload: isolated } } }), { mode: 0o600 })
-    host.install('dsh-codex-subscription@3.2.24')
+    host.install('dsh-codex-subscription@3.3.0')
   }
   const rules = join(host.brain, 'rules.yaml')
   writeFileSync(rules, YAML.stringify({ ...YAML.parse(readFileSync(rules, 'utf8')), rules: [] }))
