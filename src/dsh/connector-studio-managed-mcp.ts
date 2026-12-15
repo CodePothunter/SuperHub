@@ -8,6 +8,7 @@ import { CONNECTOR_TIMEOUT_MS, ConnectorExecutionError, connectorAbortable, type
 import { assertConnectorPublicHost } from './connector-studio-http.ts'
 import { startConnectorMcpRelay } from './connector-studio-mcp-relay.ts'
 import type { HostContext, StudioMcpManager } from './ports.ts'
+import { DSH_HOST } from './host-version.ts'
 
 interface ManagedEntry {
   connection: string
@@ -74,7 +75,7 @@ async function loadNativeManager(scope: NativeContext) {
   const installation = createRequire(anchor)
   const web = createRequire(installation.resolve('@deepseek-ai/dsh-web-app/package.json'))
   const manifest = web('@deepseek-ai/dsh-mcp-manager/package.json') as { version?: string }
-  if (manifest.version !== '0.2.2-rc.5') return
+  if (manifest.version !== DSH_HOST) return
   const entry = web.resolve('@deepseek-ai/dsh-mcp-manager')
   const loaded = await import(pathToFileURL(entry).href) as { default?: unknown }
   if (typeof loaded.default !== 'function') return
@@ -118,7 +119,8 @@ export async function createManagedConnectorMcp(ctx: HostContext): Promise<Manag
       entry.relay = await startConnectorMcpRelay({ ...entry.source, url: entry.target }, signal)
       signal.throwIfAborted()
       const relayUrl = entry.relay.url
-      const scope = root.isolate('tools').isolate('mcpManager').isolate('systemPrompt').isolate('mcpResources').isolate('attachments')
+      // DSH 0.3's manager also provides its own `mcpClientHost`; keep it apart from the host's manager.
+      const scope = root.isolate('tools').isolate('mcpManager').isolate('mcpClientHost').isolate('systemPrompt').isolate('mcpResources').isolate('attachments')
       entry.owner = scope.plugin({ name: 'chief-connector-mcp', async apply(inner: NativeContext) {
         await inner.plugin({ name: 'chief-connector-mcp-tools', apply(provider: NativeContext) {
           provider.provide('tools', { register(definition: NativeDefinition) {

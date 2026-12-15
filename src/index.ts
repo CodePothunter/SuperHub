@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 import manifest from '../package.json' with { type: 'json' }
 import { API_PREFIX, json, serveApi, type ApiCall, type Route } from './dsh/http.ts'
 import { revokeSessions, sendMobileFile, startMobileServer, type MobileServer } from './dsh/mobile-server.ts'
-import type { HostContext } from './dsh/ports.ts'
+import type { HostContext, WebPeer } from './dsh/ports.ts'
 import { WorkforceHub } from './dsh/workforce-hub.ts'
 import { WorkforceNode } from './dsh/workforce-node.ts'
 import { createRuntime, type Runtime } from './dsh/runtime.ts'
@@ -359,24 +359,28 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const notReady: Route = async (_call, res) => { json(res, 409, { error: problem ?? '还没有选第二大脑的位置' }); return true }
   const routes = (): Route[] => [controlRoute, runtime ? runtime.routes : notReady]
 
+  /** DSH 0.3 authenticates a required route (Host/Origin and login) and hands its handler the live Peer. */
+  const admitted = (peer?: WebPeer): { peer: WebPeer } | { rejection: number } => peer ? { peer } : { rejection: 401 }
+  const workforcePath = /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/
+
   const unregister = ctx.webServer.register({
     kind: 'prefix', path: API_PREFIX,
-    handler: async (req, res) => {
+    // Nodes carry their own device credential, not a DSH login. Every other call needs the owner's browser session.
+    auth: req => req.method === 'POST' && workforcePath.test(req.url.pathname) ? 'anonymous' : 'required',
+    handler: async (req, res, peer) => {
       // Only these machine endpoints use the node credential. Never expose owner routes here.
-      if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/.test(req.url ?? '')) {
+      if (req.method === 'POST' && workforcePath.test(req.url ?? '')) {
         if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
         // Authenticates from headers (or an open invitation) before any body is read.
         await workforce.serve(req, res)
         return
       }
-      const connection = ctx.get('connection')
-      const rejection = connection ? connection.requestRejection(req) : 503
-      if (rejection) { json(res, rejection, { error: rejection === 401 ? '未登录' : '拒绝访问' }); return }
+      const admission = admitted(peer)
+      if ('rejection' in admission) { json(res, admission.rejection, { error: admission.rejection === 401 ? '未登录' : '拒绝访问' }); return }
       let path: string
       try { path = decodeURIComponent(new URL(req.url ?? '/', 'http://local').pathname).replace(/\/+$/, '') }
       catch { json(res, 400, { error: '无效的请求路径' }); return }
-      const admission = connection?.admit?.(req)
-      const owner = !!admission && 'peer' in admission && admission.peer.principal.kind === 'owner' && admission.peer.interactions === 'answer'
+      const owner = admission.peer.principal.kind === 'owner' && admission.peer.interactions === 'answer'
       const staffWrite = req.method === 'POST' && /^\/chief\/api\/+staff(?:\/|$)/.test(path)
       if (!owner && (staffWrite || path === `${API_PREFIX}/settings/approvals` || /^\/chief\/api\/(?:tickets\/T-\d+\/execution-plan$|(?:superhub|v2)(?:\/|$))/.test(path))) {
         json(res, 403, { error: '此操作需要 DSH 主人权限' }); return
@@ -388,10 +392,9 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   /** 不带 DSH 外壳的作战台（已登录 DSH 的浏览器打开 /chief/m/），和手机访问端口是同一个页面。 */
   const unregisterPage = ctx.webServer.register({
     kind: 'prefix', path: '/chief/m',
-    handler: async (req, res) => {
-      const connection = ctx.get('connection')
-      const rejection = connection ? connection.requestRejection(req) : 503
-      if (rejection) { res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' }); res.end(rejection === 401 ? '请先在这个浏览器里登录 DSH' : '拒绝访问'); return }
+    handler: async (req, res, peer) => {
+      const admission = admitted(peer)
+      if ('rejection' in admission) { const rejection = admission.rejection; res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' }); res.end(rejection === 401 ? '请先在这个浏览器里登录 DSH' : '拒绝访问'); return }
       const path = new URL(req.url ?? '/', 'http://local').pathname
       if (path === '/chief/m') { res.writeHead(308, { location: '/chief/m/' }); res.end(); return }
       try {

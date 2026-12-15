@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { ToolOptions } from '../src/dsh/conditional-tools.ts'
 import type { Agent, Tools, HostContext, NativePromptPart, NativeToolCall, PreToolDecision, SessionEventLike } from '../src/dsh/ports.ts'
 import { cliHost } from './coding-cli-fake.ts'
 import { WorkforceNode } from '../src/dsh/workforce-node.ts'
@@ -45,8 +46,8 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     signal: new AbortController().signal}, async () => ({kind: 'allow'}))
   const contexts: Record<string, unknown>[] = []
   let declaration: Parameters<Tools['register']>[0]
-  let options: Parameters<Tools['register']>[1]
-  const register: Tools['register'] = (def, scope) => {
+  let options: ToolOptions | undefined
+  const register = (def: Parameters<Tools['register']>[0], scope?: ToolOptions) => {
     declaration = def
     options = scope
     return () => { options = undefined }

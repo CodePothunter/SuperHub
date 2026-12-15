@@ -41,7 +41,7 @@ jobs:
       - run: node --experimental-transform-types --test scripts/regression.mjs scripts/workflow-regression.mjs
       - name: Test packaged plugin
         run: |
-          npm install --global @deepseek-ai/dsh@0.2.2-rc.5
+          npm install --global "@deepseek-ai/dsh@$(node -p "require('./package.json').engines.dsh")"
           mkdir -p "$RUNNER_TEMP/dist"
           pkg=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/dist")
           export CHIEF_ACCEPTANCE_PACKAGE="$RUNNER_TEMP/dist/SuperHub-$VERSION.tgz"

@@ -9,7 +9,7 @@ it('寒暄的临时限制只影响本轮；任何实体请求、能力查询或�
   const lift = vi.fn()
   const restrict = vi.fn((_filter: {deny: string[]}) => lift)
   const agent = {ctx:{tools:{restrict}}} as unknown as Agent
-  const rules = new LiaisonTurnTools({schemas:() => [{name:'chief_connectors'},{name:'chief_workspace'}]})
+  const rules = new LiaisonTurnTools({getAll:() => [{name:'chief_connectors'},{name:'chief_workspace'}]})
   rules.start(agent,'qa','你好！')
   rules.observe('qa')
   expect(lift).not.toHaveBeenCalled()

@@ -77,7 +77,7 @@ function fakeHost() {
     tools: {
       guard: (fn: (typeof guards)[number]) => { guards.push(fn); return () => {} },
       get: (name: string) => KNOWN_TOOLS.includes(name) ? {} : undefined,
-      schemas: () => KNOWN_TOOLS.map(name => ({ name })),
+      getAll: () => KNOWN_TOOLS.map(name => ({ name })),
       register: () => () => {},
     },
     agents: { get: (id: string) => agents.get(id) },

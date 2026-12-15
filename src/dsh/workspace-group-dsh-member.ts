@@ -704,7 +704,7 @@ export class DshMemberRunner implements MemberRunner {
     const tools = agent.ctx?.tools
     if (tools) {
       try {
-        const names = [...MEMBER_DENY, ...(this.ctx.tools.schemas?.() ?? []).map(tool => tool.name).filter(name => MEMBER_DENY_PREFIXES.some(prefix => name.startsWith(prefix)))]
+        const names = [...MEMBER_DENY, ...(this.ctx.tools.getAll?.() ?? []).map(tool => tool.name).filter(name => MEMBER_DENY_PREFIXES.some(prefix => name.startsWith(prefix)))]
         const deny = knownDeny(name => !!this.ctx.tools.get?.(name), [...new Set(names)])
         if (deny.length) this.releases.push(tools.restrict({ deny }))
       } catch (error) { this.options.logger?.warn('群成员的工具遮蔽没装上（执行时仍会拦截）：%s', String(error)) }

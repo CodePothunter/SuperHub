@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ToolOptions } from '../src/dsh/conditional-tools.ts'
 import { Engine, type Executors } from '../src/core/engine.ts'
 import type { Staff } from '../src/core/model.ts'
 import { FileStore } from '../src/core/store.ts'
@@ -105,7 +106,7 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
     observeSession: async (id: string) => ({ events: [...agents.get(id)?.events ?? []], [Symbol.dispose]: () => {} }),
   }
   const registered = new Map<string, Definition>()
-  const admissions = new Map<string, NonNullable<Parameters<Tools['register']>[1]>>()
+  const admissions = new Map<string, ToolOptions>()
   const ctx = {
     get: (name: string) => name === 'agentTeams' ? teams : name === 'sessionQuery' ? sessionQuery : name === 'llm' ? options.llm : undefined,
     workspaceRegistry: { create: async () => ({ id: 'workspace' }) },
@@ -119,7 +120,7 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
         return {}
       },
     },
-    tools: { register: (definition: Definition, options?: Parameters<Tools['register']>[1]) => {
+    tools: { register: (definition: Definition, options?: ToolOptions) => {
       registered.set(definition.name, definition)
       if (options) admissions.set(definition.name, options)
       return () => {}

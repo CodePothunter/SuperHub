@@ -53,7 +53,7 @@ export function connectorMcp(ctx:HostContext) {
     },
     async catalog() {
       const connections = ctx.get('mcpManager')?.list() ?? []
-      const names = (ctx.tools.schemas?.() ?? []).map(tool => tool.name)
+      const names = (ctx.tools.getAll?.() ?? []).map(tool => tool.name)
       return {connections:connections.filter(row => row.configured && row.status.state === 'connected' && connectionPattern.test(row.name))
         .slice(0,16).map(({name}) => ({connection:name,tools:names.filter(tool => !!boundTool(name,tool)).slice(0,35)
           .map(tool => ({name:tool,results:canProject(name,tool) ? 'selected-fields' : 'status'}))}))}
