@@ -1005,8 +1005,16 @@ it('设备能力：首次附带后按摘要协商，坏数据不落盘也不影�
   // An older node reports nothing; nothing changes for it.
   expect(await poll({})).not.toHaveProperty('capabilitiesHash')
   expect(hub.status().device).not.toHaveProperty('capabilities')
-  // Malformed or oversized reports are refused quietly: the poll itself goes on.
-  expect((await poll({capabilitiesHash: hash, capabilities: {at: 1, executors: [{id: 'remote', models: []}]}})).commands).toHaveLength(1)
+  // A newer node that sent only its digest (it reported to this center before an upgrade, or the report was lost):
+  // an empty answer asks for the full report.
+  expect(await poll({capabilitiesHash: hash})).toMatchObject({capabilitiesHash: ''})
+  // Malformed or oversized reports are refused quietly: the poll itself goes on, and the refused digest is
+  // acknowledged so the node does not resend the same report on every poll.
+  const refused = 'e'.repeat(64)
+  const answer = await poll({capabilitiesHash: refused, capabilities: {at: 1, executors: [{id: 'remote', models: []}]}})
+  expect(answer.commands).toHaveLength(1)
+  expect(answer).toMatchObject({capabilitiesHash: refused})
+  expect(await poll({capabilitiesHash: refused})).toMatchObject({capabilitiesHash: refused})
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('格式无效'))
   expect(hub.status().device).not.toHaveProperty('capabilities')
   const before = Date.now()
