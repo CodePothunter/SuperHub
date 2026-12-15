@@ -158,7 +158,7 @@ async function startHost(model) {
   }
   try {
     if (model.startsWith('openai-codex/')) {
-      host.install('dsh-codex-subscription@3.2.24')
+      host.install('dsh-codex-subscription@3.3.0')
       const problem = await codexCredentials(host.home)
       if (problem) { await discard(); return { problem } }
       const patch = join(host.home, 'profiles/web/cordis.patch.yml')

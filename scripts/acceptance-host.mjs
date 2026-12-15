@@ -58,7 +58,7 @@ export async function configureIsolatedCodex(host, credentials = join(homedir(),
   const active = source?.accounts?.find(row => row.id === source.activeId) ?? source?.accounts?.[0]
   if (!active?.credential?.access) return '日常 DSH 没有已登录的 Codex 订阅'
   if (active.credential.expires - Date.now() < 2 * 3600_000) return '日常 DSH 访问令牌两小时内到期，隔离环境不能续期'
-  host.install('dsh-codex-subscription@3.2.24')
+  host.install('dsh-codex-subscription@3.3.0')
   const account = { ...active, credential: { ...active.credential, refresh: 'isolated-eval-refresh-disabled' } }
   const payload = { ...source, activeId: active.id, accounts: [account] }
   writeFileSync(join(host.home, '.credentials.yaml'), yaml.stringify({ version: 1, records: {
