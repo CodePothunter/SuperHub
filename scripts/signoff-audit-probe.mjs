@@ -12,8 +12,8 @@ export function apply(ctx) {
     try { for await (const event of next()) { if (event.type === 'usage') row.usage = event.usage; yield event } }
     finally { appendFileSync(join(process.env.DSH_HOME, 'signoff-model-audit.jsonl'), JSON.stringify({ ...row, elapsed: Date.now() - started }) + '\n', { mode: 0o600 }) }
   })())
-  ctx.webServer.register({ kind: 'exact', path: '/chief-signoff-audit', handler: async (req, res) => {
-    const rejection = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-signoff-audit', handler: async (req, res, peer) => {
+    const rejection = peer ? undefined : 401
     if (rejection || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') { res.writeHead(rejection || 403); res.end(); return }
     const json = value => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
     try {

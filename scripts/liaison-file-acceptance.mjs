@@ -15,7 +15,7 @@ const {values: {model, 'legacy-brain': legacy}} = parseArgs({options: {
   model: {type: 'string'}, 'legacy-brain': {type: 'boolean', default: false},
 }})
 if (model) assert.match(model, /^[\w.-]+\/[\w.-]+$/, '用 --model provider/model 指定真实模型')
-assert.equal(execFileSync('dsh', ['--version'], {encoding: 'utf8'}).trim(), '0.2.2-rc.5')
+assert.equal(execFileSync('dsh', ['--version'], {encoding: 'utf8'}).trim(), JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).engines.dsh)
 const primary = 'people/wei.md', duplicate = 'people/reed.md', colleague = 'people/yan.md'
 const draft = 'notes/展签/草稿.md', board = 'notes/展签/送印须知.md'
 const ownerLook = '阿荻和谢苇是同一个人。你先看看两张卡和小砚的汇报关系。等合并时保留谢苇原来的卡，两边的称呼、交接记录和编号都留下，小砚的关系也接过去。现在只告诉我你查到了什么，等我开口再动。'
@@ -86,6 +86,17 @@ try {
   const sessionId = await until(async () => (await chat()).sessionId, '接口人就绪')
   const probe = body => host.request('/chief-liaison-core-probe', body)
   const read = rel => readFileSync(join(host.brain, rel), 'utf8')
+  {
+    // DSH 0.3 dropped the per-step `when` of tools.register(); the liaison-only tools must still stay with the liaison.
+    const {session: plain} = await probe({action: 'plain', cwd: host.brain})
+    const liaisonTools = new Set(await probe({action: 'visible', session: sessionId}))
+    const plainTools = new Set(await probe({action: 'visible', session: plain}))
+    const privateTools = ['chief_calendar', 'chief_order_followup', 'chief_schedule', 'chief_import'].filter(name => liaisonTools.has(name))
+    assert.ok(privateTools.length >= 2, '接口人看得到专用工具：' + privateTools.join('、'))
+    for (const name of privateTools) assert.ok(!plainTools.has(name), '普通会话看不到 ' + name)
+    assert.ok(plainTools.has('chief_lookup'), '普通会话仍有公共工具')
+    console.log('PASS 接口人专用工具只在接口人的工具列表里，普通会话仍有公共工具。专用', privateTools.join('、'))
+  }
   async function say(text, selectedReadOnly = false) {
     const body = {text, mode: 'auto', scope, sessionId, request_id: randomUUID(), context: {surface: 'chat'}}
     const receipt = selectedReadOnly

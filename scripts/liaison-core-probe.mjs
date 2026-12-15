@@ -276,8 +276,8 @@ export function apply(ctx) {
     })()
   })
 
-  ctx.webServer.register({ kind: 'exact', path: '/chief-liaison-core-probe', async handler(req, res) {
-    const reject = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-liaison-core-probe', async handler(req, res, peer) {
+    const reject = peer ? undefined : 401
     if (reject || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') { res.writeHead(reject || 403); res.end(); return }
     const json = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
     try {
@@ -286,6 +286,17 @@ export function apply(ctx) {
       const body = JSON.parse(raw)
       if (body.action === 'records') return json(200, [...records.values()].sort((a, b) => a.order - b.order))
       if (body.action === 'routes') return json(200, Object.fromEntries(routes))
+      if (body.action === 'plain') {
+        // An ordinary Session in the brain directory: neither the liaison nor a SuperHub member.
+        const { sessionId } = await ctx.sessionController.create({ cwd: body.cwd })
+        return json(200, { session: sessionId })
+      }
+      if (body.action === 'visible') {
+        // The tool list DSH itself resolves for this Session's Agent, conditional registries included.
+        const resolved = await ctx.sessionController.resolveAgent(body.session)
+        if ('error' in resolved) throw Error('session unavailable')
+        return json(200, ctx.tools.getAll(resolved.agent).map(tool => tool.name).sort())
+      }
       if (body.action === 'tool') {
         // A call that no owner message started, for example after the liaison's turn has ended.
         const resolved = await ctx.sessionController.resolveAgent(body.session)

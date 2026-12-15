@@ -25,8 +25,8 @@ export function apply(ctx) {
    yield {type:'finish',reason:{kind:'stop'}}
   })()
  })
- ctx.webServer.register({kind:'exact',path:'/chief-acceptance-probe',handler:async(req,res)=>{
-  const reject=ctx.connection.requestRejection(req)
+ ctx.webServer.register({kind:'exact',path:'/chief-acceptance-probe',handler:async(req,res, peer)=>{
+  const reject=peer ? undefined : 401
   if(reject || req.method!=='POST' || req.headers['x-chief-request']!=='1'){res.writeHead(reject||403);res.end();return}
   const json=(status,v)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(v))}
   try{

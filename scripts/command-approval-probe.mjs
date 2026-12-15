@@ -15,8 +15,8 @@ export function apply(ctx) {
       events.push({ ticket, kind: 'tool', sandboxDenied: /file access denied under|Permission denied|Read-only file system/.test(value) })
     }
   })
-  ctx.webServer.register({ kind: 'exact', path: '/chief-command-approval-probe', handler(req, res) {
-    const rejection = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-command-approval-probe', handler(req, res, peer) {
+    const rejection = peer ? undefined : 401
     if (rejection) { res.writeHead(rejection); res.end(); return }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(events))
   } })

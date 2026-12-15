@@ -12,8 +12,8 @@ export function apply(ctx) {
       yield { type: 'finish', reason: { kind: 'stop' } }
     })()
   })
-  ctx.webServer.register({ kind: 'exact', path: '/chief-native-team-probe', handler: async (req, res) => {
-    const rejection = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-native-team-probe', handler: async (req, res, peer) => {
+    const rejection = peer ? undefined : 401
     if (rejection || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') { res.writeHead(rejection || 403); res.end(); return }
     try {
       let raw = ''; for await (const part of req) { raw += part; if (raw.length > 4096) throw new Error('body too large') }

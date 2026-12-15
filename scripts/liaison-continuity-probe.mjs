@@ -48,8 +48,8 @@ export function apply(ctx) {
     }
     return next()
   })
-  ctx.webServer.register({ kind: 'exact', path: '/chief-continuity-probe', handler(req, res) {
-    const rejection = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-continuity-probe', handler(req, res, peer) {
+    const rejection = peer ? undefined : 401
     if (rejection || req.method !== 'GET') { res.writeHead(rejection || 405); res.end(); return }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(routes))
