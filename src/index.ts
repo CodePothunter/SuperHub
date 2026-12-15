@@ -52,6 +52,11 @@ export interface Config {
  */
 const liaisonIdOf = (root: string) => `chief-liaison-${createHash('sha256').update(root).digest('hex').slice(0, 10)}`
 
+/** 工作节点自带设备凭据，不走主人登录的机器接口。 */
+const WORKFORCE_MACHINE_PATH = /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/
+/** 手机密码入口在中心上可做的工作节点操作：邀请与设备管理，不含把本机接成节点。 */
+const CENTER_WORKFORCE_ACTIONS = new Set(['invite', 'cancelInvite', 'rename', 'confirm', 'reject', 'revoke'])
+
 export async function apply(ctx: HostContext, config: Config = {}): Promise<void> {
   const chiefHome = chiefHomeOf(config.home)
   const settings = new SettingsStore(chiefHome)
@@ -112,6 +117,16 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   let mobileAt = ''
   let mobileProblem: string | undefined
   const mobileApi = (req: IncomingMessage, res: ServerResponse) => serveApi(req, res, 'public', routes())
+  /**
+   * 工作节点的机器接口。DSH 网页服务和手机访问端口都挂它：节点用邀请码里的地址连中心，这个地址通常就是主人在外面打开的网页。
+   * 只认这 5 个 POST，凭据由 workforce.serve 在读请求体前核对；主人接口绝不从这里放行。
+   */
+  const workforceMachine = async (req: IncomingMessage, res: ServerResponse, path: string) => {
+    if (req.method !== 'POST' || !WORKFORCE_MACHINE_PATH.test(path)) return false
+    if (!runtime) json(res, 503, { error: '中心尚未就绪' })
+    else await workforce.serve(req, res)
+    return true
+  }
   const syncMobile = () => serial(async () => {
     const m = settings.get().mobile
     const want = m.enabled && !disposed && !node.status()
@@ -120,7 +135,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     if (want && !mobile) {
       try {
         mobileAt = `${m.host}:${m.port}`
-        mobile = await startMobileServer({ port: m.port, host: m.host, passwordHash: () => settings.get().mobile.passwordHash, stateDir: chiefHome, staticDir: join(pluginRoot, 'lib', 'mobile'), api: mobileApi, log })
+        mobile = await startMobileServer({ port: m.port, host: m.host, passwordHash: () => settings.get().mobile.passwordHash, stateDir: chiefHome, staticDir: join(pluginRoot, 'lib', 'mobile'), api: mobileApi, machine: workforceMachine, log })
         mobileProblem = undefined
         log(`手机访问已开启：http://${m.host}:${m.port}`)
       } catch (error) {
@@ -263,8 +278,11 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     if (path === '/settings' || path.startsWith('/settings/')) {
       if (!owner) return json(res, 403, { error:'请在主人的 DSH 中管理设置。' }), true
       if (via !== 'dsh') {
-        // 手机密码入口只能 POST /settings 改白名单里的字段（http.ts 的 publicDenied 已先挡一层）
-        const rejection = method === 'POST' && path === '/settings' ? remoteSettingsRejection(body) : '请在主人的 DSH 中管理设置。'
+        // 手机密码入口只能 POST /settings 改白名单里的字段，或在中心上邀请和管理工作节点（http.ts 的 publicDenied 已先挡一层）。
+        // 把本机接成节点、停止或断开节点会关掉手机访问端口本身，只在本机 DSH 里做。
+        const rejection = method === 'POST' && path === '/settings' ? remoteSettingsRejection(body)
+          : path === '/settings/workforce' && !node.status() && (method !== 'POST' || CENTER_WORKFORCE_ACTIONS.has(String(body.action))) ? undefined
+            : '请在主人的 DSH 中管理设置。'
         if (rejection) return json(res, 403, { error:rejection }), true
       }
       if (requestedScope !== null && stale()) return changedScope(), true
@@ -361,20 +379,14 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
 
   /** DSH 0.3 authenticates a required route (Host/Origin and login) and hands its handler the live Peer. */
   const admitted = (peer?: WebPeer): { peer: WebPeer } | { rejection: number } => peer ? { peer } : { rejection: 401 }
-  const workforcePath = /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/
 
   const unregister = ctx.webServer.register({
     kind: 'prefix', path: API_PREFIX,
     // Nodes carry their own device credential, not a DSH login. Every other call needs the owner's browser session.
-    auth: req => req.method === 'POST' && workforcePath.test(req.url.pathname) ? 'anonymous' : 'required',
+    auth: req => req.method === 'POST' && WORKFORCE_MACHINE_PATH.test(req.url.pathname) ? 'anonymous' : 'required',
     handler: async (req, res, peer) => {
       // Only these machine endpoints use the node credential. Never expose owner routes here.
-      if (req.method === 'POST' && workforcePath.test(req.url ?? '')) {
-        if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
-        // Authenticates from headers (or an open invitation) before any body is read.
-        await workforce.serve(req, res)
-        return
-      }
+      if (await workforceMachine(req, res, new URL(req.url ?? '/', 'http://local').pathname)) return
       const admission = admitted(peer)
       if ('rejection' in admission) { json(res, admission.rejection, { error: admission.rejection === 401 ? '未登录' : '拒绝访问' }); return }
       let path: string

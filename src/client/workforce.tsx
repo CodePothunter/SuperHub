@@ -54,7 +54,7 @@ async function workforce(command?: Command, scope?: string) {
 // Never show raw host diagnostics, transport errors or credentials.
 function failure(reason: unknown, command?: Command) {
   if (reason instanceof ApiError) {
-    if ([401,403].includes(reason.status)) return '当前连接无法管理节点，请重新登录 DSH。'
+    if ([401,403].includes(reason.status)) return '当前连接无法管理节点，请刷新页面重新登录。'
     if (reason.status === 409) return '设备或邀请状态已变化，请刷新后核对。'
   }
   if (command?.action === 'invite') return '生成失败，请核对中心的 HTTPS 地址并重试。'
@@ -96,6 +96,7 @@ function Invitation({status,busy,send}: Controls & {status:WorkforceStatus}) {
     <label className="v2-settings-field">节点可访问的中心 HTTPS 地址
       <input type="url" placeholder="https://hub.example.com" value={url} disabled={busy} onChange={e=>setUrl(e.target.value)} spellCheck={false}/>
     </label>
+    <small>通常就是你在外面打开 SuperHub 的网页地址，端口不是 443 时写成 https://域名:端口。地址和端口都编进邀请码，节点只需粘贴邀请码。</small>
     {expired ? <p role="status">邀请码已过期，请重新生成。</p> : (invitation || invite) && <>
       {invite ? <InviteCopy key={invitation?.id ?? invite} invite={invite} busy={busy}/> :
         <small>已有一份有效邀请。邀请码只在生成时显示，遗失后请重新生成。</small>}

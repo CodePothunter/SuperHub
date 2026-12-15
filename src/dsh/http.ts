@@ -87,9 +87,10 @@ export type Route = (call: ApiCall, res: ServerResponse) => Promise<boolean>
 
 /**
  * 手机访问端口拿不到的接口：选数据目录、执行计划审批、读完整配置和 /settings 下的子接口（密码、第二大脑、审批、连接器）。
- * 只放行 POST /settings，可改字段由 controlRoute 按 REMOTE_SETTINGS_FIELDS 再筛一遍（src/index.ts）。
+ * 只放行 POST /settings 和 /settings/workforce：前者可改字段由 controlRoute 按 REMOTE_SETTINGS_FIELDS 再筛一遍，
+ * 后者只允许中心侧的邀请与设备管理（src/index.ts）。
  */
-const PUBLIC_DENY = [/^\/setup(\/|$)/, /^\/settings\//, /^\/tickets\/T-\d+\/execution-plan$/]
+const PUBLIC_DENY = [/^\/setup(\/|$)/, /^\/settings\/(?!workforce$)/, /^\/tickets\/T-\d+\/execution-plan$/]
 const publicDenied = (method: string, path: string) => PUBLIC_DENY.some(r => r.test(path)) || path === '/settings' && method !== 'POST'
 
 /** 认证之后的统一入口：解析路径和请求体，依次交给路由。 */

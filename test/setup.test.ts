@@ -226,6 +226,17 @@ describe('接口挂载方式', () => {
     const { res, out } = fakeRes()
     await serveApi(fakeReq('GET', '/chief/api/state'), res, 'public', [echo])
     expect(JSON.parse(out.body)).toEqual({ path: '/state', via: 'public' })
+    // 工作节点管理只开放 /settings/workforce 本身；中心侧动作由 controlRoute 再筛
+    for (const method of ['GET', 'POST']) {
+      const workforce = fakeRes()
+      await serveApi(fakeReq(method, '/chief/api/settings/workforce', { 'x-chief-request': '1' }, '{}'), workforce.res, 'public', [echo])
+      expect(JSON.parse(workforce.out.body), method).toEqual({ path: '/settings/workforce', via: 'public' })
+    }
+    for (const path of ['/settings/workforce/x', '/settings/workforces', '/settings//workforce', '/settings/workforce%2Fx']) {
+      const denied = fakeRes()
+      await serveApi(fakeReq('POST', `/chief/api${path}`, { 'x-chief-request': '1' }, '{}'), denied.res, 'public', [echo])
+      expect(denied.out.status, path).toBe(403)
+    }
   })
 
   it('手机密码入口改设置只认白名单字段，带入口或目录字段整单拒绝', () => {
@@ -333,6 +344,35 @@ describe('手机访问', () => {
       expect((await call('GET', '/app.js', undefined, ok.cookie)).body).toBe('app.js')
       expect((await call('GET', '/etc/passwd', undefined, ok.cookie)).status).toBe(404)
       expect(calls).toEqual(['/chief/api/state'])
+    } finally { await server.close() }
+  })
+
+  it('工作节点的机器接口不经手机登录，也不受“未设密码”影响；其余请求照旧要登录', async () => {
+    const dir = tmp()
+    mkdirSync(join(dir, 'static'))
+    let hash: string | undefined
+    const machine: string[] = [], api: string[] = []
+    const server = await startMobileServer({
+      port: 0, host: '127.0.0.1', passwordHash: () => hash, stateDir: dir, staticDir: join(dir, 'static'), log: () => {},
+      api: async (req, res) => { api.push(req.url ?? ''); res.end('{}') },
+      machine: async (req, res, path) => {
+        if (req.method !== 'POST' || !path.startsWith('/chief/api/workforce/')) return false
+        machine.push(path); res.writeHead(426); res.end('{}'); return true
+      },
+    })
+    const call = (method: string, path: string) => new Promise<number>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: server.port, method, path }, res => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)) })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      expect(await call('POST', '/chief/api/workforce/poll')).toBe(426)
+      hash = hashPassword('a good password')
+      expect(await call('POST', '/chief/api/workforce/join?x=1')).toBe(426)
+      expect(await call('GET', '/chief/api/workforce/poll')).toBe(401)
+      expect(await call('POST', '/chief/api/state')).toBe(401)
+      expect(machine).toEqual(['/chief/api/workforce/poll', '/chief/api/workforce/join'])
+      expect(api).toEqual([])
     } finally { await server.close() }
   })
 })
