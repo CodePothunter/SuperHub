@@ -133,7 +133,7 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     events.push(body.event)
     return Response.json({ok: true})
   })
-  const nodeOptions = {pluginRoot:home, ...steerWaitMs !== undefined && {steerWaitMs}}
+  const nodeOptions = {pluginRoot:home, probe:async () => {}, ...steerWaitMs !== undefined && {steerWaitMs}}
   let node = new WorkforceNode(ctx, home, nodeOptions)
   cleanups.push(async () => { await node.dispose(); rmSync(home, {recursive: true, force: true}); expect(transport.headerIssues).toEqual([]) })
   return {warn: ctx.logger.warn as ReturnType<typeof vi.fn>, context, visible, contexts, definition: () => declaration, home, command, send, emit, events, prompts, keys, transport, cancel, checks, tool, modes, services,
@@ -144,6 +144,16 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
   }
 }
 
+it('keeps nothing when the center cannot be reached before joining', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workforce-probe-'))
+  const node = new WorkforceNode({logger:{warn() {}, info() {}, error() {}}} as never, home,
+    {pluginRoot:home, probe:async () => { throw Object.assign(new Error('中心的 HTTPS 证书不受信任'), {status:422}) }})
+  try {
+    await expect(node.join(invitation(), '设备')).rejects.toThrow('证书不受信任')
+    expect(node.status()).toBeUndefined()
+    expect(existsSync(join(home, 'workforce-node.json'))).toBe(false)
+  } finally { await node.dispose(); rmSync(home, {recursive: true, force: true}) }
+})
 it('shows only the center host and wakes the existing join attempt without regenerating the key', async () => {
   const f = fixture()
   f.transport.joinOffline = true

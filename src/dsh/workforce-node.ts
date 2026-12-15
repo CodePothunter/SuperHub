@@ -14,6 +14,7 @@ import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
 import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
+import { probeCenter } from './workforce-probe.ts'
 import { WORKFORCE_CREDENTIAL, WORKFORCE_EVENT_REJECTED, workforceHeaders, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
 import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { executable, type CodingTool } from './workspace-v2-coding.ts'
@@ -110,7 +111,7 @@ export class WorkforceNode {
   private readonly lingering = new Map<string, NodeJS.Timeout>()
 
   constructor(private readonly ctx: HostContext, private readonly home: string,
-    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig; steerWaitMs?: number}) {
+    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig; steerWaitMs?: number; probe?: (url: string) => Promise<void>}) {
     this.materials = new WorkforceNodeInputs(ctx)
     this.file = join(home, 'workforce-node.json')
     if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
@@ -213,8 +214,12 @@ export class WorkforceNode {
     if (this.state) throw Error('请先断开当前工作节点')
     name = name.trim()
     if (!name || name.length > 100) throw Error('请填写不超过 100 字的设备名')
+    const center = decode(invite)
+    // Prove the address, certificate and proxy reach the center before keeping anything. The probe spends no code.
+    await (this.options?.probe ?? probeCenter)(center.url)
+    if (this.state) throw Error('请先断开当前工作节点')
     // A lost response may already have consumed the code. Retry with the very same key.
-    this.state = {...decode(invite), name, key: randomBytes(32).toString('base64url'),
+    this.state = {...center, name, key: randomBytes(32).toString('base64url'),
       confirmed: false, active: [], stopped: [], received: [], outbox: []}
     this.save()
     this.start()

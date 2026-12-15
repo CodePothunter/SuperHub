@@ -2,7 +2,7 @@ import {renderToStaticMarkup} from 'react-dom/server'
 import {expect,it} from 'vitest'
 import {workforceFileHint} from '../src/client/workforce-files.ts'
 import {Setup} from '../src/client/setup.tsx'
-import {DeviceList, isWorkforceStatus, NodeSetup, PairedDevice, reconcileInvitation} from '../src/client/workforce.tsx'
+import {addressWarning, DeviceList, isWorkforceStatus, NodeSetup, PairedDevice, reconcileInvitation} from '../src/client/workforce.tsx'
 
 it('offers node enrollment without changing the existing brain setup',()=>{
   const setup = {suggested:'/data',git:true}
@@ -135,4 +135,11 @@ it('warns for distinct offline and legacy nodes even when the first recipient ca
   expect(hint).toContain('离线机 已离线')
   expect(hint).toContain('旧机 仅支持文字')
   expect(hint?.match(/工作电脑/g)).toHaveLength(1)
+})
+
+it('warns about an IP center address but not a domain',()=>{
+  expect(addressWarning('https://203.0.113.7')).toMatch(/IP 地址/)
+  expect(addressWarning('https://[2001:db8::1]:8443')).toMatch(/IP 地址/)
+  expect(addressWarning('https://hub.example.com:8443')).toBeUndefined()
+  expect(addressWarning('')).toBeUndefined()
 })
