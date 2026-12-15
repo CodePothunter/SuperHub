@@ -8,6 +8,7 @@ import { CONNECTOR_TIMEOUT_MS, ConnectorExecutionError, connectorAbortable, type
 import { assertConnectorPublicHost } from './connector-studio-http.ts'
 import { startConnectorMcpRelay } from './connector-studio-mcp-relay.ts'
 import type { HostContext, StudioMcpManager } from './ports.ts'
+import { DSH_VERSION } from './dsh-version.ts'
 
 interface ManagedEntry {
   connection: string
@@ -74,7 +75,7 @@ async function loadNativeManager(scope: NativeContext) {
   const installation = createRequire(anchor)
   const web = createRequire(installation.resolve('@deepseek-ai/dsh-web-app/package.json'))
   const manifest = web('@deepseek-ai/dsh-mcp-manager/package.json') as { version?: string }
-  if (manifest.version !== '0.2.2-rc.5') return
+  if (manifest.version !== DSH_VERSION) return
   const entry = web.resolve('@deepseek-ai/dsh-mcp-manager')
   const loaded = await import(pathToFileURL(entry).href) as { default?: unknown }
   if (typeof loaded.default !== 'function') return

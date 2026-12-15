@@ -74,7 +74,7 @@ async function evaluate() {
   const quickEffort = options['quick-effort']
   for (const value of [model, quickModel]) assert.ok(value && /^[\w.-]+\/[\w.-]+$/.test(value), '指定接口人和快速判断的 provider/model')
   const dsh = execFileSync('dsh', ['--version'], {encoding:'utf8'}).trim()
-  assert.equal(dsh, '0.2.2-rc.5')
+  assert.equal(dsh, '0.3.0-rc.2')
   assert.notEqual(process.env.CHIEF_ACCEPTANCE_OWNER_HOMES, '1', '原对话回放需要隔离的工具目录')
   const candidate = process.env.CHIEF_ACCEPTANCE_PACKAGE
   assert.ok(candidate, '请指定待安装的发布包')

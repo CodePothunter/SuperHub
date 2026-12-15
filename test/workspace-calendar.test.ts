@@ -38,7 +38,7 @@ function fixture(mock?:(tool:string,args:Record<string,unknown>)=>Promise<object
   }
   const meetings = [{id:'m',title:'早会',at:'2026-11-20T09:00',with:['同事'],createdAt:'2026-11-01'}]
   function mount() {
-    return workspaceCalendarRoutes({root,scope,timeZone:'Asia/Shanghai',roster:{meetings:() => meetings},workspaces:store,tools:{schemas:()=>schemas,execute}})
+    return workspaceCalendarRoutes({root,scope,timeZone:'Asia/Shanghai',roster:{meetings:() => meetings},workspaces:store,tools:{getAll:()=>schemas,execute}})
   }
   let route = mount()
   async function api<T = {error:string}>(path:string,body?:Record<string,unknown>,options:{scope?:string;owner?:boolean;marked?:boolean}={}) {
@@ -224,7 +224,7 @@ describe('archived workspaces in the calendar', () => {
     const root = mkdtempSync(join(tmpdir(),'chief-calendar-'));dirs.push(root)
     const archived = workspaceCalendarRoutes({root,scope:'calendar-scope',timeZone:'Asia/Shanghai',roster:{meetings:() => []},
       workspaces:{list:() => store.list().map(row => ({...row,archivedAt:'2026-11-24T08:00:00.000Z'})),view:id => store.view(id),activeSchedule:order => store.activeSchedule(order)},
-      tools:{schemas:()=>[],execute:async () => ({results:[]})}})
+      tools:{getAll:()=>[],execute:async () => ({results:[]})}})
     expect((await archived.week('2026-11-20')).entries).toEqual([])
     archived.dispose()
     expect(store.scheduledFollowups().map(order => order.id)).toEqual([d.id])

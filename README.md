@@ -48,7 +48,7 @@ SuperHub 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek
 
 ## 快速开始
 
-需要 **Node.js 24+** 和 **DSH Web 0.2.2-rc.5**，建议同时安装 Git。[DSH rc.5 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
+需要 **Node.js 24+** 和 **DSH Web 0.3.0-rc.2**，建议同时安装 Git。[DSH 0.3.0-rc.2 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)
 
 ### 1. 安装 SuperHub
 
@@ -65,7 +65,7 @@ GitHub Release 的安装包已包含桌面与手机端构建产物，可直接�
 <summary>安装 DSH Web</summary>
 
 ```sh
-npm install --global @deepseek-ai/dsh@0.2.2-rc.5
+npm install --global @deepseek-ai/dsh@0.3.0-rc.2
 dsh --version
 ```
 

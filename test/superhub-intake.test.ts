@@ -568,7 +568,7 @@ describe('SuperHub structured intake', () => {
     const f = fixture()
     type Tool = Parameters<Tools['register']>[0]
     const registered = new Map<string, Tool>()
-    const ctx = { tools: { register: (tool: Tool) => { registered.set(tool.name, tool); return () => {} } } } as unknown as HostContext
+    const ctx = { tools: { register: (tool: Tool) => { registered.set(tool.name, tool); return () => {} }, include: (source: { getAll(): readonly Tool[] }) => { for (const tool of source.getAll()) registered.set(tool.name, tool); return () => {} } } } as unknown as HostContext
     registerTools(ctx, { engine: f.engine, superhub: f.intake, isLiaison: (id: string) => id === 'hq',
       lookup: { info: () => ({ subagent: false }) }, ui: { custom: {} },
     } as unknown as Parameters<typeof registerTools>[1])

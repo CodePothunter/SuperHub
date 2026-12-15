@@ -16,7 +16,7 @@ import { BrainRepo } from '../src/dsh/brain.ts'
 import { Connectors } from '../src/dsh/connectors.ts'
 import { CustomStore } from '../src/dsh/custom-store.ts'
 import { jsonSafe, losslessViolations } from '../src/dsh/json-safe.ts'
-import type { Agent, HostContext, SessionEventLike, Tools } from '../src/dsh/ports.ts'
+import type { Agent, HostContext, SessionEventLike, ToolGate, Tools } from '../src/dsh/ports.ts'
 import { FileRemoteQueue } from '../src/dsh/remote.ts'
 import { roomExecution } from '../src/dsh/room-execution.ts'
 import { inTurnOwnerMessages, NativeRooms } from '../src/dsh/rooms.ts'
@@ -105,7 +105,7 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
     observeSession: async (id: string) => ({ events: [...agents.get(id)?.events ?? []], [Symbol.dispose]: () => {} }),
   }
   const registered = new Map<string, Definition>()
-  const admissions = new Map<string, NonNullable<Parameters<Tools['register']>[1]>>()
+  const admissions = new Map<string, ToolGate>()
   const ctx = {
     get: (name: string) => name === 'agentTeams' ? teams : name === 'sessionQuery' ? sessionQuery : name === 'llm' ? options.llm : undefined,
     workspaceRegistry: { create: async () => ({ id: 'workspace' }) },
@@ -119,11 +119,16 @@ function host(options: { documentText?:string; groups?: boolean; push?: boolean;
         return {}
       },
     },
-    tools: { register: (definition: Definition, options?: Parameters<Tools['register']>[1]) => {
-      registered.set(definition.name, definition)
-      if (options) admissions.set(definition.name, options)
-      return () => {}
-    } },
+    tools: {
+      register: (definition: Definition) => { registered.set(definition.name, definition); return () => {} },
+      // A gated tool arrives as an inclusion that DSH reads per viewing Agent (see agent-tools.ts).
+      include: (source: Parameters<Tools['include']>[0]) => {
+        const [definition] = source.getAll()
+        registered.set(definition!.name, definition as Definition)
+        admissions.set(definition!.name, { when: ({ agent }) => source.getAll(agent).length > 0 })
+        return () => {}
+      },
+    },
   } as unknown as HostContext
   const rooms = new NativeRooms(ctx, root, () => staff, () => true, {
     links: () => new Map(), thread: () => undefined, executionTicket: () => undefined,

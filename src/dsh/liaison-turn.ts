@@ -8,7 +8,7 @@ const optional = ['chief_connector', 'chief_connectors', 'chief_staff', 'chief_r
 export class LiaisonTurnTools {
   private lift?: () => void
   private selected?: string
-  constructor(private tools: Pick<Tools,'schemas'>) {}
+  constructor(private tools: Pick<Tools,'getAll'>) {}
 
   observe(id: string) {
     if (id !== this.selected) this.reset()
@@ -27,7 +27,7 @@ export class LiaisonTurnTools {
     if (!/^(?:你好(?:呀|啊)?|您好|早上好|晚上好|谢谢|辛苦了|你是谁|hi|hello|[\d .+*/()-]{3,50}(?:等于几|是多少)?)$/iu.test(question)) return
     try {
       // DSH resolves first-step tools before emitting user/message, and rejects the entire mask for one unknown name.
-      const deny = this.tools.schemas?.(agent).map(tool => tool.name).filter(name => optional.includes(name))
+      const deny = this.tools.getAll?.(agent).map(tool => tool.name).filter(name => optional.includes(name))
       if (deny?.length) {
         this.lift = agent.ctx?.tools?.restrict({deny})
         this.selected = requestId

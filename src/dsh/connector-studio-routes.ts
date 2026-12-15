@@ -4,6 +4,7 @@ import type { ConnectorNative } from './connector-studio-native.ts'
 import type { ConnectorStudioStore } from './connector-studio-store.ts'
 import { json, type Route } from './http.ts'
 import { workspaceError } from './superhub-goals.ts'
+import { DSH_VERSION } from './dsh-version.ts'
 
 function field(value:unknown, message:string) {
   if (typeof value !== 'string' || !value) return workspaceError(400,message)
@@ -63,7 +64,7 @@ export function connectorStudioRoutes(scope:string, store:ConnectorStudioStore,
       return false
     }
     if (!id || action === 'messages') {
-      if (!native.available) return workspaceError(503,'请使用启用了制作会话的 DSH 0.2.2-rc.5 Web。')
+      if (!native.available) return workspaceError(503,`请使用启用了制作会话的 DSH ${DSH_VERSION} Web。`)
       const text = field(body.text,'请填写你想连接的服务和用途。')
       if (!id && body.context !== undefined && body.context !== 'calendar') return workspaceError(400,'链接器入口无效。')
       let mcpCall: {tool:string;arguments:unknown} | undefined

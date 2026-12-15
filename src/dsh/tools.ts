@@ -22,7 +22,8 @@ import { inTurnOwnerMessages, type NativeRooms, type RequestRoomExecution } from
 import type { Connectors } from './connectors.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Worklines } from './worklines.ts'
-import type { Agent, HostContext, SessionEventLike, ToolExecution } from './ports.ts'
+import { registerTool } from './agent-tools.ts'
+import type { Agent, HostContext, SessionEventLike, ToolDefinition, ToolExecution, ToolGate } from './ports.ts'
 import { describeCustom, SECTION_IDS, TAB_IDS } from '../core/custom.ts'
 import { MEMORY_HANDOFF_REFUSAL, MEMORY_RECORD_REFUSAL, liaisonSourceId, memoryHandoff, memoryHandoffCovered, memoryRecordWrite, type MemoryReader, type MemoryRef, type MemorySourceRef } from '../core/personal-memory.ts'
 import { memorySourceWorkspace } from './personal-memory.ts'
@@ -413,7 +414,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     return deps.isLiaison(agent.id) ? nativeIntakeSource(agent.session?.snapshotEvents() ?? [])?.text : undefined
   }
   // 工具出口统一校验：DSH 只接受无损 JSON。省略 undefined 属性，其他非 JSON 值按路径报错（见 json-safe.ts）。
-  const register = (definition: Parameters<HostContext['tools']['register']>[0], options?: Parameters<HostContext['tools']['register']>[1]) => ctx.tools.register({ ...definition, execute: async (args, execution) => {
+  const register = (definition: ToolDefinition, options?: ToolGate) => registerTool(ctx.tools, { ...definition, execute: async (args, execution) => {
     const id = (execution as ToolExecution & { agent?: { id: string } }).agent?.id
     if (id && deps.readOnlyExecution?.(id) && !(['chief_lookup', 'chief_brief'].includes(definition.name) || (definition.name === 'chief_ticket' && args.action === 'view'))) throw new Error('交付讨论只读，写操作需主人显式转为跟进工单')
     const handoff = id && memoryHandoff(definition.name, args)

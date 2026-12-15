@@ -2,7 +2,7 @@
  * 作战台 HTTP 接口：/chief/api/*
  *
  * 同一套路由挂在两处（见 src/index.ts）：
- *   - DSH 网页服务下：先过 DSH 连接服务的 `requestRejection`（Host/Origin 围栏 + 已登录 Peer），与 DSH Web 同一套登录；
+ *   - DSH 网页服务下：路由声明 `auth: 'required'`，DSH 先做 Host/Origin 围栏和登录校验再交给这里，与 DSH Web 同一套登录；
  *   - 手机访问端口（src/dsh/mobile-server.ts）：先过它自己的密码会话。经这里的请求拿不到设置类接口（PUBLIC_DENY）。
  * 写操作另外要求自定义请求头 `x-chief-request: 1`——跨站页面无法在不触发预检的情况下携带它，我们也不响应预检。
  * 这里是主人的操作入口，所以可以修改判断性字段（关系温度、影响力、横向线健康度等）。

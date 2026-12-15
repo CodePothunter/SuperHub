@@ -14,7 +14,7 @@ import { connectorWorkflowCase, scheduledFact, scheduledOrder, scheduledDiscussi
 import { checkDiaryReconciliation, diaryBatches } from './connector-reconciliation-case.mjs'
 import { button, chooseSettingsSection } from './workspace-browser-fixture.mjs'
 
-assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),'0.2.2-rc.5')
+assert.equal(execFileSync('dsh',['--version'],{encoding:'utf8'}).trim(),'0.3.0-rc.2')
 const fixture = mkdtempSync(join(tmpdir(),'chief-studio-fixture-'))
 const tasks = 'tasks.superhub-demo.net', stations = 'stations.superhub-demo.net', managed = 'mcp.superhub-demo.net'
 const key = 'studio-fixture-' + randomUUID(), rotated = 'studio-rotated-' + randomUUID()

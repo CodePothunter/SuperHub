@@ -45,17 +45,17 @@ function fixture(promptDelay?: Promise<void>, createDelay?: Promise<void>, steer
     signal: new AbortController().signal}, async () => ({kind: 'allow'}))
   const contexts: Record<string, unknown>[] = []
   let declaration: Parameters<Tools['register']>[0]
-  let options: Parameters<Tools['register']>[1]
-  const register: Tools['register'] = (def, scope) => {
-    declaration = def
-    options = scope
-    return () => { options = undefined }
+  let source: Parameters<Tools['include']>[0] | undefined
+  const include: Tools['include'] = registry => {
+    declaration = registry.getAll()[0]!
+    source = registry
+    return () => { source = undefined }
   }
   const context = (args: Record<string,unknown>, session = id, signal = new AbortController().signal) =>
     declaration.execute(args, {agent:{id:session} as Agent,signal})
-  const visible = (session = id) => !!options?.when({agent:{id:session} as Agent})
+  const visible = (session = id) => (source?.getAll({id:session} as Agent).length ?? 0) > 0
   const ctx = {
-    tools:{register},
+    tools:{include},
     get: (name: string) => name === 'sandboxPolicy' ? {resolve: () => ({mode: 'workspace-write'})} : services.get(name),
     logger: {warn: vi.fn()},
     on: (name: string, handler: unknown) => {

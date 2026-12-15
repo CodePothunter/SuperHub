@@ -12,6 +12,7 @@ import type { ManagedConnectorMcp } from './connector-studio-managed-mcp.ts'
 import type { ConnectorSkillChoice, ConnectorSkillPin } from './connector-studio-skill.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import { workspaceScope } from './workspace-v2-store.ts'
+import { DSH_VERSION } from './dsh-version.ts'
 
 export { CONNECTOR_STUDIO_FOLDER } from './brain-private.ts'
 
@@ -108,7 +109,7 @@ const permissionChanged = '本次授权已撤销或版本已变更。'
 const pendingWrite = '请在服务端核对上一次操作是否已生效。'
 const credentialUnavailable = '链接器密钥服务暂不可用。'
 const authRequired = '请先确认本版本的服务、资源及操作权限。'
-const mcpUnsupported = '当前 DSH 未启用远程 MCP。请检查 DSH 0.2.2-rc.5 网页宿主。'
+const mcpUnsupported = `当前 DSH 未启用远程 MCP。请检查 DSH ${DSH_VERSION} 网页宿主。`
 const mcpUnavailable = '该工具在当前对话的 MCP 连接中不可用。请核对连接及已发现的工具。'
 const mcpMountProblem = '无法启动 DSH MCP 连接。请检查宿主后重新确认服务。'
 const mcpMetadataUnavailable = '密钥核验暂不可用，请稍后重新读取工具。'

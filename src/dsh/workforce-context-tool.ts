@@ -1,4 +1,5 @@
 import { jsonSafe } from './json-safe.ts'
+import { registerTool } from './agent-tools.ts'
 import type { Tools } from './ports.ts'
 import { readContextQuery, type WorkforceCommand, type WorkforceContextPage, type WorkforceContextQuery } from './workforce-protocol.ts'
 
@@ -22,7 +23,7 @@ function speech(page: WorkforceContextPage, query: WorkforceContextQuery): Workf
 
 export function registerContextTool(tools: Tools, current: (sessionId: string) => WorkforceCommand | undefined,
   read: (command: WorkforceCommand, query: WorkforceContextQuery, signal: AbortSignal) => Promise<WorkforceContextPage>) {
-  return tools.register({
+  return registerTool(tools, {
     name: CONTEXT_TOOL,
     description: '查询中心已授权的群聊历史文字。空参数取最近发言，可按关键词检索。继续向前翻页时保留关键词，并将 nextBefore 传给 before。',
     parameters: {type:'object', additionalProperties:false, properties:{

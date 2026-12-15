@@ -9,6 +9,7 @@ import {
   type ProfileImportTargets, type ProfileLocation, type ProfilePatch,
 } from './profile-import-targets.ts'
 import type { Agent, HostContext, ModelSelection, Tools } from './ports.ts'
+import { DSH_VERSION } from './dsh-version.ts'
 
 export class ProfileOrganizerError extends Error {}
 
@@ -164,7 +165,7 @@ export async function dshProfilePatch(ctx: HostContext): Promise<ProfilePatch> {
   const profile = createRequire(anchor)
   const web = createRequire(profile.resolve('@deepseek-ai/dsh-web-app/package.json'))
   const fs = createRequire(web.resolve('@deepseek-ai/dsh-tool-fs/package.json'))
-  if (fs('@deepseek-ai/dsh-fs-patch/package.json').version !== '0.2.2-rc.5') throw invalid()
+  if (fs('@deepseek-ai/dsh-fs-patch/package.json').version !== DSH_VERSION) throw invalid()
   const patch = await import(pathToFileURL(fs.resolve('@deepseek-ai/dsh-fs-patch')).href) as DshPatchApi
   return previewProfilePatch(patch)
 }

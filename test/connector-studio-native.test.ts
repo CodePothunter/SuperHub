@@ -53,6 +53,12 @@ function host(cwd: string, events: readonly SessionEventLike[], onAnswer: Studio
       register: (definition: Parameters<HostContext['tools']['register']>[0]) => {
         tools.set(definition.name, definition)
         return () => tools.delete(definition.name)
+      },
+      // Studio tools are gated to their authoring session, so they arrive as inclusions (see agent-tools.ts).
+      include: (source: Parameters<HostContext['tools']['include']>[0]) => {
+        const [definition] = source.getAll()
+        tools.set(definition!.name, definition!)
+        return () => tools.delete(definition!.name)
       } },
     on: () => () => {},
   } as unknown as HostContext

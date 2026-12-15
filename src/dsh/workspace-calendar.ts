@@ -12,7 +12,7 @@ import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
 import type { WorkspaceV2Store } from './workspace-v2-store.ts'
 import type { ConnectorStudioStore } from './connector-studio-store.ts'
 
-interface Options { root:string; scope:string; timeZone:string; roster:Pick<Roster,'meetings'>; workspaces:Pick<WorkspaceV2Store,'list'|'view'|'activeSchedule'>; tools:Pick<Tools,'schemas'|'execute'>; connectors?:Pick<ConnectorStudioStore,'publishedCalendars'|'readCalendar'|'disable'> }
+interface Options { root:string; scope:string; timeZone:string; roster:Pick<Roster,'meetings'>; workspaces:Pick<WorkspaceV2Store,'list'|'view'|'activeSchedule'>; tools:Pick<Tools,'getAll'|'execute'>; connectors?:Pick<ConnectorStudioStore,'publishedCalendars'|'readCalendar'|'disable'> }
 function name(value:unknown,label:string) {
   if (typeof value !== 'string' || !value.trim() || value.length > 160) return workspaceError(400,'请填写有效的' + label + '。')
   return value.trim()

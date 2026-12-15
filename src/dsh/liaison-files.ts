@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { isAbsolute, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Agent, HostContext, NativeFileTarget, NativeToolCall, PreToolDecision } from './ports.ts'
+import { DSH_VERSION } from './dsh-version.ts'
 
 const documents = new Set(['people', 'lines', 'ledger', 'meetings', 'notes', 'decisions', 'journal', 'projects'])
 const guides = new Set(['AGENTS.md', 'README.md', 'me.md', 'goals.md'])
@@ -46,7 +47,7 @@ async function patchPlugin(ctx: HostContext) {
   const anchor = ctx.get('profileContext')?.installAnchor
   if (!anchor || !isAbsolute(anchor)) throw Error('无法定位 DSH 安装目录')
   const web = createRequire(createRequire(anchor).resolve('@deepseek-ai/dsh-web-app/package.json'))
-  if (web('@deepseek-ai/dsh-tool-fs/package.json').version !== '0.2.2-rc.5') throw Error('需要 DSH 0.2.2-rc.5 的原生文件工具')
+  if (web('@deepseek-ai/dsh-tool-fs/package.json').version !== DSH_VERSION) throw Error(`需要 DSH ${DSH_VERSION} 的原生文件工具`)
   return import(pathToFileURL(web.resolve('@deepseek-ai/dsh-tool-fs')).href) as Promise<{apply: unknown}>
 }
 

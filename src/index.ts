@@ -31,6 +31,9 @@ import type { ChiefControl } from './dsh/tools.ts'
 import type { CodexApprovalConfig } from './dsh/codex-approvals.ts'
 
 export const name = 'dsh-chief'
+/** Machine endpoints that remote workforce nodes call with their own credential instead of a DSH login. */
+const WORKFORCE_ENDPOINT = /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/
+
 export const inject = ['agents', 'subagents', 'sessionController', 'workspaceRegistry', 'webServer', 'tools', 'agentPresets']
 
 export interface Config {
@@ -359,24 +362,25 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   const notReady: Route = async (_call, res) => { json(res, 409, { error: problem ?? '还没有选第二大脑的位置' }); return true }
   const routes = (): Route[] => [controlRoute, runtime ? runtime.routes : notReady]
 
+  // Only these machine endpoints use the node credential. Never expose owner routes here.
+  const workforceCall = (method: string | undefined, url: string) => method === 'POST' && WORKFORCE_ENDPOINT.test(url)
   const unregister = ctx.webServer.register({
     kind: 'prefix', path: API_PREFIX,
-    handler: async (req, res) => {
-      // Only these machine endpoints use the node credential. Never expose owner routes here.
-      if (req.method === 'POST' && /^\/chief\/api\/workforce\/(join|poll|event|check|context)$/.test(req.url ?? '')) {
+    // DSH admits every other request before the handler runs: 401 without a login, 403 outside the Host/Origin fence.
+    auth: request => workforceCall(request.method, request.url.pathname + request.url.search) ? 'anonymous' : 'required',
+    handler: async (req, res, peer) => {
+      if (workforceCall(req.method, req.url ?? '')) {
         if (!runtime) return json(res, 503, { error: '中心尚未就绪' })
         // Authenticates from headers (or an open invitation) before any body is read.
         await workforce.serve(req, res)
         return
       }
-      const connection = ctx.get('connection')
-      const rejection = connection ? connection.requestRejection(req) : 503
-      if (rejection) { json(res, rejection, { error: rejection === 401 ? '未登录' : '拒绝访问' }); return }
+      // An anonymously admitted request must never reach the owner routes.
+      if (!peer) { json(res, 401, { error: '未登录' }); return }
       let path: string
       try { path = decodeURIComponent(new URL(req.url ?? '/', 'http://local').pathname).replace(/\/+$/, '') }
       catch { json(res, 400, { error: '无效的请求路径' }); return }
-      const admission = connection?.admit?.(req)
-      const owner = !!admission && 'peer' in admission && admission.peer.principal.kind === 'owner' && admission.peer.interactions === 'answer'
+      const owner = peer.principal.kind === 'owner' && peer.interactions === 'answer'
       const staffWrite = req.method === 'POST' && /^\/chief\/api\/+staff(?:\/|$)/.test(path)
       if (!owner && (staffWrite || path === `${API_PREFIX}/settings/approvals` || /^\/chief\/api\/(?:tickets\/T-\d+\/execution-plan$|(?:superhub|v2)(?:\/|$))/.test(path))) {
         json(res, 403, { error: '此操作需要 DSH 主人权限' }); return
@@ -388,10 +392,8 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
   /** 不带 DSH 外壳的作战台（已登录 DSH 的浏览器打开 /chief/m/），和手机访问端口是同一个页面。 */
   const unregisterPage = ctx.webServer.register({
     kind: 'prefix', path: '/chief/m',
+    // Defaults to auth: 'required': DSH answers 401/403 before the handler for a browser that is not logged in.
     handler: async (req, res) => {
-      const connection = ctx.get('connection')
-      const rejection = connection ? connection.requestRejection(req) : 503
-      if (rejection) { res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8' }); res.end(rejection === 401 ? '请先在这个浏览器里登录 DSH' : '拒绝访问'); return }
       const path = new URL(req.url ?? '/', 'http://local').pathname
       if (path === '/chief/m') { res.writeHead(308, { location: '/chief/m/' }); res.end(); return }
       try {

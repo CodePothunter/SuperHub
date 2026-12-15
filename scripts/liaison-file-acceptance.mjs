@@ -15,7 +15,7 @@ const {values: {model, 'legacy-brain': legacy}} = parseArgs({options: {
   model: {type: 'string'}, 'legacy-brain': {type: 'boolean', default: false},
 }})
 if (model) assert.match(model, /^[\w.-]+\/[\w.-]+$/, '用 --model provider/model 指定真实模型')
-assert.equal(execFileSync('dsh', ['--version'], {encoding: 'utf8'}).trim(), '0.2.2-rc.5')
+assert.equal(execFileSync('dsh', ['--version'], {encoding: 'utf8'}).trim(), '0.3.0-rc.2')
 const primary = 'people/wei.md', duplicate = 'people/reed.md', colleague = 'people/yan.md'
 const draft = 'notes/展签/草稿.md', board = 'notes/展签/送印须知.md'
 const ownerLook = '阿荻和谢苇是同一个人。你先看看两张卡和小砚的汇报关系。等合并时保留谢苇原来的卡，两边的称呼、交接记录和编号都留下，小砚的关系也接过去。现在只告诉我你查到了什么，等我开口再动。'

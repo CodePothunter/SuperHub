@@ -67,10 +67,10 @@ function readProviderEvent(event:Record<string,unknown>, role:unknown, source:Ap
 
 /** This adapter accepts the documented Google Calendar MCP read contracts. Other MCP tools stay outside it. */
 export class CalendarMcp {
-  constructor(private tools: Pick<Tools,'schemas'|'execute'>) {}
+  constructor(private tools: Pick<Tools,'getAll'|'execute'>) {}
   servers() {
     if (!this.tools.execute) return []
-    const schemas = this.tools.schemas?.() ?? []
+    const schemas = this.tools.getAll?.() ?? []
     return schemas.flatMap(schema => {
       const server = /^mcp__([a-zA-Z0-9_-]{1,32})__list_calendars$/.exec(schema.name)?.[1]
       if (!server || !supports(schema.parameters, { pageSize:'integer', pageToken:'string' })) return []
