@@ -1,10 +1,10 @@
 import {ownerCheckTask} from '../core/workspace-experience.ts'
 import {assessments,type Assessment,type Observation} from '../core/workspace-experience-observation.ts'
 import { useState, type FormEvent } from 'react'
-import { isStaffMemberExecutor, workforceBlock, WORKFORCE_BLOCK_LABEL, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
-import { deviceLabel } from './workforce-devices.ts'
-import { WORKFORCE_FILE_NOTE } from './workforce-files.ts'
-import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
+import { workforceBlock, WORKFORCE_BLOCK_LABEL, type StaffMemberView, type StaffView } from '../core/workspace-staff.ts'
+import type { ModelValue } from './model-select.tsx'
+import { codingModelOf } from '../core/device-capabilities.ts'
+import { FOLLOW_DEVICE, placementExpected, placementPatch, RunPlacementForm, useRunPlacement, type PlacementMode } from './run-placement.tsx'
 import type { ExperienceEvidence, ExperienceMemory } from '../core/workspace-experience.ts'
 import { workspaceArchived, type V2Workspace, type V2WorkspaceView } from '../core/workspace-v2.ts'
 import { ARCHIVED_NOTE, Issue, readableTime, useArchived, V2Dialog, V2Icon } from './workspace-v2-elements.tsx'
@@ -39,9 +39,12 @@ const field = (data:FormData,key:string) => String(data.get(key) ?? '').trim()
 type Executor = NonNullable<StaffMemberView['executor']>
 const EXECUTORS: Record<Executor,string> = {dsh:'DSH', codex:'Codex', 'claude-code':'Claude Code', remote:'远程'}
 
-/** Why a node member cannot take a call, judged like the scheduler and the group badge (the view's executor is the effective one). */
+/** A global member on a node runs this workspace's own executor when it has one. */
+const placed = (member: StaffMemberView): StaffMemberView => member.placementRun ? {...member,executor:member.placementRun.executor} : member
+
+/** Why a node member cannot take a call, judged like the scheduler and the group badge. */
 function placementLabel(member: StaffMemberView) {
-  const block = workforceBlock(member)
+  const block = workforceBlock(placed(member))
   return block && WORKFORCE_BLOCK_LABEL[block]
 }
 
@@ -49,23 +52,45 @@ export function expectedRun(member: StaffMemberView, includeLocation = true) {
   return {executor:member.unknownExecutor ?? member.executor ?? 'dsh',model:member.model ?? '',reasoningEffort:member.reasoningEffort ?? '',...includeLocation && member.location && {location:member.location}}
 }
 
-export function runLabel(member: Pick<StaffMemberView,'unknownExecutor'|'executor'|'model'|'reasoningEffort'|'effectiveModel'|'effectiveReasoningEffort'>) {
+type RunFields = 'unknownExecutor'|'executor'|'model'|'reasoningEffort'|'effectiveModel'|'effectiveReasoningEffort'|'location'
+export function runLabel(member: Pick<StaffMemberView,RunFields>) {
   if (member.unknownExecutor !== undefined) return `执行：${member.unknownExecutor || '未知'}（暂不支持此执行器，执行设置只读）`
   const executor = member.executor ?? 'dsh'
-  if (executor !== 'dsh') return '执行：' + EXECUTORS[executor] + '（模型以它自己的配置为准）'
+  const chosen = (model: string, effort?: string) => model + (effort ? '（思考深度 ' + effort + '）' : '')
+  if (executor !== 'dsh') {
+    // A DSH provider/model kept across a switch is not the coding tool's model.
+    const model = executor === 'remote' ? undefined : codingModelOf(member.model)
+    return '执行：' + EXECUTORS[executor] + (model ? ' · ' + chosen(model,member.reasoningEffort) : '（模型以它自己的配置为准）')
+  }
+  // On a node an unset model follows the device, never the center's liaison.
+  if (member.location && !member.model) return '执行：DSH · ' + FOLLOW_DEVICE
   const model = member.effectiveModel ?? member.model
   const effort = member.effectiveModel ? member.effectiveReasoningEffort : member.reasoningEffort
-  return '执行：DSH · ' + (model ? model + (effort ? '（思考深度 ' + effort + '）' : '') : '沿用接口人的模型')
+  return '执行：DSH · ' + (model ? chosen(model,effort) : '沿用接口人的模型')
 }
 
-/** Compare against the opening snapshot, not a later roster poll. Never send hidden DSH fields. */
+/** This workspace's own settings for a global member on a node; without them the global executor runs with the device's own model. */
+export function placementRunLabel(member: StaffMemberView) {
+  const run = member.placementRun
+  return '本区' + runLabel({executor:run?.executor ?? member.executor,location:member.location,...run?.model && {model:run.model},
+    ...run?.reasoningEffort && {reasoningEffort:run.reasoningEffort}}).replace('（模型以它自己的配置为准）',' · ' + FOLLOW_DEVICE)
+}
+
+/** Compare against the opening snapshot, not a later roster poll. Never send hidden fields: a coding tool takes only its own model ids. */
 export function executionPatch(saved:StaffMemberView | undefined, executor:Executor, run:ModelValue, location:StaffMemberView['location'] | null = saved?.location) {
-  const changedModel = run.model !== (saved?.model ?? '')
+  const coding = executor === 'codex' || executor === 'claude-code'
+  const runnable = executor === 'dsh' || coding
+  // What the host reads for this executor when no model is sent.
+  const raw = saved?.model ?? ''
+  const before = executor === 'dsh' ? raw : coding ? codingModelOf(raw) ?? '' : ''
+  const beforeEffort = before ? saved?.reasoningEffort ?? '' : ''
+  const model = executor === 'dsh' ? run.model : coding ? codingModelOf(run.model) ?? '' : ''
+  const changedModel = runnable && model !== before
   return {
     ...((location?.deviceId !== saved?.location?.deviceId || location?.directory !== saved?.location?.directory) && {location:location ?? null}),
     ...(executor !== (saved?.executor ?? 'dsh') && {executor}),
-    ...(executor === 'dsh' && changedModel && {model:run.model}),
-    ...(executor === 'dsh' && run.model && (changedModel || run.effort !== (saved?.reasoningEffort ?? '')) && {reasoningEffort:run.effort}),
+    ...(changedModel && {model}),
+    ...(runnable && model && (changedModel || run.effort !== beforeEffort) && {reasoningEffort:run.effort}),
   }
 }
 
@@ -237,11 +262,12 @@ export function StaffBoard(props:Props) {
       <button className="v2-link" onClick={()=>choose()}><V2Icon name="back"/>返回名册</button>
       {member ? <>
         <header className="v2-section-head"><div className="v2-staff-identity"><ChatAvatar portrait={member.portrait ?? defaultStaffPortrait(member.id)}/><div><small>{member.homeWorkspaceId ? label(member.homeWorkspaceId)+'专属' : '全局幕僚'}</small><h2>{member.name}</h2></div></div>
-          {assign && canTakeOrder(member) && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
+          {assign && canTakeOrder(placed(member)) && !readOnly && <button className="v2-button primary" onClick={()=>assign(member)}>交给这位幕僚</button>}</header>
         <p className="v2-staff-brief">{member.brief}</p>
-        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {placementLabel(member) ?? (canTakeOrder(member) ? '在线，可接工单' : '在线，仅限群聊讨论')} · <code>{member.location.directory}</code></p>}
-        <p className="v2-quiet">{runLabel(member)}{member.modelSource && ' · 来源：'+member.modelSource}
+        {member.location && <p className="v2-quiet">{member.deviceName ?? '工作节点'} · {placementLabel(member) ?? (canTakeOrder(placed(member)) ? '在线，可接工单' : '在线，仅限群聊讨论')} · <code>{member.location.directory}</code></p>}
+        <p className="v2-quiet">{runLabel(member.homeWorkspaceId ? member : {...member,location:undefined})}{member.modelSource && ' · 来源：'+member.modelSource}
           {member.modelNote && <small>{member.modelNote}</small>}</p>
+        {member.location && !member.homeWorkspaceId && <p className="v2-quiet">{placementRunLabel(member)}</p>}
         {!readOnly && member.unknownExecutor === undefined && (!member.homeWorkspaceId || member.homeWorkspaceId === workspaceId) &&
           <button className="v2-link" onClick={()=>open('execution')}>{member.homeWorkspaceId ? '编辑执行设置' : '编辑全局执行设置'}</button>}
         {workspaceId && !readOnly && !member.homeWorkspaceId && (member.unknownExecutor !== undefined || member.executor === 'remote'
@@ -467,23 +493,22 @@ export function StaffForm(props:FormProps) {
   const resetScope = workspace ? workspace.workspace.name : '所有工作区和通用经验'
   const originalExpiryDay = memory?.expiresAt ? expiryDay(memory.expiresAt,view.timeZone) : ''
   const [editing] = useState(action === 'execution' || action === 'location' ? member : undefined)
-  const [executor,setExecutor] = useState<Executor>(editing?.executor ?? 'dsh')
-  const saved = {model:editing?.model ?? '',effort:editing?.reasoningEffort ?? ''}
-  const [run,setRun] = useState(saved)
-  const globalRun = action === 'create' ? !workspace : action === 'execution' && !editing?.homeWorkspaceId
+  const runAction = action === 'create' || action === 'execution' || action === 'location'
+  const mode: PlacementMode = action === 'location' ? 'placement' : action === 'create' ? (workspace ? 'home' : 'global') : editing?.homeWorkspaceId ? 'home' : 'global'
+  const globalRun = runAction && mode === 'global'
   const devices = view.devices ?? (view.device ? [view.device] : [])
-  const original = globalRun ? undefined : editing?.location
-  const [deviceId,setDeviceId] = useState(original?.deviceId ?? '')
-  const [directory,setDirectory] = useState(original?.directory ?? '')
-  const device = devices.find(item=>item.deviceId === deviceId)
-  const coding = executor === 'codex' || executor === 'claude-code'
-  const clearOnly = action === 'location' && (executor === 'remote' || editing?.unknownExecutor !== undefined)
-  const location = !clearOnly && deviceId ? {deviceId,directory:directory.trim()} : null
-  const incompatible = coding && device?.online && !device.coding
-  const invalidLocation = !!location && (!location.directory || !device || incompatible)
-  const settings = executionPatch(editing,executor,run,globalRun ? editing?.location : location)
+  const clearOnly = action === 'location' && (editing?.executor === 'remote' || editing?.unknownExecutor !== undefined)
+  // A DSH model kept while a coding tool runs: switching back to DSH restores it.
+  const dormant = editing && editing.executor !== 'dsh' && editing.model?.includes('/') ? {model:editing.model,effort:editing.reasoningEffort ?? ''} : undefined
+  const placement = useRunPlacement({mode,member:editing,devices,create:action === 'create',active:runAction && !clearOnly,dormant})
+  const {draft,run} = placement
+  const invalidLocation = runAction && !clearOnly && placement.invalid
+  const settings = !editing && action !== 'create' ? {}
+    : mode === 'placement' ? (clearOnly ? editing?.location ? {location:null} : {} : placementPatch(editing!,{...draft,...run}))
+    : executionPatch(editing,run.executor || 'dsh',run,globalRun ? editing?.location
+      : draft.deviceId ? {deviceId:draft.deviceId,directory:draft.directory.trim()} : null)
   const canSaveLocation = !!workspaceId && editing && editing.id === member?.id && !editing.homeWorkspaceId && !member.homeWorkspaceId
-    && settings.location !== undefined
+    && Object.keys(settings).length > 0
   const canSaveRun = editing && editing.unknownExecutor === undefined && editing.id === member?.id && editing.homeWorkspaceId === member.homeWorkspaceId
     && editing.native === member.native && (globalRun || editing.homeWorkspaceId === workspaceId) && Object.keys(settings).length > 0
   const submit = (event:FormEvent<HTMLFormElement>) => {
@@ -492,8 +517,8 @@ export function StaffForm(props:FormProps) {
     const identity = shared ? {audience:'shared'} : {staffId:member?.id}
     if (action === 'location') {
       if (!canSaveLocation) return
-      void save({action:'edit',staffId:editing.id,staffScope:'workspace',expectedRun:expectedRun(editing),location},
-        '已保存本区所在设备，下次调用时使用。')
+      void save({action:'edit',staffId:editing.id,staffScope:'workspace',expectedRun:placementExpected(editing),...settings},
+        'location' in settings && settings.location === null ? '本区已改回中心本机，按全局执行设置运行。' : '已保存本区所在设备和执行设置，下次调用时使用。')
     } else if (action === 'execution') {
       if (!canSaveRun) return
       void save({action:'edit',staffId:editing.id,expectedRun:expectedRun(editing,!globalRun),staffScope:globalRun ? 'global' : 'workspace',...settings},
@@ -532,46 +557,9 @@ export function StaffForm(props:FormProps) {
         <label>名称<input name="name" required maxLength={80} defaultValue={action === 'edit' ? member?.name : ''}/></label>
         <label>职责<textarea name="brief" required maxLength={3000} defaultValue={action === 'edit' ? member?.brief : ''}/></label>
       </>}
-      {(action === 'create' || action === 'execution') && <>
-        <p>{globalRun ? '全局设置，适用于这位幕僚参与的所有工作区。' : '专属设置，仅适用于本工作区。'}下次调用时使用。</p>
-        <label>由谁执行<select value={executor} disabled={busy} onChange={event=>{
-          const value = event.target.value
-          if (isStaffMemberExecutor(value) || (editing?.native && value === 'remote')) setExecutor(value)
-        }}>
-          {Object.entries(EXECUTORS).map(([id,name])=>(id !== 'remote' || editing?.native) && <option key={id} value={id}>{name}</option>)}</select></label>
-        {executor === 'dsh' ? <ModelPicker layout="form" label="基础模型（Base Model）" effortLabel="思考深度" follow={FOLLOW_LIAISON}
-          savedValue={saved} value={run} onChange={setRun} disabled={busy}/>
-          : <p className="v2-quiet">模型和思考深度以{executor === 'remote' ? '远程工作端' : EXECUTORS[executor]}的配置为准，不使用这里的 DSH 模型设置。</p>}
-      </>}
-      {action === 'location' && <p>仅修改「{workspace?.workspace.name}」中的执行位置。其他工作区和全局执行设置保持不变。</p>}
+      {runAction && !clearOnly && <RunPlacementForm state={placement} busy={busy} workspaceName={workspace?.workspace.name}/>}
+      {clearOnly && <p>仅修改「{workspace?.workspace.name}」中的执行位置。其他工作区和全局执行设置保持不变。</p>}
       {clearOnly && <p role="alert">当前执行器不支持工作节点。保存后将清除本区工作节点，保留全局执行器。</p>}
-      {!clearOnly && (action === 'location' || action === 'create' || action === 'execution') && !globalRun && executor !== 'remote' && (!!devices.length || deviceId) && <>
-        <label>所在设备<select value={deviceId} disabled={busy} onChange={event=>{
-          const next = event.target.value
-          setDeviceId(next)
-          setDirectory(next === original?.deviceId ? original.directory : '')
-        }}>
-          <option value="">中心本机</option>
-          {devices.map(item=><option key={item.deviceId} value={item.deviceId} disabled={coding && item.online && !item.coding}>
-            {deviceLabel(item,devices)}{!item.online ? ' · 离线' : coding && !item.coding ? ' · 需更新节点插件' : ''}
-          </option>)}
-          {deviceId && !device && <option value={deviceId} disabled>设备已移除</option>}
-        </select></label>
-        {deviceId && <>
-          <label>设备上的项目目录<input required value={directory} onChange={event=>setDirectory(event.target.value)}
-            disabled={busy} spellCheck={false} placeholder="填写这台设备上的完整路径"/></label>
-          {!device ? <p role="alert">设备已移除，请重新选择。</p>
-            : incompatible ? <p role="alert">请先更新节点插件，再用 {EXECUTORS[executor]} 执行。</p>
-            : <>
-              <p className="v2-quiet">幕僚使用这台设备的账号读写文件、执行命令。
-                {!device.online ? '设备上线后才能接活。' : device.orders ? '工单按本单命令档位执行，中心的项目信任仅适用于中心目录。' : '请更新工作节点后再接工单。'}</p>
-              {coding && <p className="v2-quiet">请在这台设备上安装并登录 {EXECUTORS[executor]}。此执行器无法主动查询群历史。</p>}
-              {device.online && <p className="v2-quiet">
-                {device.files ? WORKFORCE_FILE_NOTE : '当前节点不支持附件，更新节点插件后可收发文件。'}
-              </p>}
-            </>}
-        </>}
-      </>}
       {action === 'invite' && <label>选择幕僚<select required name="member" defaultValue=""><option value="" disabled>选择全局幕僚</option>
         {view.available.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>}
       {action === 'join' && <label>选择工作区<select name="workspace" required defaultValue=""><option value="" disabled>选择工作区</option>

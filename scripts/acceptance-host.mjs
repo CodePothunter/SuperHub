@@ -1,10 +1,10 @@
 /** Real DSH host for disposable acceptance runs. Authentication stays in process. */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isolateToolHomes } from './acceptance-homes.mjs'
 
@@ -33,6 +33,22 @@ export async function until(check, label, timeout = 25_000) {
     await delay(250)
   }
   throw Error(`等待超时 ${label}`)
+}
+
+/**
+ * A PATH for a disposable host on which the only coding tools are the fakes in `dir`: directories holding the owner's
+ * real Codex or Claude Code are left out, and `dsh` / `node` found there stay reachable through links in `dir`.
+ * A device's reported executors then depend only on what the script put in `dir`.
+ */
+export function toolPath(dir, hidden = ['codex', 'claude'], keep = ['dsh', 'node']) {
+  const runnable = (folder, name) => { try { accessSync(join(folder, name), constants.X_OK); return statSync(join(folder, name)).isFile() } catch { return false } }
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(folder => isAbsolute(folder) && folder !== dir)
+  const dropped = new Set(dirs.filter(folder => hidden.some(name => runnable(folder, name))))
+  for (const name of keep) {
+    const found = dirs.find(folder => runnable(folder, name))
+    if (found && dropped.has(found) && !existsSync(join(dir, name))) symlinkSync(join(found, name), join(dir, name))
+  }
+  return [dir, ...dirs.filter(folder => !dropped.has(folder))].join(delimiter)
 }
 
 /** Isolated real-model evaluations use only the active account, with credential refresh disabled. */

@@ -159,7 +159,11 @@ async function verifyStaff() {
     assert.equal(await selector.inputValue(),id === source ? 'dsh' : 'codex')
     assert.equal(await selector.locator('option[value=remote]').count(),0)
     await selector.selectOption(executor)
-    if (executor === 'codex') assert.equal(await dialog.getByLabel('思考深度',{exact:true}).count(),0)
+    // Codex at the center offers the center's own models; following the device's configuration leaves no effort to choose.
+    if (executor === 'codex') {
+      const depth = dialog.getByLabel('思考深度',{exact:true})
+      assert.ok(await depth.count() === 0 || await depth.isDisabled())
+    }
     await saveExecution(desktop,dialog)
     const card = (await api('/v2/staff')).members.find(row=>row.id===staffId)
     assert.equal(card.executor ?? 'dsh',executor)

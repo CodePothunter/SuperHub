@@ -175,9 +175,15 @@ it('edits execution separately from duties and reads back configured and inherit
   }
   for (const executor of ['claude-code','codex','remote'] as const) {
     const html = form('execution',{...native,executor,model:'hidden/model'})
-    expect(html).toContain('不使用这里的 DSH 模型设置')
+    // A DSH provider/model kept across the switch is never offered as the coding tool's model.
     expect(html).not.toContain('hidden/model')
-    expect(html).not.toContain('aria-label="思考深度"')
+    if (executor === 'remote') {
+      expect(html).toContain('不使用这里的 DSH 模型设置')
+      expect(html).not.toContain('aria-label="思考深度"')
+    } else {
+      expect(html).toContain('aria-label="模型"')
+      expect(html).toContain('<option value="" selected="">跟随该设备配置</option>')
+    }
   }
 })
 
@@ -307,7 +313,10 @@ it('binds a global member in only the selected workspace and checks each node fo
   expect(form('execution')).not.toContain('所在设备')
   const localForm = form('location')
   for (const text of ['保存本区所在设备','书房电脑 · 需更新节点插件','项目电脑',location.directory,'安装并登录 Claude Code','512 KiB']) expect(localForm).toContain(text)
-  expect(localForm).not.toContain('由谁执行')
+  // The placement on a node carries this workspace's own executor; an older node keeps what is saved.
+  expect(localForm.indexOf('所在设备')).toBeLessThan(localForm.indexOf('由谁执行'))
+  expect(localForm).toContain('请升级这台设备的 SuperHub 后再选')
+  expect(localForm).toMatch(/<select disabled="" required=""><option value="claude-code" selected="">Claude Code<\/option><\/select>/)
   expect(form('location',{...who,location:{...location,deviceId:first.deviceId}})).toContain('请先更新节点插件')
   expect(form('location',{...who,location:{...location,deviceId:'gone'}})).toContain('设备已移除，请重新选择')
   expect(canTakeOrder(who)).toBe(true)
