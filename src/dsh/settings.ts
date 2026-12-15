@@ -24,6 +24,8 @@ export interface MobileSettings {
 export interface Settings {
   /** 第二大脑的绝对路径；没有时插件停在"待初始化"。 */
   brain?: string
+  /** 改作工作节点前用的第二大脑：启用页默认填它，一步改回中心。 */
+  formerBrain?: string
   timeZone: string
   concurrency: number
   /** 推送地址（POST JSON {text}）；没有时提醒只出现在作战台。 */
@@ -78,6 +80,7 @@ function normalize(raw: unknown): Settings {
   const parts = Array.isArray(liaison?.parts) ? liaison.parts.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(-50) : []
   return {
     ...typeof r.brain === 'string' && r.brain ? { brain: r.brain } : {},
+    ...typeof r.formerBrain === 'string' && r.formerBrain ? { formerBrain: r.formerBrain } : {},
     timeZone: zone,
     concurrency: Number.isInteger(conc) && conc >= 1 && conc <= 6 ? conc : 2,
     ...validReminders(r.reminders) && {reminders:r.reminders},

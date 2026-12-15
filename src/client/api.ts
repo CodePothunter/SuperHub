@@ -47,7 +47,7 @@ export interface SettingsView {
   mobile: { enabled: boolean; port: number; host: string; hasPassword: boolean; running: boolean; problem?: string; addresses: string[] }
 }
 export type ReadyState = WarroomState & { custom: Custom; dev: boolean }
-export interface SetupState { setup: { suggested: string; git: boolean; problem?: string; node?: import('../dsh/workforce-protocol.ts').WorkforceStatus['node'] } }
+export interface SetupState { setup: { suggested: string; former?: true; git: boolean; problem?: string; node?: import('../dsh/workforce-protocol.ts').WorkforceStatus['node'] } }
 export type ChiefState = ReadyState | SetupState
 export type ChatMode = 'auto' | 'queue' | 'steer'
 export const isSetup = (s: ChiefState | undefined): s is SetupState => !!s && 'setup' in s

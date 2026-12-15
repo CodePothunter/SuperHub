@@ -3,7 +3,7 @@ import {defaultReminders,digestChoices,validReminders,type ReminderPolicy} from 
 import { api, ApiError, type SettingsView } from './api.ts'
 import { BACKGROUND_ROLE_INFO, BACKGROUND_ROLES, MODEL_TIER_LABEL, backgroundModelsOf, mergeBackgroundModels, type BackgroundModels, type BackgroundRole } from '../core/model-roles.ts'
 import { FOLLOW_LIAISON, ModelPicker, type ModelValue } from './model-select.tsx'
-import { WorkforceCenter } from './workforce.tsx'
+import { markNodeJoin, WorkforceCenter } from './workforce.tsx'
 import { SettingsDiagnostics } from './settings-diagnostics.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { ConnectorDrawer, ConnectorKeyPanel } from './workspace-connector-keys.tsx'
@@ -71,7 +71,7 @@ type Save = (change:SettingsChange, message:string, onSaved?:() => void) => Prom
 type Feedback = { message?:string; problem?:string }
 type SaveState = { busy:boolean; saving:boolean; feedback?:Feedback }
 type DraftState = SaveState & { edited:() => void; discard:() => void }
-type Drawer = 'sections' | 'password' | 'brain' | 'diagnostics' | 'keys'
+type Drawer = 'sections' | 'password' | 'brain' | 'node' | 'diagnostics' | 'keys'
 type OpenDrawer = (drawer:Drawer, opener:HTMLElement) => void
 
 function settingsAfterSave(page:SettingsPage, change:Exclude<SettingsChange,{name:'brain'}>, receipt:unknown): SettingsPage {
@@ -285,7 +285,9 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
           {admin ? <>
             <div className="v2-settings-well"><p>当前目录</p><code>{admin.settings.brain ?? '未找到当前目录'}</code></div>
             <div className="v2-actions"><button type="button" className="v2-button" aria-haspopup="dialog"
-              onClick={event => openDrawer('brain',event.currentTarget)}>切换第二大脑<V2Icon name="forward"/></button></div>
+              onClick={event => openDrawer('brain',event.currentTarget)}>切换第二大脑<V2Icon name="forward"/></button>
+              <button type="button" className="v2-button" aria-haspopup="dialog"
+                onClick={event => openDrawer('node',event.currentTarget)}>改作工作节点</button></div>
             {!admin.settings.git && <p className="v2-settings-hint">本机未安装 Git，资料修改历史暂时不可用。</p>}
           </> : !configure ? <p>切换第二大脑请在电脑上的 DSH 里操作。</p>
             : page && <p>当前连接无法切换第二大脑。</p>}
@@ -307,6 +309,9 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
     </ConnectorDrawer>}
     {shownDrawer?.name === 'brain' && admin && <ConnectorDrawer title="切换第二大脑" side="right" close={close} restore={restore}>
       <BrainForm brain={admin.settings.brain} save={save} state={saveState('brain')} close={close}/>
+    </ConnectorDrawer>}
+    {shownDrawer?.name === 'node' && admin && <ConnectorDrawer title="改作工作节点" side="right" close={close} restore={restore}>
+      <BecomeNodeForm brain={admin.settings.brain} reloadBrain={reloadBrain} close={close}/>
     </ConnectorDrawer>}
     {shownDrawer?.name === 'diagnostics' && tools && <ConnectorDrawer title="工具诊断" side="right" close={close} restore={restore}>
       <SettingsDiagnostics tools={tools} disclosure={false} className="v2-settings-diagnostics"/>
@@ -602,6 +607,37 @@ function BrainForm({ brain, save, state, close }: { brain?:string; save:Save; st
     <div className="v2-actions"><button type="submit" className="v2-button primary" disabled={state.busy || !dir || dir === brain}>确认切换目录</button>
       <button type="button" className="v2-button" onClick={close}>取消</button></div>
   </form>
+}
+
+/** 中心改作工作节点：服务端放下第二大脑设置（目录原样保留），页面回到启用页并直接打开加入表单。 */
+function BecomeNodeForm({ brain, reloadBrain, close }: { brain?:string; reloadBrain:() => Promise<void>; close:()=>void }) {
+  const {scope} = useContext(V2Client)
+  const [busy,setBusy] = useState(false)
+  const [problem,setProblem] = useState('')
+  async function confirm() {
+    setBusy(true); setProblem('')
+    try {
+      await api(scopedResource(scope,'/settings/workforce'),{action:'becomeNode'})
+      clearV2PrivateCache(scope)
+      markNodeJoin()
+      await reloadBrain()
+    } catch (error) {
+      setProblem(error instanceof ApiError && error.status === 409 ? error.message : '没有改成，请刷新后再试。')
+      setBusy(false)
+    }
+  }
+  return <div className="v2-settings-drawer-form">
+    <p>这台电脑将不再作为中心运行，改为接收另一台中心派来的任务。</p>
+    <ul>
+      <li>第二大脑目录{brain ? <> <code>{brain}</code> </> : ''}里的工作区、会话和资料原样保留，只是不再打开。</li>
+      <li>这台电脑上的接口人、幕僚团和手机访问会停止；加入后由另一台中心的群聊点名这里的幕僚。</li>
+      <li>以后想改回中心：在节点页断开连接，再在启用页选同一个目录。</li>
+    </ul>
+    <p>确认后会进入“作为工作节点加入”，准备好另一台中心生成的邀请码。</p>
+    {problem && <p role="alert">{problem}</p>}
+    <div className="v2-actions"><button type="button" className="v2-button primary" disabled={busy} onClick={() => void confirm()}>{busy ? '正在停止中心…' : '确认改作工作节点'}</button>
+      <button type="button" className="v2-button" disabled={busy} onClick={close}>取消</button></div>
+  </div>
 }
 
 function ConnectorSettings({ active, open, openDrawer }: { active:boolean; open?:()=>void; openDrawer:OpenDrawer }) {

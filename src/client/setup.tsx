@@ -1,11 +1,11 @@
 /** Choose local storage once before opening the business workspace. */
 import { useState } from 'react'
 import { api, type SetupState } from './api.ts'
-import { NodeSetup } from './workforce.tsx'
+import { NodeSetup, takeNodeJoin } from './workforce.tsx'
 import { CSS } from './style.ts'
 
 export function Setup({ state, refresh }: { state: SetupState; refresh: () => Promise<void> }) {
-  const [joining, setJoining] = useState(false)
+  const [joining, setJoining] = useState(takeNodeJoin)
   const [dir, setDir] = useState(state.setup.suggested)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
@@ -28,7 +28,7 @@ export function Setup({ state, refresh }: { state: SetupState; refresh: () => Pr
           <button className="go" disabled={busy || !dir.trim()}>{busy ? '正在准备' : '打开 SuperHub'}</button>
         </form>
         {error && <div className="wr-err">{error}</div>}
-        <div className="hint">可以选择新文件夹，也可以使用已有的第二大脑。{state.setup.git ? '' : '安装 Git 后可为资料保留版本历史。'}</div>
+        <div className="hint">{state.setup.former ? '已填入改作工作节点前使用的第二大脑，打开它即可改回中心，原有资料都在。' : '可以选择新文件夹，也可以使用已有的第二大脑。'}{state.setup.git ? '' : '安装 Git 后可为资料保留版本历史。'}</div>
         <button type="button" className="quiet" disabled={busy} onClick={()=>setJoining(true)}>作为工作节点加入</button>
         </>}
       </div>
