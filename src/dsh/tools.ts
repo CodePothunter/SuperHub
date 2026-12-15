@@ -77,6 +77,7 @@ import { hasPrivateConnectorResult, PRIVATE_CONNECTOR_RESULT, type LiaisonConnec
 import { CONNECTOR_OUTPUTS, type ConnectorScheduleBinding, type ConnectorScheduleGrant, type ScheduleContent } from '../core/schedules.ts'
 import { scheduleReceipt, scheduleRow, type ScheduleStore } from './schedules.ts'
 import { IMPORT_SOURCES } from '../core/onboarding.ts'
+import { registerTool, type ToolOptions } from './conditional-tools.ts'
 
 export interface AgentLookup {
   /** 会话的父会话 id 与来源；会话不在线时返回 undefined。 */
@@ -413,7 +414,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
     return deps.isLiaison(agent.id) ? nativeIntakeSource(agent.session?.snapshotEvents() ?? [])?.text : undefined
   }
   // 工具出口统一校验：DSH 只接受无损 JSON。省略 undefined 属性，其他非 JSON 值按路径报错（见 json-safe.ts）。
-  const register = (definition: Parameters<HostContext['tools']['register']>[0], options?: Parameters<HostContext['tools']['register']>[1]) => ctx.tools.register({ ...definition, execute: async (args, execution) => {
+  const register = (definition: Parameters<HostContext['tools']['register']>[0], options?: ToolOptions) => registerTool(ctx.tools, { ...definition, execute: async (args, execution) => {
     const id = (execution as ToolExecution & { agent?: { id: string } }).agent?.id
     if (id && deps.readOnlyExecution?.(id) && !(['chief_lookup', 'chief_brief'].includes(definition.name) || (definition.name === 'chief_ticket' && args.action === 'view'))) throw new Error('交付讨论只读，写操作需主人显式转为跟进工单')
     const handoff = id && memoryHandoff(definition.name, args)

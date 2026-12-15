@@ -6,6 +6,8 @@ import type { ConnectorSkillChoice, ConnectorSkills } from './connector-studio-s
 import { CONNECTOR_STUDIO_FOLDER, type ConnectorOwnerPrompt, type ConnectorStudioStore } from './connector-studio-store.ts'
 import type { Agent, HostContext, LlmToolRequest, SessionEventLike, StepInput, ToolExecution } from './ports.ts'
 import { workspaceError, workspaceFingerprint } from './superhub-goals.ts'
+import { DSH_HOST } from './host-version.ts'
+import { registerTool } from './conditional-tools.ts'
 
 const PRESET = 'superhub-connector'
 const SESSION_PREFIX = 'chief-connector-'
@@ -190,7 +192,7 @@ export class ConnectorNative {
 
   private tool(name: string, description: string, properties: object, required: string[],
     execute: (id: string, args: Record<string, unknown>, signal: AbortSignal, execution: ToolExecution) => Promise<unknown>) {
-    this.release.push(this.ctx.tools.register({name,description,
+    this.release.push(registerTool(this.ctx.tools, {name,description,
       parameters:{type:'object',additionalProperties:false,properties,required},
       output:{schema:{type:'object',additionalProperties:true},render:(_args, value) => [{type:'text',text:JSON.stringify(value)}]},
       execute: async (args, execution) => {
@@ -304,7 +306,7 @@ export class ConnectorNative {
   }
 
   submit(id: string) {
-    if (!this.available) workspaceError(503,'当前 DSH 未启用链接器制作，请使用 0.2.2-rc.5 的 Web 宿主。')
+    if (!this.available) workspaceError(503,`当前 DSH 未启用链接器制作，请使用 ${DSH_HOST} 的 Web 宿主。`)
     if (this.running.has(id)) { this.queued.add(id); return }
     this.faults.delete(id)
     const task = this.send(id).catch(() => { if (!this.lifetime.signal.aborted) this.faults.set(id,'DSH 暂时没有接下这条消息。请检查模型，再在这里继续。') })

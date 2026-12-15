@@ -13,6 +13,7 @@ import { PROFILE_IMPORT_FOLDER, profileDirectory, readProfileFile, writeProfileF
 import { isPrivateProfileText, ProfileImportTargets, profileText, type ProfileCandidate, type ProfilePatch, type ProfileWrite } from './profile-import-targets.ts'
 import { editProfile, ProfileOrganizerError, sourceFacts, type ProfileEditor } from './profile-reconciliation.ts'
 import { workspaceError, workspaceFingerprint, type SuperhubGoals } from './superhub-goals.ts'
+import { DSH_HOST } from './host-version.ts'
 
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/
 const MAX_ITEMS = 50
@@ -294,7 +295,7 @@ export function createProfileImportService({root, scope, goals, organize, edit, 
         const initial = rowOf(snapshot,id)
         const prior = initial.items.filter(item => pending(snapshot,item))
         if (edit) {
-          if (!preview) throw new ProfileOrganizerError('当前 DSH 无法预览资料变更，请检查 0.2.2-rc.5 宿主。')
+          if (!preview) throw new ProfileOrganizerError(`当前 DSH 无法预览资料变更，请检查 ${DSH_HOST} 宿主。`)
           const history = snapshot.records.filter(row => row.id !== id).flatMap(row => row.items
             .map(item => ({item,importId:row.id,source:row.source})))
           const result = await Promise.race([editProfile({source:original,...(connector?.ownerRequest && {scope:connector.ownerRequest})},

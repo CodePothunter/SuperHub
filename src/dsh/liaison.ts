@@ -136,10 +136,10 @@ export class LiaisonToolVisibility {
     this.refreshing = true
     try {
       let names: string[]
-      try { names = this.tools.schemas ? this.tools.schemas().map(tool => tool.name) : knownDeny(name => this.tools.get?.(name) !== undefined) }
+      try { names = this.tools.getAll ? this.tools.getAll().map(tool => tool.name) : knownDeny(name => this.tools.get?.(name) !== undefined) }
       catch { names = knownDeny(name => this.tools.get?.(name) !== undefined) }
       for (const held of this.held.values()) {
-        const inherited = this.tools.schemas?.(held.agent).map(tool => tool.name).filter(name => this.inherited || name.startsWith('mcp__')) ?? []
+        const inherited = this.tools.getAll?.(held.agent).map(tool => tool.name).filter(name => this.inherited || name.startsWith('mcp__')) ?? []
         for (const name of [...new Set([...names, ...inherited].filter(this.denied))].sort()) {
           if (held.masked.has(name) || held.failed.has(name)) continue
           try {
@@ -170,7 +170,7 @@ export class LiaisonToolVisibility {
       sessions: [...ids].filter(id => this.isScoped(id)).sort().map(sessionId => {
         const held = this.held.get(sessionId)
         let registeredDenied: string[] | null = null
-        try { if (held && this.tools.schemas) registeredDenied = [...new Set(this.tools.schemas(held.agent).map(tool => tool.name).filter(this.denied))].sort() } catch { /* 无法核验 */ }
+        try { if (held && this.tools.getAll) registeredDenied = [...new Set(this.tools.getAll(held.agent).map(tool => tool.name).filter(this.denied))].sort() } catch { /* 无法核验 */ }
         const observed = this.requests.get(sessionId)
         return { sessionId, maskedGlobal: [...(held?.masked.keys() ?? [])].sort(), maskFailed: [...(held?.failed ?? [])].sort(), registeredDenied,
           ...observed ? { requestDenied: [...observed.requestDenied], historyDenied: [...observed.historyDenied] } : {} }

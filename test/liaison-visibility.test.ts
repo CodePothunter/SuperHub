@@ -8,7 +8,7 @@ function fixture() {
   const masks = new Map<string, Set<string>>()
   const calls: string[] = []
   const tools = {
-    schemas: (scope?: unknown) => [...globals].filter(name => !scope || !masks.get((scope as Agent).id)?.has(name))
+    getAll: (scope?: unknown) => [...globals].filter(name => !scope || !masks.get((scope as Agent).id)?.has(name))
       .concat(scope ? [...(own.get((scope as Agent).id) ?? [])] : []).map(name => ({ name })),
     get: (name: string) => globals.has(name) ? {} : undefined,
   } as unknown as Tools
@@ -80,9 +80,9 @@ describe('接口人工具可见性诊断', () => {
   it('释放只撤销自己安装的遮蔽，随后不再观察请求或注册限制', () => {
     const f = fixture(), agent = f.agent('hq')
     f.policy.attach(agent)
-    expect(f.tools.schemas!(agent).some(tool => tool.name === 'job_list')).toBe(false)
+    expect(f.tools.getAll!(agent).some(tool => tool.name === 'job_list')).toBe(false)
     f.policy.dispose()
-    expect(f.tools.schemas!(agent).some(tool => tool.name === 'job_list')).toBe(true)
+    expect(f.tools.getAll!(agent).some(tool => tool.name === 'job_list')).toBe(true)
     f.policy.attach(agent)
     f.policy.observe({ sessionId: 'hq', tools: [{ name: 'bash' }] })
     expect(f.policy.status(true, 'available').sessions).toEqual([])

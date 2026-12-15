@@ -1,7 +1,7 @@
 /**
  * 本插件用到的 DSH 服务的最小结构类型。
  *
- * 只声明实际调用的那一小部分，签名参照 DSH 0.2.2-rc.5。这样插件不在编译期
+ * 只声明实际调用的那一小部分，签名参照 DSH 0.3.0-rc.2。这样插件不在编译期
  * 绑定几十个 @deepseek-ai 包；DSH 升级时，需要检查的接口全在这一个文件里。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -135,15 +135,17 @@ export interface WorkspaceRegistry {
 }
 
 /** dsh-host-webserver */
+/** dsh-host-webserver：路由默认要求已登录（auth 'required'），宿主先放行再把 Peer 交给处理函数。 */
+export type WebAuthPolicy = 'anonymous' | 'required' | 'deny'
+export interface WebPeer { readonly principal: { kind: string }; readonly interactions: string }
 export interface WebServer {
   readonly host: string
-  register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }): () => void
-}
-
-/** dsh-client-connection：Host/Origin 围栏 + 已登录 Peer 校验。返回 HTTP 状态码表示拒绝。 */
-export interface Connection {
-  requestRejection(request: IncomingMessage): number | undefined
-  admit?(request: IncomingMessage): { rejection: number } | { peer: { principal: { kind: string }; interactions: string } }
+  register(route: {
+    kind: 'exact' | 'prefix'
+    path: string
+    auth?: WebAuthPolicy | ((request: { method?: string; url: URL }) => WebAuthPolicy)
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: WebPeer) => void | Promise<void>
+  }): () => void
 }
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'unavailable' | 'cancelled'
@@ -173,7 +175,8 @@ export interface Tools {
   /** 某个视角（不传是全局，传 Agent 是它限制之后的视角）下能看到的工具定义。 */
   get?(name: string, scope?: unknown): object | undefined
   /** 注册表中这个作用域可见的声明；不是最终模型请求，历史投影还可能补回旧声明。 */
-  schemas?(scope?: unknown): readonly { readonly name: string; readonly parameters?: unknown }[]
+  /** DSH 0.3：查看者（Agent）可见的全部工具定义；不带 scope 时列出所有注册。取代 0.2 的 `schemas()`。 */
+  getAll?(scope?: unknown): readonly { readonly name: string; readonly parameters?: unknown }[]
   /** Host service invocation through the normal tool execution pipeline, outside an agent turn. */
   execute?(input: {signal: AbortSignal; calls: {type: 'tool-call'; id: string; name: string; arguments: string}[]}): Promise<{results: readonly {result: {isError: boolean; value?: unknown}}[]}>
   /** 执行前拦截：返回字符串表示拒绝这次调用（模型会看到这句话）。不管工具注册在哪个作用域都生效。 */
@@ -188,7 +191,12 @@ export interface Tools {
       presentationMeta?: (args: unknown, value: unknown) => Record<string, unknown>
     }
     execute: (args: Record<string, unknown>, execution: ToolExecution) => Promise<unknown>
-  }, options?: { when: (input: { readonly agent: Agent }) => boolean }): () => void
+  }): () => void
+  /**
+   * DSH 0.3：把另一个注册表并入调用者的作用域。每次查询都以查看者（Agent）为 scope 现读，
+   * 用来替代旧版 register 的按步 `when` 条件（见 conditional-tools.ts）。
+   */
+  include?(registry: { get(name: string, scope?: object): Parameters<Tools['register']>[0] | undefined; getAll(scope?: object): readonly Parameters<Tools['register']>[0][] }): () => void
 }
 
 /** 最后一个公开模型请求瀑布入口，只读取工具名，不接触对话内容。适配器的历史投影在它之后。 */
@@ -295,7 +303,6 @@ export interface HostContext {
     [Symbol.dispose](): void
   }> } | undefined
   get(name: 'agentTeams'): NativeTeams | undefined
-  get(name: 'connection'): Connection | undefined
   get(name: 'approval'): { config: { policy?: 'ask' | 'never' }; overrideOf(session: NonNullable<Agent['session']>): 'ask' | 'never' | undefined; setPolicy(agent: Agent, policy: 'ask' | 'never'): void } | undefined
   get(name: 'workingDirectory'): { get(session: NonNullable<Agent['session']>): string; set?(agent:Agent,path:string):Promise<string> } | undefined
   get(name: 'fs'): { resolve(path: string, options: {cwd: string; signal?: AbortSignal}): Promise<NativeFileTarget> } | undefined
