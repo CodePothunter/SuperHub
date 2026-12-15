@@ -2,17 +2,23 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { request } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { acceptanceHost, until } from './acceptance-host.mjs'
+import { acceptanceHost, toolPath, until } from './acceptance-host.mjs'
 
 const center = await acceptanceHost({probe:'workforce-probe.mjs', mobile:true})
 const cert = join(center.work,'cert.pem'), key = join(center.work,'key.pem')
 execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
   '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert], {stdio:'pipe'})
-const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{WORKFORCE_FIXTURE_NODE:'1',NODE_EXTRA_CA_CERTS:cert}})
+// The node's coding tools: a fake Codex whose `model/list` is fixed, and no Claude Code. Its capability report
+// therefore lists DSH and Codex with the fixture's models, whatever is installed on this machine.
+const tools = mkdtempSync(join(tmpdir(),'chief-workforce-tools-'))
+copyFileSync(new URL('./workforce-coding-fixture.mjs',import.meta.url),join(tools,'codex'))
+chmodSync(join(tools,'codex'),0o700)
+const node = await acceptanceHost({probe:'workforce-probe.mjs', extraEnv:{WORKFORCE_FIXTURE_NODE:'1',NODE_EXTRA_CA_CERTS:cert,PATH:toolPath(tools)}})
 let offline = false
 let rejectEvents = false
 const contextResponses = []
@@ -102,6 +108,62 @@ try {
   assert.deepEqual(bound.assignments,[{workspace:'远程联调',member:'后端工程师'}])
   assert.equal(bound.device.name,'办公室电脑')
   assert.ok(!JSON.stringify(bound).includes(directory))
+  // Run settings follow the device: the node's own report decides what can be chosen there, and a global member's
+  // settings for a node placement belong to that workspace alone.
+  const runOptions = id => center.api('/v2/run-options?'+new URLSearchParams({scope,...id && {device:id}}),undefined)
+  const report = await until(async () => {
+    const options = await runOptions(deviceId)
+    return options.executors.some(row => row.id === 'codex') && options
+  },'节点上报执行器和模型',45_000)
+  assert.equal(report.deviceId,deviceId)
+  assert.equal(report.online,true)
+  assert.ok(report.reportedAt > 0)
+  assert.equal(report.executors.some(row => row.id === 'claude-code'),false)
+  assert.ok(report.executors.some(row => row.id === 'dsh'))
+  const fixtureModels = report.executors.find(row => row.id === 'codex').models
+  assert.deepEqual(fixtureModels.map(row => row.id),['fixture-codex-max','fixture-codex-mini'])
+  assert.deepEqual((await manage()).device.capabilities.executors.map(row => row.id),report.executors.map(row => row.id))
+  await assert.rejects(center.api('/v2/run-options?'+new URLSearchParams({scope,device:'no-such-device'})),{status:404})
+  await api('/v2/staff',{action:'create',name:'设备核对员',brief:'按所在设备核对执行设置'})
+  const checker = (await api('/v2/staff')).members.find(row => row.name === '设备核对员')
+  const placedIn = (await api('/v2/workspaces',{name:'节点设置区',goal:'本区把幕僚放在节点上'})).workspace
+  const keptIn = (await api('/v2/workspaces',{name:'中心设置区',goal:'本区让幕僚留在中心'})).workspace
+  const placedStaff = '/v2/workspaces/'+placedIn.id+'/staff', keptStaff = '/v2/workspaces/'+keptIn.id+'/staff'
+  for (const staff of [placedStaff,keptStaff]) await api(staff,{action:'join',staffId:checker.id,duty:'核对设备'})
+  const placement = {deviceId,directory:join(node.work,'placement')}
+  mkdirSync(placement.directory)
+  const globalRun = {executor:checker.executor ?? 'dsh',model:checker.model ?? '',reasoningEffort:checker.reasoningEffort ?? ''}
+  const place = body => api(placedStaff,{action:'edit',staffScope:'workspace',staffId:checker.id,...body})
+  const memberIn = async staff => (await api(staff)).members.find(row => row.id === checker.id)
+  for (const refused of [{executor:'codex',model:'gpt-not-on-this-node'},{executor:'claude-code'},
+    {executor:'codex',model:'fixture-codex-mini',reasoningEffort:'xhigh'},{executor:'codex',reasoningEffort:'low'}])
+    await assert.rejects(place({expectedRun:globalRun,location:placement,...refused}),{status:400})
+  assert.equal((await memberIn(placedStaff)).location,undefined)
+  await place({expectedRun:globalRun,location:placement,executor:'codex',model:'fixture-codex-max',reasoningEffort:'xhigh'})
+  const onNode = await memberIn(placedStaff)
+  assert.deepEqual(onNode.location,placement)
+  assert.deepEqual(onNode.placementRun,{executor:'codex',model:'fixture-codex-max',reasoningEffort:'xhigh'})
+  const atCenter = await memberIn(keptStaff)
+  assert.equal(atCenter.location,undefined)
+  assert.equal(atCenter.placementRun,undefined)
+  assert.equal(atCenter.executor ?? 'dsh',globalRun.executor)
+  const card = (await api('/v2/staff')).members.find(row => row.id === checker.id)
+  assert.deepEqual([card.executor ?? 'dsh',card.model ?? '',card.reasoningEffort ?? ''],Object.values(globalRun))
+  assert.ok(!JSON.stringify(await api('/v2/staff')).includes('fixture-codex-max'))
+  assert.ok(!JSON.stringify(await api(keptStaff)).includes(placement.directory))
+  // The opening snapshot guards the edit; then only this workspace's own settings change.
+  const ownRun = {executor:'codex',model:'fixture-codex-max',reasoningEffort:'xhigh',location:placement}
+  await assert.rejects(place({expectedRun:globalRun,model:'fixture-codex-mini'}),{status:409})
+  await place({expectedRun:ownRun,model:'fixture-codex-mini',reasoningEffort:''})
+  assert.deepEqual((await memberIn(placedStaff)).placementRun,{executor:'codex',model:'fixture-codex-mini'})
+  // Back at the center the workspace's own settings are gone and the global settings apply again.
+  await assert.rejects(place({expectedRun:{...ownRun,model:'fixture-codex-mini',reasoningEffort:''},location:null,executor:'dsh'}),{status:400})
+  await place({expectedRun:{...ownRun,model:'fixture-codex-mini',reasoningEffort:''},location:null})
+  const back = await memberIn(placedStaff)
+  assert.equal(back.location,undefined)
+  assert.equal(back.placementRun,undefined)
+  await assert.rejects(place({expectedRun:globalRun,model:'fixture-codex-max'}),{status:409})
+  console.log('PASS 节点上报执行能力；按设备拒绝没有的执行器、模型与深度；全局幕僚在两区各按本区位置保存执行设置，回到中心本机后恢复全局')
   const {session} = await api(root+'/sessions',{title:'跨机群聊'})
   const group = root+'/sessions/'+session.id
   const send = text => api(group+'/messages',{text})
@@ -132,6 +194,11 @@ try {
     '断网时原回合进入待核对状态', 5000)
   const restored = await manage()
   assert.equal(restored.device.online,false)
+  // Offline, the last report is still there to edit against, with its time. It survived the center's restart.
+  const remembered = await center.api('/v2/run-options?'+new URLSearchParams({scope,device:deviceId}))
+  assert.equal(remembered.online,false)
+  assert.ok(remembered.reportedAt >= report.reportedAt)
+  assert.deepEqual(remembered.executors.find(row => row.id === 'codex').models.map(row => row.id),['fixture-codex-max','fixture-codex-mini'])
   assert.equal(restored.device.name,'办公室电脑')
   assert.equal(restored.details.pairedAt,paired.details.pairedAt)
   assert.ok(restored.details.lastSeenAt >= paired.details.lastSeenAt)
@@ -339,4 +406,5 @@ try {
 } finally {
   for (const proxy of [server, phoneProxy]) { proxy.closeAllConnections(); proxy.close() }
   await Promise.all([node.dispose(), center.dispose()])
+  rmSync(tools, {recursive:true, force:true})
 }

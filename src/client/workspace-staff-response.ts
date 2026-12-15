@@ -82,6 +82,8 @@ export function isStaffView(v:unknown,resource:string): v is StaffView {
       && (x.executor === undefined ? optional(x.unknownExecutor) : x.unknownExecutor === undefined
         && (isStaffMemberExecutor(x.executor) || (x.native === true && x.executor === 'remote')))
       && [x.model,x.reasoningEffort,x.effectiveModel,x.effectiveReasoningEffort,x.modelSource,x.modelNote].every(optional)
+      && (x.placementRun === undefined || row(x.placementRun) && isStaffMemberExecutor(x.placementRun.executor)
+        && optional(x.placementRun.model) && optional(x.placementRun.reasoningEffort))
       && (x.portrait === undefined || isSpeakerPortrait(x.portrait)) && (x.defaultPortrait === undefined || isSpeakerPortrait(x.defaultPortrait))
       && items(x.memberships,m=>fields(m,'workspaceId','duty')))
     && items(v.available,x=>fields(x,'id','name'))

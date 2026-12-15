@@ -6,15 +6,30 @@ import {appendFileSync, readFileSync, writeFileSync} from 'node:fs'
 import {basename, dirname, join} from 'node:path'
 import {createInterface} from 'node:readline'
 
+/**
+ * What `codex app-server` answers to `model/list` on this fake device (hidden models are never offered). The
+ * workforce acceptance scripts expect exactly these ids in the device's run options.
+ */
+const FIXTURE_CODEX_MODELS = [
+  {id:'fixture-codex-max',displayName:'Fixture Max',hidden:false,defaultReasoningEffort:'medium',
+    supportedReasoningEfforts:['low','medium','xhigh'].map(reasoningEffort=>({reasoningEffort,description:reasoningEffort}))},
+  {id:'fixture-codex-mini',displayName:'Fixture Mini',hidden:false,defaultReasoningEffort:'low',
+    supportedReasoningEfforts:[{reasoningEffort:'low',description:'low'}]},
+  {id:'fixture-codex-internal',displayName:'Internal',hidden:true,supportedReasoningEfforts:[]},
+]
 const binary = process.argv[1]
 const codex = basename(binary) === 'codex'
 const tool = codex ? 'codex' : 'claude-code'
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\n')
 const lines = createInterface({input:process.stdin, crlfDelay:Infinity})
 
+const option = name => { const at = process.argv.indexOf(name); return at > 0 ? process.argv[at+1] : undefined }
+/** The model and effort this turn was actually started with (absent: the tool's own configuration). */
+let launched = codex ? {} : {model:option('--model'),effort:option('--effort')}
+
 function answer(prompt, session) {
   const mode = prompt.includes('WF-ORDER') ? 'order' : 'chat'
-  appendFileSync(join(dirname(binary),'calls'), JSON.stringify({tool,mode,cwd:process.cwd()})+'\n')
+  appendFileSync(join(dirname(binary),'calls'), JSON.stringify({tool,mode,cwd:process.cwd(),...launched})+'\n')
   const nonce = readFileSync('project-id','utf8')
   if (mode === 'chat') {
     assert.ok(prompt.includes('WF-CHAT'))
@@ -41,11 +56,14 @@ if (codex) {
   for await (const line of lines) {
     const {method,id,params} = JSON.parse(line)
     if (method === 'initialize') emit({id,result:{userAgent:'fixture'}})
+    else if (method === 'model/list') emit({id,result:{data:FIXTURE_CODEX_MODELS,nextCursor:null}})
     else if (method === 'thread/start' || method === 'thread/resume') {
       threadId = params.threadId ?? 'fixture-thread-'+process.pid
+      launched = {model:params.model}
       emit({id,result:{thread:{id:threadId},model:'fixture-model'}})
       if (params.config?.bypass_hook_trust) emit({method:'warning',params:{threadId,message:'`--dangerously-bypass-hook-trust` is enabled for this thread.'}})
     } else if (method === 'turn/start') {
+      launched = {...launched,effort:params.effort}
       const turnId = 'fixture-turn-'+process.pid
       const turn = {id:turnId,status:'inProgress',items:[],error:null}
       emit({id,result:{turn}})

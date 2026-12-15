@@ -1,10 +1,13 @@
 import type { WorkforceDevice } from '../core/workspace-staff.ts'
+import { readCapabilities } from '../core/device-capabilities.ts'
 
 export function isWorkforceDevice(value:unknown): value is WorkforceDevice {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const {deviceId,name,online,orders,files,coding} = value as Record<string,unknown>
+  const {deviceId,name,online,orders,files,coding,capabilities} = value as Record<string,unknown>
   return typeof deviceId === 'string' && !!deviceId && typeof name === 'string' && !!name && typeof online === 'boolean'
     && [orders,files,coding].every(flag=>flag === undefined || typeof flag === 'boolean')
+    // The device's latest report of executors and models, checked like the center checks a node's report.
+    && (capabilities === undefined || !!readCapabilities(capabilities))
 }
 
 export function isDeviceList(value:unknown): value is WorkforceDevice[] {
