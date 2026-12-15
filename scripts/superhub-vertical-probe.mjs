@@ -119,8 +119,8 @@ async function* stream(block) {
 
 export function apply(ctx) {
   ctx.on('llm/stream', (request, next) => process.env.CHIEF_SUPERHUB_REAL_MODEL === '1' ? next() : stream(fixture(request.messages, request.sessionId)))
-  ctx.webServer.register({ kind: 'exact', path: PROBE, async handler(req, res) {
-    const reject = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: PROBE, async handler(req, res, peer) {
+    const reject = peer ? undefined : 401
     if (reject || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') { res.writeHead(reject || 403); res.end(); return }
     try {
       let raw = ''

@@ -129,8 +129,8 @@ export function apply(ctx) {
     return process.env.CHIEF_SUPERHUB_REAL_MODEL === '1' ? next() : modelResponse(fixtureTool(request.messages))
   })
 
-  ctx.webServer.register({ kind: 'exact', path: probePath, async handler(req, res) {
-    const reject = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: probePath, async handler(req, res, peer) {
+    const reject = peer ? undefined : 401
     if (reject || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') {
       res.writeHead(reject || 403)
       res.end()

@@ -55,8 +55,8 @@ export function apply(ctx) {
       row.answeredAt = new Date().toISOString()
     })()
   })
-  ctx.webServer.register({ kind: 'exact', path: '/chief-order-dialogue-probe', async handler(req, res) {
-    const reject = ctx.connection.requestRejection(req)
+  ctx.webServer.register({ kind: 'exact', path: '/chief-order-dialogue-probe', async handler(req, res, peer) {
+    const reject = peer ? undefined : 401
     if (reject || req.method !== 'POST' || req.headers['x-chief-request'] !== '1') { res.writeHead(reject || 403); res.end(); return }
     const json = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
     try {
