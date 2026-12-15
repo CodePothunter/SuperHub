@@ -89,7 +89,7 @@ function WorkspaceHome({ native, reconnect, connectionState }: EntryProps) {
     return () => { generation.current++; clearInterval(interval); document.removeEventListener('visibilitychange', whenVisible) }
   }, [refresh, connectionState])
   const retry = () => { reconnect?.(); void refresh() }
-  if (entry && 'setup' in entry) return <Setup state={entry} refresh={refresh} />
+  if (entry && 'setup' in entry) return <Setup state={entry} refresh={refresh} native={native} />
   if (entry && 'needsDesktopSetup' in entry) return <main className="chief-connection-state"><h1>先在电脑上启用 SuperHub</h1>
     <p>用 DSH 打开 SuperHub，选好存放工作资料的文件夹，再回到手机。</p><button onClick={retry}>重新连接</button></main>
   if (!entry) return <main className="chief-connection-state" role="status"><h1>{error ? '工作区连接中断' : '正在打开 SuperHub'}</h1>

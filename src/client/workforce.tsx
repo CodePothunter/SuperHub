@@ -293,6 +293,7 @@ export function NodeSetup({node,refresh,back}: {node?: WorkforceStatus['node']; 
         {node.lastSeenAt !== undefined && <><dt>最近联系</dt><dd>{dateText(node.lastSeenAt)}</dd></>}
         {node.pendingEvents !== undefined && <><dt>待回传</dt><dd>{node.pendingEvents} 条回执</dd></>}
       </dl>
+      <p>节点在后台接收任务，回到 DSH 照常使用不受影响，左侧栏的 SuperHub 随时可以回来查看。</p>
       {!node.confirmed && node.connected && <p>请在中心的“管理工作节点”中核对本机名称并确认接入。</p>}
       {!node.connected && <p>请检查网络和中心服务。连接恢复后会自动核对进度，请勿重复派工。</p>}
       {node.issue && <p>{node.issue}。</p>}

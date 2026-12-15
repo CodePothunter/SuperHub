@@ -18,6 +18,10 @@ it('offers node enrollment without changing the existing brain setup',()=>{
   expect(joined).toContain('断开并退出节点')
   expect(joined).toContain('中心连接中断')
   expect(joined).not.toContain('第二大脑的文件夹')
+  expect(joined).not.toContain('返回 DSH')
+  // DSH Web 的根界面被启用页或节点页占着时，必须能回到 DSH
+  for (const state of [{setup},{setup:{...setup,node}}])
+    expect(renderToStaticMarkup(<Setup state={state} refresh={refresh} native={()=>{}}/>)).toContain('返回 DSH')
 })
 it('rejects malformed device, pending and local node projections',()=>{
   expect(isWorkforceStatus({pending:{name:'X'}})).toBe(false)
