@@ -4,7 +4,8 @@
  * 只开放作战台，不开放 DSH 本身：
  *   GET  /login /logout            登录页、退出
  *   GET  / /app.js /page.css ...   手机版作战台的静态文件（登录后）
- *   *    /chief/api/*              作战台接口（登录后），直接调用同一套路由，标记为 public——拿不到设置类接口
+ *   *    /chief/api/*              作战台接口（登录后），直接调用同一套路由，标记为 public——设置类接口只开放白名单
+ *   POST /chief/api/workforce/*    工作节点的机器接口（不看登录），由节点服务自己凭设备凭据或一次性邀请码鉴权
  * 其余路径一律 404。DSH 主界面、终端、插件管理不经过这里。
  *
  * 登录：
@@ -38,6 +39,8 @@ export interface MobileServerOptions {
   staticDir: string
   /** 已登录的 /chief/api/* 请求交给它。 */
   api: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+  /** 不经手机登录的机器接口（工作节点）。认领并答复了返回 true；它必须自己鉴权。 */
+  machine?: (req: IncomingMessage, res: ServerResponse, path: string) => Promise<boolean>
   log: (message: string) => void
 }
 
@@ -209,6 +212,8 @@ export async function startMobileServer(opts: MobileServerOptions): Promise<Mobi
     try { url = new URL(req.url ?? '/', 'http://mobile') } catch { return send(res, 400, '请求格式错误') }
     const path = url.pathname
     try {
+      // 节点不持有手机密码：机器接口在登录与“未设密码”检查之前分流，凭据不对由节点服务在读请求体前拒绝。
+      if (opts.machine && await opts.machine(req, res, path)) return
       if (path === '/login.css') return send(res, 200, LOGIN_CSS, TYPES['.css'], { 'cache-control': 'public, max-age=3600' })
       if (path === '/icon.svg' || path === '/manifest.webmanifest') return send(res, 200, readFileSync(file(path.slice(1))), TYPES[path.slice(path.lastIndexOf('.'))], { 'cache-control': 'public, max-age=86400' })
       const hash = opts.passwordHash()

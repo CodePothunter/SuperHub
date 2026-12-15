@@ -253,7 +253,7 @@ export function WorkspaceSettings({ configure, reloadBrain, openStaff, openConne
           {page && <TeamForm key={draftRevision.team}
             settings={page} save={save} state={draftState('team')}/>}
           <StaffCard staff={admin?.staff} open={openStaff}/>
-          {admin && section === 'team' && <WorkforceCard/>}
+          {page && section === 'team' && <WorkforceCard/>}
         </div>
       </div>
       <div hidden={section !== 'memory'}>

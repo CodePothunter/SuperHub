@@ -8,7 +8,7 @@ import { request } from 'node:http'
 import { join } from 'node:path'
 import { acceptanceHost, until } from './acceptance-host.mjs'
 
-const center = await acceptanceHost({probe:'workforce-probe.mjs'})
+const center = await acceptanceHost({probe:'workforce-probe.mjs', mobile:true})
 const cert = join(center.work,'cert.pem'), key = join(center.work,'key.pem')
 execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
   '-addext','subjectAltName=IP:127.0.0.1','-keyout',key,'-out',cert], {stdio:'pipe'})
@@ -33,8 +33,19 @@ const server = createServer({cert:readFileSync(cert), key:readFileSync(key)}, (r
   res.on('close', () => upstream.destroy())
   req.pipe(upstream)
 })
+// The owner's public web entry (the phone port behind its own TLS proxy). Nodes invited there connect through it.
+const phoneProxy = createServer({cert:readFileSync(cert), key:readFileSync(key)}, (req,res) => {
+  const upstream = request(center.mobileBase + req.url, {method:req.method, headers:req.headers}, response => {
+    res.writeHead(response.statusCode, response.headers)
+    response.pipe(res)
+  })
+  upstream.on('error', () => res.destroy())
+  res.on('close', () => upstream.destroy())
+  req.pipe(upstream)
+})
 try {
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve))
+  await new Promise(resolve => phoneProxy.listen(0,'127.0.0.1',resolve))
   writeFileSync(node.settingsFile, '{}')
   await Promise.all([center.start(), node.start()])
   const path = '/settings/workforce'
@@ -234,11 +245,22 @@ try {
   try {
     writeFileSync(peer.settingsFile,'{}')
     await peer.start()
-    const invitation = await manage({action:'invite',url})
+    // The second device is invited, confirmed and served entirely through the password web entry.
+    const password = 'workforce-phone-' + randomUUID()
+    await center.api('/settings/password',{password})
+    const phoneLogin = await fetch(center.mobileBase + '/login', {method:'POST', body:new URLSearchParams({password}), redirect:'manual'})
+    const phone = {baseUrl:center.mobileBase, login:phoneLogin.headers.getSetCookie().map(item => item.split(';')[0]).join('; ')}
+    assert.ok(phone.login)
+    const managePhone = data => center.api(path,data,phone)
+    assert.equal((await center.api(path,undefined,{baseUrl:center.mobileBase,login:'',raw:true})).status,401)
+    for (const action of [{action:'join',invite:'x',name:'y'},{action:'disconnect'},{action:'retry'}])
+      await assert.rejects(managePhone(action),{status:403})
+    assert.equal((await managePhone()).device.deviceId,deviceId)
+    const invitation = await managePhone({action:'invite',url:'https://127.0.0.1:'+phoneProxy.address().port})
     await peer.api(path,{action:'join',invite:invitation.invite,name:'第二台工作电脑'})
-    const pending = await until(async () => (await manage()).pending,'第二台设备申请')
+    const pending = await until(async () => (await managePhone()).pending,'第二台设备经网页入口申请')
     assert.notEqual(pending.deviceId,deviceId)
-    await manage({action:'confirm',deviceId:pending.deviceId})
+    await managePhone({action:'confirm',deviceId:pending.deviceId})
     await until(async () => {
       const rows = (await manage()).managed
       return rows?.length === 2 && rows.every(row => row.device.online)
@@ -281,13 +303,13 @@ try {
     await until(async () => !(await local()).node,'撤销首台凭据')
     assert.equal((await manage()).device.deviceId,pending.deviceId)
     await route(2)
-    await manage({action:'revoke',deviceId:pending.deviceId})
+    await managePhone({action:'revoke',deviceId:pending.deviceId})
     await until(async () => !(await peer.api(path)).node,'撤销第二台凭据')
+    console.log('PASS 网页密码入口邀请并确认第二台设备，节点经网页入口地址连接；本机节点操作只在 DSH 里')
     console.log('PASS 三宿主并发点名、全局幕僚按工作区选址、独立撤销后继续派工')
   } finally { await peer.dispose() }
   console.log('PASS 双宿主 HTTPS 配对、点名、节点读文件与命令、插话、文字回群、中心重启对账、停止和撤销')
 } finally {
-  server.closeAllConnections()
-  server.close()
+  for (const proxy of [server, phoneProxy]) { proxy.closeAllConnections(); proxy.close() }
   await Promise.all([node.dispose(), center.dispose()])
 }

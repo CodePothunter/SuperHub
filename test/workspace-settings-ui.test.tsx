@@ -56,6 +56,7 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
   expect(admin).toContain('更换手机密码')
   expect(admin).toContain('切换第二大脑')
   expect(admin).toContain('aria-current="page"')
+  expect(admin).toContain('管理工作节点')
   expect(render(false,{...remote,liaisonTools:{...liaisonTools,guardInstalled:false}})).toContain('执行守卫未启用')
   for (const mobile of [render(false, remote), render(false)]) {
     expect(mobile).toContain('我的幕僚')
@@ -76,6 +77,7 @@ it('lets the password entry edit team and reminder settings but keeps entry and 
     expect(mobile).toContain('查看诊断')
     expect(mobile).toContain('href="/logout"')
     expect(mobile).toContain('在电脑上的 DSH 里')
+    expect(mobile).toContain('管理工作节点')
     expect(mobile).not.toMatch(/项目编辑|private-brain|保存密码|保存手机访问|更换手机密码|>切换第二大脑<|name="port"|20000/)
   }
 })
