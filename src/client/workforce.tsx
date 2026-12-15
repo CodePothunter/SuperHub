@@ -56,6 +56,8 @@ function failure(reason: unknown, command?: Command) {
   if (reason instanceof ApiError) {
     if ([401,403].includes(reason.status)) return '当前连接无法管理节点，请刷新页面重新登录。'
     if (reason.status === 409) return '设备或邀请状态已变化，请刷新后核对。'
+    // Join reasons are fixed host texts (unreachable center, bad invite), never a URL or a transport error.
+    if (command?.action === 'join' && [400,422].includes(reason.status) && reason.message) return reason.message
   }
   if (command?.action === 'invite') return '生成失败，请核对中心的 HTTPS 地址并重试。'
   if (command?.action === 'join') return '接入失败，请确认中心可以访问，使用有效的一次性邀请码。'
@@ -87,6 +89,14 @@ export function reconcileInvitation(previous: WorkforceStatus | undefined, next:
   return next
 }
 
+/** A bare IP rarely carries a certificate the node trusts. A warning, not a block: some owners run their own CA. */
+export function addressWarning(url: string): string | undefined {
+  let host: string
+  try { host = new URL(url.trim()).hostname } catch { return }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.startsWith('['))
+    return '这是 IP 地址。IP 上通常只有自签名证书，节点会因证书不受信任而连不上，建议填写有正式证书的域名。'
+}
+
 function Invitation({status,busy,send}: Controls & {status:WorkforceStatus}) {
   const [url, setUrl] = useState(() => typeof document !== 'undefined' && document.baseURI.startsWith('https://')
     ? chiefApiBase(document.baseURI).replace(/\/chief\/api$/, '') : '')
@@ -96,6 +106,7 @@ function Invitation({status,busy,send}: Controls & {status:WorkforceStatus}) {
     <label className="v2-settings-field">节点可访问的中心 HTTPS 地址
       <input type="url" placeholder="https://hub.example.com" value={url} disabled={busy} onChange={e=>setUrl(e.target.value)} spellCheck={false}/>
     </label>
+    {addressWarning(url) && <p role="status" className="v2-settings-hint">{addressWarning(url)}</p>}
     <small>通常就是你在外面打开 SuperHub 的网页地址，端口不是 443 时写成 https://域名:端口。地址和端口都编进邀请码，节点只需粘贴邀请码。</small>
     {expired ? <p role="status">邀请码已过期，请重新生成。</p> : (invitation || invite) && <>
       {invite ? <InviteCopy key={invitation?.id ?? invite} invite={invite} busy={busy}/> :

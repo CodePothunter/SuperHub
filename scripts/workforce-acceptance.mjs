@@ -53,6 +53,20 @@ try {
   const local = data => node.api(path,data)
   assert.equal((await center.api(path,undefined,{login:'',raw:true})).status,401)
   const url = 'https://127.0.0.1:'+server.address().port
+  // A center behind a certificate the node does not trust is refused at once, and nothing is kept.
+  const untrustedCert = join(center.work,'untrusted.pem'), untrustedKey = join(center.work,'untrusted-key.pem')
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=untrusted',
+    '-addext','subjectAltName=IP:127.0.0.1','-keyout',untrustedKey,'-out',untrustedCert], {stdio:'pipe'})
+  const untrusted = createServer({cert:readFileSync(untrustedCert), key:readFileSync(untrustedKey)}, (_req,res) => { res.writeHead(426); res.end() })
+  await new Promise(resolve => untrusted.listen(0,'127.0.0.1',resolve))
+  try {
+    const badInvite = Buffer.from(JSON.stringify({url:'https://127.0.0.1:'+untrusted.address().port, code:randomUUID()})).toString('base64url')
+    const refused = await node.api(path,{action:'join',invite:badInvite,name:'工作电脑'},{raw:true})
+    assert.equal(refused.status,422)
+    assert.match((await refused.json()).error,/证书不受信任/)
+    assert.equal((await local()).node,undefined)
+  } finally { untrusted.closeAllConnections(); untrusted.close() }
+  console.log('PASS 证书不受信任的中心在加入时当场报出原因，节点不留配置')
   const first = await manage({action:'invite',url})
   assert.ok(first.invitation.expiresAt > Date.now())
   assert.equal((await manage()).invite,undefined)
