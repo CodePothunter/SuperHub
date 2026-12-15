@@ -1994,7 +1994,7 @@ export function registerTools(ctx: HostContext, deps: StateDeps & { requestRoomE
         '主人要给某个工作区加人时用 create。带主人点名的 workspace，或者先用 chief_workspace list 核实 workspace_id 和目标依据。这里的幕僚只属于该区。填 name、brief、portrait_shape；主人点名执行方式或模型时照填 executor（dsh、codex、claude-code）、model、reasoning_effort，不点名就用默认值。专属幕僚的 id 和 verifier 由系统处理。',
         '工作区内用 name 或 id 核实成员（群内自动限定本区，私聊给出工作区依据）。专属幕僚只改本区；全局幕僚影响所有工作区，工作区内只能改执行配置。范围不清只确认一次，主人已明确就直接办。私聊不带工作区按全局 id 更新，name 是新称呼。',
         `创建时按主要职责选择 portrait_shape：${staffAvatarGuidance}。多个造型同样贴切时，优先选名册里容易区分的轮廓，list 可查 defaultPortrait。不确定时留空，由系统推荐。配色由系统分配，主人已经手选的头像优先显示。`,
-        'update 改一位：给 id 和要改的字段（brief 要给改完后的全文）；model（DSH 写厂商/模型；Codex、Claude Code 写那台设备上的模型名，如 opus；空串表示用默认）和 reasoning_effort（思考深度，取该模型支持的档位，空串表示模型默认）只在主人点名时填。幕僚在本区放在工作节点上时，带 workspace 的 update 只改它在本区那台设备上的执行设置，按那台设备实际可用的执行器和模型校验；',
+        'update 改一位：给 id 和要改的字段（brief 要给改完后的全文）；model（厂商/模型，Codex、Claude Code 写模型名；空串表示用默认）和 reasoning_effort（思考深度，取该模型支持的档位，空串表示模型默认）只在主人点名时填；',
         'retire 让一位退休：给 id。研判官（chief）和审查官（reviewer）不能退休。',
         '注意：研判官（id chief）是负责研判事件的幕僚，不是你。主人要换你自己的模型时用 chief_settings 的 liaison_model。',
         '改完用一两句话告诉主人这位幕僚现在负责什么。',
