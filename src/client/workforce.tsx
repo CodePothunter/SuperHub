@@ -267,6 +267,13 @@ function Center({scope}: {scope:string}) {
   </div>
 }
 
+const NODE_JOIN = 'superhub:node-join'
+/** 设置页刚把中心改作节点：启用页直接打开加入表单（只用一次）。 */
+export function markNodeJoin() { try { sessionStorage.setItem(NODE_JOIN,'1') } catch { /* 无存储时退回启用页按钮 */ } }
+export function takeNodeJoin() {
+  try { const marked = sessionStorage.getItem(NODE_JOIN) === '1'; sessionStorage.removeItem(NODE_JOIN); return marked } catch { return false }
+}
+
 export function NodeSetup({node,refresh,back}: {node?: WorkforceStatus['node']; refresh: () => Promise<void>; back: () => void}) {
   const [name,setName] = useState('')
   const [invite,setInvite] = useState('')
@@ -296,7 +303,7 @@ export function NodeSetup({node,refresh,back}: {node?: WorkforceStatus['node']; 
         {!exit && <button type="button" disabled={busy} onClick={()=>setExit(true)}>断开并退出节点</button>}
       </div>
       {exit && <>
-        <p>退出将停止本机任务并清除连接凭据。未送达的回执会丢失，重新接入需要在中心移除旧设备并生成新邀请。</p>
+        <p>退出将停止本机任务并清除连接凭据。未送达的回执会丢失，重新接入需要在中心移除旧设备并生成新邀请。退出后回到启用页，选择第二大脑即可让本机改回中心。</p>
         <div className="wr-setup-form">
           <button type="button" disabled={busy} onClick={()=>setExit(false)}>取消退出</button>
           <button type="button" className="stop" disabled={busy} onClick={()=>void send({action:'disconnect'})}>确认退出</button>

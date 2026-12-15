@@ -20,6 +20,7 @@ function validBootstrap(value: unknown): value is Bootstrap {
     return !!setup && typeof setup === 'object'
       && 'suggested' in setup && typeof setup.suggested === 'string'
       && 'git' in setup && typeof setup.git === 'boolean'
+      && (!('former' in setup) || setup.former === true)
       && (!('node' in setup) || isNodeStatus(setup.node))
       && (!('problem' in setup) || typeof setup.problem === 'string')
   }

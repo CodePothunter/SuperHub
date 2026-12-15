@@ -29,6 +29,19 @@ describe('配置', () => {
     expect(statSync(dir).mode & 0o777).toBe(0o700)
   })
 
+  it('改作节点时放下第二大脑并记住原目录，改回中心后清掉记录', () => {
+    const dir = join(tmp(), 'chief')
+    const store = new SettingsStore(dir)
+    store.update({ brain: '/x/brain' })
+    store.update({ brain: '', formerBrain: '/x/brain' })
+    const node = new SettingsStore(dir).get()
+    expect(node.brain).toBeUndefined()
+    expect(node.formerBrain).toBe('/x/brain')
+    store.update({ brain: '/x/brain', formerBrain: '' })
+    expect(new SettingsStore(dir).get()).toMatchObject({ brain: '/x/brain' })
+    expect(new SettingsStore(dir).get().formerBrain).toBeUndefined()
+  })
+
   it('拒绝不合法的值', () => {
     const store = new SettingsStore(join(tmp(), 'chief'))
     expect(() => store.update({ timeZone: 'Mars/Base' })).toThrow('时区')

@@ -243,8 +243,14 @@ try {
   const peer = await acceptanceHost({probe:'workforce-probe.mjs',
     extraEnv:{WORKFORCE_FIXTURE_NODE:'2',NODE_EXTRA_CA_CERTS:cert}})
   try {
-    writeFileSync(peer.settingsFile,'{}')
+    // The third host starts as a center with its own brain, then is turned into a node from its settings.
     await peer.start()
+    await assert.rejects(manage({action:'becomeNode'}),{status:409})
+    assert.ok((await center.api('/v2/bootstrap')).scope)
+    await peer.api(path,{action:'becomeNode'})
+    assert.ok((await peer.api('/v2/bootstrap')).setup)
+    assert.equal(JSON.parse(readFileSync(peer.settingsFile,'utf8')).brain,undefined)
+    assert.ok(existsSync(join(peer.brain,'ops')),'改作节点不动第二大脑目录')
     // The second device is invited, confirmed and served entirely through the password web entry.
     const password = 'workforce-phone-' + randomUUID()
     await center.api('/settings/password',{password})
@@ -253,7 +259,7 @@ try {
     assert.ok(phone.login)
     const managePhone = data => center.api(path,data,phone)
     assert.equal((await center.api(path,undefined,{baseUrl:center.mobileBase,login:'',raw:true})).status,401)
-    for (const action of [{action:'join',invite:'x',name:'y'},{action:'disconnect'},{action:'retry'}])
+    for (const action of [{action:'join',invite:'x',name:'y'},{action:'disconnect'},{action:'retry'},{action:'becomeNode'}])
       await assert.rejects(managePhone(action),{status:403})
     assert.equal((await managePhone()).device.deviceId,deviceId)
     const invitation = await managePhone({action:'invite',url:'https://127.0.0.1:'+phoneProxy.address().port})
@@ -305,7 +311,14 @@ try {
     await route(2)
     await managePhone({action:'revoke',deviceId:pending.deviceId})
     await until(async () => !(await peer.api(path)).node,'撤销第二台凭据')
-    console.log('PASS 网页密码入口邀请并确认第二台设备，节点经网页入口地址连接；本机节点操作只在 DSH 里')
+    // Switching back: the setup page offers the former brain, and choosing it reopens the same center.
+    const back = (await peer.api('/v2/bootstrap')).setup
+    assert.equal(back.former,true)
+    assert.equal(back.suggested,peer.brain)
+    await peer.api('/setup',{dir:back.suggested})
+    assert.ok((await peer.api('/v2/bootstrap')).scope)
+    assert.equal(JSON.parse(readFileSync(peer.settingsFile,'utf8')).formerBrain,undefined)
+    console.log('PASS 中心在设置里改作节点再改回中心，第二大脑原样保留；有节点的中心拒绝改作；网页入口邀请并确认，节点经网页地址连接；本机节点操作只在 DSH 里')
     console.log('PASS 三宿主并发点名、全局幕僚按工作区选址、独立撤销后继续派工')
   } finally { await peer.dispose() }
   console.log('PASS 双宿主 HTTPS 配对、点名、节点读文件与命令、插话、文字回群、中心重启对账、停止和撤销')

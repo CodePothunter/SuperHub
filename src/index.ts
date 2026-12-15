@@ -240,12 +240,18 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
     if (joining || node.status()) throw new Error('请先断开工作节点，再选择第二大脑')
     const dir = resolveBrainDir(input)
     const result = scaffoldBrain(dir)
-    settings.update({ brain: dir })
+    settings.update({ brain: dir, formerBrain: '' })
     await queue
     // 同一个目录再试一次（上次启动失败）：设置没变不会触发重启，这里补一次
     if (!runtime) await restart()
     if (!runtime) throw new Error(problem ?? '幕僚团没有启动')
     return { dir, kind: result.kind, git: result.git, added: result.added.length }
+  }
+
+  /** 启用页默认目录：改作节点前的第二大脑优先，选它就改回中心。 */
+  const setupDirectory = () => {
+    const former = settings.get().formerBrain
+    return former ? { suggested: former, former: true as const } : { suggested: SUGGESTED_BRAIN }
   }
 
   const controlRoute: Route = async ({ method, path, body, owner, via, url }: ApiCall, res) => {
@@ -258,7 +264,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const build = typeof __BUILD__ === 'string' ? __BUILD__ : 'dev'
       if (runtime) return json(res, 200, { scope: runtime.scope, configure, build, version: manifest.version }), true
       if (!configure) return json(res, 200, { needsDesktopSetup: true }), true
-      return json(res, 200, { setup: { node: node.status(), suggested: SUGGESTED_BRAIN, git: hasGit(), ...problem ? { problem } : {} } }), true
+      return json(res, 200, { setup: { node: node.status(), ...setupDirectory(), git: hasGit(), ...problem ? { problem } : {} } }), true
     }
     if (path === '/v2/settings') {
       if (!owner) return json(res, 403, { error:'请用主人的连接查看设置。' }), true
@@ -291,7 +297,16 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       const { action, deviceId, invite, invitationId, name, url } = body
       let invitation: string | undefined
       if (method === 'POST') {
-        if (action === 'join') {
+        if (action === 'becomeNode') {
+          // 中心改作工作节点：只放下第二大脑设置，目录里的资料原样保留；之后在启用页用邀请码加入。
+          if (joining || node.status()) throw new Error('本机已经是工作节点')
+          const devices = workforce.status()
+          if (devices.device || devices.pending)
+            return json(res, 409, { error:'这台中心还有已接入或待确认的工作节点，请先移除，再改作工作节点。' }), true
+          const brain = settings.get().brain
+          settings.update({ brain:'', ...brain && { formerBrain:brain } })
+          await queue
+        } else if (action === 'join') {
           if (joining || runtime || settings.get().brain || node.status()) throw new Error('中心与工作节点不能同时运行')
           if (typeof invite !== 'string' || typeof name !== 'string') throw new Error('请填写设备名和邀请码')
           joining = true
@@ -333,7 +348,7 @@ export async function apply(ctx: HostContext, config: Config = {}): Promise<void
       // 状态里不带设置：手机端口也能拿 /state，设置只经 /settings（手机端口拿不到）。
       // 待审批命令同 /settings/approvals：只在电脑上的 DSH 里列出和处理。
       if (runtime) return json(res, 200, runtime.state(owner === true, owner === true && via === 'dsh')), true
-      return json(res, 200, { setup: { suggested: SUGGESTED_BRAIN, git: hasGit(), ...problem ? { problem } : {} } }), true
+      return json(res, 200, { setup: { ...setupDirectory(), git: hasGit(), ...problem ? { problem } : {} } }), true
     }
     if (method === 'GET' && path === '/settings') return json(res, 200, showSettings(true)), true
     if (method !== 'POST') return false
