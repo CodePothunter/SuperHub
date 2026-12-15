@@ -3,7 +3,9 @@ import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { readCapabilities, type DeviceCapabilities } from '../core/device-capabilities.ts'
 import { redactSecrets } from '../core/redact.ts'
+import { capabilitiesDigest } from './device-capabilities.ts'
 import { MAX_WORKFORCE_FILES, validateFiles, validateInputs } from './workforce-files.ts'
 import { API_PREFIX, json, serveApi, type Route } from './http.ts'
 import type { WorkforceGate } from './workforce-gate.ts'
@@ -21,6 +23,7 @@ const conflict = (message: string) => Object.assign(new Error(message), {status:
 const token = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v)
 const PATHS = ['/workforce/join','/workforce/poll','/workforce/event','/workforce/check','/workforce/context']
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0')
+const capabilitiesHash = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)
 
 /** 只允许最终回话携带交付物。工具参数和原生命令输出不落到中心。 */
 function readEvent(value: unknown): WorkforceEvent {
@@ -72,6 +75,8 @@ export class WorkforceHub {
   private gate?: Pick<WorkforceGate, 'check'>
   private readonly checks = new Map<AbortController, string>()
   private readonly revocations = new Set<(deviceId: string) => void>()
+  /** Each confirmed device's latest report, mirrored from `pairing`. `hash` is the digest the node last acknowledged. */
+  private readonly reports = new Map<string, {value: DeviceCapabilities; hash: string; at: number}>()
 
   /** In-process only: the owner removed a device. Nothing is written to the event journal. */
   onRevoke(listener: (deviceId: string) => void) {
@@ -161,7 +166,16 @@ export class WorkforceHub {
           .filter(name => fields.includes(name)).join(',')
         db.exec(`INSERT INTO pairing (${columns}) SELECT ${columns} FROM old_pairing; DROP TABLE old_pairing`)
       }
+      const columns = db.prepare('PRAGMA table_info(pairing)').all().map(row => row.name)
+      if (!columns.includes('capabilities')) db.exec('ALTER TABLE pairing ADD COLUMN capabilities TEXT')
+      if (!columns.includes('capabilitiesAt')) db.exec('ALTER TABLE pairing ADD COLUMN capabilitiesAt INTEGER')
       db.exec('COMMIT')
+      this.reports.clear()
+      for (const row of db.prepare('SELECT device,capabilities,capabilitiesAt FROM pairing WHERE confirmed=1 AND capabilities IS NOT NULL').all()) {
+        let value: DeviceCapabilities | undefined
+        try { value = readCapabilities(JSON.parse(String(row.capabilities))) } catch { value = undefined }
+        if (value) this.reports.set(String(row.device), {value, hash: capabilitiesDigest(value), at: Number(row.capabilitiesAt ?? value.at)})
+      }
       return this.db = db
     } catch (error) {
       db.close()
@@ -189,8 +203,10 @@ export class WorkforceHub {
       const deviceId = String(row.device)
       const poll = this.polls.get(deviceId)
       const elapsed = now - (poll?.at ?? -Infinity)
+      const report = this.reports.get(deviceId)
       return {deviceId, name:String(row.name), online:elapsed >= 0 && elapsed < 2 * POLL_MS,
-        ...poll?.orders && {orders:true}, ...poll?.files && {files:true}, ...poll?.coding && {coding:true}}
+        ...poll?.orders && {orders:true}, ...poll?.files && {files:true}, ...poll?.coding && {coding:true},
+        ...report && {capabilities:{...report.value, at:report.at}}}
     })
     return {...pending && {pending:{deviceId:String(pending.device), name:String(pending.name)}},
       ...devices.length && {device:devices[0]}, ...devices.length > 1 && {devices}}
@@ -285,6 +301,7 @@ export class WorkforceHub {
     })
     for (const execution of revoked) this.contexts.delete(execution)
     this.polls.delete(deviceId)
+    this.reports.delete(deviceId)
     this.cancelChecks(deviceId)
     this.wake(deviceId)
     for (const listener of [...this.revocations]) {
@@ -363,6 +380,31 @@ export class WorkforceHub {
     const held = db.prepare(`SELECT payload FROM events WHERE execution=? AND disposition='held' AND payload IS NOT NULL ORDER BY rowid`).all(executionId)
     db.prepare("UPDATE events SET disposition='released' WHERE execution=? AND disposition='held'").run(executionId)
     return held.map(row => String(row.payload))
+  }
+
+  /**
+   * Store a confirmed device's capability report. A malformed or oversized report is not stored and never fails the
+   * poll. A poll carrying only the digest the center already holds reconfirms the stored report's time.
+   * Returns the digest the center holds, so the node knows whether to send the full report again.
+   */
+  private report(deviceId: string, body: Record<string, unknown>, now: number) {
+    const claimed = capabilitiesHash(body.capabilitiesHash) ? body.capabilitiesHash : undefined
+    try {
+      const stored = this.reports.get(deviceId)
+      if (body.capabilities !== undefined) {
+        const value = readCapabilities(body.capabilities)
+        if (!value) this.warn?.('工作节点上报的设备能力格式无效或过大，未保存')
+        else {
+          this.db!.prepare('UPDATE pairing SET capabilities=?, capabilitiesAt=? WHERE device=? AND confirmed=1').run(JSON.stringify(value), now, deviceId)
+          // Acknowledge the digest the node named, so a serialization difference cannot cause endless resends.
+          this.reports.set(deviceId, {value, hash: claimed ?? capabilitiesDigest(value), at: now})
+        }
+      } else if (stored && claimed === stored.hash && now - stored.at >= 60_000) {
+        this.db!.prepare('UPDATE pairing SET capabilitiesAt=? WHERE device=? AND confirmed=1').run(now, deviceId)
+        stored.at = now
+      }
+    } catch { this.warn?.('未能保存工作节点上报的设备能力') }
+    return this.reports.get(deviceId)?.hash
   }
 
   private queue(deviceId: string, {orders,files,context,coding}: Poll) {
@@ -679,6 +721,7 @@ export class WorkforceHub {
     const poll: Poll = {at:now, orders:body.orders === true, files:body.files === true,
       context:body.context === true, coding:body.coding === true}
     this.polls.set(deviceId,poll)
+    const reported = this.report(deviceId, body, now)
     let result = this.queue(deviceId, poll)
     if (!result.commands.length) {
       await new Promise<void>(resolve => {
@@ -698,7 +741,7 @@ export class WorkforceHub {
       if (!pairing) return revoked()
       result = this.queue(deviceId, poll)
     }
-    json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, commands:result.commands})
+    json(res, 200, {confirmed: !!pairing.confirmed, ...poll.files && {files:true}, ...reported && {capabilitiesHash:reported}, commands:result.commands})
     return true
   }
 
@@ -709,6 +752,7 @@ export class WorkforceHub {
     this.polls.clear()
     this.listeners.clear()
     this.contexts.clear()
+    this.reports.clear()
     this.db?.close()
     this.db = undefined
   }

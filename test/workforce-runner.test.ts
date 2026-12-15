@@ -563,3 +563,24 @@ describe('按投递授权工作节点查阅群背景', () => {
     runner.dispose()
   })
 })
+
+describe('按设备选定的模型随派工送达', () => {
+  it('DSH 只带主人选定的模型并要求节点严格执行；编程工具带模型与深度；未选时都不带', async () => {
+    const {runner,call,sink,commands,send,device} = setup()
+    const dsh = runner.run({...call,member:{...call.member,model:{provider:'demo',model:'one',reasoningEffort:'high'},strictModel:true}},sink)
+    expect(commands[0]).toMatchObject({model:{provider:'demo',model:'one',reasoningEffort:'high'},strict:true})
+    expect(commands[0]).not.toHaveProperty('effort')
+    send(commands[0]!,'accepted')
+    await dsh
+    device.coding = true
+    const coding = runner.run({...call,callId:'c2',deliveryId:'b',member:{...call.member,kind:'codex',codingModel:'gpt-5.5',codingEffort:'high',strictModel:true}},sink)
+    expect(commands[1]).toMatchObject({executor:'codex',model:{provider:'codex',model:'gpt-5.5'},effort:'high',strict:true})
+    send(commands[1]!,'accepted')
+    await coding
+    const plain = runner.run({...call,callId:'c3',deliveryId:'c',member:{...call.member,kind:'claude-code'}},sink)
+    for (const field of ['model','effort','strict']) expect(commands[2]).not.toHaveProperty(field)
+    send(commands[2]!,'accepted')
+    await plain
+    runner.dispose()
+  })
+})

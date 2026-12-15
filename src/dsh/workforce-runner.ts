@@ -274,11 +274,15 @@ export class WorkforceRunner implements MemberRunner {
       throw new MemberInputError('工作节点不支持这项编程执行器，请更新节点插件')
     if (call.workOrderId && (!this.gate || !device.orders)) throw new MemberInputError('节点版本不支持工单')
     const command: WorkforceCommand = {
-      ...member.kind !== 'dsh' && {executor:member.kind},
+      ...member.kind !== 'dsh' && {executor:member.kind,
+        ...member.codingModel && {model:{provider:member.kind, model:member.codingModel}},
+        ...member.codingEffort && {effort:member.codingEffort}},
       ...member.kind === 'dsh' && {
         ...group.readContext && !call.planKey && {context:true},
         ...member.model && {model:member.model},
       },
+      // Every model the roster gives a node member is the owner's choice for that device: the node refuses, never swaps.
+      ...member.strictModel && (member.kind === 'dsh' ? member.model : member.codingModel || member.codingEffort) && {strict:true as const},
       ...inputs && {inputs}, executionId, deliveryId, kind: 'run', directory: location.directory, sessionKey: executionId,
       ...call.workOrderId && {order:this.gate!.snapshot(call)},
       identity: call.identity, text: call.prompt,

@@ -80,7 +80,25 @@ export interface WorkforceCommand {
   sessionKey: string
   identity: string
   text: string
+  /**
+   * DSH: the provider/model selection, with its reasoning effort. Codex / Claude Code: `{provider: executor, model}`.
+   * Absent: the node's own configuration decides.
+   */
   model?: ModelSelection
+  /** Codex / Claude Code reasoning effort chosen for this placement. */
+  effort?: string
+  /**
+   * The model and effort are the owner's explicit choice for this device: refuse the turn rather than run another
+   * model. Older centers sent their liaison's model as a hint, without this flag.
+   */
+  strict?: true
+}
+/** Optional poll fields. Older nodes send neither, older centers ignore both. */
+export interface WorkforcePollReport {
+  /** Digest of the node's current capabilities (without their build time). */
+  capabilitiesHash?: string
+  /** Sent only while the center's acknowledged digest differs. */
+  capabilities?: import('../core/device-capabilities.ts').DeviceCapabilities
 }
 export interface WorkforceEvent {
   files?: WorkforceFile[]

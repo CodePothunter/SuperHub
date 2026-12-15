@@ -113,6 +113,7 @@ import { SuperhubSaa } from './superhub-saa.ts'
 import { createSuperhubTrace } from './superhub-trace.ts'
 import { superhubWorkspaceRoutes } from './superhub-workspace.ts'
 import { registerTools, type ChiefControl } from './tools.ts'
+import { buildCapabilities, CapabilityCache } from './device-capabilities.ts'
 import { stageLabel, ticketThread, warroomState, type WarroomState } from './view.ts'
 
 /** 每一段接口人会话的消息序号偏移：换段后序号仍然递增，作战台按序号确认消息已送达。 */
@@ -195,6 +196,10 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     }
     const staffStore = new WorkspaceStaffStore(root,brainScope,() => brain.staff(),id=>workspaceStore.workspace(id),undefined,
       id=>workspaceArchived(workspaceStore.workspace(id)), workforceDevices)
+    // The center's own executors and models, offered when a member runs here (same rules as a node's report).
+    const centerRun = new CapabilityCache(() => buildCapabilities({ llm: () => ctx.get('llm'), subprocess: () => ctx.get('subprocess'),
+      codex: () => executable(opts.codex?.executable || 'codex'), claude: () => executable('claude') }))
+    const centerCapabilities = (refresh?: boolean) => centerRun.get(refresh)
     brain.assertStaffExecutor = (id,executor) => staffStore.assertNativeExecutor(id,executor)
     const learningProblem = (error: unknown) => ctx.logger.warn('经验处理待重试：%s', String(error))
     const liaisonModel = () => {
@@ -1454,7 +1459,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
     releases.push(() => reportChecks.dispose())
     const planNative = new WorkspacePlanNative(ctx)
     releases.push(() => planNative.dispose())
-    const v2Routes = workspaceV2Routes({ planNative, reportChecks, syncPractices, staff:staffStore, staffBrain:brain, modelDefaults, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
+    const v2Routes = workspaceV2Routes({ centerCapabilities, planNative, reportChecks, syncPractices, staff:staffStore, staffBrain:brain, modelDefaults, store: workspaceStore, canonicalModel: (wanted, saved) => canonicalSelection(ctx.get('llm'), wanted, saved), source: dialogue, timeZone, approvals: gate, groups: groupHost, inputAttachments, learning, learningProblem,
       memory: personalMemory, memoryInOrders, experience,
       liaisonTrace: () => traces.activeTraceId,
       coordinate: llmEngagementCoordinator(() => ctx.get('llm'), liaisonModel),
@@ -1500,7 +1505,7 @@ export async function createRuntime(ctx: HostContext, opts: RuntimeOptions): Pro
       root,scope:brainScope,timeZone,store:studioStore,bridge:liaisonConnectors,schedule:id => schedules.get(id),
       workspaces:workspaceStore,routes:v2Routes,orderReminders:true,submit:profileImports.submitConnector,llm:() => ctx.get('llm'),model:liaisonModel,
     }) : undefined
-    releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone, bindConnector:scheduledConnectors?.bindConnector }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
+    releases.push(...registerTools(ctx, { ...deps, calendarWeek: day => calendarRoutes.week(day), personDetail:historyRoutes.personDetail, isLiaison, lookup, readOnlyExecution: (id: string) => executors.readOnly(id), executionBinding: (id: string) => executors.binding(id), schedules: { store: schedules, timeZone, bindConnector:scheduledConnectors?.bindConnector }, ui, control: opts.control, importer, exporter, superhub, modelDefaults, workspaceStore, staffStore, centerCapabilities, learning, assign: v2Routes.assign, follow: v2Routes.follow, orderFollowup: v2Routes.followup, groups: groupHost, inputAttachments,
       activeLiaison: id => liaisonActive && id === hqSession(),
       liaisonConnectors,
       cleanConnectorContext: id => { if (liaisonActive && id === hqSession()) connectorCleanRotation = true },

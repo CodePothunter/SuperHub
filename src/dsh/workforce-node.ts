@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as wait } from 'node:timers/promises'
+import type { DeviceCapabilities } from '../core/device-capabilities.ts'
 import { restrictedTools } from '../core/workspace-access.ts'
 import { CODING_PERMISSIONS } from '../core/workspace-v2.ts'
 import { commandApprovals } from './approvals.ts'
 import type { CodexApprovalConfig } from './codex-approvals.ts'
 import { CodingGate, type GateAnswer } from './coding-gate.ts'
+import { buildCapabilities, CAPABILITIES_TTL_MS, capabilitiesDigest, CapabilityCache } from './device-capabilities.ts'
 import type { HostContext } from './ports.ts'
 import { expandHome } from './settings.ts'
 import { CONTEXT_HINT, registerContextTool } from './workforce-context-tool.ts'
@@ -15,11 +17,11 @@ import { collectWorkforceFiles } from './workforce-delivery.ts'
 import { MAX_WORKFORCE_FILES, validateInputs } from './workforce-files.ts'
 import { WorkforceNodeInputs } from './workforce-node-inputs.ts'
 import { probeCenter } from './workforce-probe.ts'
-import { WORKFORCE_CREDENTIAL, WORKFORCE_EVENT_REJECTED, workforceHeaders, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
+import { WORKFORCE_CREDENTIAL, WORKFORCE_EVENT_REJECTED, workforceHeaders, type WorkforcePollReport, type WorkforceContextQuery, type WorkforceContextPage, type WorkforceInput, type WorkforceCheck, type WorkforceCommand as Command, type WorkforceEvent as Event, type WorkforceStatus } from './workforce-protocol.ts'
 import { CodingDeliveryUnknown, CodingMemberRunner } from './workspace-group-coding-member.ts'
 import { executable, type CodingTool } from './workspace-v2-coding.ts'
 import { DshMemberRunner, NativeDeliveryUnknown } from './workspace-group-dsh-member.ts'
-import { GroupMemberSessions, MemberInputError, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
+import { GroupMemberSessions, MemberInputError, MemberModelError, type MemberCall, type MemberCallSink } from './workspace-group-members.ts'
 import { dialogueKey } from './workspace-speaker-id.ts'
 
 type Payload = Pick<Event, 'text' | 'status' | 'toolCalls' | 'planUsage' | 'files' | 'deliveryIssues'>
@@ -109,9 +111,20 @@ export class WorkforceNode {
   private readonly inflight = new Set<string>()
   /** Steers left after their turn ended, each with its deadline. Cleared with the process that waits for them. */
   private readonly lingering = new Map<string, NodeJS.Timeout>()
+  /** This machine's executors and models, and the digest the center last acknowledged. In memory only. */
+  private readonly capabilities: CapabilityCache
+  private local?: {value: DeviceCapabilities; hash: string}
+  private acknowledged?: string
+  private refreshTimer?: NodeJS.Timeout
 
   constructor(private readonly ctx: HostContext, private readonly home: string,
-    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig; steerWaitMs?: number; probe?: (url: string) => Promise<void>}) {
+    private readonly options?: {pluginRoot: string; codex?: CodexApprovalConfig; steerWaitMs?: number; probe?: (url: string) => Promise<void>
+      /** Tests: replaces the local capability build. */
+      capabilities?: () => Promise<DeviceCapabilities>}) {
+    this.capabilities = new CapabilityCache(options?.capabilities ?? (() => buildCapabilities({
+      llm: () => ctx.get('llm'), subprocess: () => ctx.get('subprocess'),
+      codex: () => executable(options?.codex?.executable || 'codex'), claude: () => executable('claude'),
+    })))
     this.materials = new WorkforceNodeInputs(ctx)
     this.file = join(home, 'workforce-node.json')
     if (existsSync(this.file)) this.state = JSON.parse(readFileSync(this.file, 'utf8'))
@@ -175,14 +188,14 @@ export class WorkforceNode {
   }
 
   private async post<T>(s: NodeState, action: 'join' | 'poll' | 'event' | 'check' | 'context', signal: AbortSignal,
-    payload: {event?: Event; check?: WorkforceCheck; context?: WorkforceContextQuery & Pick<Command,'executionId'|'deliveryId'>} = {}): Promise<T> {
+    payload: {event?: Event; check?: WorkforceCheck; context?: WorkforceContextQuery & Pick<Command,'executionId'|'deliveryId'>; report?: WorkforcePollReport} = {}): Promise<T> {
     // Owner approvals can remain open for up to 24 hours. A closed transport always denies.
     const timeout = payload.check?.request ? 25 * 3600_000 : action === 'poll' ? 25_000 : 12_000
     const response = await fetch(s.url + '/chief/api/workforce/' + action, {
       method: 'POST', redirect: 'error',
       // The header credential lets the center refuse before reading the body. The body keeps its copy.
       headers: {'content-type': 'application/json', 'x-chief-request': '1', ...workforceHeaders(s.key, action === 'join' ? undefined : s.deviceId)},
-      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true, coding: true}}),
+      body: JSON.stringify(action === 'join' ? {key: s.key, code: s.code, name: s.name} : {deviceId: s.deviceId, key: s.key, event: payload.event, check: payload.check, ...payload.context, ...action === 'poll' && {orders: true, files: true, context: true, coding: true, ...payload.report}}),
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     if (action === 'join' && response.status >= 400 && response.status < 500) throw new Refused('中心已拒绝接入，请重新生成邀请码')
@@ -225,11 +238,29 @@ export class WorkforceNode {
     this.start()
   }
 
+  /** Rebuild this machine's capabilities. A changed digest goes out with the next poll. */
+  private refreshCapabilities(force = false) {
+    void this.capabilities.get(force).then(value => {
+      const hash = capabilitiesDigest(value)
+      if (this.local?.hash !== hash) this.local = {value, hash}
+    }, () => this.ctx.logger.warn('工作节点未能读取本机的执行器和模型'))
+  }
+
+  /** The digest always; the full report only while the center has not acknowledged it, and only once confirmed. */
+  private pollReport(s: NodeState): WorkforcePollReport {
+    const local = this.local
+    if (!local) return {}
+    return {capabilitiesHash: local.hash, ...s.confirmed && this.acknowledged !== local.hash && {capabilities: local.value}}
+  }
+
   start() {
     const s = this.state
     if (!s || this.controller) return
     this.controller = new AbortController()
     const {signal} = this.controller
+    this.refreshCapabilities()
+    this.refreshTimer = setInterval(() => this.refreshCapabilities(true), CAPABILITIES_TTL_MS)
+    this.refreshTimer.unref?.()
     void this.listen(s, signal).catch(() => {
       if (!signal.aborted) this.ctx.logger.warn('工作节点连接已停止，请检查节点存储')
     })
@@ -247,13 +278,18 @@ export class WorkforceNode {
           s.deviceId = deviceId
           delete s.code
           this.save()
+          // Joined: make sure a list is (being) built for the first confirmed poll.
+          this.refreshCapabilities()
         }
         if (!this.runner) await this.open(s)
         if (signal.aborted) return
         this.flush(s)
-        const {confirmed, commands, files} = await this.post<{confirmed: boolean; commands: Command[]; files?: boolean}>(s, 'poll', signal)
+        const report = this.pollReport(s)
+        const {confirmed, commands, files, capabilitiesHash} = await this.post<{confirmed: boolean; commands: Command[]; files?: boolean; capabilitiesHash?: unknown}>(s, 'poll', signal, {report})
         if (signal.aborted) return
         if (typeof confirmed !== 'boolean' || !Array.isArray(commands)) throw Error('中心未返回有效的轮询结果')
+        // An older center answers without a digest, and a refused report would be refused again: send it once.
+        this.acknowledged = typeof capabilitiesHash === 'string' ? capabilitiesHash : report.capabilities ? report.capabilitiesHash : this.acknowledged
         const changed = !this.connected || s.confirmed !== confirmed
         this.connected = true
         this.pollIssue = undefined
@@ -520,7 +556,9 @@ export class WorkforceNode {
     const call: MemberCall = {
       callId: deliveryId, identity: !cmd.executor && cmd.context === true && !cmd.order?.planKey ? identity + '\n' + CONTEXT_HINT : identity, prompt: text,
       workOrderId: cmd.order?.id, planKey: cmd.order?.planKey, performanceFile: cmd.order?.performanceFile,
-      member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: cmd.executor ?? 'dsh', model},
+      member: {id: cmd.order?.memberId ?? 'member', name: '工作节点幕僚', kind: cmd.executor ?? 'dsh',
+        ...cmd.executor ? {...cmd.model?.model && {codingModel: cmd.model.model}, ...cmd.effort && {codingEffort: cmd.effort}} : model && {model},
+        ...cmd.strict === true && {strictModel: true as const}},
       group: {scope, workspaceId: scope, groupId: sessionKey, workspaceName: '工作节点', title: '群聊', workDir,
         sessions, commandsPath: join(dir, 'commands.jsonl'),
         canStart: () => this.calls.has(row) && !row.stopping},
@@ -634,7 +672,7 @@ export class WorkforceNode {
           // native delivery still has its runner record, which a later stop cancels.
           if (recovering || error instanceof CodingDeliveryUnknown) return this.unreachable(s, row, finish)
           this.emit(s, cmd, 'unknown')
-        } else finish('rejected', {text: error instanceof MemberInputError ? '节点未能投递本次附件' :
+        } else finish('rejected', {text: error instanceof MemberModelError ? error.message : error instanceof MemberInputError ? '节点未能投递本次附件' :
           cmd.executor ? '节点未能启动 ' + (cmd.executor === 'codex' ? 'Codex' : 'Claude Code') + '，请检查节点本机安装、登录和命令把关配置' : '节点未能启动 DSH 回合'})
       }
     }
@@ -685,6 +723,9 @@ export class WorkforceNode {
   async dispose() {
     this.controller?.abort()
     this.controller = undefined
+    clearInterval(this.refreshTimer)
+    this.refreshTimer = undefined
+    this.acknowledged = undefined
     this.retries.clear()
     this.connected = this.sending = this.eventFailed = false
     this.pollIssue = this.eventIssue = undefined

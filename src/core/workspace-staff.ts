@@ -1,7 +1,12 @@
 import type { SpeakerPortrait } from './workspace-avatars.ts'
 import type { ExperienceMemory } from './workspace-experience.ts'
+import type { DeviceCapabilities, PlacementRun } from './device-capabilities.ts'
 export interface WorkforceLocation { deviceId: string; directory: string }
-export interface WorkforceDevice { deviceId: string; name: string; online: boolean; orders?: boolean; files?: boolean; coding?: boolean }
+export interface WorkforceDevice {
+  deviceId: string; name: string; online: boolean; orders?: boolean; files?: boolean; coding?: boolean
+  /** The device's latest report of its executors and models; `at` is when the center received or reconfirmed it. Absent: an older node. */
+  capabilities?: DeviceCapabilities
+}
 /** Owner-facing projections. Execution receives only StaffContext. */
 export interface StaffMember {
   id: string
@@ -10,10 +15,16 @@ export interface StaffMember {
   portrait?: SpeakerPortrait
   defaultPortrait?: SpeakerPortrait
   homeWorkspaceId?: string
-  memberships: { workspaceId: string; duty: string; location?: WorkforceLocation }[]
+  /** `run`: this workspace's own run settings, only while `location` puts the member on a node. */
+  memberships: { workspaceId: string; duty: string; location?: WorkforceLocation; run?: PlacementRun }[]
   /** How a member without a global role card runs in group chats. Absent: DSH with the liaison's model. */
   executor?: StaffMemberExecutor
   location?: WorkforceLocation
+  /**
+   * Workspace projection of a global member placed on a node: this workspace's own run settings. Absent while placed:
+   * the global executor, with model and effort following the device's own configuration.
+   */
+  placementRun?: PlacementRun
   /** Runtime projection only. A missing capability means a first-generation chat-only node. */
   orders?: boolean
   files?: boolean

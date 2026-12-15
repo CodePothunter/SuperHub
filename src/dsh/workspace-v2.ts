@@ -56,7 +56,8 @@ import { ACCEPTANCE_TIMEOUT_MS, ORIGINAL_LIMIT, RESULTS_LIMIT, type AcceptanceRe
 import { publishedOutputs, workspaceOutputs, type OutputSource } from './workspace-outputs.ts'
 import { interimOrderBrief, type OrderBrief } from './workspace-order-brief.ts'
 import type { WorkspaceStaffStore } from './workspace-staff-store.ts'
-import { checkedRunPatch, staffSettingsView, updateStaffSettings, type CanonicalModel, type StaffBrain } from './staff-settings.ts'
+import { checkedRunPatch, deviceRunCheck, staffSettingsView, updateStaffSettings, type CanonicalModel, type StaffBrain } from './staff-settings.ts'
+import { LEGACY_DEVICE_RUN, type DeviceCapabilities, type RunOptions } from '../core/device-capabilities.ts'
 import type { ModelDefaults } from './staff-models.ts'
 import { experienceImpact, type ExperienceDelivery, type ExperienceEvidence, type ExperienceMemory, type WorkspaceExperiencePort } from '../core/workspace-experience.ts'
 import type { ExperienceLearning, VerifiedExperienceOriginal } from './workspace-experience-learning.ts'
@@ -114,6 +115,8 @@ interface Options {
    * left out keeps the saved value, an empty string means the default. Absent: only the store's format check applies.
    */
   canonicalModel?: CanonicalModel
+  /** The center's own executors and models (cached; `refresh` rebuilds). Absent: only nodes' reports can be read. */
+  centerCapabilities?: (refresh?: boolean) => Promise<DeviceCapabilities>
   staffBrain?: StaffBrain
   modelDefaults?: () => ModelDefaults
   /**
@@ -252,13 +255,26 @@ export function earlierResults(notices: StoredResult[], orderId: string, turnId:
 }
 
 /** Mounted behind serveApi's authenticated desktop/mobile gateways, under the active brain lock. */
-export function workspaceV2Routes({ planNative, syncPractices, wording, agreementReader, reportChecks, staff, staffBrain, modelDefaults, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience }: Options) {
+export function workspaceV2Routes({ planNative, syncPractices, wording, agreementReader, reportChecks, staff, staffBrain, modelDefaults, store, source, timeZone = 'Asia/Shanghai', now, approvals, review, coordinate, canonicalModel, remind, retireReminders, locks = directoryLocks, judge, groups, inputAttachments, learning, learningProblem, liaisonTrace, memory, memoryInOrders, experience, centerCapabilities }: Options) {
   /** 接口人这位读者（跨区可用，按主人收窄的范围）：交接协调、验收和回顾都以它的身份读历史。 */
   const liaisonReader = (workspaceId: string): MemoryReader => ({principal: {kind: 'liaison'}, executor: 'dsh', workspaceId})
   const ordersMemory = () => { try { return !!memory?.usable && (memoryInOrders?.() ?? true) } catch { return false } }
   /** 一份带标记的产物能否进这位读者的请求：没有标记直接放行，有标记按读者现查（不缓存结论）。 */
   const memoryReadable = (refs: readonly MemoryRef[] | undefined, reader: MemoryReader) => !refs?.length || memoryVisibleTo(memory?.usable ? {usable: (list, who) => memory.usable!(list, who)} : undefined, refs, reader)
   const scope = store.scope
+  /** Run settings are checked on the device they run on: a node's latest report, or the center's own list. */
+  const checkRun = staff ? deviceRunCheck(() => staff.devices(), centerCapabilities) : undefined
+  const runOptions = async (deviceId: string | undefined, refresh: boolean): Promise<RunOptions> => {
+    if (deviceId === undefined) {
+      if (!centerCapabilities) return {name:'中心本机',online:true,executors:[],message:'暂时读不到中心本机的执行器和模型'}
+      const capabilities = await centerCapabilities(refresh).catch(() => workspaceError(503,'暂时读不到中心本机的执行器和模型'))
+      return {name:'中心本机',online:true,reportedAt:capabilities.at,executors:capabilities.executors}
+    }
+    const device = staff?.devices().find(row => row.deviceId === deviceId)
+    if (!device) return workspaceError(404,'工作节点尚未确认或已移除')
+    if (!device.capabilities) return {deviceId,name:device.name,online:device.online,executors:[],legacy:true,message:LEGACY_DEVICE_RUN}
+    return {deviceId,name:device.name,online:device.online,reportedAt:device.capabilities.at,executors:device.capabilities.executors}
+  }
   const flights = new Map<string, InFlight>()
   let disposed = false
   const current = () => { if (disposed) workspaceError(409, '工作区运行环境已切换，请重新打开') }
@@ -3259,7 +3275,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
 
   const route: Route = async ({ method, seg: requestPath, url, body, owner }, res) => {
     const seg = requestPath[3] === 'orders' ? requestPath.with(3,'delegations') : requestPath
-    if (seg[0] !== 'v2' || seg[1] !== 'workspaces' && seg[1] !== 'notices' && seg[1] !== 'approvals' && seg[1] !== 'staff' && seg[1] !== 'owner-actions') return false
+    if (seg[0] !== 'v2' || seg[1] !== 'workspaces' && seg[1] !== 'notices' && seg[1] !== 'approvals' && seg[1] !== 'staff' && seg[1] !== 'owner-actions' && seg[1] !== 'run-options') return false
     if (owner !== true) return workspaceError(403, '需要主人权限才能打开工作区')
     current()
     const [, , workspaceId, child, childId, action, attachmentId] = seg
@@ -3308,6 +3324,10 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       const image = readDocumentMedia(store.root, data.attachment, asset)
       if (!image) return workspaceError(404, '这份文档版本没有这张可读的配图')
       return sendDocumentImage(res, image)
+    }
+    if (seg[1] === 'run-options') {
+      if (method !== 'GET' || seg.length !== 2) return workspaceError(404,'找不到执行选项')
+      return ok(await runOptions(url.searchParams.get('device') || undefined, url.searchParams.get('refresh') === '1'))
     }
     if (seg[1] === 'owner-actions') {
       if (method === 'GET' && seg.length === 2) return ok({items: store.ownerActions()})
@@ -3364,7 +3384,10 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
       }
       const {expiresOn, ...operation} = body
       if (operation.action === 'create') {
-        Object.assign(operation,await checkedRunPatch(operation,{},canonicalModel))
+        const location = operation.location
+        const deviceId = location && typeof location === 'object' && typeof (location as {deviceId?: unknown}).deviceId === 'string'
+          ? (location as {deviceId: string}).deviceId : undefined
+        Object.assign(operation,await checkedRunPatch(operation,{},canonicalModel,false,{checkRun,deviceId,create:true}))
         current()
       }
       if (expiresOn !== undefined) {
@@ -3389,14 +3412,17 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         const member = staff.view(local).members.find(row => row.id === staffId)
         if (!member) return workspaceError(404,'此处没有这位幕僚')
         if (location !== undefined && (!local || staffScope === 'global')) return workspaceError(400,'请在工作区指定工作节点')
-        if (local && !member.homeWorkspaceId && location === undefined && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
+        // A global member's own settings for this workspace's node placement, or the global card itself.
+        const placement = !!local && !member.homeWorkspaceId && (location !== undefined || staffScope === 'workspace')
+        if (local && !member.homeWorkspaceId && !placement && (staffScope !== 'global' || name !== undefined || brief !== undefined)) {
           return workspaceError(403,'请确认修改全局执行设置，本区分工请单独保存')
         }
-        if (staffScope !== undefined && staffScope !== (member.homeWorkspaceId || location !== undefined ? 'workspace' : 'global')) {
+        if (placement && location === undefined && !member.location) return workspaceError(409,'幕僚所属范围已变化，请重新打开')
+        if (staffScope !== undefined && staffScope !== (member.homeWorkspaceId || placement ? 'workspace' : 'global')) {
           return workspaceError(409,'幕僚所属范围已变化，请重新打开')
         }
-        await updateStaffSettings({staff,brain:staffBrain,canonicalModel,workspaceId:local,staffId,requestId,expectedRun:operation.expectedRun,
-          patch:{name,brief,executor,model,reasoningEffort,location},refresh:id => groups?.refresh(id),assertCurrent:current})
+        await updateStaffSettings({staff,brain:staffBrain,canonicalModel,checkRun,workspaceId:local,staffId,requestId,expectedRun:operation.expectedRun,
+          placement,patch:{name,brief,executor,model,reasoningEffort,location},refresh:id => groups?.refresh(id),assertCurrent:current})
         return ok({...staffReferences(staff.view(local)),timeZone})
       }
       const applied = staff.apply(local,operation,sharedOnly)
