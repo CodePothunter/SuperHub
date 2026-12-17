@@ -4,7 +4,7 @@ import {parseEngagement} from '../src/dsh/workspace-engagement.ts'
  * 成员运行器全是替身，不起真实的 DSH 会话或 Codex。
  */
 import type {WordingReviewer} from '../src/dsh/workspace-wording.ts'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -4335,14 +4335,16 @@ describe('额度、暂停、叫停、档位与审批', () => {
     const project = join(parent,'project')
     mkdirSync(project)
     expect((await f.call('/'+ws.id+'/directory',{requestId:f.id(),directory:project})).status).toBe(200)
+    // A project trust extends a read-only order, so these orders are opened read-only on purpose.
     const assign = () => f.route().assign(f.id(),'更新项目说明',undefined,ws.id,undefined,
-      {title:'文档',promise:'更新项目说明'},'researcher').delegation.id
+      {title:'文档',promise:'更新项目说明'},'researcher','read-only').delegation.id
     const id = assign()
     const original = {requestId:f.id(),messageId:f.id(),text:'了解项目现状'}
     const relayed = f.route().assign(original.requestId,original.text,undefined,ws.id,undefined,
       {title:'模型提议修改',promise:'完全访问'},'researcher','full-access',undefined,undefined,undefined,undefined,
       {source:original,original,conversationId:'synthetic',orderMode:'explicit'})
-    expect(relayed.delegation.permission).toBe('read-only')
+    // The liaison's tier is used in a bound project as well.
+    expect(relayed.delegation.permission).toBe('full-access')
     const view = () => f.store().present(f.order(ws,id),'UTC',new Date(clock))
     const policy = () => f.store().projectWrite(f.order(ws,id),new Date(clock))
     const choose = (token?:string) => f.call('/'+ws.id+'/orders/'+id+'/permission',
@@ -4399,7 +4401,26 @@ describe('额度、暂停、叫停、档位与审批', () => {
     expect(f.order(ws,id).accessHistory?.at(-1)?.source).toBe('purpose')
   })
 
-  it('执行范围：换项目撤回旧单授权，单独信任只绑定指定项目和工单', async () => {
+  it('绑定项目的工作区里，接口人开的单不强制只读：缺省完全访问，主人原话要求只读才只读，重开保留档位', async () => {
+    const f = fixture(), ws = await f.workspace()
+    const project = mkdtempSync(join(tmpdir(),'chief-relay-project-'))
+    cleanup.push(() => rmSync(project, {recursive:true, force:true}))
+    expect((await f.call('/'+ws.id+'/directory',{requestId:f.id(),directory:project})).status).toBe(200)
+    const open = (text:string) => f.route().assign(f.id(),text,undefined,ws.id,undefined,{title:text,promise:text},'engineer').delegation.id
+    // The liaison names no tier: full access, with the bound project recorded.
+    const work = open('精算未来每周的运势')
+    expect(f.order(ws,work).permission).toBe('full-access')
+    expect(f.order(ws,work).accessHistory?.at(-1)).toMatchObject({permission:'full-access',source:'order',project:realpathSync(project)})
+    // The owner's own words ask for read-only.
+    expect(f.order(ws,open('只读看一下项目现状，别改文件')).permission).toBe('read-only')
+    // Finished and reopened, the order keeps its tier.
+    expect((await f.call('/'+ws.id+'/orders/'+work+'/action',{requestId:f.id(),action:'complete'})).status).toBe(200)
+    expect((await f.call('/'+ws.id+'/orders/'+work+'/action',{requestId:f.id(),action:'reopen'})).status).toBe(200)
+    expect(f.order(ws,work).permission).toBe('full-access')
+    expect(f.order(ws,work).accessHistory?.at(-1)).toMatchObject({permission:'full-access',source:'purpose'})
+  })
+
+  it('执行范围：换项目各单保留档位并撤回旧项目授权，单独信任只绑定指定项目和工单', async () => {
     const f = fixture(), ws = await f.workspace()
     const parent = mkdtempSync(join(tmpdir(),'chief-project-'))
     cleanup.push(() => rmSync(parent, {recursive:true, force:true}))
@@ -4413,7 +4434,8 @@ describe('额度、暂停、叫停、档位与审批', () => {
     const assign = (name:string) => f.route().assign(f.id(),name,undefined,ws.id,undefined,
       {title:name,promise:'修改项目'},'engineer','ask').delegation.id
     const a = assign('实现功能'), b = assign('修复现有问题')
-    expect(f.order(ws,b).permission).toBe('read-only')
+    // The liaison's tier holds in a bound project too: only the owner's own words make an order read-only.
+    expect(f.order(ws,b).permission).toBe('ask')
     const direct = await f.call<{order:V2Delegation}>('/'+ws.id+'/orders',{requestId:f.id(),title:'主人直接选择',permission:'ask'})
     expect(direct.data.order.permission).toBe('ask')
     expect((await f.call('/'+ws.id+'/orders/'+b+'/permission',{requestId:f.id(),permission:'ask'})).status).toBe(200)
@@ -4422,13 +4444,14 @@ describe('额度、暂停、叫停、档位与审批', () => {
     f.restart()
     expect(f.order(ws,a).accessHistory?.at(-1)).toMatchObject({permission:'full-access',source:'owner',project:first})
     expect(f.order(ws,b).permission).toBe('ask')
+    // Another project: every order keeps its tier, the old project's access is revoked and the new project recorded.
     const second = await bind('beta')
-    expect(f.order(ws,a).permission).toBe('read-only')
+    expect(f.order(ws,a).permission).toBe('full-access')
     expect(f.order(ws,a).accessHistory?.at(-2)?.revokedAt).toBeTruthy()
-    expect(f.order(ws,a).accessHistory?.at(-1)).toMatchObject({permission:'read-only',source:'directory',project:second})
+    expect(f.order(ws,a).accessHistory?.at(-1)).toMatchObject({permission:'full-access',source:'directory',project:second})
     expect((await trust()).status).toBe(200)
     expect(f.order(ws,a).permission).toBe('full-access')
-    expect(f.order(ws,b).permission).toBe('read-only')
+    expect(f.order(ws,b).permission).toBe('ask')
   })
 
   it('执行范围：仅写报告由宿主保存既有回报，撤回或目录被替换时不落盘', async () => {

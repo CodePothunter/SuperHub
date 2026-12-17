@@ -976,9 +976,10 @@ function makeDelegation(workspace: V2Workspace, sessionId: string, body: Body, t
   const title = field(body.title, '工单名称', 500)
   const chosen = permissionOf(body.permission)
   const project = directory ?? workspace.projectDirectory
-  // An intermediary's tier argument does not authorize project writes. Only the owner UI can grant them.
+  // Read-only only when the owner's own words ask for it. An order the liaison opens works like one the owner opens:
+  // the chosen tier, full access by default, also in a bound project (recorded with the order's access).
   const review = [title, body.promise, body.boundary, body.text, body.authorization].some(value => typeof value === 'string' && requestsReadOnly(value))
-  const permission = review || project && (origin !== 'owner' || !chosen) ? 'read-only' : chosen
+  const permission = review ? 'read-only' : chosen ?? (project ? 'full-access' : undefined)
   const order: V2Delegation = {
     ...(directory && {directory}),
     id: randomUUID(), workspaceId: workspace.id, sessionId, title, owner: field(body.owner, '负责人', 160, workspace.owner),
@@ -1961,9 +1962,10 @@ export class WorkspaceV2Store {
           advance(board, order)
           row.generation = order.generation
           order.promise = promise.slice(0, 8000)
+          // A new purpose ends a project trust granted for the old one; the order's tier stays as it was.
           const access = order.accessHistory?.at(-1)
           const project = order.directory ?? board.workspaces.find(ws => ws.id === order.workspaceId)?.projectDirectory
-          if (access || project) setAccess(order, 'read-only', 'purpose', project)
+          if (access?.projectTrust) setAccess(order, codingPermission(order), 'purpose', project)
           // 改写后的结果约定出自这次判断：它读过的个人记忆版本并进工单印章（④），重拟时不再把它当作干净简介。
           if (decision.memoryRefs?.length) (board.orderMemory ??= {})[order.id] = mergeMemoryRefs(board.orderMemory?.[order.id], decision.memoryRefs)
           for (const action of Object.values(actions)) {
@@ -2617,10 +2619,10 @@ export class WorkspaceV2Store {
       if (to) workspace.projectDirectory = to
       else delete workspace.projectDirectory
       workspace.projectDirectoryChangedAt = at
-      // Never transplant permission to a different project. A pinned order retains its own target.
+      // A project trust never moves to a different project; each order keeps its tier. A pinned order retains its own target.
       for (const order of board.delegations) {
         if (order.workspaceId !== workspaceId || order.directory || order.deletedAt || orderEnded(order)) continue
-        setAccess(order, 'read-only', 'directory', to, at)
+        setAccess(order, codingPermission(order), 'directory', to, at)
         saveAgreement(board,order,'access',mutation.id)
       }
       ;(board.directoryChanges ??= []).push({workspaceId, at, ...(from && {from}), ...(to && {to})})
@@ -2966,9 +2968,10 @@ export class WorkspaceV2Store {
       // A verified connector condition must be durable in the same commit as its
       // destination. No start (including a roster handoff) exists before arrival.
       if (waiting) {
-        // An arrival authorizes resuming the order, never editing a bound project.
+        // An arrival authorizes resuming the order, never editing a bound project: outside material resumes it unattended.
         const current = board.workspaces.find(row => row.id === workspace.id)!
-        const delegation = makeDelegation(current,session.id,{...body,permission:'ask'},this.turnLimit,session.directory,'relay')
+        const bound = session.directory ?? current.projectDirectory
+        const delegation = makeDelegation(current,session.id,{...body,permission:bound ? 'read-only' : 'ask'},this.turnLimit,session.directory,'relay')
         delegation.status = 'waiting'
         delegation.reason = '等待约定资料，收到后继续。'
         ;(board.followups ??= {})[delegation.id] = {commitments:[waiting],reports:[]}
@@ -3458,8 +3461,9 @@ export class WorkspaceV2Store {
           break
         }
         case 'reopen': {
+          // Reopened with its tier; a project trust ended with the order and is granted again if needed.
           const project = delegation.directory ?? board.workspaces.find(ws => ws.id === workspaceId)?.projectDirectory
-          if (delegation.accessHistory?.length || project) setAccess(delegation, 'read-only', 'purpose', project, at.toISOString())
+          if (delegation.accessHistory?.length || project) setAccess(delegation, codingPermission(delegation), 'purpose', project, at.toISOString())
           delegation.status = 'waiting'
           delegation.reason = '你已重新打开这张工单，可以在对话里继续'
           delete delegation.completedAt
