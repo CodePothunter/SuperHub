@@ -77,6 +77,18 @@ describe('工作区看板增量存储', () => {
     expect(restored.pendingEngagement().map(row => row.id)).toEqual(['next'])
   })
 
+  it('绑定项目后，接口人改写结果约定不把工单改回只读，只收回旧用途的项目信任', () => {
+    const {root,workspace,delegation,open} = fixture()
+    const store = open()
+    store.setDirectory(request('bind'), workspace.id, {directory:root})
+    store.setPermission(request('full'), workspace.id, delegation.id, {permission:'full-access'})
+    const task = store.pendingEngagement()[0]!
+    store.recordEngagement(task, {kind:'none'}, undefined, undefined, undefined, {promise:'改写后的结果约定'})
+    const order = store.delegation(workspace.id, delegation.id)
+    expect(order.promise).toBe('改写后的结果约定')
+    expect(order.permission).toBe('full-access')
+  })
+
   it('群聊证据和主人待回应项在首次增量写入、重启和回退后均可用', () => {
     const {root,open,upgrade,report} = fixture()
     const db = new DatabaseSync(upgrade(), {readOnly:true})
