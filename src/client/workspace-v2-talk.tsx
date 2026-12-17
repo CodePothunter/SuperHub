@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { messageWorkOrder, orderEnded, type V2Delegation, type V2Delivery, type V2Held, type V2Message, type V2Session, type V2WorkspaceView } from '../core/workspace-v2.ts'
+import { defaultTalkOrder, messageWorkOrder, orderEnded, type V2Delegation, type V2Delivery, type V2Held, type V2Message, type V2Session, type V2WorkspaceView } from '../core/workspace-v2.ts'
 import { Markdown } from './markdown.tsx'
 import type { Scoped } from './superhub-api.ts'
 import { resourceQuery, segment, useV2PagedRead, useV2Read, useV2Write, V2Client } from './workspace-v2-api.ts'
@@ -60,7 +60,7 @@ export function ConversationBoard({ base, view, selected, origin, sourceMessage,
             <small>{sessionKind(s)}{s.closed && ' · 已关闭'}</small></span>
         </button>) : <p className="v2-quiet">这个工作区还没有会话。</p>}
     </nav>
-    {session ? <Transcript key={JSON.stringify([session.id, origin ?? (session.delegationIds.length === 1 ? session.delegationIds[0] : ''), trace, sourceMessage])}
+    {session ? <Transcript key={JSON.stringify([session.id, origin ?? defaultTalkOrder(view.orders.filter(order => order.sessionId === session.id))?.id ?? '', trace, sourceMessage])}
       base={base} session={session} view={view} origin={origin} compact={compact} back={back} trace={trace}
       target={target} newOrder={newOrder} openDelegation={openDelegation} changed={changed} sourceMessage={sourceMessage}
       currentTrace={() => target(session.id, view.orders.some(order => order.id === origin && order.sessionId === session.id) ? origin : undefined)}/>
@@ -151,7 +151,12 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const hadOrigin = origin ? view.orders.find(j => j.id === origin) : undefined
   const group = session.engine === 'roster' ? result?.group : undefined
   const distributed = group?.hasRemote
-  const job = origin ? jobs.find(j => j.id === origin) : jobs.length === 1 && !distributed ? jobs[0] : undefined
+  // The session outlives its orders: an ended order is no longer where unaddressed words go (the host uses the same rule).
+  // Picking 「会话讨论」 here overrides the lone open order until this conversation is left.
+  const [discussion, setDiscussion] = useState(false)
+  const job = origin ? jobs.find(j => j.id === origin) : discussion ? undefined : defaultTalkOrder(jobs, distributed)
+  // Orders the owner can address here; the selected one stays listed so the choice reads right.
+  const talkOrders = jobs.filter(row => !orderEnded(row) || row.id === job?.id)
   const readOnlySource = historical || !!origin && !job
   const inputTarget = {workspaceId:session.workspaceId, sessionId:session.id}
   const composerTarget = session.engine === 'roster' ? {...inputTarget, workOrderId:job?.id} : undefined
@@ -303,8 +308,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
   const authors = [...new Set(messages.map(m => m.author))]
   // Words said into a running turn use no budget, so the last turn of an order can still take them.
   const blocked = job && (job.paused || orderEnded(job) || job.remainingTurns === 0 && !result?.working)
-  const canReopen = closed && !readOnlySource && !archived && (job ? [job] : jobs).some(row =>
-    !orderEnded(row) && !row.paused && row.remainingTurns > 0)
+  // Only closing the session stops its talk, so a closed session can always be reopened, whatever its orders' state.
+  const canReopen = closed && !readOnlySource && !archived
   const dayTime = (at: string) => new Date(at).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
   function focusMessage(id: string) {
     const node = document.getElementById(prefix + id)
@@ -317,7 +322,8 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
     following.current = true
     if (paged.hasNewer) void paged.toLatest()
     // The host answers once the words are with the executor (or queued), so the composer is free again right away.
-    const receipt = await write.post<Scoped & { session: V2Session }>(path + '/messages', { text: sent, ...(job && { workOrderId:job.id }), wait: false,
+    // Always the destination shown above the composer (`null`: the session's discussion), never the host's own default.
+    const receipt = await write.post<Scoped & { session: V2Session }>(path + '/messages', { text: sent, workOrderId: job?.id ?? null, wait: false,
       ...(result.activeTraceId && {expectedTraceId:result.activeTraceId}), ...(sentReply && {replySource:sentReply.source}),
       ...(files.ready.length > 0 && {inputAttachments:files.ready.map(row => row.id)}) })
     // Keep whatever the owner typed while the words were on their way.
@@ -443,10 +449,13 @@ export function Transcript({ base, session, view, origin, sourceMessage, trace, 
         latest={() => { following.current = true; void paged.toLatest() }}/>
     </div>
     {archived && !readOnlySource && <p className="v2-quiet v2-archived-note">{ARCHIVED_NOTE}</p>}
-    {!closed && !readOnlySource && !archived && <div className="v2-compose">{(jobs.length > 1 || distributed && jobs.length === 1 && !embedded) && <label>发言对象<select value={job?.id ?? ''} onChange={event => target(session.id,event.target.value || undefined)}>
-      <option value="">会话讨论</option>{jobs.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}</select></label>}
+    {!closed && !readOnlySource && !archived && <div className="v2-compose">{(jobs.length > 1 || jobs.length > 0 && !embedded) && <label>发言对象<select value={job?.id ?? ''} onChange={event => {
+      const orderId = event.target.value || undefined
+      setDiscussion(!orderId)
+      if (orderId || origin) target(session.id, orderId)
+    }}>
+      <option value="">会话讨论</option>{talkOrders.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}</select></label>}
     <form onSubmit={event => { event.preventDefault(); void dispatch() }}>
-      {job && jobs.length === 1 && !distributed && !embedded && <p className="v2-quiet">当前工单 · {job.title}</p>}
       {working && <p className="v2-working" role="status">对方正在工作，你的话会立即送达</p>}
       {group && result && <GroupStatus path={path} group={group} orders={jobs} portraits={result.portraits} now={result.observedAt ?? Date.now()}
         stop={stopMembers} refresh={async () => { await Promise.all([transcript.refresh(), changed()]) }}/>}

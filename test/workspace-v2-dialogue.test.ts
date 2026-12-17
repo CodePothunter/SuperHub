@@ -14,7 +14,8 @@ const roots: string[] = []
 function temp() { const p = mkdtempSync(join(tmpdir(), 'chief-v2-dialogue-')); roots.push(p); return p }
 afterEach(() => { for (const p of roots.splice(0)) rmSync(p, {recursive: true, force: true}) })
 const session: V2Session = {id:'new-session', workspaceId:'work-a', title:'交付修改', kind:'coding', executor:'codex', delegationIds:['d1'], closed:false, createdAt:'2026-11-20'}
-const turn: V2TurnInput = { id:'one', text:'按刚确认的边界改上一版。\n保留原话。', context:{
+// The host resolves the order before it reaches a source (`store.target`); this turn is order d1's.
+const turn: V2TurnInput = { id:'one', workOrderId:'d1', text:'按刚确认的边界改上一版。\n保留原话。', context:{
   workspace:{id:'work-a', name:'发布', goal:'给出草案', owner:'用户', createdAt:'2026-11-20'},
   delegations:[{id:'d1', workspaceId:'work-a', sessionId:'new-session', title:'起草', owner:'接口人', promise:'给出文本', nextCheckAt:'2026-11-21', status:'active', boundary:'只能修订摘要', generation:2, remainingTurns:2, createdAt:'2026-11-20'}],
   decisions:[{id:'decision',workspaceId:'work-a',delegationId:'d1',text:'只保留两段',version:2,at:'2026-11-20'}]
@@ -302,7 +303,7 @@ describe('workspace-bound native dialogue sources', () => {
     await next.send(session,turn,signal())
     expect(host.calls).toHaveLength(1)
     await expect(next.send(session,{...turn,text:'换一种内容'},signal())).rejects.toThrow('标识')
-    await next.send(session,{id:'two',text:'上面第一段怎么改？'},signal())
+    await next.send(session,{id:'two',workOrderId:'d1',text:'上面第一段怎么改？'},signal())
     expect(host.calls.at(-1)!.prompt).toContain('我先核对摘要。')
     expect(host.calls.at(-1)!.prompt).toContain('保留原话。')
     expect(host.calls.at(-1)!.spec.cwd).toEqual(host.calls[0]!.spec.cwd)
@@ -345,6 +346,41 @@ describe('workspace-bound native dialogue sources', () => {
       expect(host.calls[2]!.spec.cwd).toBe(originalDir)
     }
     next.dispose()
+  })
+
+  it('continues an ended order in the session discussion: its words are history and its working copy is used', async () => {
+    const root = temp()
+    const host = codingHost((_spec, _prompt, say) => {
+      say(codexSays('result', '已处理。'))
+      say(codexDone)
+      return 0
+    // No native continuation, so a turn's prompt carries the public history it may read.
+    }, {refuseResume: () => 'no rollout found'})
+    const source = createV2DialogueSource(options(host.ctx,root))
+    const room: V2Session = {...session, delegationIds:['d1','d2']}
+    await source.send(room,{id:'first',text:'第一单的话',workOrderId:'d1'},signal())
+    await source.send(room,{id:'second',text:'第二单的话',workOrderId:'d2'},signal())
+    const secondDir = host.calls.at(-1)!.spec.cwd
+    expect(secondDir).not.toBe(host.calls[0]!.spec.cwd)
+    // Without a carry the discussion stays apart from the orders.
+    await source.send(room,{id:'plain',text:'随便聊聊'},signal())
+    const plainDir = host.calls.at(-1)!.spec.cwd
+    expect(host.calls.at(-1)!.prompt).not.toContain('第二单的话')
+    expect(plainDir).not.toBe(secondDir)
+    // d2 ended: the discussion reads its words and works in its copy; d1, still open, stays apart.
+    await source.send(room,{id:'after',text:'刚才第二单做了什么？',carry:{orders:['d2'],from:'d2'}},signal())
+    const continued = host.calls.at(-1)!
+    expect(continued.prompt).toContain('第二单的话')
+    expect(continued.prompt).toContain('随便聊聊')
+    expect(continued.prompt).not.toContain('第一单的话')
+    expect(continued.spec.cwd).toBe(secondDir)
+    // The turn itself stays the session's discussion.
+    expect((await source.read(room)).messages.find(m => m.text === '刚才第二单做了什么？')?.workOrderId).toBeUndefined()
+    // A carry naming an order outside this session is ignored.
+    await source.send(room,{id:'foreign',text:'外来的接续',carry:{orders:['elsewhere'],from:'elsewhere'}},signal())
+    expect(host.calls.at(-1)!.spec.cwd).toBe(plainDir)
+    expect(host.calls.at(-1)!.prompt).not.toContain('第二单的话')
+    source.dispose()
   })
 
   it('uses Claude Code exclusively, keeps separate public blocks sharing an API message id, and skips SDK internals', async () => {

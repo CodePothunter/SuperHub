@@ -12,7 +12,7 @@
  */
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { workspaceArchived, type V2Session } from '../core/workspace-v2.ts'
+import { orderEnded, workspaceArchived, type V2Session } from '../core/workspace-v2.ts'
 import { directoryLocks, type DirectoryHolder, type DirectoryLocks } from './directory-locks.ts'
 import { directoryKey } from './project-directory.ts'
 import type { Logger } from './ports.ts'
@@ -274,6 +274,7 @@ export class WorkspaceGroupHost {
       planClaimed: (order,key,callId) => this.options.store.planClaimed(workspaceId,groupId,order,key,callId),
       admit: call => canStart() ? this.handlers.admit?.(current(), call) : '对话版本已更新',
       engage: (orderId, memberId) => this.handlers.engage?.(current(), orderId, memberId),
+      ended: orderId => { try { return orderEnded(this.options.store.delegation(workspaceId, orderId)) } catch { return false } },
       checkOwnerQuestions: this.handlers.checkOwnerQuestions,
       ...this.handlers.holdOrderWakes && { holdOrderWakes: true },
       ...this.options.logger && { logger: this.options.logger },

@@ -263,6 +263,8 @@ export interface GroupSchedulerOptions {
   /** 管理员派出的工单批次落地时先不叫它，由宿主验收（见 `wake` 效果的 `held`）。 */
   holdOrderWakes?: boolean
   engage?: (workOrderId: string | undefined, memberId?: string) => { generation?: number } | undefined
+  /** 工单已完成或已取消：它的群消息成为本群讨论的历史（见 `reads`）。 */
+  ended?: (workOrderId: string) => boolean
   checkOwnerQuestions?: boolean
   canPublish?: (call: GroupCall) => boolean
 }
@@ -276,6 +278,7 @@ export class GroupScheduler {
   private readonly now: () => number
   private readonly holdOrderWakes: boolean
   private readonly engage: GroupSchedulerOptions['engage']
+  private readonly ended: GroupSchedulerOptions['ended']
   private readonly checkOwnerQuestions: boolean
   private readonly canPublish: GroupSchedulerOptions['canPublish']
   readonly limits: GroupLimits
@@ -286,6 +289,7 @@ export class GroupScheduler {
     this.now = options.now ?? Date.now
     this.holdOrderWakes = options.holdOrderWakes === true
     this.engage = options.engage
+    this.ended = options.ended
     this.checkOwnerQuestions = options.checkOwnerQuestions === true
     this.canPublish = options.canPublish
     this.limits = { ...GROUP_LIMITS, ...options.limits }
@@ -320,6 +324,15 @@ export class GroupScheduler {
       this.prune(batch)
       if (!batch.pending.length) this.dropBatch(batch)
     }
+  }
+
+  /**
+   * 为 `callOrder` 叫起的成员能否读到为 `lineOrder` 说的一行。会话比工单长：群里的讨论（不属于工单）
+   * 也读已结束工单的话，进行中的工单之间仍按 `sameOrder` 隔开。
+   */
+  reads(lineOrder: string | undefined, callOrder: string | undefined): boolean {
+    if (!lineOrder || this.sameOrder(lineOrder, callOrder)) return true
+    return callOrder === undefined && !!this.ended?.(lineOrder)
   }
 
   sameOrder(left: string | undefined, right: string | undefined): boolean {

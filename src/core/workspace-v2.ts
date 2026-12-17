@@ -153,6 +153,17 @@ export interface V2Acceptance {
 /** A finished (`done`) or cancelled (`closed`) order: no new turns, no budget, no queued work. */
 export const orderEnded = (order: Pick<V2Delegation, 'status'>) => order.status === 'closed' || order.status === 'done'
 
+/**
+ * Where a session message goes when the sender names no order. A session holds many orders over time and outlives each
+ * of them: only its own close stops the talk. So the one order of a session is the default only while it has not
+ * ended; otherwise (none, several, an ended one, or a distributed group) the words are the session's own discussion.
+ * Host and browser share this rule so the composer shows the destination the host will use.
+ */
+export function defaultTalkOrder<T extends Pick<V2Delegation, 'id' | 'status'>>(orders: readonly T[], distributed = false): T | undefined {
+  const only = orders.length === 1 && !distributed ? orders[0] : undefined
+  return only && !orderEnded(only) ? only : undefined
+}
+
 /** Display name of the liaison in an order's conversation. */
 export const LIAISON_AUTHOR = '接口人'
 
@@ -453,7 +464,15 @@ export interface V2TurnInput {
   directory?: string
   /** Owner words said while this turn waited for its directory; they are part of this turn. */
   merged?: V2Interjection[]
+  /**
+   * A discussion turn (no `workOrderId`) continues the session's ended orders: their public words are its history, and
+   * it works in `from`'s working copy (directory and native thread). The turn itself stays the session's discussion.
+   */
+  carry?: V2Carry
 }
+
+/** The ended orders a session's discussion continues, and the latest worked of them (see `V2TurnInput.carry`). */
+export interface V2Carry { orders: string[]; from: string }
 
 /** Owner words for the turn that is running in the same session. */
 export interface V2Interjection { id: string; text: string; workOrderId?: string; replySource?: MessageReply }

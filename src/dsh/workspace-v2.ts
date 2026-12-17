@@ -13,7 +13,7 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import { isMessageReplySource, messageReplyContext, unavailableMessageReply, type MessageReply, type MessageReplySource } from '../core/message-reply.ts'
 import type { ChatAttachments } from './chat-attachments.ts'
 import type { V2Attachment, V2DocumentReceipt } from '../core/workspace-v2.ts'
-import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
+import { LIAISON_AUTHOR, WORKSPACE_ARCHIVED, awaitingChoice, messageWorkOrder, pinnedOutside, orderEnded, workspaceArchived, type V2CodingPermission, type V2Carry, type V2Delegation, type V2Delivery, type V2DialogueSource, type V2DirectoryWait, type V2Executor, type V2Interjection, type V2Message, type V2PendingApproval, type V2PermissionChange, type V2Session, type V2SteerOutcome, type V2Transcript, type V2WorkDirectory, type V2Workspace } from '../core/workspace-v2.ts'
 import { json, type Route } from './http.ts'
 import { previewPlan, replayDraft, type PlanOptions } from '../core/workspace-plan.ts'
 import { WorkspacePlanDispatch, type PlanOperation } from './workspace-plan-dispatch.ts'
@@ -200,7 +200,7 @@ interface InFlight {
   place?: string
 }
 /** Extra input of one turn: the project directory it holds and owner words said while it waited. */
-interface TurnExtra { directory?: string; merged?: V2Interjection[]; replySource?: MessageReply }
+interface TurnExtra { directory?: string; merged?: V2Interjection[]; replySource?: MessageReply; carry?: V2Carry }
 interface SendMode { owner?: boolean; wait?: boolean; discussion?: boolean; revision?: boolean; merged?: V2Interjection[]; replySource?: MessageReply }
 
 /** The executor's answers of a turn and what its files hold, as the liaison reads them for its review. */
@@ -2357,7 +2357,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
         const liaison = store.liaisonTurn(mutation.id)
         await source.send(structuredClone(session), { id: mutation.id, text, context: structuredClone(context), ...(liaison && {liaison}),
           ...(workOrderId ? {workOrderId} : {}), ...(extra.directory && {directory: extra.directory}), ...(extra.merged?.length && {merged: structuredClone(extra.merged)}),
-          ...extra.replySource && {replySource: extra.replySource},
+          ...extra.replySource && {replySource: extra.replySource}, ...extra.carry && {carry: extra.carry},
           ...(acceptedStart ? {acceptedStart:true} : {}) }, signal, {dispatched, canStart})
         outcome = 'sent'
       } catch (error) {
@@ -2749,8 +2749,10 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const workOrderId = mode.discussion ? undefined : resumed && !saved.reserved.length ? undefined : store.target(session, resumed ? saved.reserved[0]?.id : requested)
     const staffId = workOrderId && store.delegation(session.workspaceId,workOrderId).staffId
     const authorization = staffToken ?? (staffId ? activeMember(session.workspaceId,staffId).token : undefined)
+    // The session outlives its orders: its discussion continues the ended ones, in the working copy of the last worked.
+    const carry = workOrderId ? undefined : store.carryOver(session)
     // One coding turn per project directory: a later turn waits without using budget or starting the tool.
-    const spot = placeOf(session, workOrderId)
+    const spot = placeOf(session, workOrderId ?? carry?.from)
     const holder: DirectoryHolder = {sessionId: session.id, requestId: mutation.id, ...(workOrderId && {workOrderId}), title: titleOf(session, workOrderId)}
     if (spot && !locks.take(spot.key, holder)) {
       return waitForDirectory(session, mutation, value, requested, workOrderId, startGeneration, authorization, mode, spot, holder, !saved)
@@ -2765,7 +2767,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
     const controller = new AbortController()
     const accepted = Promise.withResolvers<void>()
     const extra: TurnExtra = {...spot?.directory && {directory: spot.directory}, ...mode.merged?.length && {merged: mode.merged},
-      ...mode.replySource && {replySource: mode.replySource}}
+      ...mode.replySource && {replySource: mode.replySource}, ...carry && {carry}}
     // Register the controller before crossing the native dispatch boundary.
     const result = Promise.resolve()
       .then(() => dispatch(session, mutation, value, workOrderId, controller.signal, startGeneration !== undefined, authorization, accepted.resolve, extra))
@@ -3655,7 +3657,7 @@ export function workspaceV2Routes({ planNative, syncPractices, wording, agreemen
             let refs: ChatInputAttachment[] = []
             if (ids !== undefined && !(Array.isArray(ids) && ids.length === 0)) {
               if (!inputAttachments) return workspaceError(503, '群聊附件服务暂不可用')
-              refs = inputAttachments.resolve({workspaceId, sessionId: session.id, workOrderId: body.workOrderId as string | undefined}, ids)
+              refs = inputAttachments.resolve({workspaceId, sessionId: session.id, workOrderId: typeof body.workOrderId === 'string' ? body.workOrderId : undefined}, ids)
             }
             const text = refs.length && body.text === undefined ? '' : body.text
             const request = ids === undefined ? mutation : mutationKey(seg, {...original, ...refs.length && {text, inputAttachments: refs.map(({id, name}) => [id, name])}})
