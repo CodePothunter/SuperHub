@@ -234,7 +234,8 @@ const groupOrders = (journal: Journal) => new Map(journal.turns.flatMap(t => t.w
 /** Messages a later turn of the same staff authorization may read: the owner's words, steered words and the replies. */
 const staffMessages = (lead: string, t: Turn) => [ownerMessageId(lead, t.id), ...(t.interjections ?? []).filter(row => row.state === 'steered')
   .map(row => ownerMessageId(lead, row.id)), ...t.replyIds ?? []]
-const selectedOrder = (session: V2Session, input: V2TurnInput) => input.workOrderId ?? (session.delegationIds.length === 1 ? session.delegationIds[0] : undefined)
+/** The host resolves a turn's order once (`store.target`); a turn without one is the session's discussion, never its lone order. */
+const selectedOrder = (_session: V2Session, input: V2TurnInput) => input.workOrderId
 
 export function createV2DialogueSource(options: Options): V2DialogueSource & {dispose(): void} {
   const {ctx, scope} = options
@@ -327,6 +328,8 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     const firstInFork = !!session.traceId && session.traceId !== INITIAL_WORKSPACE_TRACE && !journal.members.length
     const orderId = selectedOrder(session, input)
     if (orderId && !session.delegationIds.includes(orderId)) throw beforeDispatch('这张工单不属于本场会话。')
+    // Only a discussion continues ended orders, and only this session's own.
+    const carry = !orderId && input.carry && session.delegationIds.includes(input.carry.from) ? input.carry : undefined
     const old = journal.turns.find(t => t.id === input.id)
     if (old) {
       if (old.text !== input.text || old.workOrderId !== undefined && old.workOrderId !== (orderId ?? null)) {
@@ -375,11 +378,13 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
         if (session.kind !== 'coding' || session.executor === 'dsh') throw beforeDispatch('本场会话的来源类型不匹配。')
         binary = selectedBinary(session)
         if (!subprocess || !binary) throw beforeDispatch('当前宿主没有可用的' + (session.executor === 'codex' ? ' Codex' : ' Claude Code') + '。')
+        // A discussion that continues an ended order works in that order's copy, so the tool resumes its thread there.
+        const copyOf = orderId ?? carry?.from
         if (journal.workRootOrder === undefined) {
           // An existing working copy follows its original owner, including the session's general discussion.
-          journal.workRootOrder = journal.turns.length ? session.legacyMessageOrder?.id ?? null : orderId ?? null
+          journal.workRootOrder = journal.turns.length ? session.legacyMessageOrder?.id ?? null : copyOf ?? null
         }
-        const sibling = superhubRoot(journal, session, orderId)
+        const sibling = superhubRoot(journal, session, copyOf)
         if (sibling) workDir = scopedDirectory(root, ['work','superhub-v2',...sibling])
         if (input.directory) {
           // The owner's own project: checked again now, never created, and nothing of SuperHub's is written into it.
@@ -410,7 +415,13 @@ export function createV2DialogueSource(options: Options): V2DialogueSource & {di
     const existingReplies = new Set(journal.messages.filter(m => m.role === 'agent').map(m => m.id))
     // Words queued from a busy turn are already in the transcript; they are this turn's words, not earlier history.
     const own = new Set([userId, ...merged.map(row => ownerMessageId(lead, row.id))])
-    const earlier = journal.messages.filter(m => !own.has(m.id) && messageWorkOrder(session, m) === orderId)
+    // A discussion also reads the ended orders it continues; an order's turn reads only its own words.
+    const carried = new Set(carry?.orders.filter(id => session.delegationIds.includes(id)))
+    const earlier = journal.messages.filter(m => {
+      if (own.has(m.id)) return false
+      const order = messageWorkOrder(session, m)
+      return order === orderId || !!order && carried.has(order)
+    })
     if (old) journal.turns[journal.turns.indexOf(old)] = turn
     else journal.turns.push(turn)
     if (group && !journal.members.length) journal.members.push({id: group.lead.id, name: 'lead'})

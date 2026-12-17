@@ -1032,3 +1032,19 @@ describe('工作节点工单与分工回执', () => {
     expect(restored.calls).toEqual([])
   })
 })
+
+describe('the group outlives its orders', () => {
+  it('lets the group discussion read an ended order\'s lines, also once owner files scoped the group, while open orders stay apart', () => {
+    const ended = new Set(['done-order'])
+    const sched = new GroupScheduler({members: MEMBERS, say: new MemoryLedger(() => 0), inputScoped: true, ended: id => ended.has(id)})
+    // Discussion lines and the same order are always readable.
+    expect(sched.reads(undefined, 'open-order')).toBe(true)
+    expect(sched.reads('open-order', 'open-order')).toBe(true)
+    // The discussion continues the ended order, not the open one; an order's call never reads another order.
+    expect(sched.reads('done-order', undefined)).toBe(true)
+    expect(sched.reads('open-order', undefined)).toBe(false)
+    expect(sched.reads('done-order', 'open-order')).toBe(false)
+    // Without the host's answer nothing changes.
+    expect(new GroupScheduler({members: MEMBERS, say: new MemoryLedger(() => 0), inputScoped: true}).reads('done-order', undefined)).toBe(false)
+  })
+})

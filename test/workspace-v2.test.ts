@@ -543,8 +543,50 @@ describe('SuperHub 2.0 workspace routes', () => {
     expect((await f.view(w)).delegations[0]).toMatchObject({ status: 'closed', reason: '本周取消试用', generation: 4 })
     expect((await f.act(j, 'pause', { requestId: 'pause-1' })).data).toEqual(paused.data)
     expect((await f.view(w)).delegations[0]?.status).toBe('closed')
-    expect((await f.send(s, '取消后继续')).status).toBe(409)
+    // Words for the canceled order are refused; the session itself goes on as its discussion.
+    expect((await f.send(s, '取消后继续', undefined, j.id)).status).toBe(409)
     expect(f.source.send).toHaveBeenCalledTimes(1)
+    expect((await f.send(s, '取消后聊聊')).status).toBe(200)
+    expect(f.source.send).toHaveBeenCalledTimes(2)
+    expect(f.source.send.mock.calls[1]![1].workOrderId).toBeUndefined()
+    expect((await f.view(w)).delegations[0]).toMatchObject({ status: 'closed', generation: 4 })
+  })
+
+  it('keeps a session talking after its only order is done, continuing that order as the session discussion', async () => {
+    const f = fixture(), w = await f.workspace(), j = await f.job(w)
+    const s = f.forOrder(j)
+    expect((await f.send(s, '先做第一版')).status).toBe(200)
+    expect(f.source.send.mock.calls[0]![1].workOrderId).toBe(j.id)
+    expect((await f.act(j, 'complete')).status).toBe(200)
+    const done = (await f.view(w)).delegations[0]!
+    expect(done.status).toBe('done')
+    // Unaddressed words are the session's discussion: delivered, no budget spent, the order stays done.
+    expect((await f.send(s, '刚才那版再解释一下')).status).toBe(200)
+    const input = f.source.send.mock.calls[1]![1]
+    expect(input.workOrderId).toBeUndefined()
+    expect(input.carry).toEqual({ orders: [j.id], from: j.id })
+    expect((await f.view(w)).delegations[0]).toMatchObject({ status: 'done', remainingTurns: done.remainingTurns })
+    // Naming the finished order is still refused, never moved to the discussion.
+    expect((await f.send(s, '继续这张单', undefined, j.id)).status).toBe(409)
+    expect(f.source.send).toHaveBeenCalledTimes(2)
+    // Closing the session is what stops the talk; reopening it brings the talk back.
+    expect((await f.call(f.path(s) + '/close', { requestId: 'close-1' })).status).toBe(200)
+    expect((await f.send(s, '关了还能说吗')).status).toBe(409)
+    expect((await f.call(f.path(s) + '/reopen', { requestId: 'reopen-1' })).status).toBe(200)
+    expect((await f.send(s, '恢复后接着聊')).status).toBe(200)
+    expect(f.source.send.mock.calls[2]![1].carry).toEqual({ orders: [j.id], from: j.id })
+  })
+
+  it('sends to the session discussion when the owner picks it beside the session\'s one open order', async () => {
+    const f = fixture(), w = await f.workspace(), j = await f.job(w)
+    const s = f.forOrder(j)
+    const before = (await f.view(w)).delegations[0]!.remainingTurns
+    expect((await f.call(f.path(s) + '/messages', { requestId: 'talk-1', text: '先不谈这张单', workOrderId: null })).status).toBe(200)
+    const input = f.source.send.mock.calls[0]![1]
+    expect(input.workOrderId).toBeUndefined()
+    // The open order is not continued: it is still running on its own.
+    expect(input.carry).toBeUndefined()
+    expect((await f.view(w)).delegations[0]!.remainingTurns).toBe(before)
   })
 
   it('preserves uncertain sends on restart and refunds only definite pre-dispatch failures', async () => {

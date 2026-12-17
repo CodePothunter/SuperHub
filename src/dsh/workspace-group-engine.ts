@@ -121,6 +121,7 @@ export interface GroupEngineOptions {
   /** 管理员派出的工单批次落地时先交宿主验收（`wake` 效果带 `held`，宿主之后发言或 `wakeNow`）。 */
   holdOrderWakes?: boolean
   engage?: GroupSchedulerOptions['engage']
+  ended?: GroupSchedulerOptions['ended']
   checkOwnerQuestions?: boolean
   now?: () => number
   limits?: Partial<GroupLimits>
@@ -482,7 +483,7 @@ export class GroupEngine {
     // Members' lines link their files (`[名字](相对路径)`): those inside the group's working directory become attachments.
     const say: GroupSay = { say: (input, delivery) => this.stampMemory(this.ledger.say(this.withFiles(input, delivery))),
       keep: (input, delivery) => this.keepRemote(input, delivery) }
-    const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage,
+    const scheduler = new GroupScheduler({ members: this.roster.map(asMember), say, now: this.now, inputScoped: this.ledger.hasInputs, engage: this.options.engage, ended: this.options.ended,
       checkOwnerQuestions: this.options.checkOwnerQuestions, idPrefix: this.options.idPrefix, ...state && { state }, ...this.options.limits && { limits: this.options.limits },
       ...this.options.holdOrderWakes && { holdOrderWakes: true },
       canPublish:call=>this.planAllowed(call) && this.canPublishExperience(call) && this.canPublishMemory(call) })
@@ -1603,7 +1604,7 @@ export class GroupEngine {
     const entry = this.roster.find(row => row.id === effect.memberId)
     const participant = entry && this.atExecution(entry, effect)
     const receiver = participant ?? {id: effect.memberId, kind: this.kinds.get(effect.memberId) ?? 'dsh'}
-    let lines = this.ledger.unseen(effect.memberId).filter(line => !line.planKey && line.seq <= effect.seq && (effect.location ? line.workOrderId === effect.workOrderId : !line.workOrderId || this.schedule.sameOrder(line.workOrderId, effect.workOrderId))
+    let lines = this.ledger.unseen(effect.memberId).filter(line => !line.planKey && line.seq <= effect.seq && (effect.location ? line.workOrderId === effect.workOrderId : this.schedule.reads(line.workOrderId, effect.workOrderId))
       && this.memoryVisible(line, receiver, effect.workOrderId))
     const experience = this.callExperience.get(effect.callId)
     let steeringExperience = experience
@@ -1939,7 +1940,7 @@ export class GroupEngine {
           ? this.liaisonReadable(target,liaisonScope,authorizedOnly) : this.replayAllowed(target,experience,authorizedOnly)))
       }
       const lines = (asFresh ? this.ledger.all() : this.ledger.unseen(member.id)).flatMap(line =>
-        line.seq <= upTo && (!line.workOrderId || scheduler.sameOrder(line.workOrderId, effect.workOrderId)) && visible(line) || [])
+        line.seq <= upTo && scheduler.reads(line.workOrderId, effect.workOrderId) && visible(line) || [])
       if (asFresh && !this.options.trace?.prefix.length && lines.length > LEDGER_FIRST_LOOK) lines.splice(0, lines.length - LEDGER_FIRST_LOOK)
       // The line that called it is always shown, also when it carries its own name (a hand-over the host wrote for it).
       const raw = this.ledger.get(effect.triggerSeq)

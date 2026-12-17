@@ -71,6 +71,29 @@ describe('工单成果', () => {
     expect(show('other')).toMatch(/<textarea[^>]*disabled/)
     expect(show('other')).toContain('工单已暂停')
     expect(show('d',true)).toContain('恢复会话')
-    expect(show('other',true)).not.toContain('恢复会话')
+    // Only the session's own close stops its talk: a paused order does not keep the session from reopening.
+    expect(show('other',true)).toContain('恢复会话')
+  })
+  it('keeps a session with one ended order talking as its discussion, and lets the owner leave a lone open order for it', () => {
+    const single = {...session,delegationIds:['d']}
+    function show(job: V2Delegation, closed = false) {
+      const view: V2WorkspaceView = {scope:'brain',workspace:{id:'w',name:'本周',goal:'',owner:'接口人',createdAt:at},
+        orders:[job],delegations:[job],sessions:[{...single,closed}],decisions:[]}
+      mockReads({'/v2/workspaces/w/sessions/s':{scope:'brain',session:{...single,closed},messages:[]}})
+      return renderToStaticMarkup(createElement(ConversationBoard,{base:'/v2/workspaces/w',view,selected:'s',
+        open:vi.fn(),back:vi.fn(),openDelegation:vi.fn(),target:vi.fn(),newOrder:vi.fn(),visible:vi.fn(),create:vi.fn(),changed:vi.fn()}))
+    }
+    for (const ended of [{...order,status:'done' as const,completedAt:at}, {...order,status:'closed' as const,reason:'你已取消这张工单'}]) {
+      const html = show(ended)
+      // The composer is open and says where the words go: the discussion, with no ended order to pick.
+      expect(html).not.toMatch(/<textarea[^>]*disabled|工单已完成|工单已关闭/)
+      expect(html).toMatch(/发言对象<select><option value="" selected="">会话讨论<\/option><\/select>/)
+      expect(html).toContain('打开工单「准备简报」')
+      // Only the session's close stops the talk, and reopening it does not wait for an open order.
+      expect(show(ended,true)).toContain('恢复会话')
+    }
+    // A lone open order stays the default, and the discussion is one choice away.
+    expect(show(order)).toMatch(/<option value="d" selected="">准备简报<\/option>/)
+    expect(show(order)).toContain('<option value="">会话讨论</option>')
   })
 })

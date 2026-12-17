@@ -9,9 +9,9 @@ import type { ChatInputAttachment } from '../core/chat-attachments.ts'
 import type { MessageReply } from '../core/message-reply.ts'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { V2Acceptance, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderAccess, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
+import type { V2Acceptance, V2Carry, V2CodingPermission, V2Decision, V2Delegation, V2DelegationAction, V2DialogueSource, V2DirectorySuggestions, V2DirectoryWait, V2Executor, V2Held, V2Interjection, V2Message, V2MessageAction, V2OrderAccess, V2OrderOriginal, V2PermissionChange, V2Session, V2WorkDirectory, V2Workspace, V2WorkspaceView } from '../core/workspace-v2.ts'
 import { requestsReadOnly } from '../core/workspace-access.ts'
-import { CODING_PERMISSIONS, ORDER_ACTIONS, WORKSPACE_ARCHIVED, codingPermission, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
+import { CODING_PERMISSIONS, ORDER_ACTIONS, WORKSPACE_ARCHIVED, codingPermission, defaultTalkOrder, messageWorkOrder, orderEnded, workspaceArchived } from '../core/workspace-v2.ts'
 import { isWorkspaceIcon, recommendWorkspaceIcon, type WorkspaceIcon } from '../core/workspace-icons.ts'
 import { isWorkspaceColor, WORKSPACE_COLORS, type WorkspaceColor } from '../core/workspace-colors.ts'
 import { nextSlot } from '../core/clock.ts'
@@ -3572,14 +3572,40 @@ export class WorkspaceV2Store {
     })
   }
 
-  /** Distributed groups also host order-free conversations. Only an explicit order binds one of their messages. */
+  /**
+   * The order a session message is for. Unnamed, it is the session's one order while that order is still open (see
+   * `defaultTalkOrder`); an ended order no longer takes the session's words, they are its own discussion. `null` asks
+   * for the discussion outright, also beside an open order. A named order is checked as named and never swapped for
+   * the discussion.
+   */
   target(session: V2Session, requested: unknown, distributed = false): string | undefined {
     const {delegationIds} = this.session(session.workspaceId, session.id)
-    const id = requested === undefined && delegationIds.length === 1 && !distributed ? delegationIds[0] : requested
+    if (requested === null) return
+    const id = requested === undefined
+      ? delegationIds.length === 1 ? defaultTalkOrder([this.delegation(session.workspaceId, delegationIds[0]!)], distributed)?.id : undefined
+      : requested
     if (id === undefined) return
     if (typeof id !== 'string' || !id) return workspaceError(400, '请选择有效的工单')
     if (this.delegation(session.workspaceId, id).sessionId !== session.id) return workspaceError(409, '这张工单属于另一场会话，请打开它的负责会话')
     return id
+  }
+
+  /**
+   * What the session's discussion continues: its ended orders that the session's own executor ran (a named staff
+   * member's words stay with that member's authorization), and the one of them worked last, whose working copy the
+   * discussion uses. Undefined while no such order has ended.
+   */
+  carryOver(session: V2Session): V2Carry | undefined {
+    const {delegationIds} = this.session(session.workspaceId, session.id)
+    const ended = delegationIds.flatMap(id => {
+      const order = orderRecord(this.board, session.workspaceId, id)
+      return order && !order.deletedAt && orderEnded(order) && !order.staffId ? [order.id] : []
+    })
+    if (!ended.length) return
+    const ids = new Set(ended)
+    const last = Object.values(this.board.receipts).findLast(row => row.kind === 'turn' && row.sessionId === session.id && row.reserved.some(hold => ids.has(hold.id)))
+    const from = last?.kind === 'turn' ? last.reserved.find(hold => ids.has(hold.id))?.id : undefined
+    return {orders: ended, from: from ?? ended.at(-1)!}
   }
 
   context(session: V2Session, workOrderId?: string) {
